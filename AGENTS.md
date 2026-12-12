@@ -55,6 +55,15 @@
 - Treat the live worktree as single-writer. Only after all required live and user checks pass (and with commit approval), commit and merge verified changes into `main`, run `node scripts/sync-live.mjs` from `main` to return the live worktree to a clean detached `main` `HEAD`, and remove finished temporary worktrees and branches.
 - If multiple sessions share one working directory, restrict them to strictly disjoint files and keep `sync-live.mjs`, `git commit`, and shared hub edits sequential.
 
+### Isolated Server Live Testing (ToS-Safe)
+
+- For server-side live verification (provider registration, model catalog, generation, RPC, commands, permissions, MCP bridges, destructive tests, or parallel worktrees), run an isolated `opencode serve --port <free-port>` pointed directly at the worktree under test, leaving `opencode-agy-client-live` and the shared service untouched.
+- Redirect `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` under `$env:TEMP\opencode\<run-id>`, unset `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`, and `OPENCODE_DB`, confirm with `opencode debug paths`, and pass a fresh random `OPENCODE_PASSWORD` to both `opencode serve` and `opencode api --server http://127.0.0.1:<port>`.
+- Write a minimal `$probeRoot\config\opencode\opencode.jsonc` with `plugins[0].package` set to the worktree path and `"authMethod": "oauth-personal"` in `options` (without `authMethod`, a fresh isolated DB hides `agy-client/*` behind `activation: "auto"` and skips the empty-catalog probe on temp workspaces). Disable unused surfaces (`skills`, `worktrees`, `codeMode`, `mcpForward`, `quotaBridge`, `tui.quotaIndicator`) when not under test to avoid port collisions.
+- Retry `GET /api/model` once after ~5 seconds if the first call on a fresh isolated server returns 0 models. Clean up after testing by deleting the `[TEST]` session, evicting its location, stopping the isolated server process tree (`taskkill /PID <pid> /T /F`), and removing the temp root.
+- Keep isolated live tests within Antigravity ToS Section 6: run the real, unmodified `agy` binary via `agy acp` with `"authMethod": "oauth-personal"` and the user's own existing login, unset `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`, and keep probes minimal (one `[TEST]` session, minimal prompt). Do not read, print, copy, or seed OAuth tokens, auth files, `GET /api/config`, or `opencode auth`, and stop immediately if `connect.external` triggers interactive login.
+- Boundaries: XDG isolates OpenCode config, database, and sessions while `agy` still uses the user's real account, quota, and normal `agy` state directories outside XDG. Client-only surfaces (TUI, OpenCode Desktop GUI, interactive `/connect`) still require syncing `opencode-agy-client-live` and reloading clients.
+
 ## Release Process
 
 - Follow `RELEASING.md` for any release. Use plain `X.Y.Z` tags only, never `vX.Y.Z`.
