@@ -496,7 +496,7 @@ class StdioMcpProxyClient {
 
 /** Serves read-only Code Mode over a lazy loopback HTTP MCP endpoint and proxies allowlisted stdio MCP tools host-side. */
 export class CodeModeHost {
-  private readonly limits: NormalizedCodeModeOptions;
+  private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>();
   private readonly pendingTerminations = new Set<Promise<void>>();
@@ -558,6 +558,11 @@ export class CodeModeHost {
   getProxiedMcpNames(): string[] {
     if (!this.limits.enabled) return [];
     return this.resolveMcpTargets().map((t) => t.name);
+  }
+
+  /** Updates normalized Code Mode options (enablement and MCP allow/deny lists) in place. */
+  updateOptions(rawOptions: CodeModeOptions | undefined): void {
+    this.limits = normalizeCodeModeOptions(rawOptions);
   }
 
   getOpenCodeToolNames(): string[] {

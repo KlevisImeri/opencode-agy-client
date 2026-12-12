@@ -1,22 +1,43 @@
 import { describe, expect, test } from "bun:test";
-import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
+import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
 import {
+  AUTH_METHOD_OPTIONS,
+  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   UPDATE_CHECK_INTERVAL_MS,
+  applySettingsToTuiOptions,
+  areUtilityCommandsEnabled,
+  buildMcpServerPickerItems,
+  buildSettingsMenuRows,
   createQuotaSequenceGuard,
+  cycleAuthMethod,
+  cycleQuotaIndicator,
   extractBlockStateFromRpcError,
+  extractSettingsErrorCode,
   findAgyPluginInstall,
+  formatAuthMethodLabel,
+  formatBooleanLabel,
   formatCompactCooldown,
   formatLocalInstallMessage,
+  formatMcpListSummary,
   formatQuotaBadge,
+  formatQuotaBridgeTokenStatus,
+  formatQuotaIndicatorLabel,
   formatQuotaSidebar,
+  formatSettingsError,
   formatUpdateAvailableMessage,
   formatUpToDateMessage,
+  hasAnySettingsOverride,
   isBlockActive,
+  isSettingsCommandReachable,
+  moveSelectableIndex,
   parseBlockState,
   parseQuotaUpdatedEventData,
+  parseSettingsChangedEventData,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
+  toggleMcpServerInList,
+  validateQuotaBridgeTokenInput,
   type AgyBlockState,
   type QuotaEntryLike,
   type QuotaUpdatedEventPayload,
@@ -500,5 +521,351 @@ describe("plugin update helpers", () => {
     expect(formatLocalInstallMessage()).toBe(
       "opencode-agy-client is loaded from a local path; in-app updates apply only to package installs.",
     );
+  });
+});
+
+function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySettingsSnapshot {
+  return {
+    effective: {
+      tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+      gui: { quotaPill: true, commands: true },
+      updates: { autoCheck: true },
+      codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
+      skills: true,
+      worktrees: true,
+      quotaBridge: { enabled: true },
+      authMethod: "",
+      mcpForward: { enabled: false, allow: [], deny: [] },
+    },
+    overrides: {},
+    quotaBridgeToken: {
+      configured: false,
+      source: "none",
+      readOnly: false,
+    },
+    availableMcpServers: [
+      {
+        name: "docs",
+        type: "local",
+        status: "connected",
+        codeModeEligible: true,
+        forwardEligible: true,
+      },
+      {
+        name: "remote-api",
+        type: "remote",
+        status: "connected",
+        codeModeEligible: false,
+        forwardEligible: true,
+      },
+    ],
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+describe("TUI settings helpers", () => {
+  test("reachability keeps Antigravity: Settings available unless tui.enabled is false", () => {
+    expect(isSettingsCommandReachable({ enabled: true })).toBe(true);
+    expect(isSettingsCommandReachable({ enabled: false })).toBe(false);
+
+    expect(areUtilityCommandsEnabled({ enabled: true, commands: true })).toBe(true);
+    expect(areUtilityCommandsEnabled({ enabled: true, commands: false })).toBe(false);
+    expect(areUtilityCommandsEnabled({ enabled: false, commands: true })).toBe(false);
+
+    const updated = applySettingsToTuiOptions(
+      { enabled: true, commands: true, quotaIndicator: "auto", sidebar: true },
+      { commands: false, quotaIndicator: false, sidebar: false },
+    );
+    expect(updated).toEqual({
+      enabled: true,
+      commands: false,
+      quotaIndicator: false,
+      sidebar: false,
+    });
+    expect(isSettingsCommandReachable(updated)).toBe(true);
+    expect(areUtilityCommandsEnabled(updated)).toBe(false);
+
+    // Base disabled TUI stays disabled even if settings_changed arrives
+    expect(
+      applySettingsToTuiOptions(
+        { enabled: false, commands: false, quotaIndicator: false, sidebar: false },
+        { commands: true, quotaIndicator: true, sidebar: true },
+      ),
+    ).toEqual({
+      enabled: false,
+      commands: false,
+      quotaIndicator: false,
+      sidebar: false,
+    });
+  });
+
+  test("cycles quotaIndicator and authMethod forward and backward with readable labels", () => {
+    expect(cycleQuotaIndicator("auto", 1)).toBe(true);
+    expect(cycleQuotaIndicator(true, 1)).toBe(false);
+    expect(cycleQuotaIndicator(false, 1)).toBe("auto");
+    expect(cycleQuotaIndicator("auto", -1)).toBe(false);
+
+    expect(formatQuotaIndicatorLabel("auto")).toBe("Auto");
+    expect(formatQuotaIndicatorLabel(true)).toBe("On");
+    expect(formatQuotaIndicatorLabel(false)).toBe("Off");
+    expect(formatBooleanLabel(true)).toBe("On");
+    expect(formatBooleanLabel(false)).toBe("Off");
+
+    let method = AUTH_METHOD_OPTIONS[0]!;
+    const visited: string[] = [method];
+    for (let i = 0; i < AUTH_METHOD_OPTIONS.length; i += 1) {
+      method = cycleAuthMethod(method, 1);
+      visited.push(method);
+    }
+    expect(visited).toEqual([
+      "",
+      "oauth-personal",
+      "oauth-business",
+      "gemini-api-key",
+      "agent-platform",
+      "",
+    ]);
+    expect(cycleAuthMethod("", -1)).toBe("agent-platform");
+    expect(formatAuthMethodLabel("")).toBe("Auto (default)");
+    expect(formatAuthMethodLabel("oauth-personal")).toBe("oauth-personal");
+  });
+
+  test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {
+    const snap = makeSettingsSnapshot();
+    const codeModeItems = buildMcpServerPickerItems(snap.availableMcpServers, ["docs", "legacy-mcp"], "codeMode");
+    expect(codeModeItems).toEqual([
+      {
+        name: "docs",
+        selected: true,
+        stale: false,
+        eligible: true,
+        type: "local",
+        status: "connected",
+        detail: "local · connected",
+      },
+      {
+        name: "remote-api",
+        selected: false,
+        stale: false,
+        eligible: false,
+        type: "remote",
+        status: "connected",
+        detail: "remote · connected · ineligible for Code Mode",
+      },
+      {
+        name: "legacy-mcp",
+        selected: true,
+        stale: true,
+        eligible: false,
+        type: "unknown",
+        status: "unknown",
+        detail: "not currently configured (select to remove)",
+      },
+    ]);
+
+    const forwardItems = buildMcpServerPickerItems(snap.availableMcpServers, ["remote-api"], "mcpForward");
+    expect(forwardItems[1]!.eligible).toBe(true);
+    expect(forwardItems[1]!.selected).toBe(true);
+    expect(forwardItems[1]!.detail).toBe("remote · connected");
+
+    expect(toggleMcpServerInList(["docs", "legacy-mcp"], "legacy-mcp")).toEqual(["docs"]);
+    expect(toggleMcpServerInList(["docs"], "remote-api")).toEqual(["docs", "remote-api"]);
+    expect(toggleMcpServerInList(["docs"], "   ")).toEqual(["docs"]);
+
+    expect(formatMcpListSummary([])).toBe("None");
+    expect(formatMcpListSummary(["docs"])).toBe("docs");
+    expect(formatMcpListSummary(["docs", "github"])).toBe("docs, github");
+    expect(formatMcpListSummary(["docs", "github", "linear"])).toBe("3 selected (docs, github, …)");
+  });
+
+  test("formats masked quotaBridgeToken states, enforces readOnly env lock, and validates token input", () => {
+    const envLocked = formatQuotaBridgeTokenStatus({
+      configured: true,
+      source: "env",
+      readOnly: true,
+      masked: "••••••••9999",
+    });
+    expect(envLocked.canEdit).toBe(false);
+    expect(envLocked.canClear).toBe(false);
+    expect(envLocked.valueText).toBe("••••••••9999 (env, read-only)");
+    expect(envLocked.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
+
+    const stored = formatQuotaBridgeTokenStatus({
+      configured: true,
+      source: "storage",
+      readOnly: false,
+      masked: "••••••••abcd",
+    });
+    expect(stored.canEdit).toBe(true);
+    expect(stored.canClear).toBe(true);
+    expect(stored.valueText).toBe("••••••••abcd (override)");
+
+    const fromConfig = formatQuotaBridgeTokenStatus({
+      configured: true,
+      source: "config",
+      readOnly: false,
+      masked: "••••••••1234",
+    });
+    expect(fromConfig.canEdit).toBe(true);
+    expect(fromConfig.canClear).toBe(false);
+    expect(fromConfig.valueText).toBe("••••••••1234 (config)");
+
+    const none = formatQuotaBridgeTokenStatus({
+      configured: false,
+      source: "none",
+      readOnly: false,
+    });
+    expect(none.canEdit).toBe(true);
+    expect(none.canClear).toBe(false);
+    expect(none.valueText).toBe("Not configured (ephemeral)");
+
+    expect(validateQuotaBridgeTokenInput("short")).toEqual({
+      ok: false,
+      message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
+    });
+    const validSecret = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
+    expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
+      ok: true,
+      token: validSecret,
+    });
+
+    expect(
+      extractSettingsErrorCode({
+        data: { code: "token_env_locked", message: "Locked by env" },
+      }),
+    ).toBe("token_env_locked");
+    expect(
+      formatSettingsError({
+        data: { code: "token_env_locked", message: "Token is locked" },
+      }),
+    ).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
+    expect(
+      formatSettingsError({
+        data: { code: "invalid_token", message: "Token must be at least 32 characters" },
+      }),
+    ).toBe("Token must be at least 32 characters");
+  });
+
+  test("parseSettingsChangedEventData and subscribeAgyRpcEvents route live settings_changed updates", () => {
+    const baseSnap = makeSettingsSnapshot({
+      effective: {
+        ...makeSettingsSnapshot().effective,
+        tui: { quotaIndicator: false, sidebar: false, commands: false },
+        updates: { autoCheck: false },
+      },
+    });
+    const payload: AgySettingsChangedEvent = {
+      ...baseSnap,
+      requiresRefresh: true,
+      changedKeys: ["tui.sidebar", "codeMode.enabled"],
+    };
+
+    expect(parseSettingsChangedEventData({ invalid: true })).toBeUndefined();
+    const parsed = parseSettingsChangedEventData({
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: payload,
+    });
+    expect(parsed).toEqual(payload);
+
+    // Subscribe via data.on
+    const handlersByType = new Map<string, Set<(event: any) => void>>();
+    const receivedOn: AgySettingsChangedEvent[] = [];
+    const disposeOn = subscribeAgyRpcEvents(
+      {
+        on(type, handler) {
+          let set = handlersByType.get(type);
+          if (!set) {
+            set = new Set();
+            handlersByType.set(type, set);
+          }
+          set.add(handler);
+          return () => set?.delete(handler);
+        },
+      },
+      { onSettingsChanged: (event) => receivedOn.push(event) },
+    );
+
+    expect(handlersByType.has(AGY_RPC_EVENT_TYPES.settingsChanged)).toBe(true);
+    for (const h of handlersByType.get(AGY_RPC_EVENT_TYPES.settingsChanged) ?? []) {
+      h({ type: AGY_RPC_EVENT_TYPES.settingsChanged, data: payload });
+    }
+    expect(receivedOn).toHaveLength(1);
+    expect(receivedOn[0]!.requiresRefresh).toBe(true);
+    expect(receivedOn[0]!.effective.tui.sidebar).toBe(false);
+    disposeOn();
+
+    // Subscribe via data.listen
+    let listenHandler: ((event: { name?: string; details?: any }) => void) | undefined;
+    const receivedListen: AgySettingsChangedEvent[] = [];
+    const disposeListen = subscribeAgyRpcEvents(
+      {
+        listen(handler) {
+          listenHandler = handler;
+          return () => {
+            listenHandler = undefined;
+          };
+        },
+      },
+      { onSettingsChanged: (event) => receivedListen.push(event) },
+    );
+    listenHandler?.({
+      name: AGY_RPC_EVENT_TYPES.settingsChanged,
+      details: { type: AGY_RPC_EVENT_TYPES.settingsChanged, data: payload },
+    });
+    expect(receivedListen).toHaveLength(1);
+    expect(receivedListen[0]!.effective.updates.autoCheck).toBe(false);
+    disposeListen();
+  });
+
+  test("buildSettingsMenuRows and moveSelectableIndex expose all settings and skip section headers", () => {
+    const snapWithoutOverride = makeSettingsSnapshot();
+    expect(hasAnySettingsOverride(snapWithoutOverride.overrides)).toBe(false);
+    const rows = buildSettingsMenuRows(snapWithoutOverride);
+    const rowIds = rows.filter((item) => item.kind === "row").map((item) => item.id);
+
+    expect(rowIds).toContain("tui.quotaIndicator");
+    expect(rowIds).toContain("tui.sidebar");
+    expect(rowIds).toContain("tui.commands");
+    expect(rowIds).toContain("gui.quotaPill");
+    expect(rowIds).toContain("gui.commands");
+    expect(rowIds).toContain("updates.autoCheck");
+    expect(rowIds).toContain("updates.checkNow");
+    expect(rowIds).toContain("codeMode.enabled");
+    expect(rowIds).toContain("skills");
+    expect(rowIds).toContain("worktrees");
+    expect(rowIds).toContain("quotaBridge.enabled");
+    expect(rowIds).toContain("authMethod");
+    expect(rowIds).toContain("quotaBridge.token");
+    expect(rowIds).not.toContain("quotaBridge.token.clear");
+    expect(rowIds).toContain("codeMode.mcpAllow");
+    expect(rowIds).toContain("codeMode.mcpDeny");
+    expect(rowIds).toContain("mcpForward.enabled");
+    expect(rowIds).toContain("mcpForward.allow");
+    expect(rowIds).toContain("mcpForward.deny");
+    expect(rowIds).toContain("reset.all");
+
+    // First item is a section header, so moving forward from -1 lands on index 1
+    const first = moveSelectableIndex(rows, -1, 1);
+    expect(first).toBe(1);
+    expect(rows[first]!.kind).toBe("row");
+
+    // Moving down across a section boundary skips section headers
+    const fourth = moveSelectableIndex(rows, first, 3);
+    expect(rows[fourth]!.kind).toBe("row");
+
+    // When a stored token override exists, clear row is shown and overrides flag is true
+    const snapWithTokenOverride = makeSettingsSnapshot({
+      overrides: { quotaBridge: { hasTokenOverride: true } },
+      quotaBridgeToken: {
+        configured: true,
+        source: "storage",
+        readOnly: false,
+        masked: "••••••••5678",
+      },
+    });
+    expect(hasAnySettingsOverride(snapWithTokenOverride.overrides)).toBe(true);
+    const overrideRows = buildSettingsMenuRows(snapWithTokenOverride);
+    expect(overrideRows.some((item) => item.kind === "row" && item.id === "quotaBridge.token.clear")).toBe(true);
   });
 });

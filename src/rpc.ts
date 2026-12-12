@@ -14,7 +14,182 @@ export const AGY_RPC_EVENT_TYPES = {
   quotaUpdated: `rpc.${AGY_RPC_ID}.quota_updated`,
   stateChanged: `rpc.${AGY_RPC_ID}.state_changed`,
   sessionReset: `rpc.${AGY_RPC_ID}.session_reset`,
+  settingsChanged: `rpc.${AGY_RPC_ID}.settings_changed`,
 } as const;
+
+export type AgyAuthMethodSetting = "" | "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
+export type AgyQuotaIndicatorSetting = "auto" | boolean;
+export type AgyQuotaBridgeTokenSource = "env" | "storage" | "config" | "none";
+export type AgySettingsSection =
+  | "tui"
+  | "gui"
+  | "updates"
+  | "codeMode"
+  | "skills"
+  | "worktrees"
+  | "quotaBridge"
+  | "authMethod"
+  | "mcpForward";
+export type AgyAvailableMcpServerType = "local" | "remote" | "unknown";
+export type AgyAvailableMcpServerStatus = "connected" | "pending" | "disabled" | "failed" | "needs_auth" | "unknown";
+export type AgySettingsErrorCode =
+  | "token_env_locked"
+  | "invalid_token"
+  | "invalid_auth_method"
+  | "invalid_input"
+  | "storage_failed";
+
+export interface AgyTuiSettings {
+  readonly quotaIndicator: AgyQuotaIndicatorSetting;
+  readonly sidebar: boolean;
+  readonly commands: boolean;
+}
+
+export interface AgyGuiSettings {
+  readonly quotaPill: boolean;
+  readonly commands: boolean;
+}
+
+export interface AgyUpdatesSettings {
+  readonly autoCheck: boolean;
+}
+
+export interface AgyCodeModeSettings {
+  readonly enabled: boolean;
+  readonly mcpAllow: readonly string[];
+  readonly mcpDeny: readonly string[];
+}
+
+export interface AgyMcpForwardSettings {
+  readonly enabled: boolean;
+  readonly allow: readonly string[];
+  readonly deny: readonly string[];
+}
+
+export interface AgyQuotaBridgeSettings {
+  readonly enabled: boolean;
+}
+
+export interface AgyQuotaBridgeTokenInfo {
+  readonly configured: boolean;
+  readonly source: AgyQuotaBridgeTokenSource;
+  readonly readOnly: boolean;
+  readonly masked?: string;
+}
+
+export interface AgyEffectiveSettings {
+  readonly tui: AgyTuiSettings;
+  readonly gui: AgyGuiSettings;
+  readonly updates: AgyUpdatesSettings;
+  readonly codeMode: AgyCodeModeSettings;
+  readonly skills: boolean;
+  readonly worktrees: boolean;
+  readonly quotaBridge: AgyQuotaBridgeSettings;
+  readonly authMethod: AgyAuthMethodSetting;
+  readonly mcpForward: AgyMcpForwardSettings;
+}
+
+export interface AgySettingsOverrides {
+  readonly tui?: {
+    readonly quotaIndicator?: AgyQuotaIndicatorSetting;
+    readonly sidebar?: boolean;
+    readonly commands?: boolean;
+  };
+  readonly gui?: {
+    readonly quotaPill?: boolean;
+    readonly commands?: boolean;
+  };
+  readonly updates?: {
+    readonly autoCheck?: boolean;
+  };
+  readonly codeMode?: {
+    readonly enabled?: boolean;
+    readonly mcpAllow?: readonly string[];
+    readonly mcpDeny?: readonly string[];
+  };
+  readonly skills?: boolean;
+  readonly worktrees?: boolean;
+  readonly quotaBridge?: {
+    readonly enabled?: boolean;
+    readonly hasTokenOverride?: boolean;
+  };
+  readonly authMethod?: AgyAuthMethodSetting;
+  readonly mcpForward?: {
+    readonly enabled?: boolean;
+    readonly allow?: readonly string[];
+    readonly deny?: readonly string[];
+  };
+}
+
+export interface AgyAvailableMcpServer {
+  readonly name: string;
+  readonly type: AgyAvailableMcpServerType;
+  readonly status: AgyAvailableMcpServerStatus;
+  readonly disabled?: boolean;
+  readonly codemode?: boolean;
+  readonly codeModeEligible: boolean;
+  readonly forwardEligible: boolean;
+}
+
+export interface AgySettingsSnapshot {
+  readonly effective: AgyEffectiveSettings;
+  readonly overrides: AgySettingsOverrides;
+  readonly quotaBridgeToken: AgyQuotaBridgeTokenInfo;
+  readonly availableMcpServers: readonly AgyAvailableMcpServer[];
+  readonly updatedAt: number;
+}
+
+export interface AgyUpdateSettingsInput {
+  readonly tui?: {
+    readonly quotaIndicator?: AgyQuotaIndicatorSetting;
+    readonly sidebar?: boolean;
+    readonly commands?: boolean;
+  };
+  readonly gui?: {
+    readonly quotaPill?: boolean;
+    readonly commands?: boolean;
+  };
+  readonly updates?: {
+    readonly autoCheck?: boolean;
+  };
+  readonly codeMode?: {
+    readonly enabled?: boolean;
+    readonly mcpAllow?: readonly string[];
+    readonly mcpDeny?: readonly string[];
+  };
+  readonly skills?: boolean;
+  readonly worktrees?: boolean;
+  readonly quotaBridge?: {
+    readonly enabled?: boolean;
+    readonly token?: string | null;
+  };
+  readonly authMethod?: AgyAuthMethodSetting;
+  readonly mcpForward?: {
+    readonly enabled?: boolean;
+    readonly allow?: readonly string[];
+    readonly deny?: readonly string[];
+  };
+}
+
+export interface AgyUpdateSettingsResult extends AgySettingsSnapshot {
+  readonly requiresRefresh: boolean;
+  readonly changedKeys: readonly string[];
+}
+
+export interface AgyResetSettingsInput {
+  readonly sections?: readonly AgySettingsSection[];
+  readonly keys?: readonly string[];
+}
+
+export interface AgyResetSettingsResult extends AgySettingsSnapshot {
+  readonly requiresRefresh: boolean;
+  readonly changedKeys: readonly string[];
+}
+
+export interface AgySettingsChangedEvent extends AgySettingsSnapshot {
+  readonly requiresRefresh: boolean;
+  readonly changedKeys: readonly string[];
+}
 
 const QUOTA_ENTRY_SCHEMA = {
   type: "object",
@@ -41,6 +216,288 @@ const BLOCK_STATE_SCHEMA = {
     message: { type: "string" },
   },
   required: ["kind"],
+  additionalProperties: false,
+} as const;
+
+const QUOTA_INDICATOR_SCHEMA = {
+  anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }],
+} as const;
+
+const AUTH_METHOD_SCHEMA = {
+  type: "string",
+  enum: ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"],
+} as const;
+
+const STRING_ARRAY_SCHEMA = {
+  type: "array",
+  items: { type: "string" },
+} as const;
+
+const SETTINGS_SECTION_SCHEMA = {
+  type: "string",
+  enum: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
+} as const;
+
+const EFFECTIVE_SETTINGS_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      required: ["quotaIndicator", "sidebar", "commands"],
+      additionalProperties: false,
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      required: ["quotaPill", "commands"],
+      additionalProperties: false,
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" },
+      },
+      required: ["autoCheck"],
+      additionalProperties: false,
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA,
+      },
+      required: ["enabled", "mcpAllow", "mcpDeny"],
+      additionalProperties: false,
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+      },
+      required: ["enabled"],
+      additionalProperties: false,
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA,
+      },
+      required: ["enabled", "allow", "deny"],
+      additionalProperties: false,
+    },
+  },
+  required: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
+  additionalProperties: false,
+} as const;
+
+const SETTINGS_OVERRIDES_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        hasTokenOverride: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+  },
+  additionalProperties: false,
+} as const;
+
+const QUOTA_BRIDGE_TOKEN_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    configured: { type: "boolean" },
+    source: { type: "string", enum: ["env", "storage", "config", "none"] },
+    readOnly: { type: "boolean" },
+    masked: { type: "string" },
+  },
+  required: ["configured", "source", "readOnly"],
+  additionalProperties: false,
+} as const;
+
+const AVAILABLE_MCP_SERVER_SCHEMA = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    type: { type: "string", enum: ["local", "remote", "unknown"] },
+    status: { type: "string", enum: ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] },
+    disabled: { type: "boolean" },
+    codemode: { type: "boolean" },
+    codeModeEligible: { type: "boolean" },
+    forwardEligible: { type: "boolean" },
+  },
+  required: ["name", "type", "status", "codeModeEligible", "forwardEligible"],
+  additionalProperties: false,
+} as const;
+
+const SETTINGS_SNAPSHOT_PROPERTIES = {
+  effective: EFFECTIVE_SETTINGS_SCHEMA,
+  overrides: SETTINGS_OVERRIDES_SCHEMA,
+  quotaBridgeToken: QUOTA_BRIDGE_TOKEN_INFO_SCHEMA,
+  availableMcpServers: {
+    type: "array",
+    items: AVAILABLE_MCP_SERVER_SCHEMA,
+  },
+  updatedAt: { type: "number" },
+} as const;
+
+const SETTINGS_SNAPSHOT_SCHEMA = {
+  type: "object",
+  properties: SETTINGS_SNAPSHOT_PROPERTIES,
+  required: ["effective", "overrides", "quotaBridgeToken", "availableMcpServers", "updatedAt"],
+  additionalProperties: false,
+} as const;
+
+const SETTINGS_MUTATION_RESULT_SCHEMA = {
+  type: "object",
+  properties: {
+    ...SETTINGS_SNAPSHOT_PROPERTIES,
+    requiresRefresh: { type: "boolean" },
+    changedKeys: STRING_ARRAY_SCHEMA,
+  },
+  required: [
+    "effective",
+    "overrides",
+    "quotaBridgeToken",
+    "availableMcpServers",
+    "updatedAt",
+    "requiresRefresh",
+    "changedKeys",
+  ],
+  additionalProperties: false,
+} as const;
+
+const SETTINGS_ERROR_SCHEMA = {
+  type: "object",
+  properties: {
+    message: { type: "string" },
+    code: {
+      type: "string",
+      enum: ["token_env_locked", "invalid_token", "invalid_auth_method", "invalid_input", "storage_failed"],
+    },
+  },
+  required: ["message"],
+  additionalProperties: false,
+} as const;
+
+const UPDATE_SETTINGS_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        token: { anyOf: [{ type: "string" }, { type: "null" }] },
+      },
+      additionalProperties: false,
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+  },
   additionalProperties: false,
 } as const;
 
@@ -137,6 +594,37 @@ export const AgyRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+    getSettings: {
+      input: {
+        type: "object",
+        additionalProperties: false,
+      },
+      output: SETTINGS_SNAPSHOT_SCHEMA,
+    },
+    updateSettings: {
+      input: UPDATE_SETTINGS_INPUT_SCHEMA,
+      output: SETTINGS_MUTATION_RESULT_SCHEMA,
+      errors: {
+        settings_error: SETTINGS_ERROR_SCHEMA,
+      },
+    },
+    resetSettings: {
+      input: {
+        type: "object",
+        properties: {
+          sections: {
+            type: "array",
+            items: SETTINGS_SECTION_SCHEMA,
+          },
+          keys: STRING_ARRAY_SCHEMA,
+        },
+        additionalProperties: false,
+      },
+      output: SETTINGS_MUTATION_RESULT_SCHEMA,
+      errors: {
+        settings_error: SETTINGS_ERROR_SCHEMA,
+      },
+    },
   },
   events: {
     quota_updated: {
@@ -165,6 +653,9 @@ export const AgyRpc = Rpc.define({
         required: ["sessionID"],
         additionalProperties: false,
       },
+    },
+    settings_changed: {
+      schema: SETTINGS_MUTATION_RESULT_SCHEMA,
     },
   },
 });
