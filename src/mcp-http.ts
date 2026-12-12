@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { AcpHttpMcpServer } from "./code-mode-config.js";
+
+export const MCP_SERVER_VERSION = "0.7.1";
 
 export class RpcError extends Error {
   constructor(
@@ -14,6 +19,46 @@ export class RpcError extends Error {
 
 export function sha256(value: string): Buffer {
   return crypto.createHash("sha256").update(value, "utf8").digest();
+}
+
+export interface McpTextToolResult {
+  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+  readonly isError?: boolean;
+}
+
+/** Builds a standard MCP text tool result payload. */
+export function mcpTextResult(text: string, isError?: boolean): McpTextToolResult {
+  return isError === undefined ? { content: [{ type: "text", text }] } : { content: [{ type: "text", text }], isError };
+}
+
+/** Normalizes a resolved path for case-insensitive comparison on Windows. */
+export function normalizePathKey(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/** Resolves a filesystem path through symlinks when possible, falling back to `path.resolve`. */
+export function canonicalizePath(value: string): string {
+  const resolved = path.resolve(value);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/** Unwraps an OpenCode SDK list response (`[...]` or `{ data: [...] }`), returning `undefined` when neither is present. */
+export function unwrapSdkListOrUndefined<T = any>(raw: unknown): readonly T[] | undefined {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === "object" && Array.isArray((raw as { data?: unknown }).data)) {
+    return (raw as { data: readonly T[] }).data;
+  }
+  return undefined;
+}
+
+/** Unwraps an OpenCode SDK list response (`[...]` or `{ data: [...] }`), defaulting to `[]`. */
+export function unwrapSdkList<T = any>(raw: unknown): readonly T[] {
+  return unwrapSdkListOrUndefined<T>(raw) ?? [];
 }
 
 /** Handles standard MCP initialization and lifecycle methods shared by HTTP MCP servers. */
@@ -37,13 +82,50 @@ export async function dispatchBaseMcpMethod(options: {
   return undefined;
 }
 
+/** Handles standard MCP lifecycle, `tools/list`, and `tools/call` JSON-RPC methods. */
+export async function dispatchMcpRpc(options: {
+  readonly serverName: string;
+  readonly version?: string;
+  readonly message: any;
+  readonly getInstructions: () => Promise<string> | string;
+  readonly listTools: () => Promise<ReadonlyArray<Record<string, unknown>>> | ReadonlyArray<Record<string, unknown>>;
+  readonly callTool: (toolName: string, rawArgs: unknown) => Promise<unknown> | unknown;
+}): Promise<unknown> {
+  const method = String(options.message.method);
+  const params = options.message.params ?? {};
+  const base = await dispatchBaseMcpMethod({
+    serverName: options.serverName,
+    version: options.version ?? MCP_SERVER_VERSION,
+    method,
+    params,
+    getInstructions: options.getInstructions,
+  });
+  if (base !== undefined) return base;
+  if (method === "tools/list") {
+    return { tools: await options.listTools() };
+  }
+  if (method === "tools/call") {
+    const toolName = typeof params?.name === "string" ? params.name : "";
+    return options.callTool(toolName, params?.arguments);
+  }
+  throw new RpcError(-32601, `Method not found: ${method}`);
+}
+
 export interface McpSessionCapability {
   readonly sessionID: string;
   readonly token: string;
   readonly tokenHash: Buffer;
 }
 
-export interface LoopbackMcpHttpServerOptions<TCap extends McpSessionCapability> {
+export interface IssueCapabilityOptions<TCap extends McpSessionCapability> {
+  readonly sessionID: string;
+  readonly canReuse?: (existing: TCap) => boolean;
+  readonly onBeforeRotate?: (existing: TCap) => Promise<void> | void;
+  readonly tokenEncoding?: "hex" | "base64url";
+  readonly create: (base: McpSessionCapability) => TCap;
+}
+
+interface LoopbackMcpHttpServerOptions<TCap extends McpSessionCapability> {
   readonly label: string;
   readonly maxBodyBytes?: number;
   readonly formatError: (error: unknown) => string;
@@ -113,6 +195,73 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
     if (this.boundPort <= 0) throw new Error(`${this.options.label} HTTP server is not started`);
     return `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(sessionID)}`;
+  }
+
+  /** Issues or reuses a per-session Bearer capability on this isolated loopback server. */
+  async issueCapability(options: IssueCapabilityOptions<TCap>): Promise<TCap> {
+    if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
+    const existing = this.capabilities.get(options.sessionID);
+    if (existing && (options.canReuse ? options.canReuse(existing) : true)) {
+      const reused = options.create({
+        sessionID: options.sessionID,
+        token: existing.token,
+        tokenHash: existing.tokenHash,
+      });
+      this.capabilities.set(options.sessionID, reused);
+      return reused;
+    }
+    if (existing && options.onBeforeRotate) {
+      await options.onBeforeRotate(existing);
+      if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
+    }
+    const token = crypto.randomBytes(32).toString(options.tokenEncoding ?? "hex");
+    const created = options.create({
+      sessionID: options.sessionID,
+      token,
+      tokenHash: sha256(token),
+    });
+    this.capabilities.set(options.sessionID, created);
+    return created;
+  }
+
+  /** Ensures this server is listening, issues/reuses the session capability, and returns its ACP HTTP MCP entry. */
+  async issueSessionServer(
+    options: IssueCapabilityOptions<TCap> & {
+      readonly serverName: string;
+      readonly returnUndefinedOnDisposed?: boolean;
+    },
+  ): Promise<AcpHttpMcpServer | undefined> {
+    if (this.isDisposed) {
+      if (options.returnUndefinedOnDisposed) return undefined;
+      throw new Error(`${this.options.label} has been disposed`);
+    }
+    try {
+      await this.ensureStarted();
+    } catch (err) {
+      if (options.returnUndefinedOnDisposed && this.isDisposed) return undefined;
+      throw err;
+    }
+    if (this.isDisposed) {
+      if (options.returnUndefinedOnDisposed) return undefined;
+      throw new Error(`${this.options.label} has been disposed`);
+    }
+    let cap: TCap;
+    try {
+      cap = await this.issueCapability(options);
+    } catch (err) {
+      if (options.returnUndefinedOnDisposed && this.isDisposed) return undefined;
+      throw err;
+    }
+    if (this.isDisposed) {
+      if (options.returnUndefinedOnDisposed) return undefined;
+      throw new Error(`${this.options.label} has been disposed`);
+    }
+    return {
+      type: "http",
+      name: options.serverName,
+      url: this.urlForSession(options.sessionID),
+      headers: [{ name: "Authorization", value: `Bearer ${cap.token}` }],
+    };
   }
 
   async ensureStarted(): Promise<number> {

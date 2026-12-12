@@ -853,7 +853,7 @@ async function runCodeMode(options, hostBridge) {
 
 const writeNdjson = (msg, cb) => (cb ? process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8", cb) : process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8"));
 
-export function startCodeModeWorker() {
+function startCodeModeWorker() {
   const workspaceRoot = process.env.OPENCODE_AGY_CLIENT_WORKSPACE_ROOT;
   if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) {
     process.stderr.write("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n");

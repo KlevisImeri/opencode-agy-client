@@ -44,27 +44,24 @@ export interface NormalizedCodeModeOptions {
   readonly mcpDeny: readonly string[];
 }
 
-export type CodeModeProxiedMcpTarget =
-  | {
-      readonly type: "stdio";
-      readonly name: string;
-      readonly command: string;
-      readonly args: readonly string[];
-      readonly env: Readonly<Record<string, string>>;
-      readonly cwd?: string;
-      readonly startupTimeoutMs?: number;
-      readonly catalogTimeoutMs?: number;
-      readonly executionTimeoutMs?: number;
-    }
-  | {
-      readonly type: "http";
-      readonly name: string;
-      readonly url: string;
-      readonly headers: Readonly<Record<string, string>>;
-      readonly startupTimeoutMs?: number;
-      readonly catalogTimeoutMs?: number;
-      readonly executionTimeoutMs?: number;
-    };
+export interface CodeModeProxiedMcpTarget {
+  readonly type: "stdio";
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd?: string;
+  readonly startupTimeoutMs?: number;
+  readonly catalogTimeoutMs?: number;
+  readonly executionTimeoutMs?: number;
+}
+
+interface EligibleHttpMcpEntry {
+  readonly type: "http";
+  readonly name: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
 
 export const CODE_MODE_TIMEOUT_MS = 120_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
@@ -148,7 +145,7 @@ function recordFromConfigMap(raw: unknown): Record<string, string> {
   return out;
 }
 
-function parseClampedTimeoutMs(raw: unknown): number | undefined {
+export function parseClampedTimeoutMs(raw: unknown): number | undefined {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
   return Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw)));
 }
@@ -200,37 +197,58 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
 
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
-  allowSet: ReadonlySet<string> | undefined,
+  allowSet: ReadonlySet<string>,
+  denySet: ReadonlySet<string>,
+  options: { readonly includeRemote: false; readonly respectCodeModeFlag: boolean },
+): CodeModeProxiedMcpTarget[];
+function collectEligibleMcpEntries(
+  entries: ReadonlyArray<readonly [string, any]>,
+  allowSet: ReadonlySet<string>,
+  denySet: ReadonlySet<string>,
+  options: { readonly includeRemote: true; readonly respectCodeModeFlag: boolean },
+): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry>;
+function collectEligibleMcpEntries(
+  entries: ReadonlyArray<readonly [string, any]>,
+  allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
   options: { readonly includeRemote: boolean; readonly respectCodeModeFlag: boolean },
-): CodeModeProxiedMcpTarget[] {
-  const targets: CodeModeProxiedMcpTarget[] = [];
+): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
+  const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
     if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name)) continue;
-    if (allowSet && !allowSet.has(name)) continue;
+    if (!allowSet.has(name)) continue;
     if (!config || typeof config !== "object" || config.disabled === true) continue;
     if (options.respectCodeModeFlag && config.codemode === false) continue;
-
-    const startupTimeoutMs = parseClampedTimeoutMs(config.timeout?.startup);
-    const catalogTimeoutMs = parseClampedTimeoutMs(config.timeout?.catalog);
-    const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
 
     if (config.type === "local") {
       if (!Array.isArray(config.command) || config.command.length === 0 || !config.command.every((a: unknown) => typeof a === "string" && a.length > 0)) {
         continue;
       }
-      const cwd = typeof config.cwd === "string" && config.cwd.trim() ? config.cwd.trim() : undefined;
-      targets.push({
-        type: "stdio",
-        name,
-        command: config.command[0],
-        args: config.command.slice(1),
-        env: recordFromConfigMap(config.environment),
-        ...(cwd !== undefined ? { cwd } : {}),
-        ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
-        ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
-        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
-      });
+      if (options.respectCodeModeFlag) {
+        const cwd = typeof config.cwd === "string" && config.cwd.trim() ? config.cwd.trim() : undefined;
+        const startupTimeoutMs = parseClampedTimeoutMs(config.timeout?.startup);
+        const catalogTimeoutMs = parseClampedTimeoutMs(config.timeout?.catalog);
+        const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
+        targets.push({
+          type: "stdio",
+          name,
+          command: config.command[0],
+          args: config.command.slice(1),
+          env: recordFromConfigMap(config.environment),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
+          ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
+          ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+        });
+      } else {
+        targets.push({
+          type: "stdio",
+          name,
+          command: config.command[0],
+          args: config.command.slice(1),
+          env: recordFromConfigMap(config.environment),
+        });
+      }
     } else if (options.includeRemote && config.type === "remote") {
       if ((config.oauth && config.oauth !== false) || typeof config.url !== "string" || !config.url.trim()) continue;
       let parsedUrl: URL;
@@ -245,9 +263,6 @@ function collectEligibleMcpEntries(
         name,
         url: config.url.trim(),
         headers: recordFromConfigMap(config.headers),
-        ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
-        ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
-        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
       });
     }
   }
@@ -274,7 +289,7 @@ export function buildForwardedMcpServers(
 ): { readonly servers: AcpMcpServer[]; readonly names: string[] } {
   if (options?.enabled === false) return { servers: [], names: [] };
 
-  let allowSet: ReadonlySet<string> | undefined;
+  let allowSet: ReadonlySet<string>;
   if (Array.isArray(options?.allow)) {
     const allowList = filterNonEmptyStrings(options.allow);
     if (allowList.length === 0) return { servers: [], names: [] };
