@@ -5,9 +5,34 @@
  * `src/tui.tsx` stays a thin JSX shell.
  */
 
-import { AGY_RPC_EVENT_TYPES, type AgyBlockKind, type AgyBlockState } from "./rpc.js";
+import {
+  AGY_RPC_EVENT_TYPES,
+  type AgyAuthMethodSetting,
+  type AgyAvailableMcpServer,
+  type AgyBlockKind,
+  type AgyBlockState,
+  type AgyQuotaBridgeTokenInfo,
+  type AgyQuotaIndicatorSetting,
+  type AgySettingsChangedEvent,
+  type AgySettingsErrorCode,
+  type AgySettingsOverrides,
+  type AgySettingsSnapshot,
+  type AgyTuiSettings,
+} from "./rpc.js";
 
-export type { AgyBlockKind, AgyBlockState };
+export type {
+  AgyAuthMethodSetting,
+  AgyAvailableMcpServer,
+  AgyBlockKind,
+  AgyBlockState,
+  AgyQuotaBridgeTokenInfo,
+  AgyQuotaIndicatorSetting,
+  AgySettingsChangedEvent,
+  AgySettingsErrorCode,
+  AgySettingsOverrides,
+  AgySettingsSnapshot,
+  AgyTuiSettings,
+};
 
 export interface AgyTuiOptions {
   readonly enabled: boolean;
@@ -593,6 +618,7 @@ export interface RpcEventStreamSource {
 export interface AgyRpcEventHandlers {
   readonly onQuotaUpdated?: (payload: QuotaUpdatedEventPayload) => void;
   readonly onStateChanged?: (state: AgyBlockState) => void;
+  readonly onSettingsChanged?: (payload: AgySettingsChangedEvent) => void;
 }
 
 /**
@@ -620,6 +646,12 @@ export function subscribeAgyRpcEvents(
     if (state) handlers.onStateChanged(state);
   };
 
+  const handleSettingsEvent = (event: unknown) => {
+    if (!active || !handlers.onSettingsChanged) return;
+    const payload = parseSettingsChangedEventData(event);
+    if (payload) handlers.onSettingsChanged(payload);
+  };
+
   if (typeof data.on === "function") {
     if (handlers.onQuotaUpdated) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
@@ -627,6 +659,10 @@ export function subscribeAgyRpcEvents(
     }
     if (handlers.onStateChanged) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
+      if (typeof dispose === "function") cleanups.push(dispose);
+    }
+    if (handlers.onSettingsChanged) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
       if (typeof dispose === "function") cleanups.push(dispose);
     }
   } else if (typeof data.listen === "function") {
@@ -638,6 +674,8 @@ export function subscribeAgyRpcEvents(
         handleQuotaEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
         handleStateEvent(details);
+      } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
+        handleSettingsEvent(details);
       }
     });
     if (typeof dispose === "function") cleanups.push(dispose);
@@ -777,4 +815,649 @@ export function formatLocalInstallMessage(localPath?: string): string {
   return localPath
     ? `${AGY_PLUGIN_ID} is loaded from a local path (${localPath}); in-app updates apply only to package installs.`
     : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+}
+
+export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
+
+export const QUOTA_INDICATOR_OPTIONS: readonly AgyQuotaIndicatorSetting[] = ["auto", true, false] as const;
+
+export const AUTH_METHOD_OPTIONS: readonly AgyAuthMethodSetting[] = [
+  "",
+  "oauth-personal",
+  "oauth-business",
+  "gemini-api-key",
+  "agent-platform",
+] as const;
+
+export type AgyMcpListKind = "codeModeAllow" | "codeModeDeny" | "mcpForwardAllow" | "mcpForwardDeny";
+
+export type SettingsRowId =
+  | "tui.quotaIndicator"
+  | "tui.sidebar"
+  | "tui.commands"
+  | "gui.quotaPill"
+  | "gui.commands"
+  | "updates.autoCheck"
+  | "updates.checkNow"
+  | "codeMode.enabled"
+  | "skills"
+  | "worktrees"
+  | "quotaBridge.enabled"
+  | "authMethod"
+  | "quotaBridge.token"
+  | "quotaBridge.token.clear"
+  | "codeMode.mcpAllow"
+  | "codeMode.mcpDeny"
+  | "mcpForward.enabled"
+  | "mcpForward.allow"
+  | "mcpForward.deny"
+  | "reset.all";
+
+export type SettingsMenuItem =
+  | {
+      readonly kind: "section";
+      readonly title: string;
+      readonly note?: string;
+    }
+  | {
+      readonly kind: "row";
+      readonly id: SettingsRowId;
+      readonly label: string;
+      readonly value: string;
+      readonly description: string;
+      readonly overridden?: boolean;
+      readonly disabled?: boolean;
+      readonly danger?: boolean;
+      readonly cycleable?: boolean;
+      readonly submenu?: boolean;
+    };
+
+export interface McpServerPickerItem {
+  readonly name: string;
+  readonly selected: boolean;
+  readonly stale: boolean;
+  readonly eligible: boolean;
+  readonly type: string;
+  readonly status: string;
+  readonly detail: string;
+}
+
+export interface QuotaBridgeTokenView {
+  readonly valueText: string;
+  readonly description: string;
+  readonly canEdit: boolean;
+  readonly canClear: boolean;
+}
+
+const VALID_SETTINGS_ERROR_CODES = new Set<AgySettingsErrorCode>([
+  "token_env_locked",
+  "invalid_token",
+  "invalid_auth_method",
+  "invalid_input",
+  "storage_failed",
+]);
+
+function isQuotaIndicatorSetting(value: unknown): value is AgyQuotaIndicatorSetting {
+  return value === "auto" || typeof value === "boolean";
+}
+
+function isAuthMethodSetting(value: unknown): value is AgyAuthMethodSetting {
+  return typeof value === "string" && (AUTH_METHOD_OPTIONS as readonly string[]).includes(value);
+}
+
+function parseStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      seen.add(item.trim());
+    }
+  }
+  return [...seen];
+}
+
+function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AgyAvailableMcpServer[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    const type = item.type === "local" || item.type === "remote" || item.type === "unknown" ? item.type : "unknown";
+    const status =
+      item.status === "connected" ||
+      item.status === "pending" ||
+      item.status === "disabled" ||
+      item.status === "failed" ||
+      item.status === "needs_auth" ||
+      item.status === "unknown"
+        ? item.status
+        : "unknown";
+    result.push({
+      name: item.name.trim(),
+      type,
+      status,
+      ...(typeof item.disabled === "boolean" ? { disabled: item.disabled } : {}),
+      ...(typeof item.codemode === "boolean" ? { codemode: item.codemode } : {}),
+      codeModeEligible: item.codeModeEligible === true,
+      forwardEligible: item.forwardEligible === true,
+    });
+  }
+  return result;
+}
+
+function parseQuotaBridgeTokenInfo(raw: unknown): AgyQuotaBridgeTokenInfo | undefined {
+  if (!isRecord(raw)) return undefined;
+  const source =
+    raw.source === "env" || raw.source === "storage" || raw.source === "config" || raw.source === "none"
+      ? raw.source
+      : undefined;
+  if (!source || typeof raw.configured !== "boolean" || typeof raw.readOnly !== "boolean") return undefined;
+  return {
+    configured: raw.configured,
+    source,
+    readOnly: raw.readOnly,
+    ...(typeof raw.masked === "string" && raw.masked.trim() ? { masked: raw.masked.trim() } : {}),
+  };
+}
+
+/**
+ * Parses a server-pushed `settings_changed` RPC event payload into a strongly typed
+ * `AgySettingsChangedEvent`, returning `undefined` for malformed payloads.
+ */
+export function parseSettingsChangedEventData(raw: unknown): AgySettingsChangedEvent | undefined {
+  if (!isRecord(raw)) return undefined;
+  const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
+  if (!isRecord(payload.effective)) return undefined;
+  const eff = payload.effective;
+  if (
+    !isRecord(eff.tui) ||
+    !isQuotaIndicatorSetting(eff.tui.quotaIndicator) ||
+    typeof eff.tui.sidebar !== "boolean" ||
+    typeof eff.tui.commands !== "boolean" ||
+    !isRecord(eff.gui) ||
+    typeof eff.gui.quotaPill !== "boolean" ||
+    typeof eff.gui.commands !== "boolean" ||
+    !isRecord(eff.updates) ||
+    typeof eff.updates.autoCheck !== "boolean" ||
+    !isRecord(eff.codeMode) ||
+    typeof eff.codeMode.enabled !== "boolean" ||
+    typeof eff.skills !== "boolean" ||
+    typeof eff.worktrees !== "boolean" ||
+    !isRecord(eff.quotaBridge) ||
+    typeof eff.quotaBridge.enabled !== "boolean" ||
+    !isAuthMethodSetting(eff.authMethod) ||
+    !isRecord(eff.mcpForward) ||
+    typeof eff.mcpForward.enabled !== "boolean"
+  ) {
+    return undefined;
+  }
+  const quotaBridgeToken = parseQuotaBridgeTokenInfo(payload.quotaBridgeToken);
+  if (!quotaBridgeToken) return undefined;
+  const overrides = isRecord(payload.overrides) ? (payload.overrides as AgySettingsOverrides) : {};
+  const updatedAt =
+    typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  return {
+    effective: {
+      tui: {
+        quotaIndicator: eff.tui.quotaIndicator,
+        sidebar: eff.tui.sidebar,
+        commands: eff.tui.commands,
+      },
+      gui: {
+        quotaPill: eff.gui.quotaPill,
+        commands: eff.gui.commands,
+      },
+      updates: {
+        autoCheck: eff.updates.autoCheck,
+      },
+      codeMode: {
+        enabled: eff.codeMode.enabled,
+        mcpAllow: parseStringArray(eff.codeMode.mcpAllow),
+        mcpDeny: parseStringArray(eff.codeMode.mcpDeny),
+      },
+      skills: eff.skills,
+      worktrees: eff.worktrees,
+      quotaBridge: {
+        enabled: eff.quotaBridge.enabled,
+      },
+      authMethod: eff.authMethod,
+      mcpForward: {
+        enabled: eff.mcpForward.enabled,
+        allow: parseStringArray(eff.mcpForward.allow),
+        deny: parseStringArray(eff.mcpForward.deny),
+      },
+    },
+    overrides,
+    quotaBridgeToken,
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
+    updatedAt,
+    requiresRefresh: payload.requiresRefresh === true,
+    changedKeys: parseStringArray(payload.changedKeys),
+  };
+}
+
+/**
+ * `"Antigravity: Settings"` stays reachable in the TUI command palette whenever the
+ * TUI plugin itself is enabled, even if `tui.commands`, `tui.sidebar`, or `tui.quotaIndicator`
+ * are disabled.
+ */
+export function isSettingsCommandReachable(options: Pick<AgyTuiOptions, "enabled">): boolean {
+  return options.enabled;
+}
+
+/** Returns `true` when the non-settings utility commands should appear in the palette. */
+export function areUtilityCommandsEnabled(options: Pick<AgyTuiOptions, "enabled" | "commands">): boolean {
+  return options.enabled && options.commands;
+}
+
+/** Applies live `tui` settings from `settings_changed` / `getSettings` while preserving base `enabled`. */
+export function applySettingsToTuiOptions(current: AgyTuiOptions, tui: AgyTuiSettings): AgyTuiOptions {
+  if (!current.enabled) {
+    return { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
+  }
+  return {
+    enabled: true,
+    commands: tui.commands,
+    quotaIndicator: tui.quotaIndicator,
+    sidebar: tui.sidebar,
+  };
+}
+
+/** Cycles `tui.quotaIndicator` through `"auto" -> true -> false`. */
+export function cycleQuotaIndicator(
+  current: AgyQuotaIndicatorSetting,
+  direction: 1 | -1 = 1,
+): AgyQuotaIndicatorSetting {
+  const index = QUOTA_INDICATOR_OPTIONS.indexOf(current);
+  const base = index >= 0 ? index : 0;
+  const next = (base + direction + QUOTA_INDICATOR_OPTIONS.length) % QUOTA_INDICATOR_OPTIONS.length;
+  return QUOTA_INDICATOR_OPTIONS[next]!;
+}
+
+/** Cycles fallback `authMethod` through `"" | "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform"`. */
+export function cycleAuthMethod(current: AgyAuthMethodSetting, direction: 1 | -1 = 1): AgyAuthMethodSetting {
+  const index = AUTH_METHOD_OPTIONS.indexOf(current);
+  const base = index >= 0 ? index : 0;
+  const next = (base + direction + AUTH_METHOD_OPTIONS.length) % AUTH_METHOD_OPTIONS.length;
+  return AUTH_METHOD_OPTIONS[next]!;
+}
+
+export function formatQuotaIndicatorLabel(value: AgyQuotaIndicatorSetting): string {
+  if (value === "auto") return "Auto";
+  return value ? "On" : "Off";
+}
+
+export function formatAuthMethodLabel(value: AgyAuthMethodSetting): string {
+  return value === "" ? "Auto (default)" : value;
+}
+
+export function formatBooleanLabel(value: boolean): string {
+  return value ? "On" : "Off";
+}
+
+/** Summarizes a configured MCP allow/deny list for compact display in the Settings list. */
+export function formatMcpListSummary(names: readonly string[]): string {
+  if (names.length === 0) return "None";
+  if (names.length <= 2) return names.join(", ");
+  return `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
+}
+
+/**
+ * Builds the interactive MCP server picker rows for either Code Mode or MCP Forwarding,
+ * including both discovered servers from `availableMcpServers` and any stale configured names
+ * no longer present in `availableMcpServers` so users can remove them cleanly.
+ */
+export function buildMcpServerPickerItems(
+  availableServers: readonly AgyAvailableMcpServer[],
+  configuredNames: readonly string[],
+  mode: "codeMode" | "mcpForward",
+): McpServerPickerItem[] {
+  const configuredSet = new Set(configuredNames);
+  const knownNames = new Set<string>();
+  const items: McpServerPickerItem[] = [];
+
+  for (const server of availableServers) {
+    knownNames.add(server.name);
+    const eligible = mode === "codeMode" ? server.codeModeEligible : server.forwardEligible;
+    const parts: string[] = [server.type, server.status];
+    if (!eligible) {
+      parts.push(mode === "codeMode" ? "ineligible for Code Mode" : "ineligible for forwarding");
+    }
+    items.push({
+      name: server.name,
+      selected: configuredSet.has(server.name),
+      stale: false,
+      eligible,
+      type: server.type,
+      status: server.status,
+      detail: parts.join(" · "),
+    });
+  }
+
+  for (const name of configuredNames) {
+    if (!name.trim() || knownNames.has(name)) continue;
+    knownNames.add(name);
+    items.push({
+      name,
+      selected: true,
+      stale: true,
+      eligible: false,
+      type: "unknown",
+      status: "unknown",
+      detail: "not currently configured (select to remove)",
+    });
+  }
+
+  return items;
+}
+
+/** Toggles a server name in an MCP allow/deny list, returning a deduplicated copy. */
+export function toggleMcpServerInList(currentList: readonly string[], serverName: string): string[] {
+  const trimmed = serverName.trim();
+  if (!trimmed) return [...currentList];
+  if (currentList.includes(trimmed)) {
+    return currentList.filter((item) => item !== trimmed);
+  }
+  return [...currentList, trimmed];
+}
+
+/** Formats masked Quota Bridge token metadata for TUI display without ever exposing raw secrets. */
+export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo): QuotaBridgeTokenView {
+  const masked = info.masked || "••••••••";
+  if (info.readOnly) {
+    return {
+      valueText: `${masked} (env, read-only)`,
+      description: "Read-only: controlled by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN environment variable.",
+      canEdit: false,
+      canClear: false,
+    };
+  }
+  if (info.source === "storage") {
+    return {
+      valueText: `${masked} (override)`,
+      description: "Stored token override. Press Enter to replace (min 32 chars) or clear override below.",
+      canEdit: true,
+      canClear: true,
+    };
+  }
+  if (info.source === "config") {
+    return {
+      valueText: `${masked} (config)`,
+      description: "Configured in opencode.jsonc. Press Enter to set a runtime override (min 32 chars).",
+      canEdit: true,
+      canClear: false,
+    };
+  }
+  return {
+    valueText: "Not configured (ephemeral)",
+    description: "Using an auto-generated per-session token. Press Enter to set a persistent token (min 32 chars).",
+    canEdit: true,
+    canClear: false,
+  };
+}
+
+/** Validates a user-entered Quota Bridge token before sending it to `rpc.updateSettings`. */
+export function validateQuotaBridgeTokenInput(
+  raw: string,
+): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
+  const trimmed = raw.trim();
+  if (trimmed.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
+    return {
+      ok: false,
+      message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
+    };
+  }
+  return { ok: true, token: trimmed };
+}
+
+/** Extracts a structured `AgySettingsErrorCode` from a `settings_error` RPC rejection, if present. */
+export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | undefined {
+  if (!isRecord(err)) return undefined;
+  const code = isRecord(err.data) ? err.data.code : err.code;
+  return typeof code === "string" && VALID_SETTINGS_ERROR_CODES.has(code as AgySettingsErrorCode)
+    ? (code as AgySettingsErrorCode)
+    : undefined;
+}
+
+/** Formats a `settings_error` or RPC failure into a concise single-line user-facing message. */
+export function formatSettingsError(err: unknown): string {
+  const code = extractSettingsErrorCode(err);
+  const message = formatRpcError(err);
+  if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) {
+    return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
+  }
+  return message;
+}
+
+/** Returns `true` if any runtime settings override is currently stored. */
+export function hasAnySettingsOverride(overrides: AgySettingsOverrides): boolean {
+  return Boolean(
+    overrides.tui?.quotaIndicator !== undefined ||
+      overrides.tui?.sidebar !== undefined ||
+      overrides.tui?.commands !== undefined ||
+      overrides.gui?.quotaPill !== undefined ||
+      overrides.gui?.commands !== undefined ||
+      overrides.updates?.autoCheck !== undefined ||
+      overrides.codeMode?.enabled !== undefined ||
+      overrides.codeMode?.mcpAllow !== undefined ||
+      overrides.codeMode?.mcpDeny !== undefined ||
+      overrides.skills !== undefined ||
+      overrides.worktrees !== undefined ||
+      overrides.quotaBridge?.enabled !== undefined ||
+      overrides.quotaBridge?.hasTokenOverride === true ||
+      overrides.authMethod !== undefined ||
+      overrides.mcpForward?.enabled !== undefined ||
+      overrides.mcpForward?.allow !== undefined ||
+      overrides.mcpForward?.deny !== undefined,
+  );
+}
+
+/** Builds the ordered sections and selectable rows for the TUI Antigravity Settings dialog. */
+export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
+  const { effective, overrides, quotaBridgeToken } = snapshot;
+  const tokenView = formatQuotaBridgeTokenStatus(quotaBridgeToken);
+  const hasOverrides = hasAnySettingsOverride(overrides);
+
+  const items: SettingsMenuItem[] = [
+    { kind: "section", title: "TUI", note: "Applies immediately" },
+    {
+      kind: "row",
+      id: "tui.quotaIndicator",
+      label: "Quota indicator",
+      value: formatQuotaIndicatorLabel(effective.tui.quotaIndicator),
+      description: "Prompt footer quota badge: Auto yields to opencode-quota, On always shows, Off hides.",
+      overridden: overrides.tui?.quotaIndicator !== undefined,
+      cycleable: true,
+    },
+    {
+      kind: "row",
+      id: "tui.sidebar",
+      label: "Sidebar quota panel",
+      value: formatBooleanLabel(effective.tui.sidebar),
+      description: "Show the Antigravity Quota breakdown panel in the TUI sidebar.",
+      overridden: overrides.tui?.sidebar !== undefined,
+    },
+    {
+      kind: "row",
+      id: "tui.commands",
+      label: "Command palette actions",
+      value: formatBooleanLabel(effective.tui.commands),
+      description: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable.",
+      overridden: overrides.tui?.commands !== undefined,
+    },
+
+    { kind: "section", title: "Desktop GUI", note: "Applies immediately in OpenCode Desktop" },
+    {
+      kind: "row",
+      id: "gui.quotaPill",
+      label: "Composer quota pill",
+      value: formatBooleanLabel(effective.gui.quotaPill),
+      description: "Show the Antigravity quota pill in the OpenCode Desktop composer.",
+      overridden: overrides.gui?.quotaPill !== undefined,
+    },
+    {
+      kind: "row",
+      id: "gui.commands",
+      label: "Desktop palette actions",
+      value: formatBooleanLabel(effective.gui.commands),
+      description: "Register Antigravity actions in the OpenCode Desktop command palette.",
+      overridden: overrides.gui?.commands !== undefined,
+    },
+
+    { kind: "section", title: "Updates" },
+    {
+      kind: "row",
+      id: "updates.autoCheck",
+      label: "Automatic update checks",
+      value: formatBooleanLabel(effective.updates.autoCheck),
+      description: "Check for new npm versions of opencode-agy-client every 24 hours.",
+      overridden: overrides.updates?.autoCheck !== undefined,
+    },
+    {
+      kind: "row",
+      id: "updates.checkNow",
+      label: "Check for updates now",
+      value: "Run ▸",
+      description: "Manually check npm for a newer version of opencode-agy-client.",
+    },
+
+    { kind: "section", title: "Bridge & Auth", note: "New ACP sessions (run /agy-refresh for active)" },
+    {
+      kind: "row",
+      id: "codeMode.enabled",
+      label: "Read-only Code Mode",
+      value: formatBooleanLabel(effective.codeMode.enabled),
+      description: "Expose the isolated read-only Code Mode MCP server to Antigravity sessions.",
+      overridden: overrides.codeMode?.enabled !== undefined,
+    },
+    {
+      kind: "row",
+      id: "skills",
+      label: "OpenCode skills bridge",
+      value: formatBooleanLabel(effective.skills),
+      description: "Expose read-only opencode-skill tools so Antigravity can load OpenCode skills.",
+      overridden: overrides.skills !== undefined,
+    },
+    {
+      kind: "row",
+      id: "worktrees",
+      label: "OpenCode worktrees bridge",
+      value: formatBooleanLabel(effective.worktrees),
+      description: "Expose opencode-worktree tools for listing, creating, and moving session worktrees.",
+      overridden: overrides.worktrees !== undefined,
+    },
+    {
+      kind: "row",
+      id: "authMethod",
+      label: "Fallback auth method",
+      value: formatAuthMethodLabel(effective.authMethod),
+      description: "Fallback ACP auth method when no explicit provider credential is set.",
+      overridden: overrides.authMethod !== undefined,
+      cycleable: true,
+    },
+    {
+      kind: "row",
+      id: "quotaBridge.enabled",
+      label: "Quota HTTP bridge",
+      value: formatBooleanLabel(effective.quotaBridge.enabled),
+      description: "Serve local loopback quota-v1 HTTP bridge for external consumers (applies immediately).",
+      overridden: overrides.quotaBridge?.enabled !== undefined,
+    },
+    {
+      kind: "row",
+      id: "quotaBridge.token",
+      label: "Quota Bridge token",
+      value: tokenView.valueText,
+      description: tokenView.description,
+      overridden: overrides.quotaBridge?.hasTokenOverride === true,
+      disabled: !tokenView.canEdit,
+    },
+  ];
+
+  if (tokenView.canClear) {
+    items.push({
+      kind: "row",
+      id: "quotaBridge.token.clear",
+      label: "Clear Quota Bridge token override",
+      value: "Clear",
+      description: "Remove the stored token override and fall back to opencode.jsonc or an ephemeral token.",
+      danger: true,
+    });
+  }
+
+  items.push(
+    { kind: "section", title: "MCP Servers", note: "New ACP sessions (run /agy-refresh for active)" },
+    {
+      kind: "row",
+      id: "codeMode.mcpAllow",
+      label: "Code Mode: Allowed MCP servers",
+      value: `${formatMcpListSummary(effective.codeMode.mcpAllow)} ▸`,
+      description: "Pick OpenCode MCP servers whose read-only tools are proxied into Code Mode.",
+      overridden: overrides.codeMode?.mcpAllow !== undefined,
+      submenu: true,
+    },
+    {
+      kind: "row",
+      id: "codeMode.mcpDeny",
+      label: "Code Mode: Denied MCP servers",
+      value: `${formatMcpListSummary(effective.codeMode.mcpDeny)} ▸`,
+      description: "Exclude specific MCP servers from Code Mode proxying.",
+      overridden: overrides.codeMode?.mcpDeny !== undefined,
+      submenu: true,
+    },
+    {
+      kind: "row",
+      id: "mcpForward.enabled",
+      label: "MCP forwarding to ACP",
+      value: formatBooleanLabel(effective.mcpForward.enabled),
+      description: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions.",
+      overridden: overrides.mcpForward?.enabled !== undefined,
+    },
+    {
+      kind: "row",
+      id: "mcpForward.allow",
+      label: "MCP Forward: Allowed servers",
+      value: `${formatMcpListSummary(effective.mcpForward.allow)} ▸`,
+      description: "Pick OpenCode MCP servers to forward directly to Antigravity ACP sessions.",
+      overridden: overrides.mcpForward?.allow !== undefined,
+      submenu: true,
+    },
+    {
+      kind: "row",
+      id: "mcpForward.deny",
+      label: "MCP Forward: Denied servers",
+      value: `${formatMcpListSummary(effective.mcpForward.deny)} ▸`,
+      description: "Exclude specific MCP servers from ACP forwarding.",
+      overridden: overrides.mcpForward?.deny !== undefined,
+      submenu: true,
+    },
+
+    { kind: "section", title: "Reset" },
+    {
+      kind: "row",
+      id: "reset.all",
+      label: "Reset all overrides",
+      value: hasOverrides ? "Reset" : "No overrides",
+      description: "Revert all runtime settings overrides back to opencode.jsonc and defaults.",
+      danger: hasOverrides,
+    },
+  );
+
+  return items;
+}
+
+/** Finds the next selectable row index in a list containing section headers, wrapping or clamping cleanly. */
+export function moveSelectableIndex(
+  items: readonly SettingsMenuItem[],
+  currentIndex: number,
+  delta: number,
+): number {
+  const selectableIndices: number[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i]!.kind === "row") selectableIndices.push(i);
+  }
+  if (selectableIndices.length === 0) return -1;
+  const pos = selectableIndices.indexOf(currentIndex);
+  if (pos === -1) return delta >= 0 ? selectableIndices[0]! : selectableIndices[selectableIndices.length - 1]!;
+  const nextPos = Math.max(0, Math.min(selectableIndices.length - 1, pos + delta));
+  return selectableIndices[nextPos]!;
 }
