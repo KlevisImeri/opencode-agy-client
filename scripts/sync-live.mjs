@@ -107,7 +107,7 @@ function writeFileWithRetry(targetPath, content) {
   }
 }
 
-export function syncDirectoryInPlace(sourceDir, targetDir) {
+function syncDirectoryInPlace(sourceDir, targetDir) {
   mkdirSync(targetDir, { recursive: true });
   const sourceEntries = new Map(readdirSync(sourceDir, { withFileTypes: true }).map((entry) => [entry.name, entry]));
   for (const existing of readdirSync(targetDir, { withFileTypes: true })) {
@@ -143,7 +143,7 @@ function sameBasename(entryPath, expected) {
   return process.platform === "win32" ? base.toLowerCase() === expected.toLowerCase() : base === expected;
 }
 
-export function resolveLiveTarget({ targetArg, envLiveDir, repoRoot: currentRepoRoot, registeredWorktrees }) {
+function resolveLiveTarget({ targetArg, envLiveDir, repoRoot: currentRepoRoot, registeredWorktrees }) {
   if (targetArg) {
     return path.resolve(targetArg);
   }
