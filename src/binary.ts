@@ -186,32 +186,14 @@ interface ResolvedAuthMethodDetailed {
   readonly warning?: string;
 }
 
-const KNOWN_PLATFORMS = new Set(["win32", "darwin", "linux", "aix", "android", "cygwin", "freebsd", "openbsd", "sunos"]);
-
 /** Resolves the ACP auth method with its source, warning when a configured value is unknown. */
 export function resolveAuthMethodDetailed(
-  explicitOrEnv?: string | NodeJS.ProcessEnv,
-  envOrPlatform?: NodeJS.ProcessEnv | NodeJS.Platform,
-  platformArg?: NodeJS.Platform,
+  configuredMethod?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): ResolvedAuthMethodDetailed {
-  let explicit: string | undefined;
-  let env: NodeJS.ProcessEnv = process.env;
-  let platform: NodeJS.Platform = process.platform;
-  if (typeof explicitOrEnv === "string" || explicitOrEnv === undefined) {
-    explicit = typeof explicitOrEnv === "string" ? explicitOrEnv : undefined;
-    if (envOrPlatform && typeof envOrPlatform === "object") env = envOrPlatform;
-    else if (typeof envOrPlatform === "string") platform = envOrPlatform;
-  } else {
-    env = explicitOrEnv;
-    if (typeof envOrPlatform === "string") {
-      if (KNOWN_PLATFORMS.has(envOrPlatform)) platform = envOrPlatform;
-      else explicit = envOrPlatform;
-    }
-  }
-  if (platformArg) platform = platformArg;
-
   let warning: string | undefined;
-  const configured = typeof explicit === "string" ? explicit.trim() : "";
+  const configured = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
     warning = `Unknown authMethod "${configured}" ignored; using cached agy login.`;
@@ -387,8 +369,23 @@ interface AgyQuotaSnapshot {
   readonly buckets: readonly AgyQuotaBucket[];
 }
 
-function stripRemainingSuffix(value: string): string {
+export function stripRemainingSuffix(value: string): string {
   return value.replace(/\s+Remaining$/i, "");
+}
+
+/** Shortens a quota group name for compact display, falling back to `fallback` when blank. */
+export function shortenQuotaGroup(group: string, fallback = ""): string {
+  if (/gemini/i.test(group)) return "Gemini";
+  if (/claude|gpt/i.test(group)) return "Claude/GPT";
+  return group.trim() || fallback;
+}
+
+/** Normalizes a quota window label (stripping "Remaining" and shortening 5-hour/weekly labels). */
+export function normalizeQuotaWindow(window: string): string {
+  const stripped = stripRemainingSuffix(window.trim()).trim();
+  if (/five\s*hour|5\s*h(?:our)?/i.test(stripped)) return "5h";
+  if (/week/i.test(stripped)) return "Weekly";
+  return stripped;
 }
 
 function parseResetTimeIso(resetTime: string | undefined): string | undefined {
