@@ -10,22 +10,17 @@ import {
   AGY_SETTINGS_PAGE_ID,
   AGY_SETTINGS_SEARCH_ENTRIES,
   GUI_PROVIDER_ID,
-  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   applyMcpServerMode,
   buildComposerPillView,
   buildMcpServerRows,
   buildQuotaRequestKey,
   combineAbortSignals,
-  countSettingsOverrides,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
   formatQuotaBridgeTokenDescription,
-  formatSettingsError,
   isSameGuiServerConnection,
   parseQuotaRequestKey,
   parseQuotaResponse,
-  parseSettingsChangedEvent,
-  parseSettingsSnapshot,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
   quotaLevelToPillTone,
@@ -36,10 +31,17 @@ import {
   resolveGuiSettingsServerConnection,
   selectServerQuotaEntries,
   selectValueToQuotaIndicator,
-  subscribeAgySettingsChanged,
-  validateQuotaBridgeTokenInput,
 } from "../src/gui-helpers.js";
-import type { QuotaEntryLike } from "../src/tui-helpers.js";
+import {
+  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  countSettingsOverrides,
+  formatSettingsError,
+  parseSettingsChangedEvent,
+  parseSettingsSnapshot,
+  subscribeAgyRpcEvents,
+  validateQuotaBridgeTokenInput,
+  type QuotaEntryLike,
+} from "../src/tui-helpers.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = path.join(repoRoot, "src", "gui-experimental.cjs");
@@ -635,13 +637,15 @@ describe("GUI pure helpers", () => {
     ).toContain("auto-generated ephemeral token");
 
     const shortCheck = validateQuotaBridgeTokenInput("too-short");
-    expect(shortCheck.valid).toBe(false);
-    expect(shortCheck.error).toContain(String(QUOTA_BRIDGE_TOKEN_MIN_LENGTH));
+    expect(shortCheck.ok).toBe(false);
+    if (!shortCheck.ok) {
+      expect(shortCheck.message).toContain(String(QUOTA_BRIDGE_TOKEN_MIN_LENGTH));
+    }
 
     const validToken = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
     expect(validateQuotaBridgeTokenInput(`  ${validToken}  `)).toEqual({
-      valid: true,
-      trimmed: validToken,
+      ok: true,
+      token: validToken,
     });
 
     expect(formatSettingsError({ data: { code: "token_env_locked" } })).toContain(
@@ -652,7 +656,7 @@ describe("GUI pure helpers", () => {
     );
   });
 
-  test("parseSettingsSnapshot, parseSettingsChangedEvent, subscribeAgySettingsChanged, and resolveGuiSettingsServerConnection", () => {
+  test("parseSettingsSnapshot, parseSettingsChangedEvent, subscribeAgyRpcEvents (settings_changed), and resolveGuiSettingsServerConnection", () => {
     const rawSnapshot = {
       effective: {
         tui: { quotaIndicator: "auto", sidebar: true, commands: true },
@@ -689,7 +693,7 @@ describe("GUI pure helpers", () => {
     const received: any[] = [];
     let onHandler: ((event: any) => void) | undefined;
     let disposed = 0;
-    const stop = subscribeAgySettingsChanged(
+    const stop = subscribeAgyRpcEvents(
       {
         on: (type: string, handler: (event: any) => void) => {
           if (type === AGY_RPC_EVENT_TYPES.settingsChanged) onHandler = handler;
@@ -698,7 +702,7 @@ describe("GUI pure helpers", () => {
           };
         },
       },
-      (evt) => received.push(evt),
+      { onSettingsChanged: (evt) => received.push(evt) },
     );
     onHandler?.({
       type: AGY_RPC_EVENT_TYPES.settingsChanged,
@@ -1910,12 +1914,14 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     await Promise.resolve();
     expect(
       findSection("Notice")?.children?.some(
-        (r: any) => r.title === "Settings error" && r.description === "Token is locked by environment",
+        (r: any) =>
+          r.title === "Settings error" &&
+          r.description === "Token is locked by environment (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
       ),
     ).toBe(true);
     expect(toasts.at(-1)).toMatchObject({
       title: "Antigravity Settings",
-      description: "Token is locked by environment",
+      description: "Token is locked by environment (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
       variant: "error",
     });
 

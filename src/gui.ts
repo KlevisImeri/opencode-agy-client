@@ -30,14 +30,10 @@ import {
   buildMcpServerRows,
   buildQuotaRequestKey,
   combineAbortSignals,
-  countSettingsOverrides,
   formatQuotaBridgeTokenDescription,
-  formatSettingsError,
   isSameGuiServerConnection,
   parseQuotaRequestKey,
   parseQuotaResponse,
-  parseSettingsChangedEvent,
-  parseSettingsSnapshot,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
   resolveGuiOptions,
@@ -47,8 +43,6 @@ import {
   resolveGuiSettingsServerConnection,
   selectServerQuotaEntries,
   selectValueToQuotaIndicator,
-  subscribeAgySettingsChanged,
-  validateQuotaBridgeTokenInput,
   type GuiMcpServerRowModel,
   type GuiQuotaSnapshot,
   type GuiServerConnection,
@@ -56,18 +50,21 @@ import {
   type TuiQuotaIndicatorSelectValue,
 } from "./gui-helpers.js";
 import {
+  countSettingsOverrides,
   extractBlockStateFromRpcError,
-  findAgyPluginInstall,
-  formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,
+  formatSettingsError,
   formatUpdateAvailableMessage,
-  formatUpToDateMessage,
   isBlockActive,
   parseBlockState,
+  parseSettingsChangedEvent,
+  parseSettingsSnapshot,
+  runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
+  validateQuotaBridgeTokenInput,
   type PluginUpdatePrefs,
   type PluginUpdateStatus,
 } from "./tui-helpers.js";
@@ -94,7 +91,6 @@ interface GuiQuotaMemoryState {
     commands: boolean;
   };
   settingsSnapshot?: AgySettingsSnapshot;
-  settingsServerId?: string;
   settingsLoading: boolean;
   settingsSaving: boolean;
   settingsError?: string;
@@ -127,7 +123,6 @@ export default Plugin.define({
           commands: opts.commands,
         },
         settingsSnapshot: undefined,
-        settingsServerId: undefined,
         settingsLoading: false,
         settingsSaving: false,
         settingsError: undefined,
@@ -251,14 +246,12 @@ export default Plugin.define({
     }
 
     function applySettingsSnapshot(
-      serverId: string,
       snapshot: AgySettingsSnapshot,
       options?: { readonly requiresRefresh?: boolean; readonly clearTokenDraft?: boolean },
     ): void {
       setUpdatePrefs({ autoCheck: snapshot.effective.updates.autoCheck });
       updateGuiState((draft) => {
         draft.settingsSnapshot = snapshot;
-        draft.settingsServerId = serverId;
         draft.settingsError = undefined;
         draft.effectiveGui = {
           quotaPill: snapshot.effective.gui.quotaPill,
@@ -302,7 +295,9 @@ export default Plugin.define({
 
     function resolveSettingsTarget(conn?: GuiServerConnection, signal?: AbortSignal) {
       const session = ctx.sessions.current();
-      if (conn) {
+      const resolvedConn =
+        conn ?? activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
+      if (resolvedConn) {
         const directory = resolveGuiSessionDirectory(session);
         const options =
           directory || signal
@@ -312,26 +307,8 @@ export default Plugin.define({
               }
             : undefined;
         return {
-          client: conn.client,
-          serverId: conn.serverId,
-          ...(directory ? { directory } : {}),
-          ...(options ? { options } : {}),
-        };
-      }
-      const fallbackConn =
-        activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
-      if (fallbackConn) {
-        const directory = resolveGuiSessionDirectory(session);
-        const options =
-          directory || signal
-            ? {
-                ...(directory ? { location: { directory } } : {}),
-                ...(signal ? { signal } : {}),
-              }
-            : undefined;
-        return {
-          client: fallbackConn.client,
-          serverId: fallbackConn.serverId,
+          client: resolvedConn.client,
+          serverId: resolvedConn.serverId,
           ...(directory ? { directory } : {}),
           ...(options ? { options } : {}),
         };
@@ -375,7 +352,7 @@ export default Plugin.define({
           }
           return undefined;
         }
-        applySettingsSnapshot(target.serverId, parsed);
+        applySettingsSnapshot(parsed);
         return parsed;
       } catch (err) {
         if (combinedSignal?.aborted || ctx.signal.aborted) return undefined;
@@ -428,7 +405,7 @@ export default Plugin.define({
         if (!parsed) {
           throw new Error("Received an invalid settings response from the Antigravity server.");
         }
-        applySettingsSnapshot(target.serverId, parsed, {
+        applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
           clearTokenDraft: options?.clearTokenDraft,
         });
@@ -506,7 +483,7 @@ export default Plugin.define({
         if (!parsed) {
           throw new Error("Received an invalid settings response from the Antigravity server.");
         }
-        applySettingsSnapshot(target.serverId, parsed, {
+        applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
           clearTokenDraft: true,
         });
@@ -541,14 +518,15 @@ export default Plugin.define({
 
     async function saveQuotaBridgeToken(): Promise<void> {
       const validation = validateQuotaBridgeTokenInput(guiState.tokenDraft);
-      if (!validation.valid) {
+      if ("message" in validation) {
+        const message = validation.message;
         updateGuiState((draft) => {
-          draft.settingsError = validation.error;
+          draft.settingsError = message;
         });
         return;
       }
       await mutateSettings(
-        { quotaBridge: { token: validation.trimmed } },
+        { quotaBridge: { token: validation.token } },
         { clearTokenDraft: true, successMessage: "Quota bridge token updated." },
       );
     }
@@ -740,70 +718,49 @@ export default Plugin.define({
       readonly manual: boolean;
       readonly session?: MountedSession;
     }): Promise<void> {
-      if (ctx.signal.aborted) return;
-      if (updateStatus !== "idle") {
-        if (options.manual) {
-          ctx.toast.show({
-            title: "Antigravity Updates",
-            description:
-              updateStatus === "updating"
-                ? "An opencode-agy-client update is already installing."
-                : "An update check is already in progress.",
-            variant: "default",
-          });
-        }
-        return;
-      }
+      const target = resolveTarget(options.session, ctx.signal);
+      const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
+      const reqOptions = ctx.signal ? { signal: ctx.signal } : undefined;
 
-      setUpdateStatus("checking");
-      try {
-        const target = resolveTarget(options.session, ctx.signal);
-        const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
-        const reqOptions = ctx.signal ? { signal: ctx.signal } : undefined;
-
-        const listed = await target.client.plugin.list(locationInput, reqOptions);
-        if (ctx.signal.aborted) return;
-
-        const install = findAgyPluginInstall(listed);
-        if (install.kind !== "package") {
-          updateGuiState((draft) => {
-            draft.updateAvailable = false;
-          });
-          if (options.manual) {
+      await runAgyUpdateFlow(
+        {
+          isAborted: () => ctx.signal.aborted,
+          getStatus: () => updateStatus,
+          setStatus: (status) => setUpdateStatus(status),
+          setUpdateAvailable: (available) => {
+            updateGuiState((draft) => {
+              draft.updateAvailable = available;
+            });
+          },
+          listPlugins: () => target.client.plugin.list(locationInput, reqOptions),
+          checkPlugin: (pluginTarget) =>
+            target.client.plugin.check(
+              {
+                ...(locationInput ?? {}),
+                target: pluginTarget,
+              },
+              reqOptions,
+            ),
+          updatePlugin: (pluginTarget) =>
+            target.client.plugin.update(
+              {
+                ...(locationInput ?? {}),
+                targets: [pluginTarget],
+              },
+              reqOptions,
+            ),
+          recordLastCheckedAt: (nowMs) => setUpdatePrefs({ lastCheckedAt: nowMs }),
+          showInfo: (description) => {
             ctx.toast.show({
               title: "Antigravity Updates",
-              description:
-                install.kind === "local"
-                  ? formatLocalInstallMessage(install.path)
-                  : "opencode-agy-client is not loaded as an npm package.",
+              description,
               variant: "default",
             });
-          }
-          return;
-        }
-
-        const checked = await target.client.plugin.check(
-          {
-            ...(locationInput ?? {}),
-            target: install.target,
           },
-          reqOptions,
-        );
-        if (ctx.signal.aborted) return;
-
-        setUpdatePrefs({ lastCheckedAt: Date.now() });
-
-        const checkedInstall = findAgyPluginInstall(checked);
-        const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
-        updateGuiState((draft) => {
-          draft.updateAvailable = resolvedInstall.outdated;
-        });
-
-        if (resolvedInstall.outdated) {
-          if (!options.manual) {
+          showAutoUpdateAvailable: (version) => {
             ctx.toast.show({
               title: "Antigravity Update Available",
-              description: formatUpdateAvailableMessage(resolvedInstall.version),
+              description: formatUpdateAvailableMessage(version),
               variant: "default",
               duration: 10_000,
               actions: [
@@ -815,66 +772,40 @@ export default Plugin.define({
                 },
               ],
             });
-            return;
-          }
-
-          const confirmed = await ctx.dialogs.confirm({
-            title: "Antigravity Update Available",
-            description: `${formatUpdateAvailableMessage(resolvedInstall.version)} OpenCode will download the update and reload the plugin.`,
-            confirm: "Install update",
-            cancel: "Later",
-          });
-          if (ctx.signal.aborted || !confirmed) return;
-
-          setUpdateStatus("updating");
-          const loadingToast = ctx.toast.show({
-            title: "Updating opencode-agy-client",
-            description: "Downloading and installing update...",
-            variant: "loading",
-            persistent: true,
-          });
-          try {
-            await target.client.plugin.update(
-              {
-                ...(locationInput ?? {}),
-                targets: [resolvedInstall.target],
-              },
-              reqOptions,
-            );
-          } finally {
-            loadingToast.dismiss();
-          }
-          if (ctx.signal.aborted) return;
-
-          updateGuiState((draft) => {
-            draft.updateAvailable = false;
-          });
-          ctx.toast.show({
-            title: "Antigravity Updated",
-            description: "opencode-agy-client updated. Reload or restart OpenCode Desktop if needed for GUI changes.",
-            variant: "success",
-          });
-          return;
-        }
-
-        if (options.manual) {
-          ctx.toast.show({
-            title: "Antigravity Updates",
-            description: formatUpToDateMessage(resolvedInstall.version),
-            variant: "default",
-          });
-        }
-      } catch (err) {
-        if (options.manual && !ctx.signal.aborted) {
-          ctx.toast.show({
-            title: "Antigravity Updates",
-            description: formatRpcError(err),
-            variant: "error",
-          });
-        }
-      } finally {
-        setUpdateStatus("idle");
-      }
+          },
+          confirmInstall: (version) =>
+            ctx.dialogs.confirm({
+              title: "Antigravity Update Available",
+              description: `${formatUpdateAvailableMessage(version)} OpenCode will download the update and reload the plugin.`,
+              confirm: "Install update",
+              cancel: "Later",
+            }),
+          showUpdating: () => {
+            const loadingToast = ctx.toast.show({
+              title: "Updating opencode-agy-client",
+              description: "Downloading and installing update...",
+              variant: "loading",
+              persistent: true,
+            });
+            return () => loadingToast.dismiss();
+          },
+          showUpdated: () => {
+            ctx.toast.show({
+              title: "Antigravity Updated",
+              description: "opencode-agy-client updated. Reload or restart OpenCode Desktop if needed for GUI changes.",
+              variant: "success",
+            });
+          },
+          showError: (description) => {
+            ctx.toast.show({
+              title: "Antigravity Updates",
+              description,
+              variant: "error",
+            });
+          },
+        },
+        { manual: options.manual },
+      );
     }
 
     function toggleAutoUpdateCheck(): void {
@@ -897,7 +828,7 @@ export default Plugin.define({
           .then((raw) => {
             if (ctx.signal.aborted) return;
             const parsed = parseSettingsChangedEvent(raw);
-            if (parsed) applySettingsSnapshot(target.serverId, parsed);
+            if (parsed) applySettingsSnapshot(parsed);
           })
           .catch(() => {
             // Local preference already updated; ignore server sync errors here.
@@ -915,11 +846,13 @@ export default Plugin.define({
         const onPluginAbort = () => subController.abort();
         ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
 
-        const unsubscribeSettings = subscribeAgySettingsChanged(conn.data, (event) => {
-          if (subController.signal.aborted) return;
-          applySettingsSnapshot(conn.serverId, event, {
-            requiresRefresh: event.requiresRefresh,
-          });
+        const unsubscribeSettings = subscribeAgyRpcEvents(conn.data, {
+          onSettingsChanged: (event) => {
+            if (subController.signal.aborted) return;
+            applySettingsSnapshot(event, {
+              requiresRefresh: event.requiresRefresh,
+            });
+          },
         });
 
         const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
@@ -1773,7 +1706,7 @@ export default Plugin.define({
                             },
                             get invalid() {
                               const trimmed = guiState.tokenDraft.trim();
-                              return trimmed.length > 0 && !validateQuotaBridgeTokenInput(trimmed).valid;
+                              return trimmed.length > 0 && !validateQuotaBridgeTokenInput(trimmed).ok;
                             },
                             onInput: (nextValue) => {
                               updateGuiState((draft) => {
@@ -1788,7 +1721,7 @@ export default Plugin.define({
                             variant: "contrast",
                             size: "small",
                             get disabled() {
-                              return guiState.settingsSaving || !validateQuotaBridgeTokenInput(guiState.tokenDraft).valid;
+                              return guiState.settingsSaving || !validateQuotaBridgeTokenInput(guiState.tokenDraft).ok;
                             },
                             onClick: () => {
                               void saveQuotaBridgeToken();

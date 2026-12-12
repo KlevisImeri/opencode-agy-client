@@ -32,13 +32,16 @@ import {
   moveSelectableIndex,
   parseBlockState,
   parseQuotaUpdatedEventData,
-  parseSettingsChangedEventData,
+  parseSettingsChangedEvent,
+  parseSettingsSnapshot,
+  runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   toggleMcpServerInList,
   validateQuotaBridgeTokenInput,
   type AgyBlockState,
+  type PluginUpdateStatus,
   type QuotaEntryLike,
   type QuotaUpdatedEventPayload,
 } from "../src/tui-helpers.js";
@@ -747,7 +750,7 @@ describe("TUI settings helpers", () => {
     ).toBe("Token must be at least 32 characters");
   });
 
-  test("parseSettingsChangedEventData and subscribeAgyRpcEvents route live settings_changed updates", () => {
+  test("parseSettingsChangedEvent, parseSettingsSnapshot, and subscribeAgyRpcEvents route live settings_changed updates", () => {
     const baseSnap = makeSettingsSnapshot({
       effective: {
         ...makeSettingsSnapshot().effective,
@@ -761,12 +764,26 @@ describe("TUI settings helpers", () => {
       changedKeys: ["tui.sidebar", "codeMode.enabled"],
     };
 
-    expect(parseSettingsChangedEventData({ invalid: true })).toBeUndefined();
-    const parsed = parseSettingsChangedEventData({
+    expect(parseSettingsSnapshot({ invalid: true })).toBeUndefined();
+    expect(parseSettingsChangedEvent({ invalid: true })).toBeUndefined();
+    const parsed = parseSettingsChangedEvent({
       type: AGY_RPC_EVENT_TYPES.settingsChanged,
       data: payload,
     });
     expect(parsed).toEqual(payload);
+
+    // Lenient quotaBridgeToken default when omitted from older server payloads
+    const withoutToken = parseSettingsSnapshot({
+      effective: baseSnap.effective,
+      overrides: {},
+      availableMcpServers: [],
+      updatedAt: baseSnap.updatedAt,
+    });
+    expect(withoutToken?.quotaBridgeToken).toEqual({
+      configured: false,
+      source: "none",
+      readOnly: false,
+    });
 
     // Subscribe via data.on
     const handlersByType = new Map<string, Set<(event: any) => void>>();
@@ -867,5 +884,80 @@ describe("TUI settings helpers", () => {
     expect(hasAnySettingsOverride(snapWithTokenOverride.overrides)).toBe(true);
     const overrideRows = buildSettingsMenuRows(snapWithTokenOverride);
     expect(overrideRows.some((item) => item.kind === "row" && item.id === "quotaBridge.token.clear")).toBe(true);
+  });
+
+  test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {
+    let status: PluginUpdateStatus = "idle";
+    let aborted = false;
+    let dismissed = 0;
+    const errors: string[] = [];
+    const statuses: PluginUpdateStatus[] = [];
+
+    await runAgyUpdateFlow(
+      {
+        isAborted: () => aborted,
+        getStatus: () => status,
+        setStatus: (next) => {
+          status = next;
+          statuses.push(next);
+        },
+        listPlugins: async () => [
+          {
+            id: "opencode-agy-client",
+            source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: false },
+          },
+        ],
+        checkPlugin: async () => [
+          {
+            id: "opencode-agy-client",
+            source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: true },
+          },
+        ],
+        updatePlugin: async () => {
+          throw new Error("network boom");
+        },
+        recordLastCheckedAt: () => {},
+        showInfo: () => {},
+        showAutoUpdateAvailable: () => {},
+        confirmInstall: async () => true,
+        showUpdating: () => () => {
+          dismissed += 1;
+        },
+        showUpdated: () => {},
+        showError: (msg) => errors.push(msg),
+      },
+      { manual: true },
+    );
+
+    expect(dismissed).toBe(1);
+    expect(errors).toEqual(["network boom"]);
+    expect(statuses).toEqual(["checking", "updating", "idle"]);
+
+    // Abort guard skips work immediately
+    aborted = true;
+    let listedCalls = 0;
+    await runAgyUpdateFlow(
+      {
+        isAborted: () => aborted,
+        getStatus: () => status,
+        setStatus: (next) => {
+          status = next;
+        },
+        listPlugins: async () => {
+          listedCalls += 1;
+          return [];
+        },
+        checkPlugin: async () => [],
+        updatePlugin: async () => {},
+        recordLastCheckedAt: () => {},
+        showInfo: () => {},
+        showAutoUpdateAvailable: () => {},
+        confirmInstall: async () => false,
+        showUpdated: () => {},
+        showError: () => {},
+      },
+      { manual: true },
+    );
+    expect(listedCalls).toBe(0);
   });
 });

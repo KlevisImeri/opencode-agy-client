@@ -15,24 +15,16 @@ import type {
   UiSelectOption,
 } from "@opencode/plugin/gui";
 import {
-  AGY_RPC_EVENT_TYPES,
   type AgyAuthMethodSetting,
   type AgyAvailableMcpServer,
-  type AgyAvailableMcpServerStatus,
-  type AgyAvailableMcpServerType,
-  type AgyEffectiveSettings,
   type AgyQuotaBridgeTokenInfo,
-  type AgyQuotaBridgeTokenSource,
   type AgyQuotaIndicatorSetting,
-  type AgySettingsChangedEvent,
-  type AgySettingsOverrides,
-  type AgySettingsSnapshot,
 } from "./rpc.js";
 import {
+  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
-  formatRpcError,
   formatSidebarAlert,
   parseBlockState,
   parseQuotaEntries,
@@ -349,30 +341,17 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
   if (input.providerID !== GUI_PROVIDER_ID) return undefined;
 
   const nowMs = input.nowMs ?? Date.now();
-  const activeBlock = resolveActiveBlockForBadge(
-    { block: input.block, alert: input.alert },
-    nowMs,
-  );
+  const alertInput = { block: input.block, alert: input.alert };
+  const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
-  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs);
+  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
 
   let label: string;
   let icon: IconName;
   let tone: ComposerPillTone | undefined;
   let quotaDetail: string | undefined;
 
-  if (activeBlock?.kind === "tos_disabled") {
-    label = "AGY disabled";
-    icon = "circle-exclamation";
-    tone = "danger";
-    quotaDetail = "disabled";
-  } else if (activeBlock?.kind === "cooldown") {
-    const cooldownSuffix = formatCompactCooldown(activeBlock.untilMs, nowMs);
-    label = `AGY paused${cooldownSuffix}`;
-    icon = "warning";
-    tone = "warning";
-    quotaDetail = `paused${cooldownSuffix}`;
-  } else if (quotaBadge) {
+  if (quotaBadge) {
     label = formatGuiPillLabel(quotaBadge);
     icon = quotaLevelToPillIcon(quotaBadge.level);
     tone = quotaLevelToPillTone(quotaBadge.level);
@@ -492,7 +471,6 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
 }
 
 export const AGY_SETTINGS_PAGE_ID = "antigravity" as const;
-export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
 
 export type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
 export type McpServerAccessMode = "default" | "allow" | "deny";
@@ -634,256 +612,16 @@ export function selectValueToQuotaIndicator(value: string): AgyQuotaIndicatorSet
   return "auto";
 }
 
-const VALID_AUTH_METHODS = new Set<AgyAuthMethodSetting>([
-  "",
-  "oauth-personal",
-  "oauth-business",
-  "gemini-api-key",
-  "agent-platform",
-]);
-
-const VALID_TOKEN_SOURCES = new Set<AgyQuotaBridgeTokenSource>(["env", "storage", "config", "none"]);
-const VALID_MCP_TYPES = new Set<AgyAvailableMcpServerType>(["local", "remote", "unknown"]);
-const VALID_MCP_STATUSES = new Set<AgyAvailableMcpServerStatus>([
-  "connected",
-  "pending",
-  "disabled",
-  "failed",
-  "needs_auth",
-  "unknown",
-]);
-
-function parseStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
+function dedupeStrings(raw: readonly string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    if (typeof item !== "string") continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
   }
   return out;
-}
-
-function parseQuotaIndicator(raw: unknown): AgyQuotaIndicatorSetting {
-  if (raw === true || raw === false || raw === "auto") return raw;
-  return "auto";
-}
-
-function parseAuthMethod(raw: unknown): AgyAuthMethodSetting {
-  if (typeof raw === "string" && VALID_AUTH_METHODS.has(raw as AgyAuthMethodSetting)) {
-    return raw as AgyAuthMethodSetting;
-  }
-  return "";
-}
-
-function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined {
-  if (!isRecord(raw)) return undefined;
-  const tui = isRecord(raw.tui) ? raw.tui : undefined;
-  const gui = isRecord(raw.gui) ? raw.gui : undefined;
-  const updates = isRecord(raw.updates) ? raw.updates : undefined;
-  const codeMode = isRecord(raw.codeMode) ? raw.codeMode : undefined;
-  const quotaBridge = isRecord(raw.quotaBridge) ? raw.quotaBridge : undefined;
-  const mcpForward = isRecord(raw.mcpForward) ? raw.mcpForward : undefined;
-  if (!tui || !gui || !updates || !codeMode || !quotaBridge || !mcpForward) return undefined;
-  return {
-    tui: {
-      quotaIndicator: parseQuotaIndicator(tui.quotaIndicator),
-      sidebar: tui.sidebar !== false,
-      commands: tui.commands !== false,
-    },
-    gui: {
-      quotaPill: gui.quotaPill !== false,
-      commands: gui.commands !== false,
-    },
-    updates: {
-      autoCheck: updates.autoCheck !== false,
-    },
-    codeMode: {
-      enabled: codeMode.enabled !== false,
-      mcpAllow: parseStringArray(codeMode.mcpAllow),
-      mcpDeny: parseStringArray(codeMode.mcpDeny),
-    },
-    skills: raw.skills !== false,
-    worktrees: raw.worktrees !== false,
-    quotaBridge: {
-      enabled: quotaBridge.enabled !== false,
-    },
-    authMethod: parseAuthMethod(raw.authMethod),
-    mcpForward: {
-      enabled: mcpForward.enabled === true,
-      allow: parseStringArray(mcpForward.allow),
-      deny: parseStringArray(mcpForward.deny),
-    },
-  };
-}
-
-function parseSettingsOverrides(raw: unknown): AgySettingsOverrides {
-  if (!isRecord(raw)) return {};
-  const out: Record<string, unknown> = {};
-  if (isRecord(raw.tui)) {
-    const tui: Record<string, unknown> = {};
-    if (raw.tui.quotaIndicator !== undefined) tui.quotaIndicator = parseQuotaIndicator(raw.tui.quotaIndicator);
-    if (typeof raw.tui.sidebar === "boolean") tui.sidebar = raw.tui.sidebar;
-    if (typeof raw.tui.commands === "boolean") tui.commands = raw.tui.commands;
-    if (Object.keys(tui).length > 0) out.tui = tui;
-  }
-  if (isRecord(raw.gui)) {
-    const gui: Record<string, unknown> = {};
-    if (typeof raw.gui.quotaPill === "boolean") gui.quotaPill = raw.gui.quotaPill;
-    if (typeof raw.gui.commands === "boolean") gui.commands = raw.gui.commands;
-    if (Object.keys(gui).length > 0) out.gui = gui;
-  }
-  if (isRecord(raw.updates) && typeof raw.updates.autoCheck === "boolean") {
-    out.updates = { autoCheck: raw.updates.autoCheck };
-  }
-  if (isRecord(raw.codeMode)) {
-    const codeMode: Record<string, unknown> = {};
-    if (typeof raw.codeMode.enabled === "boolean") codeMode.enabled = raw.codeMode.enabled;
-    if (Array.isArray(raw.codeMode.mcpAllow)) codeMode.mcpAllow = parseStringArray(raw.codeMode.mcpAllow);
-    if (Array.isArray(raw.codeMode.mcpDeny)) codeMode.mcpDeny = parseStringArray(raw.codeMode.mcpDeny);
-    if (Object.keys(codeMode).length > 0) out.codeMode = codeMode;
-  }
-  if (typeof raw.skills === "boolean") out.skills = raw.skills;
-  if (typeof raw.worktrees === "boolean") out.worktrees = raw.worktrees;
-  if (isRecord(raw.quotaBridge)) {
-    const quotaBridge: Record<string, unknown> = {};
-    if (typeof raw.quotaBridge.enabled === "boolean") quotaBridge.enabled = raw.quotaBridge.enabled;
-    if (typeof raw.quotaBridge.hasTokenOverride === "boolean") {
-      quotaBridge.hasTokenOverride = raw.quotaBridge.hasTokenOverride;
-    }
-    if (Object.keys(quotaBridge).length > 0) out.quotaBridge = quotaBridge;
-  }
-  if (typeof raw.authMethod === "string" && VALID_AUTH_METHODS.has(raw.authMethod as AgyAuthMethodSetting)) {
-    out.authMethod = raw.authMethod;
-  }
-  if (isRecord(raw.mcpForward)) {
-    const mcpForward: Record<string, unknown> = {};
-    if (typeof raw.mcpForward.enabled === "boolean") mcpForward.enabled = raw.mcpForward.enabled;
-    if (Array.isArray(raw.mcpForward.allow)) mcpForward.allow = parseStringArray(raw.mcpForward.allow);
-    if (Array.isArray(raw.mcpForward.deny)) mcpForward.deny = parseStringArray(raw.mcpForward.deny);
-    if (Object.keys(mcpForward).length > 0) out.mcpForward = mcpForward;
-  }
-  return out as AgySettingsOverrides;
-}
-
-function parseQuotaBridgeTokenInfo(raw: unknown): AgyQuotaBridgeTokenInfo {
-  const record = isRecord(raw) ? raw : {};
-  const source: AgyQuotaBridgeTokenSource =
-    typeof record.source === "string" && VALID_TOKEN_SOURCES.has(record.source as AgyQuotaBridgeTokenSource)
-      ? (record.source as AgyQuotaBridgeTokenSource)
-      : "none";
-  const masked = typeof record.masked === "string" && record.masked.trim() ? record.masked.trim() : undefined;
-  return {
-    configured: record.configured === true,
-    source,
-    readOnly: record.readOnly === true,
-    ...(masked ? { masked } : {}),
-  };
-}
-
-function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
-  if (!Array.isArray(raw)) return [];
-  const servers: AgyAvailableMcpServer[] = [];
-  for (const item of raw) {
-    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
-    const type: AgyAvailableMcpServerType =
-      typeof item.type === "string" && VALID_MCP_TYPES.has(item.type as AgyAvailableMcpServerType)
-        ? (item.type as AgyAvailableMcpServerType)
-        : "unknown";
-    const status: AgyAvailableMcpServerStatus =
-      typeof item.status === "string" && VALID_MCP_STATUSES.has(item.status as AgyAvailableMcpServerStatus)
-        ? (item.status as AgyAvailableMcpServerStatus)
-        : "unknown";
-    servers.push({
-      name: item.name.trim(),
-      type,
-      status,
-      ...(typeof item.disabled === "boolean" ? { disabled: item.disabled } : {}),
-      ...(typeof item.codemode === "boolean" ? { codemode: item.codemode } : {}),
-      codeModeEligible: item.codeModeEligible === true,
-      forwardEligible: item.forwardEligible === true,
-    });
-  }
-  return servers;
-}
-
-/** Parses an `AgyRpc.getSettings` response payload. */
-export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undefined {
-  if (!isRecord(raw)) return undefined;
-  const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
-  const effective = parseEffectiveSettings(payload.effective);
-  if (!effective) return undefined;
-  const updatedAt =
-    typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
-  return {
-    effective,
-    overrides: parseSettingsOverrides(payload.overrides),
-    quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
-    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
-    updatedAt,
-  };
-}
-
-/** Parses an `updateSettings`, `resetSettings`, or `settings_changed` payload. */
-export function parseSettingsChangedEvent(raw: unknown): AgySettingsChangedEvent | undefined {
-  if (!isRecord(raw)) return undefined;
-  const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
-  const snapshot = parseSettingsSnapshot(payload);
-  if (!snapshot) return undefined;
-  return {
-    ...snapshot,
-    requiresRefresh: payload.requiresRefresh === true,
-    changedKeys: parseStringArray(payload.changedKeys),
-  };
-}
-
-/**
- * Subscribes to `rpc.agy-client.settings_changed` over the host's auto-reconnecting
- * `server.data` stream (`on` or `listen`), returning an idempotent cleanup function.
- */
-export function subscribeAgySettingsChanged(
-  data: RpcEventStreamSource | undefined,
-  onSettingsChanged: (event: AgySettingsChangedEvent) => void,
-): () => void {
-  if (!data) return () => {};
-  let active = true;
-  const cleanups: Array<() => void> = [];
-
-  const handleEvent = (event: unknown) => {
-    if (!active) return;
-    const parsed = parseSettingsChangedEvent(event);
-    if (parsed) onSettingsChanged(parsed);
-  };
-
-  if (typeof data.on === "function") {
-    const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleEvent);
-    if (typeof dispose === "function") cleanups.push(dispose);
-  } else if (typeof data.listen === "function") {
-    const dispose = data.listen((entry) => {
-      if (!active) return;
-      const details = entry?.details;
-      const type = typeof details?.type === "string" ? details.type : entry?.name;
-      if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
-        handleEvent(details);
-      }
-    });
-    if (typeof dispose === "function") cleanups.push(dispose);
-  }
-
-  return () => {
-    if (!active) return;
-    active = false;
-    for (const cleanup of cleanups) {
-      try {
-        cleanup();
-      } catch {
-        // Ignore listener teardown errors.
-      }
-    }
-  };
 }
 
 /**
@@ -1006,8 +744,8 @@ export function applyMcpServerMode(
   mode: McpServerAccessMode,
 ): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
-  const nextAllow = parseStringArray(allow).filter((name) => name !== target);
-  const nextDeny = parseStringArray(deny).filter((name) => name !== target);
+  const nextAllow = dedupeStrings(allow).filter((name) => name !== target);
+  const nextDeny = dedupeStrings(deny).filter((name) => name !== target);
   if (target) {
     if (mode === "allow") nextAllow.push(target);
     if (mode === "deny") nextDeny.push(target);
@@ -1028,74 +766,4 @@ export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeToken
     return `Configured via opencode.jsonc${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to override it.`;
   }
   return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
-}
-
-/** Validates a new quota bridge token draft before sending it over RPC. */
-export function validateQuotaBridgeTokenInput(rawInput: string): {
-  readonly valid: boolean;
-  readonly trimmed: string;
-  readonly error?: string;
-} {
-  const trimmed = rawInput.trim();
-  if (trimmed.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
-    return {
-      valid: false,
-      trimmed,
-      error: `Token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-    };
-  }
-  return { valid: true, trimmed };
-}
-
-/** Extracts a concise user-facing error message from `AgyRpc` `settings_error` or generic failures. */
-export function formatSettingsError(err: unknown): string {
-  if (isRecord(err) && isRecord(err.data)) {
-    const code = typeof err.data.code === "string" ? err.data.code : undefined;
-    const dataMsg = typeof err.data.message === "string" ? err.data.message.trim() : "";
-    if (dataMsg) return dataMsg;
-    if (code === "token_env_locked") {
-      return "Quota bridge token is locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN.";
-    }
-    if (code === "invalid_token") {
-      return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
-    }
-    if (code === "invalid_auth_method") {
-      return "Invalid authentication method.";
-    }
-  }
-  return formatRpcError(err);
-}
-
-/** Counts active persisted setting overrides across all sections. */
-export function countSettingsOverrides(overrides: AgySettingsOverrides | undefined): number {
-  if (!overrides) return 0;
-  let count = 0;
-  if (overrides.tui) {
-    if (overrides.tui.quotaIndicator !== undefined) count += 1;
-    if (overrides.tui.sidebar !== undefined) count += 1;
-    if (overrides.tui.commands !== undefined) count += 1;
-  }
-  if (overrides.gui) {
-    if (overrides.gui.quotaPill !== undefined) count += 1;
-    if (overrides.gui.commands !== undefined) count += 1;
-  }
-  if (overrides.updates?.autoCheck !== undefined) count += 1;
-  if (overrides.codeMode) {
-    if (overrides.codeMode.enabled !== undefined) count += 1;
-    if (overrides.codeMode.mcpAllow !== undefined) count += 1;
-    if (overrides.codeMode.mcpDeny !== undefined) count += 1;
-  }
-  if (overrides.skills !== undefined) count += 1;
-  if (overrides.worktrees !== undefined) count += 1;
-  if (overrides.quotaBridge) {
-    if (overrides.quotaBridge.enabled !== undefined) count += 1;
-    if (overrides.quotaBridge.hasTokenOverride === true) count += 1;
-  }
-  if (overrides.authMethod !== undefined) count += 1;
-  if (overrides.mcpForward) {
-    if (overrides.mcpForward.enabled !== undefined) count += 1;
-    if (overrides.mcpForward.allow !== undefined) count += 1;
-    if (overrides.mcpForward.deny !== undefined) count += 1;
-  }
-  return count;
 }

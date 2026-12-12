@@ -11,21 +11,19 @@ import {
   cycleAuthMethod,
   cycleQuotaIndicator,
   extractBlockStateFromRpcError,
-  findAgyPluginInstall,
-  formatLocalInstallMessage,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatQuotaSidebar,
   formatRpcError,
   formatSettingsError,
   formatUpdateAvailableMessage,
-  formatUpToDateMessage,
   hasOpencodeQuotaPlugin,
   isBlockActive,
   isSettingsCommandReachable,
   moveSelectableIndex,
   parseBlockState,
   resolveTuiOptions,
+  runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   shouldShowQuotaIndicator,
   subscribeAgyRpcEvents,
@@ -451,117 +449,82 @@ export default Plugin.define({
     }
 
     async function runCheckForUpdates(options: { readonly manual: boolean }): Promise<void> {
-      if (disposed) return;
-      if (updateStatus !== "idle") {
-        if (options.manual) {
-          context.ui.toast.show({
-            title: "Antigravity Updates",
-            message:
-              updateStatus === "updating"
-                ? "An opencode-agy-client update is already installing."
-                : "An update check is already in progress.",
-            variant: "info",
-          });
-        }
-        return;
-      }
+      const location = currentLocation();
+      const locationInput = location ? { location } : undefined;
 
-      updateStatus = "checking";
-      try {
-        const location = currentLocation();
-        const locationInput = location ? { location } : undefined;
-        const listed = await context.client.plugin.list(locationInput);
-        if (disposed) return;
-
-        const install = findAgyPluginInstall(listed);
-        if (install.kind !== "package") {
-          if (options.manual) {
+      await runAgyUpdateFlow(
+        {
+          isAborted: () => disposed,
+          getStatus: () => updateStatus,
+          setStatus: (status) => {
+            updateStatus = status;
+          },
+          listPlugins: () => context.client.plugin.list(locationInput),
+          checkPlugin: (target) =>
+            context.client.plugin.check({
+              ...(location ? { location } : {}),
+              target,
+            }),
+          updatePlugin: (target) =>
+            context.client.plugin.update({
+              ...(location ? { location } : {}),
+              targets: [target],
+            }),
+          recordLastCheckedAt: async (nowMs) => {
+            await setUpdatePrefs((draft) => {
+              draft.lastCheckedAt = nowMs;
+            }).catch(() => undefined);
+          },
+          showInfo: (message) => {
             context.ui.toast.show({
               title: "Antigravity Updates",
-              message:
-                install.kind === "local"
-                  ? formatLocalInstallMessage(install.path)
-                  : "opencode-agy-client is not loaded as an npm package.",
+              message,
               variant: "info",
             });
-          }
-          return;
-        }
-
-        const checked = await context.client.plugin.check({
-          ...(location ? { location } : {}),
-          target: install.target,
-        });
-        if (disposed) return;
-
-        await setUpdatePrefs((draft) => {
-          draft.lastCheckedAt = Date.now();
-        }).catch(() => undefined);
-        if (disposed) return;
-
-        const checkedInstall = findAgyPluginInstall(checked);
-        const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
-
-        if (resolvedInstall.outdated) {
-          if (!options.manual) {
+          },
+          showAutoUpdateAvailable: (version) => {
             context.ui.toast.show({
               title: "Antigravity Update Available",
-              message: `${formatUpdateAvailableMessage(resolvedInstall.version)} Run "Antigravity: Check for updates" to install.`,
+              message: `${formatUpdateAvailableMessage(version)} Run "Antigravity: Check for updates" to install.`,
               variant: "info",
               duration: 8000,
             });
-            return;
-          }
-
-          const confirmed = await context.ui.dialog.confirm({
-            title: "Antigravity Update Available",
-            message: `${formatUpdateAvailableMessage(resolvedInstall.version)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`,
-            label: {
-              confirm: "Install update",
-              cancel: "Later",
-            },
-          });
-          if (disposed || confirmed !== true) return;
-
-          updateStatus = "updating";
-          context.ui.toast.show({
-            title: "Antigravity Update",
-            message: "Updating opencode-agy-client...",
-            variant: "info",
-          });
-
-          await context.client.plugin.update({
-            ...(location ? { location } : {}),
-            targets: [resolvedInstall.target],
-          });
-          if (disposed) return;
-
-          context.ui.toast.show({
-            title: "Antigravity Update",
-            message: "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.",
-            variant: "success",
-          });
-          return;
-        }
-
-        if (options.manual) {
-          context.ui.toast.show({
-            title: "Antigravity Updates",
-            message: formatUpToDateMessage(resolvedInstall.version),
-            variant: "info",
-          });
-        }
-      } catch (err) {
-        if (options.manual && !disposed) {
-          context.ui.toast.show({
-            title: "Antigravity Updates",
-            message: formatRpcError(err),
-            variant: "error",
-          });
-        }
-      } finally {
-        updateStatus = "idle";
-      }
+          },
+          confirmInstall: async (version) => {
+            const confirmed = await context.ui.dialog.confirm({
+              title: "Antigravity Update Available",
+              message: `${formatUpdateAvailableMessage(version)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`,
+              label: {
+                confirm: "Install update",
+                cancel: "Later",
+              },
+            });
+            return confirmed === true;
+          },
+          showUpdating: () => {
+            context.ui.toast.show({
+              title: "Antigravity Update",
+              message: "Updating opencode-agy-client...",
+              variant: "info",
+            });
+          },
+          showUpdated: () => {
+            context.ui.toast.show({
+              title: "Antigravity Update",
+              message: "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.",
+              variant: "success",
+            });
+          },
+          showError: (message) => {
+            context.ui.toast.show({
+              title: "Antigravity Updates",
+              message,
+              variant: "error",
+            });
+          },
+        },
+        options,
+      );
     }
 
     async function toggleAutoUpdateCheck(): Promise<void> {

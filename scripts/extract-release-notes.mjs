@@ -6,9 +6,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const ALLOWED_AREAS = ["Provider", "Code Mode", "Subagents", "Commands"];
-export const ALLOWED_SUBSECTIONS = ["Improvements", "Bug fixes"];
-export const HIGHLIGHT_LIMITS = { maxItems: 5, maxTitle: 60, maxBody: 300 };
+const ALLOWED_AREAS = ["Provider", "Code Mode", "Subagents", "Commands"];
+const ALLOWED_SUBSECTIONS = ["Improvements", "Bug fixes"];
+const HIGHLIGHT_LIMITS = { maxItems: 5, maxTitle: 60, maxBody: 300 };
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 

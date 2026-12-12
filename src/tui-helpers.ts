@@ -9,9 +9,13 @@ import {
   AGY_RPC_EVENT_TYPES,
   type AgyAuthMethodSetting,
   type AgyAvailableMcpServer,
+  type AgyAvailableMcpServerStatus,
+  type AgyAvailableMcpServerType,
   type AgyBlockKind,
   type AgyBlockState,
+  type AgyEffectiveSettings,
   type AgyQuotaBridgeTokenInfo,
+  type AgyQuotaBridgeTokenSource,
   type AgyQuotaIndicatorSetting,
   type AgySettingsChangedEvent,
   type AgySettingsErrorCode,
@@ -20,19 +24,7 @@ import {
   type AgyTuiSettings,
 } from "./rpc.js";
 
-export type {
-  AgyAuthMethodSetting,
-  AgyAvailableMcpServer,
-  AgyBlockKind,
-  AgyBlockState,
-  AgyQuotaBridgeTokenInfo,
-  AgyQuotaIndicatorSetting,
-  AgySettingsChangedEvent,
-  AgySettingsErrorCode,
-  AgySettingsOverrides,
-  AgySettingsSnapshot,
-  AgyTuiSettings,
-};
+export type { AgyBlockState };
 
 export interface AgyTuiOptions {
   readonly enabled: boolean;
@@ -56,7 +48,7 @@ export interface QuotaUpdatedEventPayload {
   readonly updatedAt: number;
 }
 
-export interface QuotaBadgeAlertInput {
+interface QuotaBadgeAlertInput {
   readonly block?: AgyBlockState;
   readonly alert?: string;
 }
@@ -551,7 +543,7 @@ export function formatRpcError(err: unknown): string {
   return line || "Antigravity request failed.";
 }
 
-export interface QuotaSequenceGuard {
+interface QuotaSequenceGuard {
   /** Claims and returns the next monotonically increasing request sequence number. */
   next(): number;
   /** Returns true only when `seq` is the most recently issued request and has not been invalidated. */
@@ -615,7 +607,7 @@ export interface RpcEventStreamSource {
   readonly listen?: (handler: (event: { readonly name?: string; readonly details?: any }) => void) => (() => void) | void;
 }
 
-export interface AgyRpcEventHandlers {
+interface AgyRpcEventHandlers {
   readonly onQuotaUpdated?: (payload: QuotaUpdatedEventPayload) => void;
   readonly onStateChanged?: (state: AgyBlockState) => void;
   readonly onSettingsChanged?: (payload: AgySettingsChangedEvent) => void;
@@ -648,7 +640,7 @@ export function subscribeAgyRpcEvents(
 
   const handleSettingsEvent = (event: unknown) => {
     if (!active || !handlers.onSettingsChanged) return;
-    const payload = parseSettingsChangedEventData(event);
+    const payload = parseSettingsChangedEvent(event);
     if (payload) handlers.onSettingsChanged(payload);
   };
 
@@ -694,7 +686,7 @@ export function subscribeAgyRpcEvents(
   };
 }
 
-export const AGY_PLUGIN_ID = "opencode-agy-client" as const;
+const AGY_PLUGIN_ID = "opencode-agy-client" as const;
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export type PluginUpdateStatus = "idle" | "checking" | "updating";
@@ -704,7 +696,7 @@ export interface PluginUpdatePrefs {
   readonly lastCheckedAt: number;
 }
 
-export type AgyPluginInstallInfo =
+type AgyPluginInstallInfo =
   | {
       readonly kind: "package";
       readonly target: string;
@@ -817,9 +809,111 @@ export function formatLocalInstallMessage(localPath?: string): string {
     : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
 }
 
+export interface AgyUpdateFlowAdapter {
+  isAborted(): boolean;
+  getStatus(): PluginUpdateStatus;
+  setStatus(status: PluginUpdateStatus): void;
+  setUpdateAvailable?(available: boolean): void;
+  listPlugins(): Promise<unknown>;
+  checkPlugin(target: string): Promise<unknown>;
+  updatePlugin(target: string): Promise<unknown>;
+  recordLastCheckedAt(nowMs: number): void | Promise<void>;
+  showInfo(message: string): void;
+  showAutoUpdateAvailable(version: string | undefined): void;
+  confirmInstall(version: string | undefined): Promise<boolean>;
+  showUpdating?(): (() => void) | void;
+  showUpdated(): void;
+  showError(message: string): void;
+}
+
+/**
+ * Shared headless controller for checking and installing `opencode-agy-client` npm updates
+ * across TUI and Desktop GUI adapters. Preserves abort/disposal checks and runs any
+ * updating-indicator cleanup returned by `showUpdating()` in `finally`.
+ */
+export async function runAgyUpdateFlow(
+  adapter: AgyUpdateFlowAdapter,
+  options: { readonly manual: boolean },
+): Promise<void> {
+  if (adapter.isAborted()) return;
+  const currentStatus = adapter.getStatus();
+  if (currentStatus !== "idle") {
+    if (options.manual) {
+      adapter.showInfo(
+        currentStatus === "updating"
+          ? "An opencode-agy-client update is already installing."
+          : "An update check is already in progress.",
+      );
+    }
+    return;
+  }
+
+  adapter.setStatus("checking");
+  try {
+    const listed = await adapter.listPlugins();
+    if (adapter.isAborted()) return;
+
+    const install = findAgyPluginInstall(listed);
+    if (install.kind !== "package") {
+      adapter.setUpdateAvailable?.(false);
+      if (options.manual) {
+        adapter.showInfo(
+          install.kind === "local"
+            ? formatLocalInstallMessage(install.path)
+            : "opencode-agy-client is not loaded as an npm package.",
+        );
+      }
+      return;
+    }
+
+    const checked = await adapter.checkPlugin(install.target);
+    if (adapter.isAborted()) return;
+
+    await adapter.recordLastCheckedAt(Date.now());
+    if (adapter.isAborted()) return;
+
+    const checkedInstall = findAgyPluginInstall(checked);
+    const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
+    adapter.setUpdateAvailable?.(resolvedInstall.outdated);
+
+    if (resolvedInstall.outdated) {
+      if (!options.manual) {
+        adapter.showAutoUpdateAvailable(resolvedInstall.version);
+        return;
+      }
+
+      const confirmed = await adapter.confirmInstall(resolvedInstall.version);
+      if (adapter.isAborted() || !confirmed) return;
+
+      adapter.setStatus("updating");
+      const stopUpdating = adapter.showUpdating?.();
+      try {
+        await adapter.updatePlugin(resolvedInstall.target);
+      } finally {
+        if (typeof stopUpdating === "function") stopUpdating();
+      }
+      if (adapter.isAborted()) return;
+
+      adapter.setUpdateAvailable?.(false);
+      adapter.showUpdated();
+      return;
+    }
+
+    if (options.manual) {
+      adapter.showInfo(formatUpToDateMessage(resolvedInstall.version));
+    }
+  } catch (err) {
+    if (options.manual && !adapter.isAborted()) {
+      adapter.showError(formatRpcError(err));
+    }
+  } finally {
+    adapter.setStatus("idle");
+  }
+}
+
 export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
 
-export const QUOTA_INDICATOR_OPTIONS: readonly AgyQuotaIndicatorSetting[] = ["auto", true, false] as const;
+const QUOTA_INDICATOR_OPTIONS: readonly AgyQuotaIndicatorSetting[] = ["auto", true, false] as const;
 
 export const AUTH_METHOD_OPTIONS: readonly AgyAuthMethodSetting[] = [
   "",
@@ -882,7 +976,7 @@ export interface McpServerPickerItem {
   readonly detail: string;
 }
 
-export interface QuotaBridgeTokenView {
+interface QuotaBridgeTokenView {
   readonly valueText: string;
   readonly description: string;
   readonly canEdit: boolean;
@@ -897,23 +991,132 @@ const VALID_SETTINGS_ERROR_CODES = new Set<AgySettingsErrorCode>([
   "storage_failed",
 ]);
 
-function isQuotaIndicatorSetting(value: unknown): value is AgyQuotaIndicatorSetting {
-  return value === "auto" || typeof value === "boolean";
+const VALID_AUTH_METHODS = new Set<AgyAuthMethodSetting>(AUTH_METHOD_OPTIONS);
+const VALID_TOKEN_SOURCES = new Set<AgyQuotaBridgeTokenSource>(["env", "storage", "config", "none"]);
+const VALID_MCP_TYPES = new Set<AgyAvailableMcpServerType>(["local", "remote", "unknown"]);
+const VALID_MCP_STATUSES = new Set<AgyAvailableMcpServerStatus>([
+  "connected",
+  "pending",
+  "disabled",
+  "failed",
+  "needs_auth",
+  "unknown",
+]);
+
+function parseQuotaIndicator(raw: unknown): AgyQuotaIndicatorSetting {
+  if (raw === true || raw === false || raw === "auto") return raw;
+  return "auto";
 }
 
-function isAuthMethodSetting(value: unknown): value is AgyAuthMethodSetting {
-  return typeof value === "string" && (AUTH_METHOD_OPTIONS as readonly string[]).includes(value);
+function parseAuthMethod(raw: unknown): AgyAuthMethodSetting {
+  if (typeof raw === "string" && VALID_AUTH_METHODS.has(raw as AgyAuthMethodSetting)) {
+    return raw as AgyAuthMethodSetting;
+  }
+  return "";
 }
 
 function parseStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    if (typeof item === "string" && item.trim()) {
-      seen.add(item.trim());
-    }
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
   }
-  return [...seen];
+  return out;
+}
+
+function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined {
+  if (!isRecord(raw)) return undefined;
+  const tui = isRecord(raw.tui) ? raw.tui : undefined;
+  const gui = isRecord(raw.gui) ? raw.gui : undefined;
+  const updates = isRecord(raw.updates) ? raw.updates : undefined;
+  const codeMode = isRecord(raw.codeMode) ? raw.codeMode : undefined;
+  const quotaBridge = isRecord(raw.quotaBridge) ? raw.quotaBridge : undefined;
+  const mcpForward = isRecord(raw.mcpForward) ? raw.mcpForward : undefined;
+  if (!tui || !gui || !updates || !codeMode || !quotaBridge || !mcpForward) return undefined;
+  return {
+    tui: {
+      quotaIndicator: parseQuotaIndicator(tui.quotaIndicator),
+      sidebar: tui.sidebar !== false,
+      commands: tui.commands !== false,
+    },
+    gui: {
+      quotaPill: gui.quotaPill !== false,
+      commands: gui.commands !== false,
+    },
+    updates: {
+      autoCheck: updates.autoCheck !== false,
+    },
+    codeMode: {
+      enabled: codeMode.enabled !== false,
+      mcpAllow: parseStringArray(codeMode.mcpAllow),
+      mcpDeny: parseStringArray(codeMode.mcpDeny),
+    },
+    skills: raw.skills !== false,
+    worktrees: raw.worktrees !== false,
+    quotaBridge: {
+      enabled: quotaBridge.enabled !== false,
+    },
+    authMethod: parseAuthMethod(raw.authMethod),
+    mcpForward: {
+      enabled: mcpForward.enabled === true,
+      allow: parseStringArray(mcpForward.allow),
+      deny: parseStringArray(mcpForward.deny),
+    },
+  };
+}
+
+function parseSettingsOverrides(raw: unknown): AgySettingsOverrides {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, unknown> = {};
+  if (isRecord(raw.tui)) {
+    const tui: Record<string, unknown> = {};
+    if (raw.tui.quotaIndicator !== undefined) tui.quotaIndicator = parseQuotaIndicator(raw.tui.quotaIndicator);
+    if (typeof raw.tui.sidebar === "boolean") tui.sidebar = raw.tui.sidebar;
+    if (typeof raw.tui.commands === "boolean") tui.commands = raw.tui.commands;
+    if (Object.keys(tui).length > 0) out.tui = tui;
+  }
+  if (isRecord(raw.gui)) {
+    const gui: Record<string, unknown> = {};
+    if (typeof raw.gui.quotaPill === "boolean") gui.quotaPill = raw.gui.quotaPill;
+    if (typeof raw.gui.commands === "boolean") gui.commands = raw.gui.commands;
+    if (Object.keys(gui).length > 0) out.gui = gui;
+  }
+  if (isRecord(raw.updates) && typeof raw.updates.autoCheck === "boolean") {
+    out.updates = { autoCheck: raw.updates.autoCheck };
+  }
+  if (isRecord(raw.codeMode)) {
+    const codeMode: Record<string, unknown> = {};
+    if (typeof raw.codeMode.enabled === "boolean") codeMode.enabled = raw.codeMode.enabled;
+    if (Array.isArray(raw.codeMode.mcpAllow)) codeMode.mcpAllow = parseStringArray(raw.codeMode.mcpAllow);
+    if (Array.isArray(raw.codeMode.mcpDeny)) codeMode.mcpDeny = parseStringArray(raw.codeMode.mcpDeny);
+    if (Object.keys(codeMode).length > 0) out.codeMode = codeMode;
+  }
+  if (typeof raw.skills === "boolean") out.skills = raw.skills;
+  if (typeof raw.worktrees === "boolean") out.worktrees = raw.worktrees;
+  if (isRecord(raw.quotaBridge)) {
+    const quotaBridge: Record<string, unknown> = {};
+    if (typeof raw.quotaBridge.enabled === "boolean") quotaBridge.enabled = raw.quotaBridge.enabled;
+    if (typeof raw.quotaBridge.hasTokenOverride === "boolean") {
+      quotaBridge.hasTokenOverride = raw.quotaBridge.hasTokenOverride;
+    }
+    if (Object.keys(quotaBridge).length > 0) out.quotaBridge = quotaBridge;
+  }
+  if (typeof raw.authMethod === "string" && VALID_AUTH_METHODS.has(raw.authMethod as AgyAuthMethodSetting)) {
+    out.authMethod = raw.authMethod;
+  }
+  if (isRecord(raw.mcpForward)) {
+    const mcpForward: Record<string, unknown> = {};
+    if (typeof raw.mcpForward.enabled === "boolean") mcpForward.enabled = raw.mcpForward.enabled;
+    if (Array.isArray(raw.mcpForward.allow)) mcpForward.allow = parseStringArray(raw.mcpForward.allow);
+    if (Array.isArray(raw.mcpForward.deny)) mcpForward.deny = parseStringArray(raw.mcpForward.deny);
+    if (Object.keys(mcpForward).length > 0) out.mcpForward = mcpForward;
+  }
+  return out as AgySettingsOverrides;
 }
 
 function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
@@ -921,15 +1124,13 @@ function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
   const result: AgyAvailableMcpServer[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
-    const type = item.type === "local" || item.type === "remote" || item.type === "unknown" ? item.type : "unknown";
-    const status =
-      item.status === "connected" ||
-      item.status === "pending" ||
-      item.status === "disabled" ||
-      item.status === "failed" ||
-      item.status === "needs_auth" ||
-      item.status === "unknown"
-        ? item.status
+    const type: AgyAvailableMcpServerType =
+      typeof item.type === "string" && VALID_MCP_TYPES.has(item.type as AgyAvailableMcpServerType)
+        ? (item.type as AgyAvailableMcpServerType)
+        : "unknown";
+    const status: AgyAvailableMcpServerStatus =
+      typeof item.status === "string" && VALID_MCP_STATUSES.has(item.status as AgyAvailableMcpServerStatus)
+        ? (item.status as AgyAvailableMcpServerStatus)
         : "unknown";
     result.push({
       name: item.name.trim(),
@@ -944,92 +1145,49 @@ function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
   return result;
 }
 
-function parseQuotaBridgeTokenInfo(raw: unknown): AgyQuotaBridgeTokenInfo | undefined {
-  if (!isRecord(raw)) return undefined;
-  const source =
-    raw.source === "env" || raw.source === "storage" || raw.source === "config" || raw.source === "none"
-      ? raw.source
-      : undefined;
-  if (!source || typeof raw.configured !== "boolean" || typeof raw.readOnly !== "boolean") return undefined;
+function parseQuotaBridgeTokenInfo(raw: unknown): AgyQuotaBridgeTokenInfo {
+  const record = isRecord(raw) ? raw : {};
+  const source: AgyQuotaBridgeTokenSource =
+    typeof record.source === "string" && VALID_TOKEN_SOURCES.has(record.source as AgyQuotaBridgeTokenSource)
+      ? (record.source as AgyQuotaBridgeTokenSource)
+      : "none";
+  const masked = typeof record.masked === "string" && record.masked.trim() ? record.masked.trim() : undefined;
   return {
-    configured: raw.configured,
+    configured: record.configured === true,
     source,
-    readOnly: raw.readOnly,
-    ...(typeof raw.masked === "string" && raw.masked.trim() ? { masked: raw.masked.trim() } : {}),
+    readOnly: record.readOnly === true,
+    ...(masked ? { masked } : {}),
+  };
+}
+
+/** Parses an `AgyRpc.getSettings` response payload into a sanitized `AgySettingsSnapshot`. */
+export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
+  const effective = parseEffectiveSettings(payload.effective);
+  if (!effective) return undefined;
+  const updatedAt =
+    typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  return {
+    effective,
+    overrides: parseSettingsOverrides(payload.overrides),
+    quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
+    updatedAt,
   };
 }
 
 /**
- * Parses a server-pushed `settings_changed` RPC event payload into a strongly typed
- * `AgySettingsChangedEvent`, returning `undefined` for malformed payloads.
+ * Parses an `updateSettings`, `resetSettings`, or server-pushed `settings_changed`
+ * RPC payload into a strongly typed `AgySettingsChangedEvent`.
  */
-export function parseSettingsChangedEventData(raw: unknown): AgySettingsChangedEvent | undefined {
+export function parseSettingsChangedEvent(raw: unknown): AgySettingsChangedEvent | undefined {
   if (!isRecord(raw)) return undefined;
   const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
-  if (!isRecord(payload.effective)) return undefined;
-  const eff = payload.effective;
-  if (
-    !isRecord(eff.tui) ||
-    !isQuotaIndicatorSetting(eff.tui.quotaIndicator) ||
-    typeof eff.tui.sidebar !== "boolean" ||
-    typeof eff.tui.commands !== "boolean" ||
-    !isRecord(eff.gui) ||
-    typeof eff.gui.quotaPill !== "boolean" ||
-    typeof eff.gui.commands !== "boolean" ||
-    !isRecord(eff.updates) ||
-    typeof eff.updates.autoCheck !== "boolean" ||
-    !isRecord(eff.codeMode) ||
-    typeof eff.codeMode.enabled !== "boolean" ||
-    typeof eff.skills !== "boolean" ||
-    typeof eff.worktrees !== "boolean" ||
-    !isRecord(eff.quotaBridge) ||
-    typeof eff.quotaBridge.enabled !== "boolean" ||
-    !isAuthMethodSetting(eff.authMethod) ||
-    !isRecord(eff.mcpForward) ||
-    typeof eff.mcpForward.enabled !== "boolean"
-  ) {
-    return undefined;
-  }
-  const quotaBridgeToken = parseQuotaBridgeTokenInfo(payload.quotaBridgeToken);
-  if (!quotaBridgeToken) return undefined;
-  const overrides = isRecord(payload.overrides) ? (payload.overrides as AgySettingsOverrides) : {};
-  const updatedAt =
-    typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  const snapshot = parseSettingsSnapshot(payload);
+  if (!snapshot) return undefined;
   return {
-    effective: {
-      tui: {
-        quotaIndicator: eff.tui.quotaIndicator,
-        sidebar: eff.tui.sidebar,
-        commands: eff.tui.commands,
-      },
-      gui: {
-        quotaPill: eff.gui.quotaPill,
-        commands: eff.gui.commands,
-      },
-      updates: {
-        autoCheck: eff.updates.autoCheck,
-      },
-      codeMode: {
-        enabled: eff.codeMode.enabled,
-        mcpAllow: parseStringArray(eff.codeMode.mcpAllow),
-        mcpDeny: parseStringArray(eff.codeMode.mcpDeny),
-      },
-      skills: eff.skills,
-      worktrees: eff.worktrees,
-      quotaBridge: {
-        enabled: eff.quotaBridge.enabled,
-      },
-      authMethod: eff.authMethod,
-      mcpForward: {
-        enabled: eff.mcpForward.enabled,
-        allow: parseStringArray(eff.mcpForward.allow),
-        deny: parseStringArray(eff.mcpForward.deny),
-      },
-    },
-    overrides,
-    quotaBridgeToken,
-    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
-    updatedAt,
+    ...snapshot,
     requiresRefresh: payload.requiresRefresh === true,
     changedKeys: parseStringArray(payload.changedKeys),
   };
@@ -1221,34 +1379,70 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
 /** Formats a `settings_error` or RPC failure into a concise single-line user-facing message. */
 export function formatSettingsError(err: unknown): string {
   const code = extractSettingsErrorCode(err);
-  const message = formatRpcError(err);
+  const rawDataMsg = isRecord(err) && isRecord(err.data) && typeof err.data.message === "string"
+    ? normalizeSingleLine(err.data.message)
+    : "";
+  const rawErrMsg =
+    err instanceof Error && err.message.trim()
+      ? normalizeSingleLine(err.message)
+      : isRecord(err) && typeof err.message === "string" && err.message.trim()
+        ? normalizeSingleLine(err.message)
+        : "";
+  if (!rawDataMsg && !rawErrMsg) {
+    if (code === "token_env_locked") {
+      return "Quota bridge token is locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN.";
+    }
+    if (code === "invalid_token") {
+      return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
+    }
+    if (code === "invalid_auth_method") {
+      return "Invalid authentication method.";
+    }
+  }
+  const message = rawDataMsg || formatRpcError(err);
   if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) {
     return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
   }
   return message;
 }
 
+/** Counts active persisted setting overrides across all sections. */
+export function countSettingsOverrides(overrides: AgySettingsOverrides | undefined): number {
+  if (!overrides) return 0;
+  let count = 0;
+  if (overrides.tui) {
+    if (overrides.tui.quotaIndicator !== undefined) count += 1;
+    if (overrides.tui.sidebar !== undefined) count += 1;
+    if (overrides.tui.commands !== undefined) count += 1;
+  }
+  if (overrides.gui) {
+    if (overrides.gui.quotaPill !== undefined) count += 1;
+    if (overrides.gui.commands !== undefined) count += 1;
+  }
+  if (overrides.updates?.autoCheck !== undefined) count += 1;
+  if (overrides.codeMode) {
+    if (overrides.codeMode.enabled !== undefined) count += 1;
+    if (overrides.codeMode.mcpAllow !== undefined) count += 1;
+    if (overrides.codeMode.mcpDeny !== undefined) count += 1;
+  }
+  if (overrides.skills !== undefined) count += 1;
+  if (overrides.worktrees !== undefined) count += 1;
+  if (overrides.quotaBridge) {
+    if (overrides.quotaBridge.enabled !== undefined) count += 1;
+    if (overrides.quotaBridge.hasTokenOverride === true) count += 1;
+  }
+  if (overrides.authMethod !== undefined) count += 1;
+  if (overrides.mcpForward) {
+    if (overrides.mcpForward.enabled !== undefined) count += 1;
+    if (overrides.mcpForward.allow !== undefined) count += 1;
+    if (overrides.mcpForward.deny !== undefined) count += 1;
+  }
+  return count;
+}
+
 /** Returns `true` if any runtime settings override is currently stored. */
-export function hasAnySettingsOverride(overrides: AgySettingsOverrides): boolean {
-  return Boolean(
-    overrides.tui?.quotaIndicator !== undefined ||
-      overrides.tui?.sidebar !== undefined ||
-      overrides.tui?.commands !== undefined ||
-      overrides.gui?.quotaPill !== undefined ||
-      overrides.gui?.commands !== undefined ||
-      overrides.updates?.autoCheck !== undefined ||
-      overrides.codeMode?.enabled !== undefined ||
-      overrides.codeMode?.mcpAllow !== undefined ||
-      overrides.codeMode?.mcpDeny !== undefined ||
-      overrides.skills !== undefined ||
-      overrides.worktrees !== undefined ||
-      overrides.quotaBridge?.enabled !== undefined ||
-      overrides.quotaBridge?.hasTokenOverride === true ||
-      overrides.authMethod !== undefined ||
-      overrides.mcpForward?.enabled !== undefined ||
-      overrides.mcpForward?.allow !== undefined ||
-      overrides.mcpForward?.deny !== undefined,
-  );
+export function hasAnySettingsOverride(overrides: AgySettingsOverrides | undefined): boolean {
+  return countSettingsOverrides(overrides) > 0;
 }
 
 /** Builds the ordered sections and selectable rows for the TUI Antigravity Settings dialog. */
