@@ -171,25 +171,18 @@ export interface AgyUpdateSettingsInput {
   };
 }
 
-export interface AgyUpdateSettingsResult extends AgySettingsSnapshot {
-  readonly requiresRefresh: boolean;
-  readonly changedKeys: readonly string[];
-}
-
 export interface AgyResetSettingsInput {
   readonly sections?: readonly AgySettingsSection[];
   readonly keys?: readonly string[];
-}
-
-export interface AgyResetSettingsResult extends AgySettingsSnapshot {
-  readonly requiresRefresh: boolean;
-  readonly changedKeys: readonly string[];
 }
 
 export interface AgySettingsChangedEvent extends AgySettingsSnapshot {
   readonly requiresRefresh: boolean;
   readonly changedKeys: readonly string[];
 }
+
+export type AgyUpdateSettingsResult = AgySettingsChangedEvent;
+export type AgyResetSettingsResult = AgySettingsChangedEvent;
 
 const QUOTA_ENTRY_SCHEMA = {
   type: "object",
@@ -506,8 +499,10 @@ const UPDATE_SETTINGS_INPUT_SCHEMA = {
  *
  * Schemas are plain JSON Schema so the definitions carry no extra runtime dependency.
  * `status` reports bridge state (including optional Markdown and block state), `quota`
- * reports `agy usage` data, and `reset` drops one session's ACP process. Emitted events
- * push fresh quota snapshots and cooldown/ToS state transitions to subscribers.
+ * reports `agy usage` data, `reset` drops one session's ACP process, and `getSettings` /
+ * `updateSettings` / `resetSettings` read and mutate runtime settings overrides. Emitted
+ * events push fresh quota snapshots, cooldown/ToS state transitions, session resets, and
+ * settings updates to subscribers.
  */
 export const AgyRpc = Rpc.define({
   id: AGY_RPC_ID,
@@ -535,7 +530,7 @@ export const AgyRpc = Rpc.define({
             properties: {
               enabled: { type: "boolean" },
               commands: { type: "boolean" },
-              quotaIndicator: { anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }] },
+              quotaIndicator: QUOTA_INDICATOR_SCHEMA,
               sidebar: { type: "boolean" },
             },
             required: ["enabled", "commands", "quotaIndicator"],

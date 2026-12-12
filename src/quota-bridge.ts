@@ -1,7 +1,14 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
-import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
+import {
+  fetchAgyQuotaStructured,
+  formatAgyQuotaBuckets,
+  normalizeQuotaWindow,
+  scrubSecrets,
+  shortenQuotaGroup,
+  type AgyQuotaBucket,
+} from "./binary.js";
 import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
 
 const DEFAULT_QUOTA_BRIDGE_PORT = 0;
@@ -49,19 +56,6 @@ export interface AgyQuotaBridgeHandle {
   readonly close: () => Promise<void>;
 }
 
-function shortenGroup(group: string): string {
-  if (/gemini/i.test(group)) return "Gemini";
-  if (/claude|gpt/i.test(group)) return "Claude/GPT";
-  return group.trim();
-}
-
-function normalizeWindow(window: string): string {
-  const stripped = window.trim().replace(/\s+Remaining$/i, "").trim();
-  if (/five\s*hour|5\s*h(?:our)?/i.test(stripped)) return "5h";
-  if (/week/i.test(stripped)) return "Weekly";
-  return stripped;
-}
-
 function clampPercentRemaining(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, value));
@@ -72,8 +66,8 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
   const counts = new Map<string, number>();
   const used = new Set<string>();
   const entries: QuotaV1PercentRow[] = buckets.slice(0, 100).map((bucket) => {
-    const shortGroup = shortenGroup(bucket.group);
-    const shortWindow = normalizeWindow(bucket.window);
+    const shortGroup = shortenQuotaGroup(bucket.group);
+    const shortWindow = normalizeQuotaWindow(bucket.window);
     const base = [shortGroup, shortWindow].filter((part) => part.length > 0).join(" ").trim() || "Quota";
     let count = (counts.get(base) ?? 0) + 1;
     let name = count === 1 ? base : `${base} (${count})`;

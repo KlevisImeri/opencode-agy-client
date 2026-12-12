@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  APICallError,
   type LanguageModelV3,
   type LanguageModelV3CallOptions,
   type LanguageModelV3FinishReason,
@@ -25,16 +24,12 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import {
   WorktreeBridgeHost,
-  WORKTREE_TOOL_CREATE,
-  WORKTREE_TOOL_LIST,
-  WORKTREE_TOOL_REMOVE,
-  WORKTREE_TOOL_SESSION_MOVE,
   buildOpenCodeWorktreeInstructionBlock,
   isOpenCodeWorktreeToolName,
 } from "./worktree-bridge.js";
@@ -81,6 +76,74 @@ import {
   type QuotaErrorClassification,
   type QuotaErrorKind,
 } from "./prompt-guard.js";
+
+import {
+  createAcpApiCallError,
+  mapAcpStopReason,
+  toUpstreamApiCallError,
+  type UnifiedFinishReason,
+} from "./session-errors.js";
+import {
+  PARENT_TRAVERSAL_RE,
+  canonicalizePluginMcpToolName,
+  deriveSafeShellSavePattern,
+  isCodeModeToolName,
+  isUnsafeWorkspacePath,
+  resolvePermissionDirectory,
+  resolveWorktreeToolKind,
+} from "./session-permissions.js";
+import {
+  DEFAULT_TOOL_INPUT_MAX_CHARS,
+  GENERIC_CALL_MCP_TITLE_RE,
+  QUESTION_TOOL_DISPLAY_NAME,
+  SUPPRESSED_ACP_UI_TOOLS,
+  TOOL_OUTPUT_MAX_CHARS,
+  buildCodeModeInstructionBlock,
+  deriveToolTitle,
+  extractStepsFromPayload,
+  extractToolContentText,
+  extractToolExitCode,
+  formatStepsChecklist,
+  formatStepsTitle,
+  normalizeToolDisplayName,
+  normalizeToolInput,
+  scrubUnknownValue,
+  serializeCappedToolInput,
+  stepsSignature,
+  truncateToolOutput,
+  unwrapLazyMcpToolCall,
+  type NormalizedStep,
+} from "./session-tools.js";
+import {
+  extractQuestionAnswersFromForm,
+  extractRawQuestionTexts,
+  formatQuestionAnswersMarkdown,
+  formatQuestionToolOutput,
+  isInteractionPermissionRequest,
+  mapElicitationToOpenCodeForm,
+  mapFormAnswerToElicitationContent,
+  type ResolvedQuestionItem,
+} from "./session-forms.js";
+import {
+  formatStatusMarkdown,
+  formatStatusPlain,
+  type AgyStatusFormatOptions,
+  type AgyStatusSnapshot,
+} from "./session-status.js";
+
+export {
+  buildCodeModeInstructionBlock,
+  createAcpApiCallError,
+  deriveSafeShellSavePattern,
+  deriveToolTitle,
+  formatStatusMarkdown,
+  formatStatusPlain,
+  mapAcpStopReason,
+  normalizeToolDisplayName,
+  toUpstreamApiCallError,
+  unwrapLazyMcpToolCall,
+  type AgyStatusSnapshot,
+};
 
 interface BridgeStorage {
   get(key: string): Promise<any>;
@@ -245,11 +308,6 @@ interface PermissionWaitLogEntry {
   readonly tool: string;
   readonly durationMs: number;
   readonly outcome: "allowed" | "denied" | "cancelled";
-}
-
-interface ResolvedQuestionItem {
-  readonly question: string;
-  readonly answers: readonly string[];
 }
 
 interface ResolvedQuestionResult {
@@ -493,8 +551,7 @@ export function isTempDirectory(dir: string | undefined): boolean {
   if (typeof dir !== "string" || !dir.trim()) return false;
   const tmpRoot = canonicalPathForCompare(os.tmpdir());
   const target = canonicalPathForCompare(dir.trim());
-  const rel = path.relative(tmpRoot, target);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return isPathInsideRoot(tmpRoot, target);
 }
 
 function registerHandover(locationKey: string, entries: ParkedProcessEntry[]): void {
@@ -564,8 +621,6 @@ export function parseHistoryCheckpoints(raw: unknown): PersistedHistoryCheckpoin
   }
   return { checkpoints: [], interrupted: false };
 }
-
-type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
 
 const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
 const SKIPPED_CORE_INSTRUCTIONS = new Set([
@@ -771,191 +826,6 @@ export function extractOpenCodeDate(system: unknown): string | undefined {
  */
 function formatDateRolloverNotice(dateText: string): string {
   return `[Current date updated: ${dateText}]`;
-}
-
-const ACP_API_ERROR_URL = "acp://agy";
-
-interface AcpApiCallErrorOptions {
-  readonly message: string;
-  readonly statusCode: number;
-  readonly retryAfterSeconds?: number;
-  readonly errorCode?: string;
-  readonly cause?: unknown;
-}
-
-/** Builds a typed non-retryable `@ai-sdk/provider` `APICallError` for hard upstream ACP failures. */
-export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallError {
-  const message = scrubSecrets(options.message).trim() || "Antigravity upstream API error";
-  const retryAfterSec =
-    typeof options.retryAfterSeconds === "number" && Number.isFinite(options.retryAfterSeconds) && options.retryAfterSeconds > 0
-      ? Math.ceil(options.retryAfterSeconds)
-      : undefined;
-  const responseHeaders: Record<string, string> = {
-    "content-type": "application/json",
-    ...(retryAfterSec !== undefined ? { "retry-after": String(retryAfterSec) } : {}),
-  };
-  const errorPayload: Record<string, unknown> = {
-    message,
-    ...(options.errorCode ? { code: options.errorCode } : {}),
-  };
-  return new APICallError({
-    message,
-    url: ACP_API_ERROR_URL,
-    requestBodyValues: {},
-    statusCode: options.statusCode,
-    responseHeaders,
-    responseBody: JSON.stringify({ error: errorPayload }),
-    isRetryable: false,
-    ...(options.cause !== undefined ? { cause: options.cause } : {}),
-  });
-}
-
-const CONTEXT_OVERFLOW_ERROR_PATTERN =
-  /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)/i;
-const PAYLOAD_TOO_LARGE_ERROR_PATTERN =
-  /\b413\b|payload\s+too\s+large|request\s+entity\s+too\s+large|request\s+(?:body\s+)?(?:is\s+)?too\s+large/i;
-const CONTENT_POLICY_ERROR_PATTERN =
-  /content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i;
-const AUTH_ERROR_PATTERN =
-  /\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required/i;
-const QUOTA_OR_RATE_LIMIT_ERROR_PATTERN =
-  /\b429\b|RESOURCE_EXHAUSTED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i;
-const OVERLOADED_ERROR_PATTERN =
-  /\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i;
-const TIMEOUT_ERROR_PATTERN =
-  /\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i;
-const INVALID_REQUEST_ERROR_PATTERN =
-  /\b400\b|\b404\b|INVALID_ARGUMENT|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i;
-
-/** Converts a raw upstream/ACP error into a typed non-retryable `APICallError` with HTTP status classification. */
-export function toUpstreamApiCallError(error: unknown): APICallError {
-  if (APICallError.isInstance(error)) {
-    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400) {
-      return error;
-    }
-    return new APICallError({
-      message: error.message,
-      url: error.url || ACP_API_ERROR_URL,
-      requestBodyValues: error.requestBodyValues ?? {},
-      statusCode: typeof error.statusCode === "number" && error.statusCode >= 400 ? error.statusCode : 500,
-      responseHeaders: error.responseHeaders,
-      responseBody: error.responseBody,
-      isRetryable: false,
-      cause: error,
-      data: error.data,
-    });
-  }
-  const rawMessage = error instanceof Error ? error.message : String(error ?? "Antigravity upstream API error");
-  const cause = error instanceof Error ? error : undefined;
-  const retryAfterSeconds = parseQuotaRetrySeconds(rawMessage);
-
-  if (
-    CONTEXT_OVERFLOW_ERROR_PATTERN.test(rawMessage) &&
-    !/rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error/i.test(rawMessage)
-  ) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 400,
-      errorCode: "context_length_exceeded",
-      cause,
-    });
-  }
-  if (PAYLOAD_TOO_LARGE_ERROR_PATTERN.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 413,
-      errorCode: "request_too_large",
-      cause,
-    });
-  }
-  if (CONTENT_POLICY_ERROR_PATTERN.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 400,
-      errorCode: "content_policy_violation",
-      cause,
-    });
-  }
-  if (isGlobalBreakerError(rawMessage) || /\b403\b|\bforbidden\b/i.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 403,
-      errorCode: "permission_denied",
-      ...(isTosDisabledError(rawMessage) ? {} : { retryAfterSeconds }),
-      cause,
-    });
-  }
-  if (AUTH_ERROR_PATTERN.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 401,
-      errorCode: "authentication_error",
-      cause,
-    });
-  }
-  if (QUOTA_OR_RATE_LIMIT_ERROR_PATTERN.test(rawMessage)) {
-    const classification = classifyQuotaError(rawMessage);
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: 429,
-      retryAfterSeconds,
-      errorCode: classification.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota",
-      cause,
-    });
-  }
-  if (OVERLOADED_ERROR_PATTERN.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: /\b529\b/.test(rawMessage) ? 529 : 503,
-      retryAfterSeconds,
-      errorCode: "overloaded_error",
-      cause,
-    });
-  }
-  if (TIMEOUT_ERROR_PATTERN.test(rawMessage)) {
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: /\b408\b/.test(rawMessage) ? 408 : 504,
-      errorCode: "server_error",
-      cause,
-    });
-  }
-  if (INVALID_REQUEST_ERROR_PATTERN.test(rawMessage)) {
-    const isNotFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(rawMessage);
-    return createAcpApiCallError({
-      message: rawMessage,
-      statusCode: isNotFound ? 404 : 400,
-      errorCode: isNotFound ? "model_not_found" : "invalid_request_error",
-      cause,
-    });
-  }
-  const status5xx = /\b(50[0-9])\b/.exec(rawMessage);
-  return createAcpApiCallError({
-    message: rawMessage,
-    statusCode: status5xx ? Number(status5xx[1]) : 500,
-    errorCode: "server_error",
-    cause,
-  });
-}
-
-/** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
-export function mapAcpStopReason(raw?: string): { readonly unified: UnifiedFinishReason; readonly raw: string } {
-  const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed) return { unified: "stop", raw: "end_turn" };
-  switch (trimmed) {
-    case "end_turn":
-    case "cancelled":
-    case "max_turn_requests":
-      return { unified: "stop", raw: trimmed };
-    case "max_tokens":
-      return { unified: "length", raw: trimmed };
-    case "refusal":
-      return { unified: "content-filter", raw: trimmed };
-    case "error":
-      return { unified: "error", raw: trimmed };
-    default:
-      return { unified: "stop", raw: trimmed };
-  }
 }
 
 interface StoredTitleState {
@@ -1235,1069 +1105,6 @@ function filterSettledBackgroundPrompt(
   return { suppressTurn: false, prompt: filteredPrompt };
 }
 
-const PLUGIN_MCP_HASH_SUFFIX_RE =
-  /^((?:mcp_)?(?:code|opencode[-_]code[-_]mode|opencode[-_]skill|opencode[-_]worktree|opencode[-_]subagent|opencode[-_]delegate))_[0-9a-f]{8}(?=$|[_:/])/i;
-
-/** Strips Antigravity's `_<8-hex>` disambiguation suffix from plugin-owned MCP server/tool names. */
-function canonicalizePluginMcpToolName(name: string): string {
-  const trimmed = name.trim();
-  return trimmed ? trimmed.replace(PLUGIN_MCP_HASH_SUFFIX_RE, "$1") : "";
-}
-
-const isCodeModeToolName = (name: string): boolean =>
-  /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(
-    canonicalizePluginMcpToolName(name),
-  );
-
-type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
-
-/** Resolves the `opencode-worktree` tool behind an ACP or MCP tool name. */
-function resolveWorktreeToolKind(name: string): WorktreeToolKind | undefined {
-  const lower = name.trim().toLowerCase();
-  if (lower.endsWith(`_${WORKTREE_TOOL_SESSION_MOVE}`)) return "session_move";
-  if (lower.endsWith(`_${WORKTREE_TOOL_LIST}`)) return "list";
-  if (lower.endsWith(`_${WORKTREE_TOOL_CREATE}`)) return "create";
-  if (lower.endsWith(`_${WORKTREE_TOOL_REMOVE}`)) return "remove";
-  return undefined;
-}
-
-/** Resolves a permission resource path against a session directory, expanding `~`. */
-function resolvePermissionDirectory(raw: string, cwd: string): string {
-  if (raw === "~") return os.homedir();
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
-  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
-}
-
-const SHELL_COMMAND_ARITY: Readonly<Record<string, number>> = {
-  // 3-token command prefixes (mirrors OpenCode BashArity)
-  "npm run": 3,
-  "pnpm run": 3,
-  "yarn run": 3,
-  "bun run": 3,
-  "docker compose": 3,
-  "podman compose": 3,
-  "git worktree": 3,
-  "git stash": 3,
-  "git submodule": 3,
-  "git remote": 3,
-  "cargo nextest": 3,
-  "go tool": 3,
-  "uv pip": 3,
-  "uv tool": 3,
-  "gh pr": 3,
-  "gh issue": 3,
-  "gh run": 3,
-  "gh workflow": 3,
-  "gh repo": 3,
-  "gh release": 3,
-  "kubectl config": 3,
-  "terraform state": 3,
-  "terraform workspace": 3,
-  "aws s3": 3,
-  "gcloud config": 3,
-  // 2-token command prefixes
-  git: 2,
-  npm: 2,
-  pnpm: 2,
-  yarn: 2,
-  bun: 2,
-  cargo: 2,
-  rustup: 2,
-  go: 2,
-  deno: 2,
-  uv: 2,
-  pip: 2,
-  pip3: 2,
-  poetry: 2,
-  pdm: 2,
-  rye: 2,
-  conda: 2,
-  docker: 2,
-  podman: 2,
-  kubectl: 2,
-  helm: 2,
-  gh: 2,
-  glab: 2,
-  dotnet: 2,
-  terraform: 2,
-  tofu: 2,
-  aws: 2,
-  gcloud: 2,
-  az: 2,
-  fly: 2,
-  flyctl: 2,
-  wrangler: 2,
-  supabase: 2,
-  vercel: 2,
-  prisma: 2,
-  nx: 2,
-  turbo: 2,
-  brew: 2,
-  winget: 2,
-  scoop: 2,
-  choco: 2,
-  composer: 2,
-  bundle: 2,
-  mix: 2,
-  swift: 2,
-  gradle: 2,
-  mvn: 2,
-  opencode: 2,
-  tear: 2,
-};
-
-const UNSAFE_SHELL_SAVE_COMMANDS = new Set([
-  // Shells, command wrappers, privilege escalators, arbitrary exec
-  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash",
-  "cmd", "powershell", "pwsh", "wsl",
-  "env", "sudo", "su", "doas", "runas", "exec", "eval", "source",
-  "xargs", "nohup", "timeout", "watch", "time", "nice", "ionice", "chroot", "strace", "ltrace",
-  // Direct script interpreters and arbitrary remote-package runners
-  "node", "python", "python3", "py", "ruby", "perl", "php", "lua", "awk", "gawk", "sed",
-  "npx", "pnpx", "bunx", "uvx", "pipx", "agy", "antigravity",
-  // Destructive, permission-mutating, archive-exec, process/system-admin commands
-  "rm", "rmdir", "rd", "del", "erase", "mv", "move", "dd", "mkfs", "fdisk", "parted",
-  "mount", "umount", "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
-  "kill", "pkill", "killall", "taskkill", "shutdown", "reboot", "halt", "poweroff",
-  "reg", "regedit", "setx", "net", "netsh", "sc", "schtasks", "crontab", "at",
-  "systemctl", "service", "launchctl", "diskpart", "format", "cipher",
-  "find", "tar", "zip", "unzip", "7z",
-  // PowerShell destructive / arbitrary-exec / network cmdlets & aliases
-  "remove-item", "ri", "move-item", "mi", "invoke-expression", "iex",
-  "invoke-command", "icm", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
-  "start-process", "saps", "stop-process", "spps", "set-content", "clear-content", "clc",
-  "set-executionpolicy", "new-service", "remove-service",
-  // Network / remote execution / credential tooling
-  "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat",
-  "telnet", "ftp", "socat", "openssl", "gpg", "ssh-keygen", "ssh-add",
-]);
-
-const UNSAFE_SHELL_SAVE_SUBCOMMANDS = new Set([
-  "git push", "git reset", "git clean", "git config", "git rm",
-  "git filter-branch", "git filter-repo",
-  "git worktree remove", "git worktree prune",
-  "git remote add", "git remote set-url", "git remote remove",
-  "npm exec", "npm publish", "npm unpublish", "npm login", "npm adduser", "npm token", "npm config",
-  "pnpm dlx", "pnpm exec", "pnpm publish", "pnpm config",
-  "yarn dlx", "yarn exec", "yarn publish", "yarn config",
-  "bun x", "bun exec", "bun eval", "bun publish",
-  "deno eval", "deno run",
-  "uv run", "uv tool run",
-  "docker run", "docker exec", "docker rm", "docker rmi", "docker system", "docker login", "docker push",
-  "podman run", "podman exec", "podman rm", "podman rmi", "podman system", "podman login", "podman push",
-  "kubectl exec", "kubectl delete", "kubectl apply", "kubectl edit", "kubectl patch", "kubectl cp", "kubectl auth",
-  "terraform apply", "terraform destroy", "tofu apply", "tofu destroy",
-  "gh auth", "gh secret", "gh api", "gh repo delete",
-  "cargo publish", "cargo login",
-]);
-
-const SHELL_COMMAND_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
-const SHELL_SUBCOMMAND_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const SHELL_DANGEROUS_FLAG_RE =
-  /^(?:--exec(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|--pre(?:=|$)|--checkpoint-action(?:=|$)|--config(?:=|$))/i;
-const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
-const WIN_ENV_EXPANSION_RE = /%[A-Za-z_][A-Za-z0-9_]+%/;
-const UNIX_ABS_ROOT_RE = /^\/(?:etc|tmp|var|usr|home|root|proc|sys|opt|dev|users|library|system)(?:\/|$)/i;
-
-function isUnsafeWorkspacePath(rawPath: string, resolvedSessionCwd: string): boolean {
-  const resolved = resolvePermissionDirectory(rawPath, resolvedSessionCwd);
-  if (!isPathInsideRoot(resolvedSessionCwd, resolved)) return true;
-  const rel = path.relative(resolvedSessionCwd, resolved);
-  return Boolean(rel) && isSensitiveRelativePath(rel, { blockGitDir: true });
-}
-
-function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
-  const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
-  if (!cleaned) return false;
-  if (PARENT_TRAVERSAL_RE.test(cleaned)) return true;
-  if (cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\")) return true;
-  if (/^\\\\/.test(cleaned)) return true;
-  const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
-  const isPosixAbs =
-    cleaned.startsWith("/") &&
-    (process.platform !== "win32" || cleaned.indexOf("/", 1) !== -1 || UNIX_ABS_ROOT_RE.test(cleaned));
-  if (isWinDrive || isPosixAbs) {
-    if (!cwd) return true;
-    const resolvedRoot = path.resolve(cwd);
-    const resolvedCandidate = isWinDrive ? path.win32.resolve(cleaned) : path.resolve(cleaned);
-    if (!isPathInsideRoot(resolvedRoot, resolvedCandidate)) return true;
-    const rel = path.relative(resolvedRoot, resolvedCandidate);
-    return Boolean(rel) && isSensitiveRelativePath(rel, { blockGitDir: true });
-  }
-  return isSensitiveResource(cleaned);
-}
-
-/**
- * Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`, `"npm run typecheck *"`)
- * for a single, clean ACP `shell` command.
- *
- * Returns `undefined` (failing closed to exact-command saving) for compound, piped, chained,
- * redirected, multiline, or unquoted-expansion commands, sensitive/external paths, or unsafe/ambiguous
- * executables and subcommands.
- */
-export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {
-  const trimmed = command.trim();
-  if (!trimmed || trimmed.length > 4096) return undefined;
-  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(trimmed)) return undefined;
-  if (scrubSecrets(trimmed) !== trimmed) return undefined;
-
-  const tokens: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: '"' | "'" | undefined;
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (ch === "`") return undefined;
-    if (quote === "'") {
-      if (ch === "'") quote = undefined;
-      else current += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < trimmed.length) {
-        const next = trimmed[i + 1];
-        if (next === '"' || next === "\\" || next === "$" || next === "`") {
-          current += next;
-          i += 1;
-          continue;
-        }
-      }
-      if (ch === "$" && /[({A-Za-z_@*#!?$0-9-]/.test(trimmed[i + 1] ?? "")) return undefined;
-      if (ch === '"') quote = undefined;
-      else current += ch;
-      continue;
-    }
-    if (/[;&|<>(){}$]/.test(ch)) return undefined;
-    if (ch === "#" && !inToken) return undefined;
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      inToken = true;
-    } else if (ch === " " || ch === "\t") {
-      if (inToken) {
-        tokens.push(current);
-        current = "";
-        inToken = false;
-      }
-    } else {
-      current += ch;
-      inToken = true;
-    }
-  }
-  if (quote !== undefined) return undefined;
-  if (inToken) tokens.push(current);
-  if (tokens.length === 0) return undefined;
-  if (WIN_ENV_EXPANSION_RE.test(trimmed)) return undefined;
-
-  for (const token of tokens) {
-    if (SHELL_DANGEROUS_FLAG_RE.test(token)) return undefined;
-    if (isExternalOrUnsafeShellPathToken(token, cwd)) return undefined;
-    const eqIdx = token.indexOf("=");
-    if (eqIdx > 0 && eqIdx < token.length - 1) {
-      if (isExternalOrUnsafeShellPathToken(token.slice(eqIdx + 1), cwd)) return undefined;
-    }
-  }
-
-  const cmd0 = tokens[0];
-  if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
-  const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
-  if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key)) return undefined;
-
-  const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
-  let arity = 1;
-  for (let keyLen = Math.min(2, lowerTokens.length); keyLen >= 1; keyLen -= 1) {
-    const key = lowerTokens.slice(0, keyLen).join(" ");
-    const configured = SHELL_COMMAND_ARITY[key];
-    if (configured !== undefined) {
-      arity = configured;
-      break;
-    }
-  }
-
-  if (tokens.length < arity) return undefined;
-  for (let i = 1; i < arity; i += 1) {
-    if (!SHELL_SUBCOMMAND_TOKEN_RE.test(tokens[i])) return undefined;
-  }
-
-  for (let len = 2; len <= Math.min(3, tokens.length); len += 1) {
-    const subKey = lowerTokens.slice(0, len).join(" ");
-    if (UNSAFE_SHELL_SAVE_SUBCOMMANDS.has(subKey)) return undefined;
-  }
-
-  const prefix = tokens.slice(0, arity).join(" ");
-  if (!prefix || /[*?[\]]/.test(prefix)) return undefined;
-  return `${prefix} *`;
-}
-
-const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
-
-/** Unwraps ACP's lazy `call_mcp_tool` wrapper (`{ ServerName, ToolName, Arguments }`) into `mcp_<server>_<tool>` and top-level arguments. */
-export function unwrapLazyMcpToolCall(
-  rawName: string,
-  rawInput: unknown,
-): { readonly effectiveName: string; readonly effectiveInput: unknown; readonly unwrapped: boolean } {
-  if (rawName.trim().toLowerCase() !== "call_mcp_tool") {
-    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
-  }
-  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
-  }
-  const obj = rawInput as Record<string, unknown>;
-  const serverName = canonicalizePluginMcpToolName(typeof obj.ServerName === "string" ? obj.ServerName : "");
-  const toolName = typeof obj.ToolName === "string" ? obj.ToolName.trim() : "";
-  if (!serverName || !toolName) {
-    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
-  }
-  const effectiveInput = obj.Arguments !== undefined && obj.Arguments !== null ? obj.Arguments : {};
-  return {
-    effectiveName: `mcp_${serverName}_${toolName}`,
-    effectiveInput,
-    unwrapped: true,
-  };
-}
-
-const QUESTION_TOOL_DISPLAY_NAME = "ask question";
-
-const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
-  run_command: "shell",
-  read_file: "read",
-  view_file: "read",
-  view_file_outline: "read",
-  view_code_item: "read",
-  grep_search: "grep",
-  find_by_name: "glob",
-  list_dir: "glob",
-  edit_file: "edit",
-  replace_file_content: "edit",
-  multi_replace_file_content: "edit",
-  write_file: "write",
-  write_to_file: "write",
-  search_web: "websearch",
-  read_url_content: "webfetch",
-  ask_question: QUESTION_TOOL_DISPLAY_NAME,
-};
-
-const ACP_KIND_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
-  execute: "shell",
-  read: "read",
-  edit: "edit",
-  search: "grep",
-  fetch: "webfetch",
-};
-
-const toWords = (raw: string): string =>
-  raw
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-
-/** Normalizes raw ACP and MCP tool names into concise OpenCode display names. */
-export function normalizeToolDisplayName(rawName: string, kind?: string): string {
-  const trimmed = canonicalizePluginMcpToolName(rawName);
-  if (!trimmed) {
-    const kindKey = typeof kind === "string" ? kind.trim().toLowerCase() : "";
-    return (kindKey && ACP_KIND_DISPLAY_NAME_MAP[kindKey]) || "tool";
-  }
-  const lower = trimmed.toLowerCase();
-  if (lower === "update_steps") return "steps";
-  if (lower === "mcp_opencode-subagent_run" || lower === "mcp_opencode-delegate_run") return "subagent";
-  if (lower === "mcp_opencode-subagent_cancel" || lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
-  if (lower === "mcp_opencode-skill_load") return "skill";
-  if (lower === "mcp_opencode-skill_list") return "skill list";
-  if (lower === "mcp_opencode-worktree_worktree_list") return "worktree list";
-  if (lower === "mcp_opencode-worktree_worktree_create") return "worktree create";
-  if (lower === "mcp_opencode-worktree_worktree_remove") return "worktree remove";
-  if (lower === "mcp_opencode-worktree_session_move") return "session move";
-  if (lower === "exit_plan_mode") return "plan handoff";
-  if (isCodeModeToolName(trimmed)) return "execute";
-  const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
-  if (mappedBuiltin) return mappedBuiltin;
-  if (lower.startsWith("mcp_")) {
-    const rest = trimmed.slice(4);
-    const sep = rest.indexOf("_");
-    if (sep > 0 && sep < rest.length - 1) return `${toWords(rest.slice(0, sep))}: ${toWords(rest.slice(sep + 1))}`;
-  }
-  return toWords(trimmed) || "tool";
-}
-
-type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
-
-interface NormalizedStep {
-  readonly title: string;
-  readonly status: NormalizedStepStatus;
-}
-
-const MAX_NORMALIZED_STEPS = 50;
-
-const STEP_STATUS_GLYPH: Readonly<Record<NormalizedStepStatus, string>> = {
-  done: "[x]",
-  in_progress: "[~]",
-  pending: "[ ]",
-  skipped: "[-]",
-  failed: "[!]",
-};
-
-const SUPPRESSED_ACP_UI_TOOLS = new Set(["update_focus"]);
-
-function normalizeStepStatus(raw: unknown): NormalizedStepStatus {
-  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  switch (value) {
-    case "done":
-    case "completed":
-    case "complete":
-      return "done";
-    case "in_progress":
-    case "in-progress":
-    case "inprogress":
-    case "running":
-    case "active":
-      return "in_progress";
-    case "skipped":
-    case "cancelled":
-    case "canceled":
-      return "skipped";
-    case "failed":
-    case "error":
-      return "failed";
-    default:
-      return "pending";
-  }
-}
-
-function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefined {
-  let rawList: readonly unknown[] | undefined;
-  if (Array.isArray(raw)) {
-    rawList = raw;
-  } else if (raw && typeof raw === "object") {
-    const obj = raw as Record<string, unknown>;
-    rawList = Array.isArray(obj.steps) ? obj.steps : Array.isArray(obj.entries) ? obj.entries : undefined;
-  }
-  if (rawList === undefined) return undefined;
-  const steps: NormalizedStep[] = [];
-  for (const item of rawList) {
-    if (steps.length >= MAX_NORMALIZED_STEPS) break;
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    const rawTitle =
-      typeof record.title === "string" ? record.title : typeof record.content === "string" ? record.content : "";
-    const title = scrubSecrets(rawTitle).replace(/\s+/g, " ").trim().slice(0, 200);
-    if (!title) continue;
-    steps.push({ title, status: normalizeStepStatus(record.status) });
-  }
-  return steps;
-}
-
-function stepsSignature(steps: readonly NormalizedStep[]): string {
-  return JSON.stringify(steps);
-}
-
-function formatStepsTitle(steps: readonly NormalizedStep[]): string {
-  if (steps.length === 0) return "Steps";
-  const total = steps.length;
-  const active = steps.map((step, index) => ({ step, num: index + 1 })).filter((x) => x.step.status === "in_progress");
-  const doneCount = steps.filter((s) => s.status === "done").length;
-  const skippedCount = steps.filter((s) => s.status === "skipped").length;
-  const failed = steps.filter((s) => s.status === "failed");
-  let raw: string;
-  if (active.length === 1) {
-    raw = `${active[0].num}/${total} · ${active[0].step.title}`;
-  } else if (active.length > 1) {
-    raw = `${doneCount}/${total} done · ${active.length} active: ${active.map((x) => x.step.title).join(", ")}`;
-  } else if (failed.length > 0) {
-    raw = `${doneCount}/${total} done · Failed: ${failed[0].title}`;
-  } else if (doneCount + skippedCount === total) {
-    raw = skippedCount > 0 ? `${doneCount}/${total} done (${skippedCount} skipped)` : `${doneCount}/${total} · All steps done`;
-  } else {
-    const next = steps.find((s) => s.status === "pending");
-    raw = `${doneCount}/${total} done${next ? ` · Next: ${next.title}` : ""}`;
-  }
-  return scrubSecrets(raw).slice(0, 120);
-}
-
-function formatStepsChecklist(steps: readonly NormalizedStep[]): string {
-  return steps.map((s) => `${STEP_STATUS_GLYPH[s.status]} ${s.title}`).join("\n");
-}
-
-export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
-  const raw = update.rawInput ?? update.args;
-  const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
-  const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
-  if (fallbackName === "plan handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) {
-    return "Hand off plan to execution";
-  }
-  const isGenericMcpTitle =
-    !rawTitle ||
-    GENERIC_CALL_MCP_TITLE_RE.test(rawTitle) ||
-    rawTitle.toLowerCase() === fallbackName.toLowerCase();
-  if (fallbackName === "skill" && isGenericMcpTitle) {
-    const skillId = typeof rawObj?.id === "string" ? rawObj.id.trim() : "";
-    const skillFile = typeof rawObj?.file === "string" ? rawObj.file.trim() : "";
-    if (skillId && skillFile) return scrubSecrets(`${skillId} (${skillFile})`).slice(0, 120);
-    if (skillId) return scrubSecrets(skillId).slice(0, 120);
-  }
-  if (fallbackName === "skill list" && isGenericMcpTitle) {
-    return "List OpenCode skills";
-  }
-  if (fallbackName === "worktree list" && isGenericMcpTitle) {
-    return "List OpenCode worktrees";
-  }
-  if (fallbackName === "worktree create" && isGenericMcpTitle) {
-    const label = [rawObj?.name, rawObj?.branch, rawObj?.directory]
-      .find((value): value is string => typeof value === "string" && value.trim().length > 0);
-    return label ? scrubSecrets(`Create worktree ${label.trim()}`).slice(0, 120) : "Create worktree";
-  }
-  if (fallbackName === "worktree remove" && isGenericMcpTitle) {
-    const directory = typeof rawObj?.directory === "string" ? rawObj.directory.trim() : "";
-    return directory ? scrubSecrets(`Remove worktree ${directory}`).slice(0, 120) : "Remove worktree";
-  }
-  if (fallbackName === "session move" && isGenericMcpTitle) {
-    const directory = typeof rawObj?.directory === "string" ? rawObj.directory.trim() : "";
-    return directory ? scrubSecrets(`Move session to ${directory}`).slice(0, 120) : "Move session";
-  }
-  if (fallbackName === "subagent" && isGenericMcpTitle) {
-    const desc = typeof rawObj?.description === "string" ? rawObj.description.trim() : "";
-    if (desc) return scrubSecrets(desc).slice(0, 120);
-  }
-  if (
-    isCodeMode &&
-    (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(canonicalizePluginMcpToolName(rawTitle))) &&
-    typeof rawObj?.code === "string"
-  ) {
-    const firstComment = /^\s*\/\/\s*(.+)$/.exec(rawObj.code.trimStart().split(/\r?\n/, 1)[0] ?? "")?.[1]?.trim();
-    if (firstComment) return scrubSecrets(firstComment).slice(0, 120);
-    const calls = [...rawObj.code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)]
-      .map((m) => m[1] ?? m[2])
-      .filter((v, i, arr) => v && arr.indexOf(v) === i)
-      .slice(0, 4);
-    if (calls.length < 4 && /\bsearch\s*\(/.test(rawObj.code) && !calls.includes("search")) calls.push("search");
-    if (calls.length > 0) return calls.join(" + ");
-  }
-  const rawName = typeof update.name === "string" ? update.name.trim() : "";
-  const rawSummary = typeof rawObj?.toolSummary === "string" ? rawObj.toolSummary.trim() : "";
-  const isGenericTitle =
-    !rawTitle ||
-    (rawName.length > 0 &&
-      (rawTitle.toLowerCase() === rawName.toLowerCase() || rawTitle.toLowerCase() === `run ${rawName.toLowerCase()}`));
-  if (rawSummary && isGenericTitle) return scrubSecrets(rawSummary).slice(0, 120);
-  if (rawTitle) return scrubSecrets(rawTitle).slice(0, 120);
-  if (rawSummary) return scrubSecrets(rawSummary).slice(0, 120);
-  for (const key of ["CommandLine", "command", "TargetFile", "AbsolutePath", "path", "Query", "url"]) {
-    const val = rawObj?.[key];
-    if (typeof val === "string" && val.trim()) return scrubSecrets(val.trim()).slice(0, 120);
-  }
-  const firstLoc = Array.isArray(update.locations) ? (update.locations[0] as { path?: unknown } | undefined)?.path : undefined;
-  return typeof firstLoc === "string" && firstLoc.trim() ? scrubSecrets(firstLoc.trim()).slice(0, 120) : fallbackName;
-}
-
-function normalizeToolInput(raw: unknown, displayName?: string): unknown {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
-  const obj = raw as Record<string, unknown>;
-  const out: Record<string, unknown> = { ...obj };
-  const summary = typeof obj.toolSummary === "string" ? obj.toolSummary.trim() : "";
-  delete out.toolSummary;
-
-  const moveFirst = (targetKey: string, sourceKeys: readonly string[]): void => {
-    let chosen: unknown;
-    for (const k of sourceKeys) {
-      if (chosen === undefined && obj[k] !== undefined) chosen = obj[k];
-      delete out[k];
-    }
-    if (out[targetKey] === undefined && chosen !== undefined) out[targetKey] = chosen;
-  };
-
-  switch (displayName) {
-    case "shell": {
-      moveFirst("command", ["CommandLine"]);
-      moveFirst("workdir", ["Cwd"]);
-      if (obj.IsDaemon === true && out.background === undefined) out.background = true;
-      delete out.IsDaemon;
-      delete out.WaitMsBeforeAsync;
-      delete out.NotificationTimeoutSeconds;
-      delete out.BypassSandbox;
-      delete out.SafeToAutoRun;
-      break;
-    }
-    case "read": {
-      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
-      moveFirst("offset", ["StartLine"]);
-      if (out.limit === undefined && typeof obj.EndLine === "number" && Number.isFinite(obj.EndLine)) {
-        out.limit = typeof obj.StartLine === "number" && Number.isFinite(obj.StartLine)
-          ? Math.max(1, obj.EndLine - obj.StartLine + 1)
-          : obj.EndLine;
-      }
-      delete out.EndLine;
-      break;
-    }
-    case "grep": {
-      moveFirst("pattern", ["Query"]);
-      moveFirst("path", ["SearchPath", "Path"]);
-      if (out.include === undefined) {
-        if (typeof obj.Includes === "string" && obj.Includes.trim()) {
-          out.include = obj.Includes.trim();
-          delete out.Includes;
-        } else if (Array.isArray(obj.Includes) && obj.Includes.length === 1 && typeof obj.Includes[0] === "string" && obj.Includes[0].trim()) {
-          out.include = obj.Includes[0].trim();
-          delete out.Includes;
-        }
-      }
-      break;
-    }
-    case "glob": {
-      moveFirst("pattern", ["Pattern"]);
-      moveFirst("path", ["SearchDirectory", "DirectoryPath", "Path"]);
-      break;
-    }
-    case "edit": {
-      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
-      moveFirst("oldString", ["Target", "TargetContent"]);
-      moveFirst("newString", ["Replacement", "ReplacementContent"]);
-      delete out.AllowMultiple;
-      break;
-    }
-    case "write": {
-      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
-      moveFirst("content", ["Content", "CodeContent"]);
-      delete out.Overwrite;
-      delete out.EmptyFile;
-      break;
-    }
-    case "webfetch": {
-      moveFirst("url", ["Url"]);
-      break;
-    }
-    case "websearch": {
-      moveFirst("query", ["Query"]);
-      break;
-    }
-    default: {
-      moveFirst("command", ["CommandLine"]);
-      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
-      moveFirst("query", ["Query"]);
-      moveFirst("url", ["Url"]);
-      break;
-    }
-  }
-  if (summary && out.description === undefined) out.description = summary;
-  return out;
-}
-
-const TOOL_INPUT_TRUNCATE_SUFFIX = "...[truncated]";
-const DEFAULT_TOOL_INPUT_MAX_CHARS = 8_192;
-const TOOL_OUTPUT_MAX_CHARS = 65_536;
-
-/** Caps terminal tool output and appends a visible truncation marker when it exceeds the cap. */
-function truncateToolOutput(text: string): string {
-  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
-  const suffix = `\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`;
-  return `${text.slice(0, TOOL_OUTPUT_MAX_CHARS - suffix.length)}${suffix}`;
-}
-
-/** Builds a concise Code Mode preference block for OpenCode session instructions. */
-export function buildCodeModeInstructionBlock(
-  proxiedNames: readonly string[],
-  openCodeTools: readonly string[] = [],
-): string {
-  const base =
-    "Prefer the `code` MCP server's `execute` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch).";
-  const openCode =
-    openCodeTools.length > 0
-      ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).`
-      : "";
-  const websearchRouting = openCodeTools.includes("websearch")
-    ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups."
-    : "";
-  const proxied =
-    proxiedNames.length > 0
-      ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).`
-      : "";
-  return `${base}${openCode}${websearchRouting}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
-}
-
-function scrubUnknownValue(value: unknown, scrub: boolean): unknown {
-  if (typeof value === "string") return scrub ? scrubSecrets(value) : value;
-  if (Array.isArray(value)) return value.map((item) => scrubUnknownValue(item, scrub));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubUnknownValue(v, scrub);
-    }
-    return out;
-  }
-  return value;
-}
-
-function truncateStringFields(value: unknown, perFieldCap: number): unknown {
-  if (typeof value === "string") {
-    return value.length > perFieldCap ? `${value.slice(0, Math.max(0, perFieldCap - TOOL_INPUT_TRUNCATE_SUFFIX.length))}${TOOL_INPUT_TRUNCATE_SUFFIX}` : value;
-  }
-  if (Array.isArray(value)) return value.map((item) => truncateStringFields(item, perFieldCap));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = truncateStringFields(v, perFieldCap);
-    }
-    return out;
-  }
-  return value;
-}
-
-function serializeCappedToolInput(
-  normalized: unknown,
-  options?: { readonly scrub?: boolean; readonly maxChars?: number },
-): string {
-  const scrub = options?.scrub ?? true;
-  const maxChars = options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS;
-  const prepared = scrubUnknownValue(normalized ?? {}, scrub);
-  const rawJson = JSON.stringify(prepared) ?? "{}";
-  if (rawJson.length <= maxChars) return rawJson;
-
-  for (const fieldCap of [Math.max(256, Math.floor(maxChars * 0.75)), 2_048, 1_024, 512, 256, 128]) {
-    const shrunk = truncateStringFields(prepared, fieldCap);
-    const json = JSON.stringify(shrunk) ?? "{}";
-    if (json.length <= maxChars) return json;
-  }
-
-  return JSON.stringify({
-    truncated: true,
-    preview: rawJson.slice(0, Math.max(0, maxChars - 64)),
-  });
-}
-
-function readExitCodeFromRecord(obj: Record<string, unknown>): number | undefined {
-  const code = obj.exitCode ?? obj.exit_code;
-  return typeof code === "number" && Number.isFinite(code) ? code : undefined;
-}
-
-function readExitCodeFromValue(value: unknown): number | undefined {
-  if (typeof value === "string") {
-    const t = value.trim();
-    if (!t.startsWith("{") || !t.endsWith("}")) return undefined;
-    try {
-      const parsed = JSON.parse(t);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return readExitCodeFromRecord(parsed as Record<string, unknown>);
-      }
-    } catch {}
-    return undefined;
-  }
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return readExitCodeFromRecord(value as Record<string, unknown>);
-  }
-  return undefined;
-}
-
-function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
-  const fromRawOutput = readExitCodeFromValue(update.rawOutput);
-  if (fromRawOutput !== undefined) return fromRawOutput;
-  if (Array.isArray(update.content)) {
-    for (const block of update.content as any[]) {
-      const text =
-        block?.type === "text" && typeof block.text === "string"
-          ? block.text
-          : block?.content?.type === "text" && typeof block.content.text === "string"
-            ? block.content.text
-            : undefined;
-      if (text !== undefined) {
-        const fromBlock = readExitCodeFromValue(text);
-        if (fromBlock !== undefined) return fromBlock;
-      }
-    }
-  }
-  if (typeof unwrapped === "string") {
-    const m = /\[exit code:\s*(-?\d+)\]\s*$/.exec(unwrapped.trimEnd());
-    if (m?.[1] !== undefined) {
-      const parsed = Number(m[1]);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return undefined;
-}
-
-function unwrapStructuredToolOutput(value: unknown): unknown {
-  let obj: Record<string, unknown> | undefined;
-  if (typeof value === "string") {
-    const t = value.trim();
-    if (!t.startsWith("{") || !t.endsWith("}")) return value;
-    try {
-      const parsed = JSON.parse(t);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return value;
-      obj = parsed as Record<string, unknown>;
-    } catch {
-      return value;
-    }
-  } else if (value && typeof value === "object" && !Array.isArray(value)) {
-    obj = value as Record<string, unknown>;
-  } else {
-    return value;
-  }
-  const code = obj.exit_code ?? obj.exitCode;
-  const exitSuffix = typeof code === "number" && Number.isFinite(code) && code !== 0 ? `\n[exit code: ${code}]` : "";
-  if (typeof obj.output === "string") return `${obj.output.trimEnd()}${exitSuffix}`;
-  if (typeof obj.stdout === "string" || typeof obj.stderr === "string") {
-    const parts = [obj.stdout, obj.stderr].filter((s): s is string => typeof s === "string" && s.trimEnd().length > 0).map((s) => s.trimEnd());
-    return `${parts.join("\n")}${exitSuffix}`;
-  }
-  return value;
-}
-
-function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return unwrapStructuredToolOutput(update.rawOutput);
-  if (Array.isArray(update.content)) {
-    const texts = (update.content as any[]).map((block) => {
-      if (block?.type === "text" && typeof block.text === "string") return block.text;
-      if (block?.content?.type === "text" && typeof block.content.text === "string") return block.content.text;
-      if (block?.type === "diff") {
-        const file = block.path ? String(block.path) : "(file)";
-        const diffLines = (txt: unknown, prefix: string) =>
-          typeof txt === "string" ? txt.split(/\r?\n/).map((l) => `${prefix} ${l}`).join("\n") : "";
-        return [`--- ${file}`, `+++ ${file}`, diffLines(block.oldText, "-"), diffLines(block.newText, "+")].filter(Boolean).join("\n");
-      }
-      return JSON.stringify(block);
-    });
-    if (texts.length === 1) return unwrapStructuredToolOutput(texts[0]);
-    if (texts.length > 1) {
-      return texts.map((t) => {
-        const u = unwrapStructuredToolOutput(t);
-        return typeof u === "string" ? u : JSON.stringify(u);
-      }).join("\n");
-    }
-  }
-  return { status: update.status ?? "completed", title: update.title };
-}
-
-const FORM_ALLOWED_STRING_FORMATS = new Set(["email", "uri", "date", "date-time"]);
-
-interface FoldedOtherMeta {
-  readonly otherKey: string;
-  readonly optionValues: ReadonlySet<string>;
-  readonly multi: boolean;
-}
-
-function extractSchemaOptions(schema: Record<string, unknown> | undefined): Array<{ value: string; label: string; description?: string }> {
-  if (!schema || typeof schema !== "object") return [];
-  const rawChoices = Array.isArray(schema.oneOf) ? schema.oneOf : Array.isArray(schema.anyOf) ? schema.anyOf : undefined;
-  if (rawChoices) {
-    const out: Array<{ value: string; label: string; description?: string }> = [];
-    for (const choice of rawChoices) {
-      if (!choice || typeof choice !== "object") continue;
-      const val = (choice as any).const;
-      if (val === undefined || val === null) continue;
-      const value = String(val);
-      const label = typeof (choice as any).title === "string" && (choice as any).title.trim() ? (choice as any).title.trim() : value;
-      const description = typeof (choice as any).description === "string" && (choice as any).description.trim() ? (choice as any).description.trim() : undefined;
-      out.push({ value, label, ...(description ? { description } : {}) });
-    }
-    return out;
-  }
-  if (Array.isArray(schema.enum)) {
-    return schema.enum.filter((v) => v !== undefined && v !== null).map((v) => ({ value: String(v), label: String(v) }));
-  }
-  return [];
-}
-
-/** Maps an ACP `elicitation/create` request into OpenCode `Form.CreatePayload` fields and companion `_other` folding metadata. */
-function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams): {
-  readonly title: string;
-  readonly fields: any[];
-  readonly foldedOtherKeys: Map<string, FoldedOtherMeta>;
-} {
-  const title = typeof params.message === "string" && params.message.trim() ? params.message.trim() : "Antigravity Question";
-  const schema = params.requestedSchema && typeof params.requestedSchema === "object" ? params.requestedSchema : {};
-  const rawProps = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
-    ? (schema.properties as Record<string, any>)
-    : {};
-  const requiredKeys = new Set<string>(Array.isArray(schema.required) ? schema.required.map(String) : []);
-  const propKeys = Object.keys(rawProps);
-  const foldedOtherKeys = new Map<string, FoldedOtherMeta>();
-  const skippedOtherKeys = new Set<string>();
-
-  for (const key of propKeys) {
-    const prop = rawProps[key];
-    if (!prop || typeof prop !== "object") continue;
-    const otherKey = `${key}_other`;
-    const otherProp = rawProps[otherKey];
-    if (!otherProp || typeof otherProp !== "object" || otherProp.type !== "string") continue;
-    if (prop.type === "string") {
-      const opts = extractSchemaOptions(prop);
-      if (opts.length > 0) {
-        foldedOtherKeys.set(key, { otherKey, optionValues: new Set(opts.map((o) => o.value)), multi: false });
-        skippedOtherKeys.add(otherKey);
-      }
-    } else if (prop.type === "array" && prop.items && typeof prop.items === "object") {
-      const opts = extractSchemaOptions(prop.items as Record<string, unknown>);
-      if (opts.length > 0) {
-        foldedOtherKeys.set(key, { otherKey, optionValues: new Set(opts.map((o) => o.value)), multi: true });
-        skippedOtherKeys.add(otherKey);
-      }
-    }
-  }
-
-  const fields: any[] = [];
-  for (const key of propKeys) {
-    if (skippedOtherKeys.has(key)) continue;
-    const prop = rawProps[key];
-    if (!prop || typeof prop !== "object") continue;
-    const fieldTitle = typeof prop.title === "string" && prop.title.trim() ? prop.title.trim() : key;
-    const description = typeof prop.description === "string" && prop.description.trim() ? prop.description.trim() : undefined;
-    const base: Record<string, unknown> = {
-      key,
-      title: fieldTitle,
-      ...(description ? { description } : {}),
-      ...(requiredKeys.has(key) ? { required: true } : {}),
-    };
-
-    if (prop.type === "array" && prop.items && typeof prop.items === "object") {
-      const options = extractSchemaOptions(prop.items as Record<string, unknown>);
-      if (options.length > 0) {
-        const field: Record<string, unknown> = { ...base, type: "multiselect", options };
-        if (foldedOtherKeys.has(key)) field.custom = true;
-        if (typeof prop.minItems === "number") field.minItems = prop.minItems;
-        if (typeof prop.maxItems === "number") field.maxItems = prop.maxItems;
-        if (Array.isArray(prop.default)) field.default = prop.default.map(String);
-        fields.push(field);
-        continue;
-      }
-    }
-    if (prop.type === "boolean") {
-      const field: Record<string, unknown> = { ...base, type: "boolean" };
-      if (typeof prop.default === "boolean") field.default = prop.default;
-      fields.push(field);
-      continue;
-    }
-    if (prop.type === "integer" || prop.type === "number") {
-      const field: Record<string, unknown> = { ...base, type: prop.type };
-      if (typeof prop.minimum === "number") field.minimum = prop.minimum;
-      if (typeof prop.maximum === "number") field.maximum = prop.maximum;
-      if (typeof prop.default === "number") field.default = prop.default;
-      fields.push(field);
-      continue;
-    }
-    const options = extractSchemaOptions(prop);
-    const field: Record<string, unknown> = { ...base, type: "string" };
-    if (options.length > 0) {
-      field.options = options;
-      if (foldedOtherKeys.has(key)) field.custom = true;
-    } else {
-      if (typeof prop.format === "string" && FORM_ALLOWED_STRING_FORMATS.has(prop.format)) field.format = prop.format;
-      if (typeof prop.minLength === "number") field.minLength = prop.minLength;
-      if (typeof prop.maxLength === "number") field.maxLength = prop.maxLength;
-      if (typeof prop.pattern === "string") field.pattern = prop.pattern;
-      if (typeof prop.placeholder === "string") field.placeholder = prop.placeholder;
-    }
-    if (typeof prop.default === "string") field.default = prop.default;
-    fields.push(field);
-  }
-
-  if (fields.length === 0) fields.push({ key: "response", type: "string", title });
-  return { title, fields, foldedOtherKeys };
-}
-
-/** Maps an OpenCode form answer back into ACP elicitation schema keys (splitting custom values into `*_other`). */
-function mapFormAnswerToElicitationContent(
-  answer: Record<string, unknown>,
-  foldedOtherKeys: ReadonlyMap<string, FoldedOtherMeta>,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(answer ?? {})) {
-    const fold = foldedOtherKeys.get(key);
-    if (!fold) {
-      out[key] = val;
-      continue;
-    }
-    if (fold.multi && Array.isArray(val)) {
-      const known: string[] = [];
-      const custom: string[] = [];
-      for (const item of val) {
-        const str = String(item);
-        if (fold.optionValues.has(str)) known.push(str);
-        else if (str.trim()) custom.push(str);
-      }
-      if (known.length > 0) out[key] = known;
-      if (custom.length > 0) out[fold.otherKey] = custom.join(", ");
-    } else if (typeof val === "string") {
-      if (fold.optionValues.has(val)) out[key] = val;
-      else if (val.trim()) out[fold.otherKey] = val;
-    } else if (val !== undefined) {
-      out[key] = val;
-    }
-  }
-  return out;
-}
-
-function extractRawQuestionTexts(raw: unknown): string[] | undefined {
-  const list = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).questions : undefined;
-  if (!Array.isArray(list)) return undefined;
-  const out: string[] = [];
-  for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const q = (item as Record<string, unknown>).question;
-    if (typeof q === "string" && q.trim()) out.push(q.trim());
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-/** Extracts displayable question/answer entries from OpenCode form fields and raw form answers. */
-function extractQuestionAnswersFromForm(fields: readonly any[], answer: Record<string, unknown>): ResolvedQuestionItem[] {
-  const items: ResolvedQuestionItem[] = [];
-  for (const field of fields) {
-    if (!field || typeof field !== "object") continue;
-    const key = typeof field.key === "string" ? field.key : "";
-    if (!key) continue;
-    const labelByValue = new Map<string, string>();
-    if (Array.isArray(field.options)) {
-      for (const opt of field.options) {
-        if (!opt || typeof opt !== "object") continue;
-        if (typeof opt.value === "string") {
-          const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : opt.value;
-          labelByValue.set(opt.value, label);
-        }
-      }
-    }
-    const raw = answer?.[key];
-    const answers: string[] = [];
-    if (Array.isArray(raw)) {
-      for (const v of raw) {
-        const str = String(v).trim();
-        if (str) answers.push(labelByValue.get(str) ?? str);
-      }
-    } else if (typeof raw === "string") {
-      const str = raw.trim();
-      if (str) answers.push(labelByValue.get(str) ?? str);
-    } else if (typeof raw === "boolean" || typeof raw === "number") {
-      answers.push(String(raw));
-    }
-    const question = typeof field.title === "string" && field.title.trim() ? field.title.trim() : key;
-    items.push({ question, answers });
-  }
-  return items;
-}
-
-/** Formats answered questions into OpenCode's canonical question tool output string. */
-function formatQuestionToolOutput(items: readonly ResolvedQuestionItem[]): string {
-  const pairs = items.map((item) => {
-    const q = scrubSecrets(item.question).replace(/\s+/g, " ").trim();
-    const a = item.answers.length > 0 ? scrubSecrets(item.answers.join(", ")).replace(/\s+/g, " ").trim() : "Unanswered";
-    return `"${q}"="${a}"`;
-  });
-  return `User has answered your questions: ${pairs.join(", ")}.`;
-}
-
-/** Formats answered questions as a Markdown blockquote displayed below the completed question tool row. */
-function formatQuestionAnswersMarkdown(items: readonly ResolvedQuestionItem[]): string {
-  if (items.length === 0) return "";
-  const clean = (s: string) => scrubSecrets(s).replace(/\r?\n+/g, " ").trim();
-  return items
-    .map((item) => {
-      const q = clean(item.question);
-      const rawA = item.answers.length > 0 ? clean(item.answers.join(", ")) : "Unanswered";
-      const a = rawA.replace(/\*/g, "\\*");
-      return `> ${q}  \n> **${a}**`;
-    })
-    .join("\n>\n");
-}
-
 // OpenCode 2.4.5 ctx.session.form.create omits Location.Service on form.created SSE events, so Desktop drops them until reload.
 function createSessionFormViaCli(
   sessionID: string,
@@ -2326,14 +1133,6 @@ function createSessionFormViaCli(
       },
     );
   });
-}
-
-/** ACP session bridge for Antigravity without outer system prompt injection. */
-function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
-  const opts = params.options ?? [];
-  if (opts.length === 0) return false;
-  if (/^interaction_/i.test(String(params.toolCall?.toolCallId ?? ""))) return true;
-  return opts.some((o) => /^interaction_/i.test(o.optionId));
 }
 
 /** Merges live discovered models with previously saved models, retaining vanished models as deprecated. */
@@ -3130,6 +1929,40 @@ export class AgySessionBridge {
     } catch {}
   }
 
+  private syncCatalogToStorage(
+    computeNext: (
+      stored: ReturnType<typeof parseStoredCatalog>,
+    ) =>
+      | {
+          readonly models: readonly AcpDiscoveredModel[];
+          readonly shouldWrite: boolean;
+          readonly reload?: boolean;
+        }
+      | undefined,
+  ): void {
+    this.queueCatalogSync(async () => {
+      const stored = parseStoredCatalog(await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined));
+      for (const [modelId, limit] of stored.contextLimits) {
+        if (!this.contextLimitsByModel.has(modelId)) this.contextLimitsByModel.set(modelId, limit);
+      }
+      for (const [modelId, levels] of stored.probed) {
+        if (!this.probedThoughtLevels.has(modelId)) this.probedThoughtLevels.set(modelId, levels);
+      }
+      const next = computeNext(stored);
+      if (!next) return;
+      if (next.shouldWrite) {
+        const probed: Record<string, readonly string[]> = {};
+        for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
+        const contextLimits: Record<string, number> = {};
+        for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
+        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed, contextLimits });
+      }
+      if (next.reload) {
+        await this.ctx.provider.reload().catch(() => {});
+      }
+    });
+  }
+
   private updateCatalogFromSessionData(sessionResult?: { readonly models?: unknown; readonly configOptions?: unknown }, explicitModelId?: string): void {
     if (sessionResult?.models) {
       this.lastSessionCatalogSource = {
@@ -3160,41 +1993,25 @@ export class AgySessionBridge {
     const source = this.lastSessionCatalogSource;
     if (!source) return;
     if (!hasLiveModelSource(source)) return;
-    this.queueCatalogSync(async () => {
-      const stored = parseStoredCatalog(await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined));
-      for (const [modelId, limit] of stored.contextLimits) {
-        if (!this.contextLimitsByModel.has(modelId)) this.contextLimitsByModel.set(modelId, limit);
-      }
-      for (const [modelId, levels] of stored.probed) {
-        if (!this.probedThoughtLevels.has(modelId)) this.probedThoughtLevels.set(modelId, levels);
-      }
+    this.syncCatalogToStorage((stored) => {
       const live = buildModelCatalog(
         source,
         this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined,
         this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined,
       );
-      if (live.length === 0) return;
+      if (live.length === 0) return undefined;
       const priorSaved = this.catalogHydratedFromSource ? [...this.catalog, ...stored.models] : stored.models;
       const merged = mergeDiscoveredCatalog(live, priorSaved, this.contextLimitsByModel);
       this.catalogHydratedFromSource = true;
       const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
       this.catalog = merged;
-      const probed: Record<string, readonly string[]> = {};
-      for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
-      const contextLimits: Record<string, number> = {};
-      for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
-      if (
+      const shouldWrite =
         probedUpdated ||
         catalogChanged ||
         JSON.stringify(merged) !== JSON.stringify(stored.models) ||
-        Object.keys(probed).length !== stored.probed.size ||
-        Object.keys(contextLimits).length !== stored.contextLimits.size
-      ) {
-        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: merged, probed, contextLimits });
-      }
-      if (catalogChanged) {
-        await this.ctx.provider.reload().catch(() => {});
-      }
+        this.probedThoughtLevels.size !== stored.probed.size ||
+        this.contextLimitsByModel.size !== stored.contextLimits.size;
+      return { models: merged, shouldWrite, reload: catalogChanged };
     });
   }
 
@@ -3215,15 +2032,8 @@ export class AgySessionBridge {
     if (match) {
       this.catalog = this.catalog.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m));
     }
-    this.queueCatalogSync(async () => {
-      const stored = parseStoredCatalog(await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined));
-      for (const [modelId, storedLimit] of stored.contextLimits) {
-        if (!this.contextLimitsByModel.has(modelId)) this.contextLimitsByModel.set(modelId, storedLimit);
-      }
+    this.syncCatalogToStorage((stored) => {
       this.contextLimitsByModel.set(baseId, limit);
-      for (const [modelId, levels] of stored.probed) {
-        if (!this.probedThoughtLevels.has(modelId)) this.probedThoughtLevels.set(modelId, levels);
-      }
       const nextModels: AcpDiscoveredModel[] = this.catalogHydratedFromSource ? [...this.catalog] : [...stored.models];
       const seenIds = new Set(nextModels.map((m) => m.id));
       for (const m of stored.models) {
@@ -3233,11 +2043,7 @@ export class AgySessionBridge {
         }
       }
       const withLimit = nextModels.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m));
-      const probed: Record<string, readonly string[]> = {};
-      for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
-      const contextLimits: Record<string, number> = {};
-      for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
-      await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: withLimit, probed, contextLimits });
+      return { models: withLimit, shouldWrite: true };
     });
     if (match && limit !== prevEffective) {
       void this.ctx.provider.reload().catch(() => {});
@@ -3392,11 +2198,7 @@ export class AgySessionBridge {
     await this.bridgeOptions.subagentBroker?.revokeSession(sessionID).catch(() => {});
   }
 
-  private async clearSessionProc(
-    s: BridgeSession,
-    proc: AcpProcess | undefined,
-    opts?: { readonly graceMs?: number; readonly closeAcpId?: string; readonly disposeProc?: boolean },
-  ): Promise<void> {
+  private resetSessionProcFields(s: BridgeSession, proc?: AcpProcess): void {
     if (!proc || s.proc === proc) {
       s.proc = undefined;
       s.acpSessionId = undefined;
@@ -3412,6 +2214,14 @@ export class AgySessionBridge {
       s.hasPluginHostedMcp = undefined;
       s.lastMcpSignature = undefined;
     }
+  }
+
+  private async clearSessionProc(
+    s: BridgeSession,
+    proc: AcpProcess | undefined,
+    opts?: { readonly graceMs?: number; readonly closeAcpId?: string; readonly disposeProc?: boolean },
+  ): Promise<void> {
+    this.resetSessionProcFields(s, proc);
     if (!proc) return;
     this.intentionallyDisposed.add(proc);
     this.activeProcs.delete(proc);
@@ -3439,70 +2249,62 @@ export class AgySessionBridge {
     let skillServerAttached = false;
     let worktreeServerAttached = false;
     let hasPluginHostedMcp = false;
-    if (this.codeModeEnabled && this.codeModeHost) {
+
+    const attachBridge = async (
+      host: { readonly revokeSession: (id: string) => Promise<void> },
+      include: boolean,
+      build: () => Promise<AcpMcpServer | undefined>,
+      setWarning: (warning: string | undefined) => void,
+    ): Promise<boolean> => {
+      if (!include) {
+        setWarning(undefined);
+        await host.revokeSession(sessionID).catch(() => {});
+        return false;
+      }
       try {
-        const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
-        this.codeModeWarning = undefined;
+        const server = await build();
+        setWarning(undefined);
         if (server) {
           servers.push(server);
           hasPluginHostedMcp = true;
+          return true;
         }
+        return false;
       } catch (error) {
-        this.codeModeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
-        await this.codeModeHost.revokeSession(sessionID).catch(() => {});
+        setWarning(scrubSecrets(error instanceof Error ? error.message : String(error)));
+        await host.revokeSession(sessionID).catch(() => {});
+        return false;
       }
+    };
+
+    if (this.codeModeEnabled && this.codeModeHost) {
+      const host = this.codeModeHost;
+      await attachBridge(host, true, () => host.buildMcpServer(sessionID, cwd), (w) => {
+        this.codeModeWarning = w;
+      });
     }
     if (this.skillsEnabled && this.skillBridgeHost) {
-      if (includeSkills) {
-        try {
-          const server = await this.skillBridgeHost.buildMcpServer(sessionID, cwd);
-          this.skillBridgeWarning = undefined;
-          if (server) {
-            servers.push(server);
-            skillServerAttached = true;
-            hasPluginHostedMcp = true;
-          }
-        } catch (error) {
-          this.skillBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
-          await this.skillBridgeHost.revokeSession(sessionID).catch(() => {});
-        }
-      } else {
-        this.skillBridgeWarning = undefined;
-        await this.skillBridgeHost.revokeSession(sessionID).catch(() => {});
-      }
+      const host = this.skillBridgeHost;
+      skillServerAttached = await attachBridge(host, includeSkills, () => host.buildMcpServer(sessionID, cwd), (w) => {
+        this.skillBridgeWarning = w;
+      });
     }
     if (this.worktreesEnabled && this.worktreeBridgeHost) {
-      try {
-        const server = await this.worktreeBridgeHost.buildMcpServer(sessionID, cwd);
-        this.worktreeBridgeWarning = undefined;
-        if (server) {
-          servers.push(server);
-          worktreeServerAttached = true;
-          hasPluginHostedMcp = true;
-        }
-      } catch (error) {
-        this.worktreeBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
-        await this.worktreeBridgeHost.revokeSession(sessionID).catch(() => {});
-      }
+      const host = this.worktreeBridgeHost;
+      worktreeServerAttached = await attachBridge(host, true, () => host.buildMcpServer(sessionID, cwd), (w) => {
+        this.worktreeBridgeWarning = w;
+      });
     }
     if (this.bridgeOptions.subagentBroker) {
-      if (includeSubagents) {
-        try {
-          const server = await this.bridgeOptions.subagentBroker.buildMcpServer(sessionID, cwd, parentAgent);
-          subagentWarning = undefined;
-          if (server) {
-            servers.push(server);
-            subagentServerAttached = true;
-            hasPluginHostedMcp = true;
-          }
-        } catch (error) {
-          subagentWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
-          await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
-        }
-      } else {
-        subagentWarning = undefined;
-        await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
-      }
+      const broker = this.bridgeOptions.subagentBroker;
+      subagentServerAttached = await attachBridge(
+        broker,
+        includeSubagents,
+        () => broker.buildMcpServer(sessionID, cwd, parentAgent),
+        (w) => {
+          subagentWarning = w;
+        },
+      );
     }
     if (this.bridgeOptions.getOpenCodeMcpServers) {
       const forwarded = buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward);
@@ -3574,7 +2376,7 @@ export class AgySessionBridge {
     let agyBinaryPath: string | undefined;
     let agyBinaryError: string | undefined;
     try {
-      const diagnostic = resolveAgyBinaryDiagnostic();
+      const diagnostic = this.resolveBinaryDiagnosticFn();
       if (diagnostic.error) agyBinaryError = scrubSecrets(diagnostic.error);
       else if (diagnostic.path) agyBinaryPath = diagnostic.path;
     } catch (err) {
@@ -4501,25 +3303,13 @@ export class AgySessionBridge {
     this.activeProcs.delete(proc);
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) return;
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
-    this.clearSessionFields(s, proc);
+    this.resetSessionProcFields(s, proc);
     void this.revokeSessionCapabilities(s.sessionID);
     this.cancelPendingPermissions(s.sessionID);
     void this.cancelPendingForms(s.sessionID);
     if (s.activeTurn) {
       this.finishControllerWithError(s.activeTurn, new Error(s.lastError));
       s.activeTurn = undefined;
-    }
-  }
-
-  private clearSessionFields(s: BridgeSession, proc?: AcpProcess): void {
-    if (!proc || s.proc === proc) {
-      s.proc = undefined;
-      s.acpSessionId = undefined;
-      s.lastModelId = undefined;
-      s.hasConfigModelOption = undefined;
-      s.subagentAttached = undefined;
-      s.subagentOmittedForCatalog = undefined;
-      s.subagentAgent = undefined;
     }
   }
 
@@ -6602,439 +5392,4 @@ export class AgySessionBridge {
       },
     };
   }
-}
-
-interface AgyStatusFormatOptions {
-  readonly verbose?: boolean;
-}
-
-export interface AgyStatusSnapshot {
-  readonly pluginVersion: string;
-  readonly agyVersion?: string;
-  readonly agyBinaryPath?: string;
-  readonly agyBinaryError?: string;
-  readonly nativeCommandCount?: number;
-  readonly auth: {
-    readonly method?: string;
-    readonly source: ResolvedBridgeAuth["source"];
-    readonly connectionLabel?: string;
-    readonly warning?: string;
-  };
-  readonly sessions: {
-    readonly tracked: number;
-    readonly liveProcesses: number;
-    readonly activeTurns: number;
-    readonly maxConcurrentTurns: number;
-    readonly queuedTurns: number;
-  };
-  readonly catalog: {
-    readonly total: number;
-    readonly deprecated: number;
-  };
-  readonly cachedQuota?: {
-    readonly buckets: readonly AgyQuotaBucket[];
-    readonly ageMs: number;
-  };
-  readonly bridges: {
-    readonly codeMode:
-      | { readonly state: "disabled" }
-      | { readonly state: "unavailable"; readonly warning: string }
-      | {
-          readonly state: "enabled";
-          readonly openCodeTools: readonly string[];
-          readonly proxiedMcps: readonly string[];
-          readonly connectedMcps: readonly string[];
-          readonly activeExecutions: number;
-          readonly workerNode?: string;
-          readonly workerPath?: string;
-        };
-    readonly skills:
-      | { readonly state: "disabled" }
-      | { readonly state: "unavailable"; readonly warning: string }
-      | { readonly state: "enabled"; readonly activeSessions: number };
-    readonly worktrees:
-      | { readonly state: "disabled" }
-      | { readonly state: "unavailable"; readonly warning: string }
-      | { readonly state: "enabled"; readonly tools: readonly string[]; readonly activeSessions: number };
-    readonly subagents:
-      | { readonly state: "disabled" }
-      | { readonly state: "unavailable"; readonly warning: string }
-      | {
-          readonly state: "ready" | "running" | "disposed";
-          readonly serverName: string;
-          readonly activeRuns: number;
-          readonly maxOutputBytes: number;
-          readonly modelResolution: string;
-        };
-    readonly forwardedMcp: readonly string[];
-    readonly quotaBridge: {
-      readonly enabled: boolean;
-      readonly active: boolean;
-      readonly url?: string;
-      readonly fallback: boolean;
-    };
-  };
-  readonly session?: {
-    readonly sessionID: string;
-    readonly agent: string;
-    readonly modelId?: string;
-    readonly busy: boolean;
-    readonly liveProcess: boolean;
-    readonly acpSessionId?: string;
-    readonly idleMs?: number;
-    readonly cwd: string;
-    readonly revertStaged: boolean;
-    readonly lastError?: string;
-    readonly skills?: { readonly state: "attached" | "detached" | "none"; readonly count: number };
-    readonly subagentsOmittedReason?: "orchestrator" | "no eligible non-agy-client subagents";
-    readonly contextUsed?: number;
-    readonly contextSize?: number;
-    readonly stepsSummary?: string;
-    readonly permissionWaits: readonly { readonly tool: string; readonly durationText: string; readonly outcome: string }[];
-  };
-  readonly tosDisabled?: { readonly reason: string };
-  readonly warnings: readonly { readonly category: string; readonly message: string }[];
-  readonly cooldowns: readonly {
-    readonly bucket: CooldownBucket;
-    readonly remainingSec: number;
-    readonly reason: string;
-    readonly kind?: QuotaErrorKind;
-  }[];
-}
-
-function pluralize(count: number, singular: string, plural = `${singular}s`): string {
-  return `${count} ${count === 1 ? singular : plural}`;
-}
-
-function formatAgeShort(ageMs: number): string {
-  const clamped = Math.max(0, Math.floor(ageMs));
-  if (clamped < 5_000) return "just now";
-  if (clamped < 60_000) return `${Math.floor(clamped / 1_000)}s ago`;
-  if (clamped < 3_600_000) return `${Math.floor(clamped / 60_000)}m ago`;
-  if (clamped < 86_400_000) return `${Math.floor(clamped / 3_600_000)}h ago`;
-  return `${Math.floor(clamped / 86_400_000)}d ago`;
-}
-
-function shortenStatusId(id: string, maxLen = 16): string {
-  return id.length > maxLen ? `${id.slice(0, maxLen - 3)}...` : id;
-}
-
-function shortenQuotaGroupLabel(group: string): string {
-  if (/gemini/i.test(group)) return "Gemini";
-  if (/claude|gpt/i.test(group)) return "Claude/GPT";
-  return group.trim() || "Quota";
-}
-
-function formatCachedQuotaSummary(cached?: AgyStatusSnapshot["cachedQuota"]): string | undefined {
-  if (!cached || cached.buckets.length === 0) return undefined;
-  const lowestByGroup = new Map<string, number>();
-  for (const bucket of cached.buckets) {
-    if (!Number.isFinite(bucket.percentRemaining)) continue;
-    const label = shortenQuotaGroupLabel(bucket.group);
-    const pct = Math.min(100, Math.max(0, Math.round(bucket.percentRemaining)));
-    const prev = lowestByGroup.get(label);
-    if (prev === undefined || pct < prev) lowestByGroup.set(label, pct);
-  }
-  if (lowestByGroup.size === 0) return undefined;
-  const parts = [...lowestByGroup.entries()].map(([label, pct]) => `${label} ${pct}%`);
-  return `${parts.join(", ")} (${formatAgeShort(cached.ageMs)})`;
-}
-
-function formatContextUsage(used: number, size?: number): string {
-  if (typeof size === "number" && size > 0) {
-    return `${used.toLocaleString("en-US")} / ${size.toLocaleString("en-US")} (${Math.round((used / size) * 100)}%)`;
-  }
-  return `${used.toLocaleString("en-US")} tokens`;
-}
-
-function formatSessionSkills(skills: NonNullable<NonNullable<AgyStatusSnapshot["session"]>["skills"]>): string {
-  if (skills.state === "none") return "none";
-  return `${skills.state} (${skills.count})`;
-}
-
-function formatQuotaBridgeValue(info: AgyStatusSnapshot["bridges"]["quotaBridge"]): string {
-  if (!info.enabled) return "disabled";
-  if (info.active && info.url) return `active ${info.url}${info.fallback ? " (fallback port)" : ""}`;
-  return "inactive";
-}
-
-function escapeMarkdownCell(value: string): string {
-  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
-}
-
-function formatAlignedRows(rows: readonly (readonly [string, string])[]): string[] {
-  const width = Math.max(12, ...rows.map(([label]) => label.length));
-  return rows.map(([label, value]) => `${label.padEnd(width)}  ${value}`);
-}
-
-function formatAgyCliValue(snapshot: AgyStatusSnapshot): string {
-  if (snapshot.agyBinaryError) return `error (${snapshot.agyBinaryError})`;
-  if (snapshot.agyVersion) return `v${snapshot.agyVersion}`;
-  if (snapshot.agyBinaryPath) return "found";
-  return "not found";
-}
-
-function formatBridgeSummaryRow(
-  bridge: "codeMode" | "skills" | "worktrees" | "subagents" | "forwardedMcp",
-  snapshot: AgyStatusSnapshot,
-  verbose: boolean,
-): { readonly label: string; readonly status: string; readonly detail: string } {
-  if (bridge === "codeMode") {
-    const cm = snapshot.bridges.codeMode;
-    if (cm.state === "disabled") return { label: "Code Mode", status: "disabled", detail: "none" };
-    if (cm.state === "unavailable") return { label: "Code Mode", status: "unavailable", detail: cm.warning };
-    const detail = verbose
-      ? `opencode: ${cm.openCodeTools.join(", ") || "none"}; proxied: ${cm.proxiedMcps.join(", ") || "none"}; connected: ${cm.connectedMcps.length}; active runs: ${cm.activeExecutions}`
-      : `${pluralize(cm.openCodeTools.length, "OpenCode tool")}, ${cm.proxiedMcps.length} proxied MCP, ${pluralize(cm.activeExecutions, "active run")}`;
-    return { label: "Code Mode", status: "enabled", detail };
-  }
-  if (bridge === "skills") {
-    const sk = snapshot.bridges.skills;
-    if (sk.state === "disabled") return { label: "Skills", status: "disabled", detail: "none" };
-    if (sk.state === "unavailable") return { label: "Skills", status: "unavailable", detail: sk.warning };
-    return { label: "Skills", status: "enabled", detail: pluralize(sk.activeSessions, "active session") };
-  }
-  if (bridge === "worktrees") {
-    const wt = snapshot.bridges.worktrees;
-    if (wt.state === "disabled") return { label: "Worktrees", status: "disabled", detail: "none" };
-    if (wt.state === "unavailable") return { label: "Worktrees", status: "unavailable", detail: wt.warning };
-    if (wt.tools.length === 0) return { label: "Worktrees", status: "enabled", detail: "no host APIs available" };
-    const detail = verbose
-      ? `tools: ${wt.tools.join(", ")}; ${pluralize(wt.activeSessions, "active session")}`
-      : `${pluralize(wt.tools.length, "tool")}, ${pluralize(wt.activeSessions, "active session")}`;
-    return { label: "Worktrees", status: "enabled", detail };
-  }
-  if (bridge === "subagents") {
-    const sa = snapshot.bridges.subagents;
-    if (sa.state === "disabled") return { label: "Subagents", status: "disabled", detail: "none" };
-    if (sa.state === "unavailable") return { label: "Subagents", status: "unavailable", detail: sa.warning };
-    const detail = verbose
-      ? `${sa.serverName}, ${pluralize(sa.activeRuns, "active run")}, max ${sa.maxOutputBytes} bytes`
-      : pluralize(sa.activeRuns, "active run");
-    return { label: "Subagents", status: sa.state, detail };
-  }
-  const forwarded = snapshot.bridges.forwardedMcp;
-  return forwarded.length > 0
-    ? { label: "Forwarded MCP", status: "enabled", detail: forwarded.join(", ") }
-    : { label: "Forwarded MCP", status: "disabled", detail: "none" };
-}
-
-/** Formats a structured bridge status snapshot as Markdown for the `/agy-status` chat command. */
-export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true;
-  const lines: string[] = ["## Antigravity Status", ""];
-
-  const alertItems: string[] = [];
-  if (snapshot.tosDisabled) {
-    alertItems.push(
-      `> - Account disabled (\`tos\`): ${snapshot.tosDisabled.reason}. Switch credentials via /connect or reload after appeal.`,
-    );
-  }
-  for (const c of snapshot.cooldowns) {
-    const kindTag = c.kind ? `, ${c.kind}` : "";
-    alertItems.push(`> - Cooldown (\`${c.bucket}\`${kindTag}): ${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})`);
-  }
-  if (snapshot.auth.warning) {
-    alertItems.push(`> - Warning (\`auth\`): ${snapshot.auth.warning}`);
-  }
-  for (const w of snapshot.warnings) {
-    alertItems.push(`> - Warning (\`${w.category}\`): ${w.message}`);
-  }
-  if (alertItems.length > 0) {
-    lines.push("> **Alerts**", ...alertItems, "");
-  }
-
-  const authSource = `${snapshot.auth.source}${snapshot.auth.connectionLabel ? `: ${snapshot.auth.connectionLabel}` : ""}`;
-  const authValue = `\`${snapshot.auth.method ?? "cached agy login"}\` (source: ${authSource})`;
-  const sessionsValue =
-    `${snapshot.sessions.tracked} tracked, ${pluralize(snapshot.sessions.liveProcesses, "live ACP process", "live ACP processes")}, ` +
-    `${snapshot.sessions.activeTurns}/${snapshot.sessions.maxConcurrentTurns} active turns` +
-    (snapshot.sessions.queuedTurns > 0 ? `, ${snapshot.sessions.queuedTurns} queued` : "");
-  const catalogValue =
-    pluralize(snapshot.catalog.total, "model") +
-    (snapshot.catalog.deprecated > 0 ? ` (${snapshot.catalog.deprecated} deprecated)` : "");
-  const quotaLine = formatCachedQuotaSummary(snapshot.cachedQuota);
-
-  const runtimeRows: Array<readonly [string, string]> = [
-    ["Plugin", `\`${snapshot.pluginVersion}\``],
-    ["agy CLI", snapshot.agyVersion ? `\`v${snapshot.agyVersion}\`` : formatAgyCliValue(snapshot)],
-    ["Auth", authValue],
-    ["Sessions", sessionsValue],
-    ["Catalog", catalogValue],
-    ...(quotaLine ? ([["Quota (cached)", quotaLine]] as const) : []),
-  ];
-
-  lines.push("| Runtime | Value |", "| --- | --- |");
-  for (const [label, value] of runtimeRows) {
-    lines.push(`| ${escapeMarkdownCell(label)} | ${escapeMarkdownCell(value)} |`);
-  }
-
-  if (snapshot.session) {
-    const s = snapshot.session;
-    const acpId = s.acpSessionId ? (verbose ? s.acpSessionId : shortenStatusId(s.acpSessionId)) : undefined;
-    const stateParts = [
-      s.busy ? "running" : "idle",
-      s.liveProcess ? `live ACP${acpId ? ` (\`${acpId}\`)` : ""}` : "no live ACP process",
-      ...(!s.busy && s.idleMs !== undefined ? [`last active ${formatAgeShort(s.idleMs)}`] : []),
-    ];
-    lines.push("", `### Current Session (\`${s.sessionID}\`)`);
-    lines.push(`- **State**: ${stateParts.join(" · ")}`);
-    lines.push(`- **Model / Agent**: \`${s.modelId ?? "unknown"}\` · \`${s.agent}\``);
-    if (s.contextUsed !== undefined) {
-      lines.push(`- **Context**: ${formatContextUsage(s.contextUsed, s.contextSize)}`);
-    }
-    if (s.skills) {
-      lines.push(`- **Skills**: ${formatSessionSkills(s.skills)}`);
-    }
-    if (s.subagentsOmittedReason) {
-      lines.push(`- **Subagents**: omitted (${s.subagentsOmittedReason})`);
-    }
-    if (s.stepsSummary) {
-      lines.push(`- **Steps**: ${s.stepsSummary}`);
-    }
-    if (verbose) {
-      lines.push(`- **Workspace**: \`${s.cwd}\``);
-      if (s.revertStaged) lines.push("- **Revert**: staged");
-      if (s.lastError) lines.push(`- **Last error**: ${s.lastError}`);
-      if (s.permissionWaits.length > 0) {
-        const waits = s.permissionWaits.map((w) => `${w.tool} ${w.durationText} (${w.outcome})`).join(", ");
-        lines.push(`- **Permission waits**: ${waits}`);
-      }
-    }
-  }
-
-  lines.push("", "### Bridges", "| Bridge | Status | Details |", "| --- | --- | --- |");
-  for (const key of ["codeMode", "skills", "worktrees", "subagents", "forwardedMcp"] as const) {
-    const row = formatBridgeSummaryRow(key, snapshot, verbose);
-    lines.push(`| ${escapeMarkdownCell(row.label)} | ${escapeMarkdownCell(row.status)} | ${escapeMarkdownCell(row.detail)} |`);
-  }
-
-  if (verbose) {
-    const diagRows: Array<readonly [string, string]> = [
-      ["agy binary", snapshot.agyBinaryError ? `error: ${snapshot.agyBinaryError}` : snapshot.agyBinaryPath ? `\`${snapshot.agyBinaryPath}\`` : "not found"],
-      ["ACP commands", snapshot.nativeCommandCount !== undefined ? `${snapshot.nativeCommandCount} discovered` : "not discovered yet"],
-      ["Quota bridge", formatQuotaBridgeValue(snapshot.bridges.quotaBridge)],
-    ];
-    if (snapshot.bridges.codeMode.state === "enabled") {
-      const cm = snapshot.bridges.codeMode;
-      diagRows.push([
-        "Code Mode worker",
-        cm.workerNode && cm.workerPath ? `\`${cm.workerNode}\` · \`${cm.workerPath}\`` : "not built yet",
-      ]);
-    }
-    if (snapshot.bridges.subagents.state !== "disabled" && snapshot.bridges.subagents.state !== "unavailable") {
-      diagRows.push(["Subagent models", snapshot.bridges.subagents.modelResolution]);
-    }
-    lines.push("", "### Diagnostics", "| Item | Value |", "| --- | --- |");
-    for (const [label, value] of diagRows) {
-      lines.push(`| ${escapeMarkdownCell(label)} | ${escapeMarkdownCell(value)} |`);
-    }
-  }
-
-  return scrubSecrets(lines.join("\n"));
-}
-
-/** Formats a structured bridge status snapshot as aligned plain text for TUI dialogs and plain callers. */
-export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true;
-  const sections: string[] = [];
-
-  const alertLines: string[] = [];
-  if (snapshot.tosDisabled) {
-    alertLines.push(
-      `Account disabled [tos]: ${snapshot.tosDisabled.reason}. Switch credentials via /connect or reload after appeal.`,
-    );
-  }
-  for (const c of snapshot.cooldowns) {
-    const kindTag = c.kind ? ` ${c.kind}` : "";
-    alertLines.push(`Cooldown [${c.bucket}${kindTag}]: ${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})`);
-  }
-  if (snapshot.auth.warning) {
-    alertLines.push(`Warning [auth]: ${snapshot.auth.warning}`);
-  }
-  for (const w of snapshot.warnings) {
-    alertLines.push(`Warning [${w.category}]: ${w.message}`);
-  }
-  if (alertLines.length > 0) {
-    sections.push(["Alerts", ...alertLines].join("\n"));
-  }
-
-  const authSource = `${snapshot.auth.source}${snapshot.auth.connectionLabel ? `: ${snapshot.auth.connectionLabel}` : ""}`;
-  const sessionsValue =
-    `${snapshot.sessions.tracked} tracked, ${snapshot.sessions.liveProcesses} live ACP, ` +
-    `${snapshot.sessions.activeTurns}/${snapshot.sessions.maxConcurrentTurns} turns` +
-    (snapshot.sessions.queuedTurns > 0 ? `, ${snapshot.sessions.queuedTurns} queued` : "");
-  const catalogValue =
-    pluralize(snapshot.catalog.total, "model") +
-    (snapshot.catalog.deprecated > 0 ? ` (${snapshot.catalog.deprecated} deprecated)` : "");
-  const quotaLine = formatCachedQuotaSummary(snapshot.cachedQuota);
-
-  const runtimeRows: Array<readonly [string, string]> = [
-    ["Plugin", snapshot.pluginVersion],
-    ["agy CLI", formatAgyCliValue(snapshot)],
-    ["Auth", `${snapshot.auth.method ?? "cached agy login"} (${authSource})`],
-    ["Sessions", sessionsValue],
-    ["Catalog", catalogValue],
-    ...(quotaLine ? ([["Quota", quotaLine]] as const) : []),
-  ];
-  sections.push(formatAlignedRows(runtimeRows).join("\n"));
-
-  if (snapshot.session) {
-    const s = snapshot.session;
-    const acpId = s.acpSessionId ? (verbose ? s.acpSessionId : shortenStatusId(s.acpSessionId)) : undefined;
-    const stateParts = [
-      s.busy ? "running" : "idle",
-      s.liveProcess ? `live ACP${acpId ? ` (${acpId})` : ""}` : "no live ACP",
-      ...(!s.busy && s.idleMs !== undefined ? [formatAgeShort(s.idleMs)] : []),
-    ];
-    const sessionRows: Array<readonly [string, string]> = [
-      ["Session", s.sessionID],
-      ["State", stateParts.join(", ")],
-      ["Model", `${s.modelId ?? "unknown"} (${s.agent})`],
-    ];
-    if (s.contextUsed !== undefined) sessionRows.push(["Context", formatContextUsage(s.contextUsed, s.contextSize)]);
-    if (s.skills) sessionRows.push(["Skills", formatSessionSkills(s.skills)]);
-    if (s.subagentsOmittedReason) sessionRows.push(["Subagents", `omitted (${s.subagentsOmittedReason})`]);
-    if (s.stepsSummary) sessionRows.push(["Steps", s.stepsSummary]);
-    if (verbose) {
-      sessionRows.push(["Workspace", s.cwd]);
-      if (s.revertStaged) sessionRows.push(["Revert", "staged"]);
-      if (s.lastError) sessionRows.push(["Last error", s.lastError]);
-      if (s.permissionWaits.length > 0) {
-        const waits = s.permissionWaits.map((w) => `${w.tool} ${w.durationText} (${w.outcome})`).join(", ");
-        sessionRows.push(["Perm waits", waits]);
-      }
-    }
-    sections.push(formatAlignedRows(sessionRows).join("\n"));
-  }
-
-  const bridgeRows: Array<readonly [string, string]> = [];
-  for (const key of ["codeMode", "skills", "worktrees", "subagents", "forwardedMcp"] as const) {
-    const row = formatBridgeSummaryRow(key, snapshot, verbose);
-    const shortLabel = key === "forwardedMcp" ? "Forwarded" : row.label;
-    const value = row.status === "disabled" && row.detail === "none" ? "disabled" : `${row.status} (${row.detail})`;
-    bridgeRows.push([shortLabel, value]);
-  }
-  sections.push(["Bridges", ...formatAlignedRows(bridgeRows)].join("\n"));
-
-  if (verbose) {
-    const diagRows: Array<readonly [string, string]> = [
-      ["agy binary", snapshot.agyBinaryError ? `error: ${snapshot.agyBinaryError}` : snapshot.agyBinaryPath ?? "not found"],
-      ["ACP commands", snapshot.nativeCommandCount !== undefined ? `${snapshot.nativeCommandCount} discovered` : "not discovered yet"],
-      ["Quota bridge", formatQuotaBridgeValue(snapshot.bridges.quotaBridge)],
-    ];
-    if (snapshot.bridges.codeMode.state === "enabled") {
-      const cm = snapshot.bridges.codeMode;
-      diagRows.push([
-        "Code worker",
-        cm.workerNode && cm.workerPath ? `${cm.workerNode}; ${cm.workerPath}` : "not built yet",
-      ]);
-    }
-    if (snapshot.bridges.subagents.state !== "disabled" && snapshot.bridges.subagents.state !== "unavailable") {
-      diagRows.push(["Subagents", snapshot.bridges.subagents.modelResolution]);
-    }
-    sections.push(["Diagnostics", ...formatAlignedRows(diagRows)].join("\n"));
-  }
-
-  return scrubSecrets(sections.join("\n\n"));
 }

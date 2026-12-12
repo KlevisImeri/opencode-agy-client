@@ -1,7 +1,7 @@
 import path from "node:path";
 
 /** Baseline environment variables safe to preserve for isolated child processes and workers. */
-export const SAFE_ENV_KEYS = Object.freeze(
+const SAFE_ENV_KEYS = Object.freeze(
   new Set([
     "COMSPEC", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "PATH", "PATHEXT",
     "SystemRoot", "TEMP", "TMP", "TMPDIR", "TZ", "USERPROFILE", "WINDIR",
@@ -72,18 +72,18 @@ export function scrubSecrets(text, secrets) {
     );
 }
 
-export const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
-export const SENSITIVE_DIRECTORIES = new Set([
+const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+const SENSITIVE_DIRECTORIES = new Set([
   ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg",
   ".kube", ".secrets", ".ssh", "credentials", "credential", "secrets", "gcloud",
 ]);
-export const SENSITIVE_BASENAMES = new Set([
+const SENSITIVE_BASENAMES = new Set([
   ".env", ".envrc", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
   "application_default_credentials.json", "auth.json", "credentials", "credentials.json", "id_dsa",
   "id_ecdsa", "id_ed25519", "id_rsa", "known_hosts", "ntuser.dat", "oauth_creds.json",
   "secrets.json", "service-account.json", "service_account.json",
 ]);
-export const SENSITIVE_EXTENSIONS = new Set([
+const SENSITIVE_EXTENSIONS = new Set([
   ".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars",
 ]);
 
