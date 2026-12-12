@@ -7,22 +7,37 @@ import { Host } from "@opencode/plugin/host";
 import { Rpc } from "@opencode/plugin/rpc";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
+  AGY_SETTINGS_PAGE_ID,
+  AGY_SETTINGS_SEARCH_ENTRIES,
   GUI_PROVIDER_ID,
+  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  applyMcpServerMode,
   buildComposerPillView,
+  buildMcpServerRows,
   buildQuotaRequestKey,
   combineAbortSignals,
+  countSettingsOverrides,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
+  formatQuotaBridgeTokenDescription,
+  formatSettingsError,
   isSameGuiServerConnection,
   parseQuotaRequestKey,
   parseQuotaResponse,
+  parseSettingsChangedEvent,
+  parseSettingsSnapshot,
   parseStatusResponse,
+  quotaIndicatorToSelectValue,
   quotaLevelToPillTone,
   resolveGuiOptions,
   resolveGuiRpcTarget,
   resolveGuiServerConnection,
   resolveGuiSessionDirectory,
+  resolveGuiSettingsServerConnection,
   selectServerQuotaEntries,
+  selectValueToQuotaIndicator,
+  subscribeAgySettingsChanged,
+  validateQuotaBridgeTokenInput,
 } from "../src/gui-helpers.js";
 import type { QuotaEntryLike } from "../src/tui-helpers.js";
 
@@ -448,6 +463,263 @@ describe("GUI pure helpers", () => {
       icon: "download",
       tone: "success",
     });
+  });
+
+  test("settings search entries, quota indicator conversion, and override counting cover all settings", () => {
+    const ids = AGY_SETTINGS_SEARCH_ENTRIES.map((entry) => entry.id);
+    expect(ids[0]).toBe(AGY_SETTINGS_PAGE_ID);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "agy-gui-quota-pill",
+        "agy-gui-commands",
+        "agy-tui-quota-indicator",
+        "agy-tui-sidebar",
+        "agy-tui-commands",
+        "agy-updates-auto-check",
+        "agy-updates-check-now",
+        "agy-bridge-code-mode",
+        "agy-bridge-skills",
+        "agy-bridge-worktrees",
+        "agy-bridge-auth-method",
+        "agy-codemode-mcp",
+        "agy-mcp-forward-enabled",
+        "agy-quota-bridge-enabled",
+        "agy-quota-bridge-token",
+        "agy-settings-reset",
+      ]),
+    );
+
+    expect(quotaIndicatorToSelectValue("auto")).toBe("auto");
+    expect(quotaIndicatorToSelectValue(true)).toBe("true");
+    expect(quotaIndicatorToSelectValue(false)).toBe("false");
+    expect(selectValueToQuotaIndicator("auto")).toBe("auto");
+    expect(selectValueToQuotaIndicator("true")).toBe(true);
+    expect(selectValueToQuotaIndicator("false")).toBe(false);
+    expect(selectValueToQuotaIndicator("other")).toBe("auto");
+
+    expect(countSettingsOverrides(undefined)).toBe(0);
+    expect(countSettingsOverrides({})).toBe(0);
+    expect(
+      countSettingsOverrides({
+        tui: { quotaIndicator: false, sidebar: true },
+        gui: { quotaPill: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: true, mcpAllow: ["fs"] },
+        skills: false,
+        quotaBridge: { enabled: true, hasTokenOverride: true },
+        authMethod: "oauth-personal",
+        mcpForward: { enabled: true, deny: ["blocked"] },
+      }),
+    ).toBe(12);
+  });
+
+  test("buildMcpServerRows and applyMcpServerMode handle available, ineligible, and orphaned configured servers", () => {
+    const available = [
+      {
+        name: "docs",
+        type: "local" as const,
+        status: "connected" as const,
+        codeModeEligible: true,
+        forwardEligible: true,
+      },
+      {
+        name: "remote-api",
+        type: "remote" as const,
+        status: "connected" as const,
+        codeModeEligible: false,
+        forwardEligible: true,
+      },
+      {
+        name: "excluded",
+        type: "local" as const,
+        status: "disabled" as const,
+        disabled: true,
+        codemode: false,
+        codeModeEligible: false,
+        forwardEligible: false,
+      },
+    ];
+
+    const codeRows = buildMcpServerRows(available, ["docs", "stale-server"], ["excluded"], "codeMode");
+    expect(codeRows).toEqual([
+      {
+        name: "docs",
+        mode: "allow",
+        available: true,
+        eligible: true,
+        description: "local · connected",
+      },
+      {
+        name: "remote-api",
+        mode: "default",
+        available: true,
+        eligible: false,
+        description: "remote · connected · local stdio only",
+      },
+      {
+        name: "excluded",
+        mode: "deny",
+        available: true,
+        eligible: false,
+        description: "local · disabled · disabled in config · codemode: false",
+      },
+      {
+        name: "stale-server",
+        mode: "allow",
+        available: false,
+        eligible: false,
+        description: "Configured in allow list (not currently in OpenCode MCP config)",
+      },
+    ]);
+
+    const fwdRows = buildMcpServerRows(available, ["remote-api"], ["old-deny"], "mcpForward");
+    expect(fwdRows.find((r) => r.name === "remote-api")).toMatchObject({
+      mode: "allow",
+      available: true,
+      eligible: true,
+    });
+    expect(fwdRows.find((r) => r.name === "old-deny")).toMatchObject({
+      mode: "deny",
+      available: false,
+      eligible: false,
+    });
+
+    expect(applyMcpServerMode(["docs", "stale-server"], ["excluded"], "docs", "deny")).toEqual({
+      allow: ["stale-server"],
+      deny: ["excluded", "docs"],
+    });
+    expect(applyMcpServerMode(["docs", "stale-server"], ["excluded"], "stale-server", "default")).toEqual({
+      allow: ["docs"],
+      deny: ["excluded"],
+    });
+    expect(applyMcpServerMode(["docs"], ["excluded"], "excluded", "allow")).toEqual({
+      allow: ["docs", "excluded"],
+      deny: [],
+    });
+  });
+
+  test("quota bridge token helpers enforce 32-char minimum, masked descriptions, and structured errors", () => {
+    expect(
+      formatQuotaBridgeTokenDescription({
+        configured: true,
+        source: "env",
+        readOnly: true,
+        masked: "env1…9999",
+      }),
+    ).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1…9999)");
+
+    expect(
+      formatQuotaBridgeTokenDescription({
+        configured: true,
+        source: "storage",
+        readOnly: false,
+        masked: "abcd…wxyz",
+      }),
+    ).toContain("Saved token override (abcd…wxyz)");
+
+    expect(
+      formatQuotaBridgeTokenDescription({
+        configured: true,
+        source: "config",
+        readOnly: false,
+        masked: "cfg1…8888",
+      }),
+    ).toContain("Configured via opencode.jsonc (cfg1…8888)");
+
+    expect(
+      formatQuotaBridgeTokenDescription({
+        configured: false,
+        source: "none",
+        readOnly: false,
+      }),
+    ).toContain("auto-generated ephemeral token");
+
+    const shortCheck = validateQuotaBridgeTokenInput("too-short");
+    expect(shortCheck.valid).toBe(false);
+    expect(shortCheck.error).toContain(String(QUOTA_BRIDGE_TOKEN_MIN_LENGTH));
+
+    const validToken = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
+    expect(validateQuotaBridgeTokenInput(`  ${validToken}  `)).toEqual({
+      valid: true,
+      trimmed: validToken,
+    });
+
+    expect(formatSettingsError({ data: { code: "token_env_locked" } })).toContain(
+      "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+    );
+    expect(formatSettingsError({ data: { code: "invalid_token", message: "Token too short." } })).toBe(
+      "Token too short.",
+    );
+  });
+
+  test("parseSettingsSnapshot, parseSettingsChangedEvent, subscribeAgySettingsChanged, and resolveGuiSettingsServerConnection", () => {
+    const rawSnapshot = {
+      effective: {
+        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+        gui: { quotaPill: true, commands: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
+        skills: true,
+        worktrees: false,
+        quotaBridge: { enabled: true },
+        authMethod: "oauth-personal",
+        mcpForward: { enabled: true, allow: ["remote-api"], deny: [] },
+      },
+      overrides: { gui: { commands: false } },
+      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd…1234" },
+      availableMcpServers: [
+        { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      ],
+      updatedAt: 123456,
+    };
+
+    const parsed = parseSettingsSnapshot(rawSnapshot);
+    expect(parsed?.effective.gui.commands).toBe(false);
+    expect(parsed?.quotaBridgeToken.masked).toBe("abcd…1234");
+    expect(parseSettingsSnapshot({})).toBeUndefined();
+
+    const parsedEvent = parseSettingsChangedEvent({
+      ...rawSnapshot,
+      requiresRefresh: true,
+      changedKeys: ["skills"],
+    });
+    expect(parsedEvent?.requiresRefresh).toBe(true);
+    expect(parsedEvent?.changedKeys).toEqual(["skills"]);
+
+    const received: any[] = [];
+    let onHandler: ((event: any) => void) | undefined;
+    let disposed = 0;
+    const stop = subscribeAgySettingsChanged(
+      {
+        on: (type: string, handler: (event: any) => void) => {
+          if (type === AGY_RPC_EVENT_TYPES.settingsChanged) onHandler = handler;
+          return () => {
+            disposed += 1;
+          };
+        },
+      },
+      (evt) => received.push(evt),
+    );
+    onHandler?.({
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: { ...rawSnapshot, requiresRefresh: false, changedKeys: ["gui.commands"] },
+    });
+    expect(received).toHaveLength(1);
+    expect(received[0].changedKeys).toEqual(["gui.commands"]);
+    stop();
+    stop();
+    expect(disposed).toBe(1);
+
+    const fallbackClient = { tag: "fallback" } as any;
+    const sidecarClient = { tag: "sidecar" } as any;
+    const servers = {
+      list: () => ["sidecar"],
+      get: (id: string) =>
+        id === "sidecar" ? { id: "sidecar", connected: true, client: sidecarClient } : undefined,
+    };
+    const conn = resolveGuiSettingsServerConnection(undefined, servers, fallbackClient);
+    expect(conn?.serverId).toBe("sidecar");
+    expect(conn?.client).toBe(sidecarClient);
   });
 });
 
@@ -1203,5 +1475,458 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     });
     expect(disabledCommands).toEqual([]);
     expect(disabledPills).toEqual([]);
+  });
+
+  test("evaluated CJS bundle registers Antigravity SettingsPage, handles live settings_changed, MCP allowlists, token hygiene, and resetSettings", async () => {
+    const code = readFileSync(bundlePath, "utf8");
+
+    const CommandToken = { kind: "registry", id: "command" };
+    const ComposerPillToken = { kind: "registry", id: "composer-pill" };
+    const SettingsPageToken = { kind: "registry", id: "settings-page" };
+
+    type KeyedHook = {
+      source: () => unknown;
+      fn: (value: unknown) => void;
+      otherwise?: () => void;
+      equals?: (prev: unknown, next: unknown) => boolean;
+      lastKey: unknown;
+      hasKey: boolean;
+    };
+    const keyedHooks: KeyedHook[] = [];
+
+    const mockGuiSdk = {
+      Plugin: { define: (def: unknown) => def },
+      Command: CommandToken,
+      ComposerPill: ComposerPillToken,
+      SettingsPage: SettingsPageToken,
+      Store: {
+        global: (_schema: unknown, initial: unknown) => ({ initial }),
+      },
+      createKeyed(
+        source: () => unknown,
+        fn: (value: unknown) => void,
+        options?: { otherwise?: () => void; equals?: (prev: unknown, next: unknown) => boolean },
+      ) {
+        keyedHooks.push({
+          source,
+          fn,
+          otherwise: options?.otherwise,
+          equals: options?.equals,
+          lastKey: undefined,
+          hasKey: false,
+        });
+      },
+      createLatest() {
+        return { latest: undefined, loading: false, error: undefined };
+      },
+    };
+
+    function flushKeyed(): void {
+      for (const hook of keyedHooks) {
+        const next = hook.source();
+        const isActive = next !== undefined && next !== null && next !== false;
+        if (!isActive) {
+          if (hook.hasKey) {
+            hook.hasKey = false;
+            hook.lastKey = undefined;
+            hook.otherwise?.();
+          }
+          continue;
+        }
+        if (hook.hasKey && (hook.lastKey === next || hook.equals?.(hook.lastKey, next))) {
+          continue;
+        }
+        hook.hasKey = true;
+        hook.lastKey = next;
+        hook.fn(next);
+      }
+    }
+
+    const fakeModule = { exports: {} as Record<string, any> };
+    const fakeRequire = (id: string) => {
+      if (id === "@opencode/plugin/gui") return mockGuiSdk;
+      if (id === "@opencode/plugin/rpc") return { Rpc };
+      if (id === "effect") return { Schema };
+      if (id === "solid-js") {
+        return {
+          createComponent: (Comp: (props: any) => any, props: any) => Comp(props),
+        };
+      }
+      throw new Error(`Unexpected require in GUI bundle: ${id}`);
+    };
+    new Function("require", "exports", "module", code)(fakeRequire, fakeModule.exports, fakeModule);
+    const pluginDef = fakeModule.exports.default;
+
+    // 1. gui: false skips SettingsPage registration too
+    const disabledPages: any[] = [];
+    pluginDef.setup({
+      id: "opencode-agy-client",
+      options: { gui: false },
+      signal: new AbortController().signal,
+      client: { rpc: () => ({}) },
+      add: (registry: any, item: any) => {
+        if (registry === SettingsPageToken) disabledPages.push(item);
+        return () => {};
+      },
+    });
+    expect(disabledPages).toEqual([]);
+
+    // 2. SettingsPage remains reachable when gui.quotaPill and gui.commands are initially false
+    const listeners = new Map<string, Set<(event: any) => void>>();
+    const dataStream = {
+      on(type: string, handler: (event: any) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(handler);
+        return () => set?.delete(handler);
+      },
+      emit(type: string, event: any) {
+        for (const handler of listeners.get(type) ?? []) {
+          handler(event);
+        }
+      },
+    };
+
+    let serverSnapshot: any = {
+      effective: {
+        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+        gui: { quotaPill: false, commands: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: true, mcpAllow: ["docs", "stale-mcp"], mcpDeny: [] },
+        skills: true,
+        worktrees: true,
+        quotaBridge: { enabled: true },
+        authMethod: "",
+        mcpForward: { enabled: false, allow: [], deny: [] },
+      },
+      overrides: {
+        gui: { quotaPill: false, commands: false },
+        codeMode: { mcpAllow: ["docs", "stale-mcp"] },
+      },
+      quotaBridgeToken: {
+        configured: false,
+        source: "none",
+        readOnly: false,
+      },
+      availableMcpServers: [
+        { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+        { name: "remote-api", type: "remote", status: "connected", codeModeEligible: false, forwardEligible: true },
+      ],
+      updatedAt: 1000,
+    };
+
+    const rpcLog: Array<{ method: string; input: any }> = [];
+    let failNextUpdate: unknown = undefined;
+
+    const mockClient = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        getSettings: async (input: any) => {
+          rpcLog.push({ method: "getSettings", input });
+          return structuredClone(serverSnapshot);
+        },
+        updateSettings: async (input: any) => {
+          rpcLog.push({ method: "updateSettings", input });
+          if (failNextUpdate) {
+            const err = failNextUpdate;
+            failNextUpdate = undefined;
+            throw err;
+          }
+          const changedKeys: string[] = [];
+          let requiresRefresh = false;
+          if (input.gui?.quotaPill !== undefined) {
+            serverSnapshot.effective.gui.quotaPill = input.gui.quotaPill;
+            changedKeys.push("gui.quotaPill");
+          }
+          if (input.gui?.commands !== undefined) {
+            serverSnapshot.effective.gui.commands = input.gui.commands;
+            changedKeys.push("gui.commands");
+          }
+          if (input.skills !== undefined) {
+            serverSnapshot.effective.skills = input.skills;
+            changedKeys.push("skills");
+            requiresRefresh = true;
+          }
+          if (input.codeMode?.mcpAllow !== undefined) {
+            serverSnapshot.effective.codeMode.mcpAllow = [...input.codeMode.mcpAllow];
+            serverSnapshot.effective.codeMode.mcpDeny = [...(input.codeMode.mcpDeny ?? [])];
+            changedKeys.push("codeMode.mcpAllow");
+            requiresRefresh = true;
+          }
+          if (input.quotaBridge?.token !== undefined) {
+            if (input.quotaBridge.token === null || input.quotaBridge.token === "") {
+              serverSnapshot.quotaBridgeToken = { configured: false, source: "none", readOnly: false };
+              delete serverSnapshot.overrides.quotaBridge;
+            } else {
+              serverSnapshot.quotaBridgeToken = {
+                configured: true,
+                source: "storage",
+                readOnly: false,
+                masked: "secr…9999",
+              };
+              serverSnapshot.overrides.quotaBridge = { hasTokenOverride: true };
+            }
+            changedKeys.push("quotaBridge.token");
+          }
+          serverSnapshot.updatedAt += 1;
+          return {
+            ...structuredClone(serverSnapshot),
+            requiresRefresh,
+            changedKeys,
+          };
+        },
+        resetSettings: async (input: any) => {
+          rpcLog.push({ method: "resetSettings", input });
+          serverSnapshot.overrides = {};
+          serverSnapshot.effective.gui = { quotaPill: true, commands: true };
+          serverSnapshot.effective.codeMode.mcpAllow = [];
+          serverSnapshot.quotaBridgeToken = { configured: false, source: "none", readOnly: false };
+          serverSnapshot.updatedAt += 1;
+          return {
+            ...structuredClone(serverSnapshot),
+            requiresRefresh: true,
+            changedKeys: ["gui.quotaPill", "gui.commands", "codeMode.mcpAllow"],
+          };
+        },
+      }),
+    };
+
+    const commands: any[] = [];
+    const pills: any[] = [];
+    const settingsPages: any[] = [];
+    const toasts: any[] = [];
+    const memoryStores = new Map<string, any>();
+    const updatePrefsState = { autoCheck: false, lastCheckedAt: 0 };
+    const abortController = new AbortController();
+
+    const session = {
+      id: "ses_settings_1",
+      directory: "D:\\repo",
+      location: { directory: "D:\\repo" },
+      server: { id: "sidecar", connected: true, client: mockClient, data: dataStream },
+    };
+    const screen = {
+      composer: {
+        model: () => ({ providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" }),
+      },
+    };
+
+    const mockComponent = (kind: string) => (props: any) =>
+      Object.defineProperties({ kind }, Object.getOwnPropertyDescriptors(props));
+
+    const ui = {
+      SettingsLayout: mockComponent("SettingsLayout"),
+      SettingsSection: mockComponent("SettingsSection"),
+      SettingsRow: mockComponent("SettingsRow"),
+      Switch: mockComponent("Switch"),
+      Select: mockComponent("Select"),
+      TextInput: mockComponent("TextInput"),
+      Button: mockComponent("Button"),
+      Loader: mockComponent("Loader"),
+    };
+
+    const cleanup = pluginDef.setup({
+      id: "opencode-agy-client",
+      options: { gui: { quotaPill: false, commands: false } },
+      signal: abortController.signal,
+      client: mockClient,
+      stores: {
+        updatePrefs: {
+          get value() {
+            return updatePrefsState;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => mutate(updatePrefsState),
+          set: (next: any) => Object.assign(updatePrefsState, next),
+        },
+      },
+      sessions: { current: () => session, list: () => [session] },
+      screen: { current: () => screen },
+      servers: {
+        list: () => ["sidecar"],
+        get: (id: string) => (id === "sidecar" ? session.server : undefined),
+      },
+      storage: {
+        memory: (key: string, { initial }: { initial: any }) => {
+          if (!memoryStores.has(key)) memoryStores.set(key, structuredClone(initial));
+          const store = memoryStores.get(key);
+          return [store, (mutate: (draft: any) => void) => mutate(store)] as const;
+        },
+      },
+      ui,
+      dialogs: {
+        confirm: async () => true,
+        alert: async () => {},
+        open: () => ({ close: () => {} }),
+      },
+      toast: {
+        show: (opts: unknown) => {
+          toasts.push(opts);
+          return { dismiss: () => {} };
+        },
+      },
+      add: (registry: any, item: any) => {
+        if (registry === CommandToken) commands.push(item);
+        if (registry === ComposerPillToken) pills.push(item);
+        if (registry === SettingsPageToken) settingsPages.push(item);
+        return () => {};
+      },
+    });
+
+    // SettingsPage is registered even though quotaPill and commands are initially false
+    expect(settingsPages).toHaveLength(1);
+    expect(settingsPages[0].id).toBe(AGY_SETTINGS_PAGE_ID);
+    expect(settingsPages[0].title).toBe("Antigravity");
+    expect(settingsPages[0].entries).toEqual(AGY_SETTINGS_SEARCH_ENTRIES);
+
+    // Initially commands are disabled and pill is hidden
+    expect(commands[0].enabled).toBe(false);
+    expect(pills[0].show({ session, screen })).toBeUndefined();
+
+    // Flush keyed subscription so settings_changed listener attaches and initial getSettings runs
+    flushKeyed();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(listeners.has(AGY_RPC_EVENT_TYPES.settingsChanged)).toBe(true);
+    expect(rpcLog.some((c) => c.method === "getSettings")).toBe(true);
+
+    // Live settings_changed immediately enables commands, shows ComposerPill, and syncs updates.autoCheck
+    dataStream.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: {
+        ...structuredClone(serverSnapshot),
+        effective: {
+          ...structuredClone(serverSnapshot.effective),
+          gui: { quotaPill: true, commands: true },
+          updates: { autoCheck: true },
+        },
+        requiresRefresh: false,
+        changedKeys: ["gui.quotaPill", "gui.commands", "updates.autoCheck"],
+      },
+    });
+    expect(commands[0].enabled).toBe(true);
+    expect(pills[0].show({ session, screen })?.title).toBe("Antigravity");
+    expect(updatePrefsState.autoCheck).toBe(true);
+
+    // Render SettingsPage and inspect sections & controls
+    const renderLayout = () => settingsPages[0].render({});
+    const initialLayout = renderLayout();
+    expect(initialLayout.kind).toBe("SettingsLayout");
+    expect(initialLayout.title).toBe("Antigravity");
+
+    const findSection = (title: string) => renderLayout().children.find((s: any) => s.title === title);
+    const findRow = (sectionTitle: string, rowTitle: string) => {
+      const children = findSection(sectionTitle)?.children;
+      const list = Array.isArray(children) ? children : children ? [children] : [];
+      return list.find((r: any) => r.title === rowTitle);
+    };
+
+    // Toggle bridge setting -> requiresRefresh: true adds Notice section & toast
+    const skillsRow = findRow("Bridges & Authentication", "Skills bridge");
+    expect(skillsRow.children.kind).toBe("Switch");
+    skillsRow.children.onChange(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(findSection("Notice")?.children?.some((r: any) => r.title === "Active ACP sessions need refresh")).toBe(
+      true,
+    );
+    expect(toasts.some((t) => t.description?.includes("/agy-refresh"))).toBe(true);
+
+    // Remove stale MCP server not in availableMcpServers
+    const staleRow = findRow("Code Mode MCP Access", "stale-mcp");
+    expect(staleRow.children.kind).toBe("Button");
+    expect(staleRow.children.children).toBe("Remove");
+    staleRow.children.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    const mcpUpdate = rpcLog.findLast((c) => c.method === "updateSettings");
+    expect(mcpUpdate?.input).toEqual({
+      codeMode: { mcpAllow: ["docs"], mcpDeny: [] },
+    });
+
+    // Writable quota bridge token: save clears raw secret from memory state immediately
+    const tokenRow = findRow("Quota Bridge", "Quota bridge Bearer token");
+    const [tokenInput, saveBtn] = tokenRow.children;
+    expect(tokenInput.kind).toBe("TextInput");
+    expect(tokenInput.type).toBe("password");
+    expect(saveBtn.disabled).toBe(true);
+
+    const rawSecret = "secret-token-value-with-more-than-32-chars";
+    tokenInput.onInput(rawSecret);
+    expect(saveBtn.disabled).toBe(false);
+    saveBtn.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const storeState = memoryStores.get("agy-quota-state-v2");
+    expect(storeState.tokenDraft).toBe("");
+    const tokenRowAfterSave = findRow("Quota Bridge", "Quota bridge Bearer token");
+    expect(tokenRowAfterSave.description).toContain("secr…9999");
+    expect(tokenRowAfterSave.description).not.toContain(rawSecret);
+    expect(tokenRowAfterSave.children).toHaveLength(3); // TextInput, Save, Clear
+
+    // Clear token override
+    tokenRowAfterSave.children[2].onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { token: null } });
+
+    // Read-only env-locked token renders disabled TextInput with no Save/Clear buttons
+    dataStream.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: {
+        ...structuredClone(serverSnapshot),
+        quotaBridgeToken: {
+          configured: true,
+          source: "env",
+          readOnly: true,
+          masked: "env1…8888",
+        },
+        requiresRefresh: false,
+        changedKeys: [],
+      },
+    });
+    const envTokenRow = findRow("Quota Bridge", "Quota bridge Bearer token");
+    expect(envTokenRow.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
+    expect(envTokenRow.children.kind).toBe("TextInput");
+    expect(envTokenRow.children.disabled).toBe(true);
+
+    // Structured settings_error surfaces in UI Notice section and error toast
+    failNextUpdate = {
+      type: "settings_error",
+      message: "Token is locked by environment",
+      data: { code: "token_env_locked", message: "Token is locked by environment" },
+    };
+    const pillRow = findRow("Desktop & TUI", "Desktop quota pill");
+    pillRow.children.onChange(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      findSection("Notice")?.children?.some(
+        (r: any) => r.title === "Settings error" && r.description === "Token is locked by environment",
+      ),
+    ).toBe(true);
+    expect(toasts.at(-1)).toMatchObject({
+      title: "Antigravity Settings",
+      description: "Token is locked by environment",
+      variant: "error",
+    });
+
+    // Reset all overrides calls resetSettings({}) after confirm
+    const resetRow = findRow("Reset", "Reset Antigravity settings");
+    resetRow.children.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcLog.some((c) => c.method === "resetSettings")).toBe(true);
+
+    abortController.abort();
+    if (typeof cleanup === "function") cleanup();
   });
 });

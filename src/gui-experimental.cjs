@@ -52,7 +52,8 @@ var AGY_RPC_ID = "agy-client";
 var AGY_RPC_EVENT_TYPES = {
   quotaUpdated: `rpc.${AGY_RPC_ID}.quota_updated`,
   stateChanged: `rpc.${AGY_RPC_ID}.state_changed`,
-  sessionReset: `rpc.${AGY_RPC_ID}.session_reset`
+  sessionReset: `rpc.${AGY_RPC_ID}.session_reset`,
+  settingsChanged: `rpc.${AGY_RPC_ID}.settings_changed`
 };
 var QUOTA_ENTRY_SCHEMA = {
   type: "object",
@@ -77,6 +78,275 @@ var BLOCK_STATE_SCHEMA = {
     message: { type: "string" }
   },
   required: ["kind"],
+  additionalProperties: false
+};
+var QUOTA_INDICATOR_SCHEMA = {
+  anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }]
+};
+var AUTH_METHOD_SCHEMA = {
+  type: "string",
+  enum: ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]
+};
+var STRING_ARRAY_SCHEMA = {
+  type: "array",
+  items: { type: "string" }
+};
+var SETTINGS_SECTION_SCHEMA = {
+  type: "string",
+  enum: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"]
+};
+var EFFECTIVE_SETTINGS_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      required: ["quotaIndicator", "sidebar", "commands"],
+      additionalProperties: false
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      required: ["quotaPill", "commands"],
+      additionalProperties: false
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" }
+      },
+      required: ["autoCheck"],
+      additionalProperties: false
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA
+      },
+      required: ["enabled", "mcpAllow", "mcpDeny"],
+      additionalProperties: false
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" }
+      },
+      required: ["enabled"],
+      additionalProperties: false
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA
+      },
+      required: ["enabled", "allow", "deny"],
+      additionalProperties: false
+    }
+  },
+  required: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
+  additionalProperties: false
+};
+var SETTINGS_OVERRIDES_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA
+      },
+      additionalProperties: false
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        hasTokenOverride: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA
+      },
+      additionalProperties: false
+    }
+  },
+  additionalProperties: false
+};
+var QUOTA_BRIDGE_TOKEN_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    configured: { type: "boolean" },
+    source: { type: "string", enum: ["env", "storage", "config", "none"] },
+    readOnly: { type: "boolean" },
+    masked: { type: "string" }
+  },
+  required: ["configured", "source", "readOnly"],
+  additionalProperties: false
+};
+var AVAILABLE_MCP_SERVER_SCHEMA = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    type: { type: "string", enum: ["local", "remote", "unknown"] },
+    status: { type: "string", enum: ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] },
+    disabled: { type: "boolean" },
+    codemode: { type: "boolean" },
+    codeModeEligible: { type: "boolean" },
+    forwardEligible: { type: "boolean" }
+  },
+  required: ["name", "type", "status", "codeModeEligible", "forwardEligible"],
+  additionalProperties: false
+};
+var SETTINGS_SNAPSHOT_PROPERTIES = {
+  effective: EFFECTIVE_SETTINGS_SCHEMA,
+  overrides: SETTINGS_OVERRIDES_SCHEMA,
+  quotaBridgeToken: QUOTA_BRIDGE_TOKEN_INFO_SCHEMA,
+  availableMcpServers: {
+    type: "array",
+    items: AVAILABLE_MCP_SERVER_SCHEMA
+  },
+  updatedAt: { type: "number" }
+};
+var SETTINGS_SNAPSHOT_SCHEMA = {
+  type: "object",
+  properties: SETTINGS_SNAPSHOT_PROPERTIES,
+  required: ["effective", "overrides", "quotaBridgeToken", "availableMcpServers", "updatedAt"],
+  additionalProperties: false
+};
+var SETTINGS_MUTATION_RESULT_SCHEMA = {
+  type: "object",
+  properties: {
+    ...SETTINGS_SNAPSHOT_PROPERTIES,
+    requiresRefresh: { type: "boolean" },
+    changedKeys: STRING_ARRAY_SCHEMA
+  },
+  required: [
+    "effective",
+    "overrides",
+    "quotaBridgeToken",
+    "availableMcpServers",
+    "updatedAt",
+    "requiresRefresh",
+    "changedKeys"
+  ],
+  additionalProperties: false
+};
+var SETTINGS_ERROR_SCHEMA = {
+  type: "object",
+  properties: {
+    message: { type: "string" },
+    code: {
+      type: "string",
+      enum: ["token_env_locked", "invalid_token", "invalid_auth_method", "invalid_input", "storage_failed"]
+    }
+  },
+  required: ["message"],
+  additionalProperties: false
+};
+var UPDATE_SETTINGS_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    tui: {
+      type: "object",
+      properties: {
+        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
+        sidebar: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    gui: {
+      type: "object",
+      properties: {
+        quotaPill: { type: "boolean" },
+        commands: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    updates: {
+      type: "object",
+      properties: {
+        autoCheck: { type: "boolean" }
+      },
+      additionalProperties: false
+    },
+    codeMode: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        mcpAllow: STRING_ARRAY_SCHEMA,
+        mcpDeny: STRING_ARRAY_SCHEMA
+      },
+      additionalProperties: false
+    },
+    skills: { type: "boolean" },
+    worktrees: { type: "boolean" },
+    quotaBridge: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        token: { anyOf: [{ type: "string" }, { type: "null" }] }
+      },
+      additionalProperties: false
+    },
+    authMethod: AUTH_METHOD_SCHEMA,
+    mcpForward: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        allow: STRING_ARRAY_SCHEMA,
+        deny: STRING_ARRAY_SCHEMA
+      },
+      additionalProperties: false
+    }
+  },
   additionalProperties: false
 };
 var AgyRpc = import_rpc.Rpc.define({
@@ -163,6 +433,37 @@ var AgyRpc = import_rpc.Rpc.define({
         required: ["reset", "sessionID"],
         additionalProperties: false
       }
+    },
+    getSettings: {
+      input: {
+        type: "object",
+        additionalProperties: false
+      },
+      output: SETTINGS_SNAPSHOT_SCHEMA
+    },
+    updateSettings: {
+      input: UPDATE_SETTINGS_INPUT_SCHEMA,
+      output: SETTINGS_MUTATION_RESULT_SCHEMA,
+      errors: {
+        settings_error: SETTINGS_ERROR_SCHEMA
+      }
+    },
+    resetSettings: {
+      input: {
+        type: "object",
+        properties: {
+          sections: {
+            type: "array",
+            items: SETTINGS_SECTION_SCHEMA
+          },
+          keys: STRING_ARRAY_SCHEMA
+        },
+        additionalProperties: false
+      },
+      output: SETTINGS_MUTATION_RESULT_SCHEMA,
+      errors: {
+        settings_error: SETTINGS_ERROR_SCHEMA
+      }
     }
   },
   events: {
@@ -192,6 +493,9 @@ var AgyRpc = import_rpc.Rpc.define({
         required: ["sessionID"],
         additionalProperties: false
       }
+    },
+    settings_changed: {
+      schema: SETTINGS_MUTATION_RESULT_SCHEMA
     }
   }
 });
@@ -913,6 +1217,582 @@ function buildComposerPillView(input) {
     rows
   };
 }
+var AGY_SETTINGS_PAGE_ID = "antigravity";
+var QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
+var TUI_QUOTA_INDICATOR_SELECT_OPTIONS = [
+  { value: "auto", label: "Auto (yield to opencode-quota)" },
+  { value: "true", label: "Always show" },
+  { value: "false", label: "Hidden" }
+];
+var AUTH_METHOD_SELECT_OPTIONS = [
+  { value: "", label: "Default (auto)" },
+  { value: "oauth-personal", label: "OAuth Personal (oauth-personal)" },
+  { value: "oauth-business", label: "OAuth Business (oauth-business)" },
+  { value: "gemini-api-key", label: "Gemini API Key (gemini-api-key)" },
+  { value: "agent-platform", label: "Agent Platform (agent-platform)" }
+];
+var MCP_ACCESS_SELECT_OPTIONS = [
+  { value: "default", label: "Default" },
+  { value: "allow", label: "Allow" },
+  { value: "deny", label: "Deny" }
+];
+var AGY_SETTINGS_SEARCH_ENTRIES = [
+  {
+    id: AGY_SETTINGS_PAGE_ID,
+    title: "Antigravity",
+    description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings",
+    keywords: "antigravity agy acp plugin settings"
+  },
+  {
+    id: "agy-gui-quota-pill",
+    title: "Desktop quota pill",
+    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop",
+    keywords: "antigravity agy gui desktop quota pill composer badge"
+  },
+  {
+    id: "agy-gui-commands",
+    title: "Desktop command palette actions",
+    description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette",
+    keywords: "antigravity agy gui desktop commands palette"
+  },
+  {
+    id: "agy-tui-quota-indicator",
+    title: "TUI quota badge",
+    description: "Control the Antigravity quota badge in the TUI prompt footer",
+    keywords: "antigravity agy tui quota indicator footer badge auto"
+  },
+  {
+    id: "agy-tui-sidebar",
+    title: "TUI sidebar quota panel",
+    description: "Show Antigravity quota buckets and alerts in the TUI sidebar",
+    keywords: "antigravity agy tui sidebar quota panel"
+  },
+  {
+    id: "agy-tui-commands",
+    title: "TUI command palette actions",
+    description: "Register Antigravity commands in the TUI command palette",
+    keywords: "antigravity agy tui commands palette"
+  },
+  {
+    id: "agy-updates-auto-check",
+    title: "Automatic update checks",
+    description: "Check for opencode-agy-client npm package updates every 24 hours",
+    keywords: "antigravity agy updates auto check 24h npm"
+  },
+  {
+    id: "agy-updates-check-now",
+    title: "Check for updates",
+    description: "Check npm for a newer opencode-agy-client release and install if available",
+    keywords: "antigravity agy update upgrade version check now"
+  },
+  {
+    id: "agy-bridge-code-mode",
+    title: "Code Mode bridge",
+    description: "Expose the read-only Code Mode MCP server to Antigravity sessions",
+    keywords: "antigravity agy bridge codemode code mode mcp"
+  },
+  {
+    id: "agy-bridge-skills",
+    title: "Skills bridge",
+    description: "Expose the read-only opencode-skill MCP server for OpenCode skills",
+    keywords: "antigravity agy bridge skills opencode-skill mcp"
+  },
+  {
+    id: "agy-bridge-worktrees",
+    title: "Worktrees bridge",
+    description: "Expose the opencode-worktree MCP server for git worktree management",
+    keywords: "antigravity agy bridge worktrees git opencode-worktree mcp"
+  },
+  {
+    id: "agy-bridge-auth-method",
+    title: "Fallback authentication method",
+    description: "Authentication method passed to agy acp when no explicit account login is configured",
+    keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform"
+  },
+  {
+    id: "agy-codemode-mcp",
+    title: "Code Mode MCP access",
+    description: "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode",
+    keywords: "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"
+  },
+  {
+    id: "agy-mcp-forward-enabled",
+    title: "Enable MCP forwarding",
+    description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions",
+    keywords: "antigravity agy mcpForward mcp forwarding allow deny acp"
+  },
+  {
+    id: "agy-quota-bridge-enabled",
+    title: "Enable local quota bridge",
+    description: "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers",
+    keywords: "antigravity agy quotaBridge quota bridge http opencode-quota"
+  },
+  {
+    id: "agy-quota-bridge-token",
+    title: "Quota bridge Bearer token",
+    description: "Manage the optional static Bearer token for the local quota bridge",
+    keywords: "antigravity agy quotaBridge token secret bearer auth"
+  },
+  {
+    id: "agy-settings-reset",
+    title: "Reset Antigravity settings",
+    description: "Clear saved Antigravity setting overrides and revert to opencode.jsonc and defaults",
+    keywords: "antigravity agy reset defaults overrides clear"
+  }
+];
+function quotaIndicatorToSelectValue(value) {
+  if (value === true)
+    return "true";
+  if (value === false)
+    return "false";
+  return "auto";
+}
+function selectValueToQuotaIndicator(value) {
+  if (value === "true")
+    return true;
+  if (value === "false")
+    return false;
+  return "auto";
+}
+var VALID_AUTH_METHODS = new Set([
+  "",
+  "oauth-personal",
+  "oauth-business",
+  "gemini-api-key",
+  "agent-platform"
+]);
+var VALID_TOKEN_SOURCES = new Set(["env", "storage", "config", "none"]);
+var VALID_MCP_TYPES = new Set(["local", "remote", "unknown"]);
+var VALID_MCP_STATUSES = new Set([
+  "connected",
+  "pending",
+  "disabled",
+  "failed",
+  "needs_auth",
+  "unknown"
+]);
+function parseStringArray(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const out = [];
+  const seen = new Set;
+  for (const item of raw) {
+    if (typeof item !== "string")
+      continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed))
+      continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+function parseQuotaIndicator(raw) {
+  if (raw === true || raw === false || raw === "auto")
+    return raw;
+  return "auto";
+}
+function parseAuthMethod(raw) {
+  if (typeof raw === "string" && VALID_AUTH_METHODS.has(raw)) {
+    return raw;
+  }
+  return "";
+}
+function parseEffectiveSettings(raw) {
+  if (!isRecord2(raw))
+    return;
+  const tui = isRecord2(raw.tui) ? raw.tui : undefined;
+  const gui = isRecord2(raw.gui) ? raw.gui : undefined;
+  const updates = isRecord2(raw.updates) ? raw.updates : undefined;
+  const codeMode = isRecord2(raw.codeMode) ? raw.codeMode : undefined;
+  const quotaBridge = isRecord2(raw.quotaBridge) ? raw.quotaBridge : undefined;
+  const mcpForward = isRecord2(raw.mcpForward) ? raw.mcpForward : undefined;
+  if (!tui || !gui || !updates || !codeMode || !quotaBridge || !mcpForward)
+    return;
+  return {
+    tui: {
+      quotaIndicator: parseQuotaIndicator(tui.quotaIndicator),
+      sidebar: tui.sidebar !== false,
+      commands: tui.commands !== false
+    },
+    gui: {
+      quotaPill: gui.quotaPill !== false,
+      commands: gui.commands !== false
+    },
+    updates: {
+      autoCheck: updates.autoCheck !== false
+    },
+    codeMode: {
+      enabled: codeMode.enabled !== false,
+      mcpAllow: parseStringArray(codeMode.mcpAllow),
+      mcpDeny: parseStringArray(codeMode.mcpDeny)
+    },
+    skills: raw.skills !== false,
+    worktrees: raw.worktrees !== false,
+    quotaBridge: {
+      enabled: quotaBridge.enabled !== false
+    },
+    authMethod: parseAuthMethod(raw.authMethod),
+    mcpForward: {
+      enabled: mcpForward.enabled === true,
+      allow: parseStringArray(mcpForward.allow),
+      deny: parseStringArray(mcpForward.deny)
+    }
+  };
+}
+function parseSettingsOverrides(raw) {
+  if (!isRecord2(raw))
+    return {};
+  const out = {};
+  if (isRecord2(raw.tui)) {
+    const tui = {};
+    if (raw.tui.quotaIndicator !== undefined)
+      tui.quotaIndicator = parseQuotaIndicator(raw.tui.quotaIndicator);
+    if (typeof raw.tui.sidebar === "boolean")
+      tui.sidebar = raw.tui.sidebar;
+    if (typeof raw.tui.commands === "boolean")
+      tui.commands = raw.tui.commands;
+    if (Object.keys(tui).length > 0)
+      out.tui = tui;
+  }
+  if (isRecord2(raw.gui)) {
+    const gui = {};
+    if (typeof raw.gui.quotaPill === "boolean")
+      gui.quotaPill = raw.gui.quotaPill;
+    if (typeof raw.gui.commands === "boolean")
+      gui.commands = raw.gui.commands;
+    if (Object.keys(gui).length > 0)
+      out.gui = gui;
+  }
+  if (isRecord2(raw.updates) && typeof raw.updates.autoCheck === "boolean") {
+    out.updates = { autoCheck: raw.updates.autoCheck };
+  }
+  if (isRecord2(raw.codeMode)) {
+    const codeMode = {};
+    if (typeof raw.codeMode.enabled === "boolean")
+      codeMode.enabled = raw.codeMode.enabled;
+    if (Array.isArray(raw.codeMode.mcpAllow))
+      codeMode.mcpAllow = parseStringArray(raw.codeMode.mcpAllow);
+    if (Array.isArray(raw.codeMode.mcpDeny))
+      codeMode.mcpDeny = parseStringArray(raw.codeMode.mcpDeny);
+    if (Object.keys(codeMode).length > 0)
+      out.codeMode = codeMode;
+  }
+  if (typeof raw.skills === "boolean")
+    out.skills = raw.skills;
+  if (typeof raw.worktrees === "boolean")
+    out.worktrees = raw.worktrees;
+  if (isRecord2(raw.quotaBridge)) {
+    const quotaBridge = {};
+    if (typeof raw.quotaBridge.enabled === "boolean")
+      quotaBridge.enabled = raw.quotaBridge.enabled;
+    if (typeof raw.quotaBridge.hasTokenOverride === "boolean") {
+      quotaBridge.hasTokenOverride = raw.quotaBridge.hasTokenOverride;
+    }
+    if (Object.keys(quotaBridge).length > 0)
+      out.quotaBridge = quotaBridge;
+  }
+  if (typeof raw.authMethod === "string" && VALID_AUTH_METHODS.has(raw.authMethod)) {
+    out.authMethod = raw.authMethod;
+  }
+  if (isRecord2(raw.mcpForward)) {
+    const mcpForward = {};
+    if (typeof raw.mcpForward.enabled === "boolean")
+      mcpForward.enabled = raw.mcpForward.enabled;
+    if (Array.isArray(raw.mcpForward.allow))
+      mcpForward.allow = parseStringArray(raw.mcpForward.allow);
+    if (Array.isArray(raw.mcpForward.deny))
+      mcpForward.deny = parseStringArray(raw.mcpForward.deny);
+    if (Object.keys(mcpForward).length > 0)
+      out.mcpForward = mcpForward;
+  }
+  return out;
+}
+function parseQuotaBridgeTokenInfo(raw) {
+  const record = isRecord2(raw) ? raw : {};
+  const source = typeof record.source === "string" && VALID_TOKEN_SOURCES.has(record.source) ? record.source : "none";
+  const masked = typeof record.masked === "string" && record.masked.trim() ? record.masked.trim() : undefined;
+  return {
+    configured: record.configured === true,
+    source,
+    readOnly: record.readOnly === true,
+    ...masked ? { masked } : {}
+  };
+}
+function parseAvailableMcpServers(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const servers = [];
+  for (const item of raw) {
+    if (!isRecord2(item) || typeof item.name !== "string" || !item.name.trim())
+      continue;
+    const type = typeof item.type === "string" && VALID_MCP_TYPES.has(item.type) ? item.type : "unknown";
+    const status = typeof item.status === "string" && VALID_MCP_STATUSES.has(item.status) ? item.status : "unknown";
+    servers.push({
+      name: item.name.trim(),
+      type,
+      status,
+      ...typeof item.disabled === "boolean" ? { disabled: item.disabled } : {},
+      ...typeof item.codemode === "boolean" ? { codemode: item.codemode } : {},
+      codeModeEligible: item.codeModeEligible === true,
+      forwardEligible: item.forwardEligible === true
+    });
+  }
+  return servers;
+}
+function parseSettingsSnapshot(raw) {
+  if (!isRecord2(raw))
+    return;
+  const payload = !isRecord2(raw.effective) && isRecord2(raw.data) ? raw.data : raw;
+  const effective = parseEffectiveSettings(payload.effective);
+  if (!effective)
+    return;
+  const updatedAt = typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  return {
+    effective,
+    overrides: parseSettingsOverrides(payload.overrides),
+    quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
+    updatedAt
+  };
+}
+function parseSettingsChangedEvent(raw) {
+  if (!isRecord2(raw))
+    return;
+  const payload = !isRecord2(raw.effective) && isRecord2(raw.data) ? raw.data : raw;
+  const snapshot = parseSettingsSnapshot(payload);
+  if (!snapshot)
+    return;
+  return {
+    ...snapshot,
+    requiresRefresh: payload.requiresRefresh === true,
+    changedKeys: parseStringArray(payload.changedKeys)
+  };
+}
+function subscribeAgySettingsChanged(data, onSettingsChanged) {
+  if (!data)
+    return () => {};
+  let active = true;
+  const cleanups = [];
+  const handleEvent = (event) => {
+    if (!active)
+      return;
+    const parsed = parseSettingsChangedEvent(event);
+    if (parsed)
+      onSettingsChanged(parsed);
+  };
+  if (typeof data.on === "function") {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleEvent);
+    if (typeof dispose === "function")
+      cleanups.push(dispose);
+  } else if (typeof data.listen === "function") {
+    const dispose = data.listen((entry) => {
+      if (!active)
+        return;
+      const details = entry?.details;
+      const type = typeof details?.type === "string" ? details.type : entry?.name;
+      if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
+        handleEvent(details);
+      }
+    });
+    if (typeof dispose === "function")
+      cleanups.push(dispose);
+  }
+  return () => {
+    if (!active)
+      return;
+    active = false;
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {}
+    }
+  };
+}
+function resolveGuiSettingsServerConnection(session, servers, fallbackClient) {
+  const fromSession = resolveGuiServerConnection(session, servers, fallbackClient);
+  if (fromSession)
+    return fromSession;
+  const sidecar = servers?.get("sidecar");
+  if (sidecar && sidecar.connected === true) {
+    return {
+      serverId: typeof sidecar.id === "string" && sidecar.id.trim() ? sidecar.id.trim() : "sidecar",
+      connected: true,
+      client: sidecar.client ?? fallbackClient,
+      ...sidecar.data ? { data: sidecar.data } : {}
+    };
+  }
+  const ids = typeof servers?.list === "function" ? servers.list() : [];
+  for (const id of ids) {
+    const candidate = servers?.get(id);
+    if (!candidate || candidate.connected !== true)
+      continue;
+    return {
+      serverId: typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : id,
+      connected: true,
+      client: candidate.client ?? fallbackClient,
+      ...candidate.data ? { data: candidate.data } : {}
+    };
+  }
+  return;
+}
+function describeAvailableMcpServer(server, scope) {
+  const parts = [server.type, server.status];
+  if (server.disabled === true) {
+    parts.push("disabled in config");
+  }
+  if (scope === "codeMode") {
+    if (server.codemode === false) {
+      parts.push("codemode: false");
+    } else if (!server.codeModeEligible) {
+      parts.push("local stdio only");
+    }
+  } else if (!server.forwardEligible) {
+    parts.push("not eligible for forwarding");
+  }
+  return parts.join(" · ");
+}
+function buildMcpServerRows(availableServers, allow, deny, scope) {
+  const allowSet = new Set(allow);
+  const denySet = new Set(deny);
+  const seen = new Set;
+  const rows = [];
+  for (const server of availableServers) {
+    const name = server.name.trim();
+    if (!name || seen.has(name))
+      continue;
+    seen.add(name);
+    const mode = denySet.has(name) ? "deny" : allowSet.has(name) ? "allow" : "default";
+    const eligible = scope === "codeMode" ? server.codeModeEligible : server.forwardEligible;
+    rows.push({
+      name,
+      mode,
+      available: true,
+      eligible,
+      description: describeAvailableMcpServer(server, scope)
+    });
+  }
+  const extraNames = [...new Set([...allow, ...deny])].filter((name) => name.trim() !== "" && !seen.has(name.trim()));
+  for (const rawName of extraNames) {
+    const name = rawName.trim();
+    if (!name || seen.has(name))
+      continue;
+    seen.add(name);
+    const mode = denySet.has(name) ? "deny" : "allow";
+    rows.push({
+      name,
+      mode,
+      available: false,
+      eligible: false,
+      description: `Configured in ${mode} list (not currently in OpenCode MCP config)`
+    });
+  }
+  return rows;
+}
+function applyMcpServerMode(allow, deny, serverName, mode) {
+  const target = serverName.trim();
+  const nextAllow = parseStringArray(allow).filter((name) => name !== target);
+  const nextDeny = parseStringArray(deny).filter((name) => name !== target);
+  if (target) {
+    if (mode === "allow")
+      nextAllow.push(target);
+    if (mode === "deny")
+      nextDeny.push(target);
+  }
+  return { allow: nextAllow, deny: nextDeny };
+}
+function formatQuotaBridgeTokenDescription(tokenInfo) {
+  const maskedText = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
+  if (tokenInfo.readOnly) {
+    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Unset the environment variable to manage the token here.`;
+  }
+  if (tokenInfo.configured && tokenInfo.source === "storage") {
+    return `Saved token override${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to replace it, or clear the override.`;
+  }
+  if (tokenInfo.configured && tokenInfo.source === "config") {
+    return `Configured via opencode.jsonc${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to override it.`;
+  }
+  return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+}
+function validateQuotaBridgeTokenInput(rawInput) {
+  const trimmed = rawInput.trim();
+  if (trimmed.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
+    return {
+      valid: false,
+      trimmed,
+      error: `Token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`
+    };
+  }
+  return { valid: true, trimmed };
+}
+function formatSettingsError(err) {
+  if (isRecord2(err) && isRecord2(err.data)) {
+    const code = typeof err.data.code === "string" ? err.data.code : undefined;
+    const dataMsg = typeof err.data.message === "string" ? err.data.message.trim() : "";
+    if (dataMsg)
+      return dataMsg;
+    if (code === "token_env_locked") {
+      return "Quota bridge token is locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN.";
+    }
+    if (code === "invalid_token") {
+      return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
+    }
+    if (code === "invalid_auth_method") {
+      return "Invalid authentication method.";
+    }
+  }
+  return formatRpcError(err);
+}
+function countSettingsOverrides(overrides) {
+  if (!overrides)
+    return 0;
+  let count = 0;
+  if (overrides.tui) {
+    if (overrides.tui.quotaIndicator !== undefined)
+      count += 1;
+    if (overrides.tui.sidebar !== undefined)
+      count += 1;
+    if (overrides.tui.commands !== undefined)
+      count += 1;
+  }
+  if (overrides.gui) {
+    if (overrides.gui.quotaPill !== undefined)
+      count += 1;
+    if (overrides.gui.commands !== undefined)
+      count += 1;
+  }
+  if (overrides.updates?.autoCheck !== undefined)
+    count += 1;
+  if (overrides.codeMode) {
+    if (overrides.codeMode.enabled !== undefined)
+      count += 1;
+    if (overrides.codeMode.mcpAllow !== undefined)
+      count += 1;
+    if (overrides.codeMode.mcpDeny !== undefined)
+      count += 1;
+  }
+  if (overrides.skills !== undefined)
+    count += 1;
+  if (overrides.worktrees !== undefined)
+    count += 1;
+  if (overrides.quotaBridge) {
+    if (overrides.quotaBridge.enabled !== undefined)
+      count += 1;
+    if (overrides.quotaBridge.hasTokenOverride === true)
+      count += 1;
+  }
+  if (overrides.authMethod !== undefined)
+    count += 1;
+  if (overrides.mcpForward) {
+    if (overrides.mcpForward.enabled !== undefined)
+      count += 1;
+    if (overrides.mcpForward.allow !== undefined)
+      count += 1;
+    if (overrides.mcpForward.deny !== undefined)
+      count += 1;
+  }
+  return count;
+}
 
 // src/gui.ts
 var QUOTA_REFRESH_MS = 5 * 60 * 1000;
@@ -940,13 +1820,31 @@ var gui_default = import_gui.Plugin.define({
         pushedQuotas: {},
         blocks: {},
         alerts: {},
-        updateAvailable: false
+        updateAvailable: false,
+        updateStatus: "idle",
+        effectiveGui: {
+          quotaPill: opts.quotaPill,
+          commands: opts.commands
+        },
+        settingsSnapshot: undefined,
+        settingsServerId: undefined,
+        settingsLoading: false,
+        settingsSaving: false,
+        settingsError: undefined,
+        settingsNeedsRefresh: false,
+        tokenDraft: ""
       }
     });
     const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
     const updatePrefsStore = ctx.stores?.updatePrefs;
     let updateStatus = "idle";
     let autoUpdateTimer;
+    function setUpdateStatus(next) {
+      updateStatus = next;
+      updateGuiState((draft) => {
+        draft.updateStatus = next;
+      });
+    }
     function getUpdatePrefs() {
       const value = updatePrefsStore?.value;
       return {
@@ -959,6 +1857,10 @@ var gui_default = import_gui.Plugin.define({
         fallbackUpdatePrefs.autoCheck = patch.autoCheck;
       if (typeof patch.lastCheckedAt === "number")
         fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
+      if (patch.autoCheck === false && autoUpdateTimer !== undefined) {
+        clearTimeout(autoUpdateTimer);
+        autoUpdateTimer = undefined;
+      }
       if (!updatePrefsStore)
         return;
       updatePrefsStore.update((draft) => {
@@ -969,9 +1871,17 @@ var gui_default = import_gui.Plugin.define({
         return;
       });
     }
+    function isCommandsEnabled() {
+      return guiState.effectiveGui?.commands ?? opts.commands;
+    }
+    function isQuotaPillEnabled() {
+      return guiState.effectiveGui?.quotaPill ?? opts.quotaPill;
+    }
     const lastQuotaFetchByServer = new Map;
     const lastClientByServer = new Map;
     let stopActiveSubscription;
+    let stopActiveSettingsSubscription;
+    let activeSettingsConnection;
     function bumpRefreshTick() {
       updateGuiState((draft) => {
         draft.refreshTick += 1;
@@ -1025,6 +1935,24 @@ var gui_default = import_gui.Plugin.define({
         }
       });
     }
+    function applySettingsSnapshot(serverId, snapshot, options) {
+      setUpdatePrefs({ autoCheck: snapshot.effective.updates.autoCheck });
+      updateGuiState((draft) => {
+        draft.settingsSnapshot = snapshot;
+        draft.settingsServerId = serverId;
+        draft.settingsError = undefined;
+        draft.effectiveGui = {
+          quotaPill: snapshot.effective.gui.quotaPill,
+          commands: snapshot.effective.gui.commands
+        };
+        if (options?.requiresRefresh) {
+          draft.settingsNeedsRefresh = true;
+        }
+        if (options?.clearTokenDraft) {
+          draft.tokenDraft = "";
+        }
+      });
+    }
     function stopSubscription() {
       const stop = stopActiveSubscription;
       stopActiveSubscription = undefined;
@@ -1034,8 +1962,49 @@ var gui_default = import_gui.Plugin.define({
         stop();
       } catch {}
     }
+    function stopSettingsSubscription() {
+      const stop = stopActiveSettingsSubscription;
+      stopActiveSettingsSubscription = undefined;
+      activeSettingsConnection = undefined;
+      if (!stop)
+        return;
+      try {
+        stop();
+      } catch {}
+    }
     function resolveTarget(session, signal) {
       return resolveGuiRpcTarget(session ?? ctx.sessions.current(), ctx.client, signal);
+    }
+    function resolveSettingsTarget(conn, signal) {
+      const session = ctx.sessions.current();
+      if (conn) {
+        const directory = resolveGuiSessionDirectory(session);
+        const options = directory || signal ? {
+          ...directory ? { location: { directory } } : {},
+          ...signal ? { signal } : {}
+        } : undefined;
+        return {
+          client: conn.client,
+          serverId: conn.serverId,
+          ...directory ? { directory } : {},
+          ...options ? { options } : {}
+        };
+      }
+      const fallbackConn = activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
+      if (fallbackConn) {
+        const directory = resolveGuiSessionDirectory(session);
+        const options = directory || signal ? {
+          ...directory ? { location: { directory } } : {},
+          ...signal ? { signal } : {}
+        } : undefined;
+        return {
+          client: fallbackConn.client,
+          serverId: fallbackConn.serverId,
+          ...directory ? { directory } : {},
+          ...options ? { options } : {}
+        };
+      }
+      return resolveTarget(session, signal);
     }
     function activeAgySession() {
       const session = ctx.sessions.current();
@@ -1043,6 +2012,200 @@ var gui_default = import_gui.Plugin.define({
       if (!session || model?.providerID !== GUI_PROVIDER_ID)
         return;
       return session;
+    }
+    async function fetchSettings(conn, options) {
+      const combinedSignal = combineAbortSignals(ctx.signal, options?.signal);
+      const target = resolveSettingsTarget(conn, combinedSignal);
+      const rpc = target.client.rpc(AgyRpc);
+      if (typeof rpc?.getSettings !== "function")
+        return;
+      if (!options?.silent) {
+        updateGuiState((draft) => {
+          draft.settingsLoading = true;
+          draft.settingsError = undefined;
+        });
+      }
+      try {
+        const raw = await rpc.getSettings({}, target.options);
+        if (combinedSignal?.aborted || ctx.signal.aborted)
+          return;
+        const parsed = parseSettingsSnapshot(raw);
+        if (!parsed) {
+          if (!options?.silent) {
+            updateGuiState((draft) => {
+              draft.settingsError = "Received an invalid settings payload from the Antigravity server.";
+            });
+          }
+          return;
+        }
+        applySettingsSnapshot(target.serverId, parsed);
+        return parsed;
+      } catch (err) {
+        if (combinedSignal?.aborted || ctx.signal.aborted)
+          return;
+        if (!options?.silent) {
+          const message = formatSettingsError(err);
+          updateGuiState((draft) => {
+            draft.settingsError = message;
+          });
+        }
+        return;
+      } finally {
+        if (!options?.silent && !ctx.signal.aborted) {
+          updateGuiState((draft) => {
+            draft.settingsLoading = false;
+          });
+        }
+      }
+    }
+    async function mutateSettings(patch, options) {
+      if (ctx.signal.aborted || guiState.settingsSaving)
+        return false;
+      const target = resolveSettingsTarget(undefined, ctx.signal);
+      const rpc = target.client.rpc(AgyRpc);
+      if (typeof rpc?.updateSettings !== "function") {
+        const message = "This server does not support Antigravity settings updates.";
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        ctx.toast.show({
+          title: "Antigravity Settings",
+          description: message,
+          variant: "error"
+        });
+        return false;
+      }
+      updateGuiState((draft) => {
+        draft.settingsSaving = true;
+        draft.settingsError = undefined;
+      });
+      try {
+        const raw = await rpc.updateSettings(patch, target.options);
+        if (ctx.signal.aborted)
+          return false;
+        const parsed = parseSettingsChangedEvent(raw);
+        if (!parsed) {
+          throw new Error("Received an invalid settings response from the Antigravity server.");
+        }
+        applySettingsSnapshot(target.serverId, parsed, {
+          requiresRefresh: parsed.requiresRefresh,
+          clearTokenDraft: options?.clearTokenDraft
+        });
+        if (parsed.requiresRefresh) {
+          ctx.toast.show({
+            title: "Antigravity Settings",
+            description: "Saved. Changes apply to new ACP sessions — run /agy-refresh in active sessions.",
+            variant: "default"
+          });
+        } else if (options?.successMessage) {
+          ctx.toast.show({
+            title: "Antigravity Settings",
+            description: options.successMessage,
+            variant: "success"
+          });
+        }
+        return true;
+      } catch (err) {
+        if (ctx.signal.aborted)
+          return false;
+        const message = formatSettingsError(err);
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        ctx.toast.show({
+          title: "Antigravity Settings",
+          description: message,
+          variant: "error"
+        });
+        return false;
+      } finally {
+        if (!ctx.signal.aborted) {
+          updateGuiState((draft) => {
+            draft.settingsSaving = false;
+          });
+        }
+      }
+    }
+    async function resetAllSettings() {
+      if (ctx.signal.aborted || guiState.settingsSaving)
+        return false;
+      const confirmed = await ctx.dialogs.confirm({
+        title: "Reset Antigravity settings?",
+        description: "This clears all saved Antigravity setting overrides and reverts to opencode.jsonc and defaults.",
+        confirm: "Reset overrides",
+        cancel: "Cancel"
+      });
+      if (ctx.signal.aborted || !confirmed)
+        return false;
+      const target = resolveSettingsTarget(undefined, ctx.signal);
+      const rpc = target.client.rpc(AgyRpc);
+      if (typeof rpc?.resetSettings !== "function") {
+        const message = "This server does not support resetting Antigravity settings.";
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        ctx.toast.show({
+          title: "Antigravity Settings",
+          description: message,
+          variant: "error"
+        });
+        return false;
+      }
+      updateGuiState((draft) => {
+        draft.settingsSaving = true;
+        draft.settingsError = undefined;
+      });
+      try {
+        const raw = await rpc.resetSettings({}, target.options);
+        if (ctx.signal.aborted)
+          return false;
+        const parsed = parseSettingsChangedEvent(raw);
+        if (!parsed) {
+          throw new Error("Received an invalid settings response from the Antigravity server.");
+        }
+        applySettingsSnapshot(target.serverId, parsed, {
+          requiresRefresh: parsed.requiresRefresh,
+          clearTokenDraft: true
+        });
+        ctx.toast.show({
+          title: "Antigravity Settings Reset",
+          description: parsed.requiresRefresh ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes." : "Saved overrides cleared and reverted to opencode.jsonc and defaults.",
+          variant: "success"
+        });
+        return true;
+      } catch (err) {
+        if (ctx.signal.aborted)
+          return false;
+        const message = formatSettingsError(err);
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        ctx.toast.show({
+          title: "Antigravity Settings",
+          description: message,
+          variant: "error"
+        });
+        return false;
+      } finally {
+        if (!ctx.signal.aborted) {
+          updateGuiState((draft) => {
+            draft.settingsSaving = false;
+          });
+        }
+      }
+    }
+    async function saveQuotaBridgeToken() {
+      const validation = validateQuotaBridgeTokenInput(guiState.tokenDraft);
+      if (!validation.valid) {
+        updateGuiState((draft) => {
+          draft.settingsError = validation.error;
+        });
+        return;
+      }
+      await mutateSettings({ quotaBridge: { token: validation.trimmed } }, { clearTokenDraft: true, successMessage: "Quota bridge token updated." });
+    }
+    async function clearQuotaBridgeToken() {
+      await mutateSettings({ quotaBridge: { token: null } }, { clearTokenDraft: true, successMessage: "Quota bridge token override cleared." });
     }
     async function copyToClipboard(text, title) {
       if (typeof ctx.system?.copy !== "function")
@@ -1187,6 +2350,9 @@ var gui_default = import_gui.Plugin.define({
         await target.client.rpc(AgyRpc).reset({ sessionID: target.sessionID }, target.options);
         if (ctx.signal.aborted)
           return;
+        updateGuiState((draft) => {
+          draft.settingsNeedsRefresh = false;
+        });
         ctx.toast.show({
           title: "Antigravity ACP session refreshed",
           description: "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
@@ -1215,7 +2381,7 @@ var gui_default = import_gui.Plugin.define({
         }
         return;
       }
-      updateStatus = "checking";
+      setUpdateStatus("checking");
       try {
         const target = resolveTarget(options.session, ctx.signal);
         const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
@@ -1275,7 +2441,7 @@ var gui_default = import_gui.Plugin.define({
           });
           if (ctx.signal.aborted || !confirmed)
             return;
-          updateStatus = "updating";
+          setUpdateStatus("updating");
           const loadingToast = ctx.toast.show({
             title: "Updating opencode-agy-client",
             description: "Downloading and installing update...",
@@ -1318,7 +2484,7 @@ var gui_default = import_gui.Plugin.define({
           });
         }
       } finally {
-        updateStatus = "idle";
+        setUpdateStatus("idle");
       }
     }
     function toggleAutoUpdateCheck() {
@@ -1329,233 +2495,845 @@ var gui_default = import_gui.Plugin.define({
         description: next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.",
         variant: "default"
       });
+      const target = resolveSettingsTarget(undefined, ctx.signal);
+      const rpc = target.client.rpc(AgyRpc);
+      if (typeof rpc?.updateSettings === "function") {
+        rpc.updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
+          if (ctx.signal.aborted)
+            return;
+          const parsed = parseSettingsChangedEvent(raw);
+          if (parsed)
+            applySettingsSnapshot(target.serverId, parsed);
+        }).catch(() => {});
+      }
     }
-    if (opts.commands) {
-      ctx.add(import_gui.Command, {
-        id: "status",
-        title: "Antigravity: Show status",
-        description: "Show Antigravity ACP bridge and session status",
-        keywords: "antigravity agy acp status",
-        group: "Antigravity",
-        section: "session",
-        run: () => runStatus(false)
+    import_gui.createKeyed(() => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client), (conn) => {
+      stopSettingsSubscription();
+      activeSettingsConnection = conn;
+      const subController = new AbortController;
+      const onPluginAbort = () => subController.abort();
+      ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
+      const unsubscribeSettings = subscribeAgySettingsChanged(conn.data, (event) => {
+        if (subController.signal.aborted)
+          return;
+        applySettingsSnapshot(conn.serverId, event, {
+          requiresRefresh: event.requiresRefresh
+        });
       });
-      ctx.add(import_gui.Command, {
-        id: "status.verbose",
-        title: "Antigravity: Show verbose status",
-        description: "Show detailed Antigravity ACP diagnostics and session state",
-        keywords: "antigravity agy acp status verbose diagnostics",
-        group: "Antigravity",
-        section: "session",
-        run: () => runStatus(true)
+      const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
+        if (subController.signal.aborted)
+          return;
+        fetchSettings(conn, { silent: true, signal: subController.signal });
       });
-      ctx.add(import_gui.Command, {
-        id: "quota",
-        title: "Antigravity: Show quota",
-        description: "Fetch and display remaining Antigravity model quota",
-        keywords: "antigravity agy quota usage limits",
-        group: "Antigravity",
-        section: "model",
-        run: () => runQuota()
+      fetchSettings(conn, { silent: true, signal: subController.signal });
+      stopActiveSettingsSubscription = () => {
+        ctx.signal.removeEventListener("abort", onPluginAbort);
+        subController.abort();
+        unsubscribeSettings();
+        unsubscribeReconnect();
+      };
+    }, {
+      equals: isSameGuiServerConnection,
+      otherwise: () => {
+        stopSettingsSubscription();
+      }
+    });
+    ctx.add(import_gui.Command, {
+      id: "status",
+      title: "Antigravity: Show status",
+      description: "Show Antigravity ACP bridge and session status",
+      keywords: "antigravity agy acp status",
+      group: "Antigravity",
+      section: "session",
+      get enabled() {
+        return isCommandsEnabled();
+      },
+      run: () => runStatus(false)
+    });
+    ctx.add(import_gui.Command, {
+      id: "status.verbose",
+      title: "Antigravity: Show verbose status",
+      description: "Show detailed Antigravity ACP diagnostics and session state",
+      keywords: "antigravity agy acp status verbose diagnostics",
+      group: "Antigravity",
+      section: "session",
+      get enabled() {
+        return isCommandsEnabled();
+      },
+      run: () => runStatus(true)
+    });
+    ctx.add(import_gui.Command, {
+      id: "quota",
+      title: "Antigravity: Show quota",
+      description: "Fetch and display remaining Antigravity model quota",
+      keywords: "antigravity agy quota usage limits",
+      group: "Antigravity",
+      section: "model",
+      get enabled() {
+        return isCommandsEnabled();
+      },
+      run: () => runQuota()
+    });
+    ctx.add(import_gui.Command, {
+      id: "refresh",
+      title: "Antigravity: Refresh ACP session",
+      description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
+      keywords: "antigravity agy acp refresh reset restart",
+      group: "Antigravity",
+      section: "session",
+      get enabled() {
+        return isCommandsEnabled();
+      },
+      run: () => runRefresh()
+    });
+    ctx.add(import_gui.Command, {
+      id: "update.check",
+      title: "Antigravity: Check for updates",
+      description: "Check for opencode-agy-client updates and install if available",
+      keywords: "antigravity agy update upgrade version check",
+      group: "Antigravity",
+      section: "general",
+      get enabled() {
+        return isCommandsEnabled();
+      },
+      run: () => runCheckForUpdates({ manual: true })
+    });
+    ctx.add(import_gui.Command, () => ({
+      id: "update.auto",
+      title: getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
+      description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+      keywords: "antigravity agy update auto check toggle",
+      group: "Antigravity",
+      section: "general",
+      enabled: isCommandsEnabled(),
+      run: () => toggleAutoUpdateCheck()
+    }));
+    const quotaFetch = import_gui.createLatest(() => {
+      if (!isQuotaPillEnabled())
+        return;
+      const session = activeAgySession();
+      const conn = resolveGuiServerConnection(session, ctx.servers, ctx.client);
+      if (!session || !conn)
+        return;
+      if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now()))
+        return;
+      const tick = typeof guiState.refreshTick === "number" ? guiState.refreshTick : 0;
+      return buildQuotaRequestKey(GUI_PROVIDER_ID, conn.serverId, resolveGuiSessionDirectory(session), tick);
+    }, async (key, signal) => {
+      if (typeof key !== "string")
+        return;
+      const parsed = parseQuotaRequestKey(key);
+      const liveServer = ctx.servers.get(parsed.serverId);
+      if (liveServer && liveServer.connected !== true)
+        return;
+      const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
+      const combinedSignal = combineAbortSignals(ctx.signal, signal);
+      const options = parsed.directory || combinedSignal ? {
+        ...parsed.directory ? { location: { directory: parsed.directory } } : {},
+        ...combinedSignal ? { signal: combinedSignal } : {}
+      } : undefined;
+      try {
+        const raw = await serverClient.rpc(AgyRpc).quota({}, options);
+        const res = parseQuotaResponse(raw);
+        const now = Date.now();
+        lastQuotaFetchByServer.set(parsed.serverId, now);
+        updateGuiState((draft) => {
+          draft.blocks ??= {};
+          draft.alerts ??= {};
+          delete draft.blocks[parsed.serverId];
+          delete draft.alerts[parsed.serverId];
+        });
+        return {
+          serverId: parsed.serverId,
+          entries: res.entries.map((entry) => ({ ...entry })),
+          updatedAt: now
+        };
+      } catch (err) {
+        if (!combinedSignal?.aborted) {
+          applyServerError(parsed.serverId, err);
+        }
+        throw err;
+      }
+    });
+    import_gui.createKeyed(() => {
+      if (!isQuotaPillEnabled())
+        return;
+      return resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client);
+    }, (conn) => {
+      stopSubscription();
+      const subController = new AbortController;
+      const onPluginAbort = () => subController.abort();
+      ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
+      const syncServerAfterReconnect = (skipDebounce = false) => {
+        if (subController.signal.aborted)
+          return;
+        if (!skipDebounce) {
+          const lastFetch = lastQuotaFetchByServer.get(conn.serverId) ?? 0;
+          if (lastFetch > 0 && Date.now() - lastFetch < RECONNECT_DEBOUNCE_MS)
+            return;
+        }
+        (async () => {
+          const statusRaw = await conn.client.rpc(AgyRpc).status({}, { signal: subController.signal }).catch(() => {
+            return;
+          });
+          if (subController.signal.aborted)
+            return;
+          const block = parseBlockState(statusRaw?.block);
+          if (block) {
+            applyServerBlock(conn.serverId, block);
+            if (isBlockActive(block, Date.now()))
+              return;
+          }
+          bumpRefreshTick();
+        })();
+      };
+      const previousClient = lastClientByServer.get(conn.serverId);
+      lastClientByServer.set(conn.serverId, conn.client);
+      if (previousClient !== undefined && previousClient !== conn.client) {
+        syncServerAfterReconnect(true);
+      }
+      const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
+        onQuotaUpdated: (payload) => {
+          if (subController.signal.aborted)
+            return;
+          applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
+        },
+        onStateChanged: (block) => {
+          if (subController.signal.aborted)
+            return;
+          const wasBlocked = isBlockActive(guiState.blocks?.[conn.serverId], Date.now());
+          applyServerBlock(conn.serverId, block);
+          if (block.kind === "none" && wasBlocked) {
+            bumpRefreshTick();
+          }
+        }
       });
-      ctx.add(import_gui.Command, {
-        id: "refresh",
-        title: "Antigravity: Refresh ACP session",
-        description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
-        keywords: "antigravity agy acp refresh reset restart",
-        group: "Antigravity",
-        section: "session",
-        run: () => runRefresh()
+      const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
+        syncServerAfterReconnect(false);
       });
-      ctx.add(import_gui.Command, {
-        id: "update.check",
-        title: "Antigravity: Check for updates",
-        description: "Check for opencode-agy-client updates and install if available",
-        keywords: "antigravity agy update upgrade version check",
-        group: "Antigravity",
-        section: "general",
-        run: () => runCheckForUpdates({ manual: true })
-      });
-      ctx.add(import_gui.Command, () => ({
-        id: "update.auto",
-        title: getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
-        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
-        keywords: "antigravity agy update auto check toggle",
-        group: "Antigravity",
-        section: "general",
-        run: () => toggleAutoUpdateCheck()
-      }));
-    }
-    if (opts.quotaPill) {
-      const quotaFetch = import_gui.createLatest(() => {
-        const session = activeAgySession();
-        const conn = resolveGuiServerConnection(session, ctx.servers, ctx.client);
-        if (!session || !conn)
+      const timer = setInterval(() => {
+        if (subController.signal.aborted)
+          return;
+        const live = ctx.servers.get(conn.serverId);
+        if (live && live.connected !== true)
           return;
         if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now()))
           return;
-        const tick = typeof guiState.refreshTick === "number" ? guiState.refreshTick : 0;
-        return buildQuotaRequestKey(GUI_PROVIDER_ID, conn.serverId, resolveGuiSessionDirectory(session), tick);
-      }, async (key, signal) => {
-        if (typeof key !== "string")
-          return;
-        const parsed = parseQuotaRequestKey(key);
-        const liveServer = ctx.servers.get(parsed.serverId);
-        if (liveServer && liveServer.connected !== true)
-          return;
-        const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
-        const combinedSignal = combineAbortSignals(ctx.signal, signal);
-        const options = parsed.directory || combinedSignal ? {
-          ...parsed.directory ? { location: { directory: parsed.directory } } : {},
-          ...combinedSignal ? { signal: combinedSignal } : {}
-        } : undefined;
-        try {
-          const raw = await serverClient.rpc(AgyRpc).quota({}, options);
-          const res = parseQuotaResponse(raw);
-          const now = Date.now();
-          lastQuotaFetchByServer.set(parsed.serverId, now);
-          updateGuiState((draft) => {
-            draft.blocks ??= {};
-            draft.alerts ??= {};
-            delete draft.blocks[parsed.serverId];
-            delete draft.alerts[parsed.serverId];
-          });
-          return {
-            serverId: parsed.serverId,
-            entries: res.entries.map((entry) => ({ ...entry })),
-            updatedAt: now
-          };
-        } catch (err) {
-          if (!combinedSignal?.aborted) {
-            applyServerError(parsed.serverId, err);
-          }
-          throw err;
-        }
-      });
-      import_gui.createKeyed(() => resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client), (conn) => {
+        bumpRefreshTick();
+      }, QUOTA_REFRESH_MS);
+      stopActiveSubscription = () => {
+        clearInterval(timer);
+        ctx.signal.removeEventListener("abort", onPluginAbort);
+        subController.abort();
+        unsubscribeRpc();
+        unsubscribeReconnect();
+      };
+    }, {
+      equals: isSameGuiServerConnection,
+      otherwise: () => {
         stopSubscription();
-        const subController = new AbortController;
-        const onPluginAbort = () => subController.abort();
-        ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
-        const syncServerAfterReconnect = (skipDebounce = false) => {
-          if (subController.signal.aborted)
-            return;
-          if (!skipDebounce) {
-            const lastFetch = lastQuotaFetchByServer.get(conn.serverId) ?? 0;
-            if (lastFetch > 0 && Date.now() - lastFetch < RECONNECT_DEBOUNCE_MS)
-              return;
+      }
+    });
+    ctx.add(import_gui.ComposerPill, {
+      id: "quota",
+      show(input) {
+        if (!isQuotaPillEnabled())
+          return;
+        const model = input.screen.composer.model();
+        if (model?.providerID !== GUI_PROVIDER_ID)
+          return;
+        const session = input.session;
+        const serverId = session.server.id;
+        const manual = guiState.manualQuotas?.[serverId];
+        const pushed = guiState.pushedQuotas?.[serverId];
+        const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual, pushed);
+        const isActiveServer = activeAgySession()?.server.id === serverId;
+        const now = Date.now();
+        const block = guiState.blocks?.[serverId];
+        const cooldownExpired = block?.kind === "cooldown" && !isBlockActive(block, now);
+        const storedAlert = cooldownExpired ? undefined : guiState.alerts?.[serverId];
+        const liveError = isActiveServer && quotaFetch.error !== undefined ? formatRpcError(quotaFetch.error) : undefined;
+        const alert = storedAlert ?? liveError;
+        return buildComposerPillView({
+          providerID: model.providerID,
+          modelID: model.modelID,
+          entries,
+          loading: isActiveServer && quotaFetch.loading,
+          hasError: Boolean(alert) || isActiveServer && quotaFetch.error !== undefined,
+          ...block ? { block } : {},
+          ...alert ? { alert } : {},
+          updateAvailable: Boolean(guiState.updateAvailable),
+          nowMs: now,
+          actions: {
+            showStatus: () => {
+              runStatus(false, session);
+            },
+            showVerboseStatus: () => {
+              runStatus(true, session);
+            },
+            showQuota: () => {
+              runQuota(session);
+            },
+            refreshSession: () => {
+              runRefresh(session);
+            },
+            checkForUpdates: () => {
+              runCheckForUpdates({ manual: true, session });
+            }
           }
-          (async () => {
-            const statusRaw = await conn.client.rpc(AgyRpc).status({}, { signal: subController.signal }).catch(() => {
-              return;
+        });
+      }
+    });
+    function renderMcpServerRow(row, scope, onChangeMode) {
+      const ui = ctx.ui;
+      const scopeLabel = scope === "codeMode" ? "Code Mode" : "ACP MCP forwarding";
+      return import_solid_js.createComponent(ui.SettingsRow, {
+        title: row.name,
+        description: row.description,
+        get children() {
+          if (!row.available) {
+            return import_solid_js.createComponent(ui.Button, {
+              variant: "ghost",
+              size: "small",
+              icon: "trash",
+              get disabled() {
+                return guiState.settingsSaving;
+              },
+              onClick: () => onChangeMode(row.name, "default"),
+              children: "Remove"
             });
-            if (subController.signal.aborted)
-              return;
-            const block = parseBlockState(statusRaw?.block);
-            if (block) {
-              applyServerBlock(conn.serverId, block);
-              if (isBlockActive(block, Date.now()))
-                return;
-            }
-            bumpRefreshTick();
-          })();
-        };
-        const previousClient = lastClientByServer.get(conn.serverId);
-        lastClientByServer.set(conn.serverId, conn.client);
-        if (previousClient !== undefined && previousClient !== conn.client) {
-          syncServerAfterReconnect(true);
-        }
-        const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
-          onQuotaUpdated: (payload) => {
-            if (subController.signal.aborted)
-              return;
-            applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
-          },
-          onStateChanged: (block) => {
-            if (subController.signal.aborted)
-              return;
-            const wasBlocked = isBlockActive(guiState.blocks?.[conn.serverId], Date.now());
-            applyServerBlock(conn.serverId, block);
-            if (block.kind === "none" && wasBlocked) {
-              bumpRefreshTick();
-            }
           }
-        });
-        const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
-          syncServerAfterReconnect(false);
-        });
-        const timer = setInterval(() => {
-          if (subController.signal.aborted)
-            return;
-          const live = ctx.servers.get(conn.serverId);
-          if (live && live.connected !== true)
-            return;
-          if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now()))
-            return;
-          bumpRefreshTick();
-        }, QUOTA_REFRESH_MS);
-        stopActiveSubscription = () => {
-          clearInterval(timer);
-          ctx.signal.removeEventListener("abort", onPluginAbort);
-          subController.abort();
-          unsubscribeRpc();
-          unsubscribeReconnect();
-        };
-      }, {
-        equals: isSameGuiServerConnection,
-        otherwise: () => {
-          stopSubscription();
-        }
-      });
-      ctx.add(import_gui.ComposerPill, {
-        id: "quota",
-        show(input) {
-          const model = input.screen.composer.model();
-          if (model?.providerID !== GUI_PROVIDER_ID)
-            return;
-          const session = input.session;
-          const serverId = session.server.id;
-          const manual = guiState.manualQuotas?.[serverId];
-          const pushed = guiState.pushedQuotas?.[serverId];
-          const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual, pushed);
-          const isActiveServer = activeAgySession()?.server.id === serverId;
-          const now = Date.now();
-          const block = guiState.blocks?.[serverId];
-          const cooldownExpired = block?.kind === "cooldown" && !isBlockActive(block, now);
-          const storedAlert = cooldownExpired ? undefined : guiState.alerts?.[serverId];
-          const liveError = isActiveServer && quotaFetch.error !== undefined ? formatRpcError(quotaFetch.error) : undefined;
-          const alert = storedAlert ?? liveError;
-          return buildComposerPillView({
-            providerID: model.providerID,
-            modelID: model.modelID,
-            entries,
-            loading: isActiveServer && quotaFetch.loading,
-            hasError: Boolean(alert) || isActiveServer && quotaFetch.error !== undefined,
-            ...block ? { block } : {},
-            ...alert ? { alert } : {},
-            updateAvailable: Boolean(guiState.updateAvailable),
-            nowMs: now,
-            actions: {
-              showStatus: () => {
-                runStatus(false, session);
-              },
-              showVerboseStatus: () => {
-                runStatus(true, session);
-              },
-              showQuota: () => {
-                runQuota(session);
-              },
-              refreshSession: () => {
-                runRefresh(session);
-              },
-              checkForUpdates: () => {
-                runCheckForUpdates({ manual: true, session });
-              }
-            }
+          return import_solid_js.createComponent(ui.Select, {
+            label: `${row.name} (${scopeLabel})`,
+            options: MCP_ACCESS_SELECT_OPTIONS,
+            value: row.mode,
+            get disabled() {
+              return guiState.settingsSaving || !row.eligible && row.mode === "default";
+            },
+            onChange: (nextMode) => onChangeMode(row.name, nextMode)
           });
         }
       });
     }
+    ctx.add(import_gui.SettingsPage, {
+      id: AGY_SETTINGS_PAGE_ID,
+      title: "Antigravity",
+      icon: "sliders",
+      entries: AGY_SETTINGS_SEARCH_ENTRIES,
+      render() {
+        const ui = ctx.ui;
+        if (!ui?.SettingsLayout || !ui?.SettingsSection || !ui?.SettingsRow) {
+          return;
+        }
+        if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
+          fetchSettings(undefined, { silent: false });
+        }
+        return import_solid_js.createComponent(ui.SettingsLayout, {
+          title: "Antigravity",
+          description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over opencode.jsonc.",
+          actions: [
+            import_solid_js.createComponent(ui.Button, {
+              variant: "neutral",
+              size: "small",
+              icon: "refresh",
+              get busy() {
+                return guiState.settingsLoading;
+              },
+              get disabled() {
+                return guiState.settingsSaving;
+              },
+              onClick: () => {
+                fetchSettings(undefined, { silent: false });
+              },
+              children: "Refresh"
+            }),
+            import_solid_js.createComponent(ui.Button, {
+              variant: "danger",
+              size: "small",
+              icon: "reset",
+              get disabled() {
+                return guiState.settingsSaving || countSettingsOverrides(guiState.settingsSnapshot?.overrides) === 0;
+              },
+              onClick: () => {
+                resetAllSettings();
+              },
+              children: "Reset all"
+            })
+          ],
+          get children() {
+            const snapshot = guiState.settingsSnapshot;
+            if (!snapshot) {
+              if (guiState.settingsError) {
+                return import_solid_js.createComponent(ui.SettingsSection, {
+                  title: "Status",
+                  get children() {
+                    return import_solid_js.createComponent(ui.SettingsRow, {
+                      title: "Unable to load Antigravity settings",
+                      description: guiState.settingsError,
+                      get children() {
+                        return import_solid_js.createComponent(ui.Button, {
+                          variant: "neutral",
+                          icon: "refresh",
+                          onClick: () => {
+                            fetchSettings(undefined, { silent: false });
+                          },
+                          children: "Retry"
+                        });
+                      }
+                    });
+                  }
+                });
+              }
+              return import_solid_js.createComponent(ui.SettingsSection, {
+                title: "Status",
+                get children() {
+                  return import_solid_js.createComponent(ui.SettingsRow, {
+                    title: "Loading Antigravity settings…",
+                    description: "Fetching effective configuration and available MCP servers.",
+                    get children() {
+                      return ui.Loader ? import_solid_js.createComponent(ui.Loader, { size: "small" }) : undefined;
+                    }
+                  });
+                }
+              });
+            }
+            const effective = snapshot.effective;
+            const overrides = snapshot.overrides;
+            const tokenInfo = snapshot.quotaBridgeToken;
+            const overrideCount = countSettingsOverrides(overrides);
+            const codeModeRows = buildMcpServerRows(snapshot.availableMcpServers, effective.codeMode.mcpAllow, effective.codeMode.mcpDeny, "codeMode");
+            const mcpForwardRows = buildMcpServerRows(snapshot.availableMcpServers, effective.mcpForward.allow, effective.mcpForward.deny, "mcpForward");
+            const sections = [];
+            if (guiState.settingsError || guiState.settingsNeedsRefresh) {
+              sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+                title: "Notice",
+                get children() {
+                  const noticeRows = [];
+                  if (guiState.settingsError) {
+                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                      title: "Settings error",
+                      description: guiState.settingsError
+                    }));
+                  }
+                  if (guiState.settingsNeedsRefresh) {
+                    const activeSession = ctx.sessions.current();
+                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                      title: "Active ACP sessions need refresh",
+                      description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions.",
+                      get children() {
+                        return activeSession ? import_solid_js.createComponent(ui.Button, {
+                          variant: "contrast",
+                          size: "small",
+                          icon: "refresh",
+                          onClick: () => {
+                            runRefresh(activeSession);
+                          },
+                          children: "Refresh active session"
+                        }) : undefined;
+                      }
+                    }));
+                  }
+                  return noticeRows;
+                }
+              }));
+            }
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Desktop & TUI",
+              footer: "UI changes apply immediately without restarting active sessions.",
+              get children() {
+                return [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-gui-quota-pill",
+                    title: "Desktop quota pill",
+                    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Desktop quota pill",
+                        hideLabel: true,
+                        checked: effective.gui.quotaPill,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ gui: { quotaPill: checked } });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-gui-commands",
+                    title: "Desktop command palette actions",
+                    description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Desktop command palette actions",
+                        hideLabel: true,
+                        checked: effective.gui.commands,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ gui: { commands: checked } });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-tui-quota-indicator",
+                    title: "TUI quota badge",
+                    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto yields to opencode-quota).",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Select, {
+                        label: "TUI quota badge",
+                        options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
+                        value: quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
+                        disabled: guiState.settingsSaving,
+                        onChange: (nextValue) => {
+                          mutateSettings({
+                            tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) }
+                          });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-tui-sidebar",
+                    title: "TUI sidebar quota panel",
+                    description: "Show Antigravity quota buckets and alerts in the TUI sidebar.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "TUI sidebar quota panel",
+                        hideLabel: true,
+                        checked: effective.tui.sidebar,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ tui: { sidebar: checked } });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-tui-commands",
+                    title: "TUI command palette actions",
+                    description: "Register Antigravity commands in the TUI command palette.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "TUI command palette actions",
+                        hideLabel: true,
+                        checked: effective.tui.commands,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ tui: { commands: checked } });
+                        }
+                      });
+                    }
+                  })
+                ];
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Updates",
+              get children() {
+                return [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-updates-auto-check",
+                    title: "Automatic update checks",
+                    description: "Check for opencode-agy-client npm package updates every 24 hours.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Automatic update checks",
+                        hideLabel: true,
+                        checked: effective.updates.autoCheck,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ updates: { autoCheck: checked } });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-updates-check-now",
+                    title: "Check for updates",
+                    description: guiState.updateAvailable ? "An opencode-agy-client update is available to install." : "Check npm for a newer opencode-agy-client release and install if available.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Button, {
+                        variant: guiState.updateAvailable ? "contrast" : "neutral",
+                        size: "small",
+                        icon: "download",
+                        busy: guiState.updateStatus !== "idle",
+                        onClick: () => {
+                          runCheckForUpdates({ manual: true });
+                        },
+                        children: guiState.updateAvailable ? "Install update" : "Check for updates"
+                      });
+                    }
+                  })
+                ];
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Bridges & Authentication",
+              footer: "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
+              get children() {
+                return [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-bridge-code-mode",
+                    title: "Code Mode bridge",
+                    description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Code Mode bridge",
+                        hideLabel: true,
+                        checked: effective.codeMode.enabled,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ codeMode: { enabled: checked } });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-bridge-skills",
+                    title: "Skills bridge",
+                    description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Skills bridge",
+                        hideLabel: true,
+                        checked: effective.skills,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ skills: checked });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-bridge-worktrees",
+                    title: "Worktrees bridge",
+                    description: "Expose the opencode-worktree MCP server for git worktree management.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Worktrees bridge",
+                        hideLabel: true,
+                        checked: effective.worktrees,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ worktrees: checked });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-bridge-auth-method",
+                    title: "Fallback authentication method",
+                    description: "Authentication method passed to agy acp when no explicit account login is configured.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Select, {
+                        label: "Fallback authentication method",
+                        options: AUTH_METHOD_SELECT_OPTIONS,
+                        value: effective.authMethod,
+                        disabled: guiState.settingsSaving,
+                        onChange: (nextAuth) => {
+                          mutateSettings({ authMethod: nextAuth });
+                        }
+                      });
+                    }
+                  })
+                ];
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Code Mode MCP Access",
+              footer: "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
+              get children() {
+                if (codeModeRows.length === 0) {
+                  return import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-codemode-mcp",
+                    title: "No OpenCode MCP servers detected",
+                    description: "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode."
+                  });
+                }
+                return [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-codemode-mcp",
+                    title: "Code Mode MCP allowlist & denylist",
+                    description: "Select Allow, Deny, or Default for each OpenCode MCP server."
+                  }),
+                  ...codeModeRows.map((row) => renderMcpServerRow(row, "codeMode", (serverName, mode) => {
+                    const updated = applyMcpServerMode(effective.codeMode.mcpAllow, effective.codeMode.mcpDeny, serverName, mode);
+                    mutateSettings({
+                      codeMode: {
+                        mcpAllow: updated.allow,
+                        mcpDeny: updated.deny
+                      }
+                    });
+                  }))
+                ];
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "ACP MCP Forwarding",
+              footer: "Forwarded MCP servers are passed directly to agy acp sessions. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
+              get children() {
+                const rows = [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-mcp-forward-enabled",
+                    title: "Enable MCP forwarding",
+                    description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Enable MCP forwarding",
+                        hideLabel: true,
+                        checked: effective.mcpForward.enabled,
+                        disabled: guiState.settingsSaving,
+                        onChange: (checked) => {
+                          mutateSettings({ mcpForward: { enabled: checked } });
+                        }
+                      });
+                    }
+                  })
+                ];
+                if (mcpForwardRows.length === 0) {
+                  rows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                    title: "No OpenCode MCP servers detected",
+                    description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists."
+                  }));
+                } else {
+                  for (const row of mcpForwardRows) {
+                    rows.push(renderMcpServerRow(row, "mcpForward", (serverName, mode) => {
+                      const updated = applyMcpServerMode(effective.mcpForward.allow, effective.mcpForward.deny, serverName, mode);
+                      mutateSettings({
+                        mcpForward: {
+                          allow: updated.allow,
+                          deny: updated.deny
+                        }
+                      });
+                    }));
+                  }
+                }
+                return rows;
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Quota Bridge",
+              footer: "Quota bridge changes apply immediately without restarting active sessions.",
+              get children() {
+                const canClearToken = !tokenInfo.readOnly && (overrides.quotaBridge?.hasTokenOverride === true || tokenInfo.source === "storage");
+                return [
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-quota-bridge-enabled",
+                    title: "Enable local quota bridge",
+                    description: "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers such as opencode-quota.",
+                    get children() {
+                      return import_solid_js.createComponent(ui.Switch, {
+                        label: "Enable local quota bridge",
+                        hideLabel: true,
+                        checked: effective.quotaBridge.enabled,
+                        get disabled() {
+                          return guiState.settingsSaving;
+                        },
+                        onChange: (checked) => {
+                          mutateSettings({ quotaBridge: { enabled: checked } }, {
+                            successMessage: checked ? "Local quota bridge enabled." : "Local quota bridge disabled."
+                          });
+                        }
+                      });
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-quota-bridge-token",
+                    title: "Quota bridge Bearer token",
+                    description: formatQuotaBridgeTokenDescription(tokenInfo),
+                    get children() {
+                      if (tokenInfo.readOnly) {
+                        return import_solid_js.createComponent(ui.TextInput, {
+                          label: "Quota bridge Bearer token",
+                          type: "password",
+                          value: "",
+                          placeholder: tokenInfo.masked ?? "Managed by environment",
+                          disabled: true,
+                          onInput: () => {}
+                        });
+                      }
+                      const controls = [
+                        import_solid_js.createComponent(ui.TextInput, {
+                          label: "Quota bridge Bearer token",
+                          type: "password",
+                          get value() {
+                            return guiState.tokenDraft;
+                          },
+                          placeholder: "Enter new token (32+ chars)",
+                          get disabled() {
+                            return guiState.settingsSaving;
+                          },
+                          get invalid() {
+                            const trimmed = guiState.tokenDraft.trim();
+                            return trimmed.length > 0 && !validateQuotaBridgeTokenInput(trimmed).valid;
+                          },
+                          onInput: (nextValue) => {
+                            updateGuiState((draft) => {
+                              draft.tokenDraft = nextValue;
+                            });
+                          },
+                          onSubmit: () => {
+                            saveQuotaBridgeToken();
+                          }
+                        }),
+                        import_solid_js.createComponent(ui.Button, {
+                          variant: "contrast",
+                          size: "small",
+                          get disabled() {
+                            return guiState.settingsSaving || !validateQuotaBridgeTokenInput(guiState.tokenDraft).valid;
+                          },
+                          onClick: () => {
+                            saveQuotaBridgeToken();
+                          },
+                          children: "Save"
+                        })
+                      ];
+                      if (canClearToken) {
+                        controls.push(import_solid_js.createComponent(ui.Button, {
+                          variant: "neutral",
+                          size: "small",
+                          get disabled() {
+                            return guiState.settingsSaving;
+                          },
+                          onClick: () => {
+                            clearQuotaBridgeToken();
+                          },
+                          children: "Clear"
+                        }));
+                      }
+                      return controls;
+                    }
+                  })
+                ];
+              }
+            }));
+            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              title: "Reset",
+              get children() {
+                return import_solid_js.createComponent(ui.SettingsRow, {
+                  id: "agy-settings-reset",
+                  title: "Reset Antigravity settings",
+                  description: overrideCount > 0 ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to opencode.jsonc and defaults.` : "No saved overrides; currently using opencode.jsonc and defaults.",
+                  get children() {
+                    return import_solid_js.createComponent(ui.Button, {
+                      variant: "danger",
+                      size: "small",
+                      icon: "reset",
+                      disabled: guiState.settingsSaving || overrideCount === 0,
+                      onClick: () => {
+                        resetAllSettings();
+                      },
+                      children: "Reset overrides"
+                    });
+                  }
+                });
+              }
+            }));
+            return sections;
+          }
+        });
+      }
+    });
     if (shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
       autoUpdateTimer = setTimeout(() => {
         if (!ctx.signal.aborted && shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
@@ -1568,6 +3346,10 @@ var gui_default = import_gui.Plugin.define({
         clearTimeout(autoUpdateTimer);
         autoUpdateTimer = undefined;
       }
+      updateGuiState((draft) => {
+        draft.tokenDraft = "";
+      });
+      stopSettingsSubscription();
       stopSubscription();
     };
   }
