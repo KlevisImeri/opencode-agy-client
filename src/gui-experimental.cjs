@@ -43,6 +43,7 @@ __export(exports_gui, {
 });
 module.exports = __toCommonJS(exports_gui);
 var import_gui = require("@opencode/plugin/gui");
+var import_effect = require("effect");
 var import_solid_js = require("solid-js");
 
 // src/rpc.ts
@@ -577,6 +578,80 @@ function subscribeAgyRpcEvents(data, handlers) {
     }
   };
 }
+var AGY_PLUGIN_ID = "opencode-agy-client";
+var UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+var AGY_TARGET_PATTERN = /^opencode-agy-client(?:@|$)/i;
+var AGY_LOCAL_PATH_PATTERN = /(?:^|[\\/])opencode-agy-client$/i;
+function extractPluginList(plugins) {
+  if (Array.isArray(plugins))
+    return plugins;
+  if (isRecord(plugins) && Array.isArray(plugins.data))
+    return plugins.data;
+  return [];
+}
+function matchesAgyPluginEntry(entry) {
+  if (entry.id === AGY_PLUGIN_ID)
+    return true;
+  if (!isRecord(entry.source))
+    return false;
+  const target = typeof entry.source.target === "string" ? entry.source.target.trim() : "";
+  if (target && AGY_TARGET_PATTERN.test(target))
+    return true;
+  const localPath = typeof entry.source.path === "string" ? entry.source.path.trim().replace(/[\\/]+$/, "") : "";
+  return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+}
+function findAgyPluginInstall(plugins) {
+  for (const item of extractPluginList(plugins)) {
+    if (!isRecord(item) || !matchesAgyPluginEntry(item))
+      continue;
+    const source = isRecord(item.source) ? item.source : undefined;
+    const sourceType = typeof source?.type === "string" && source.type.trim() ? source.type.trim() : undefined;
+    if (sourceType === "package") {
+      const target = typeof source?.target === "string" ? source.target.trim() : "";
+      if (target) {
+        const version = typeof source?.version === "string" && source.version.trim() ? source.version.trim() : undefined;
+        return {
+          kind: "package",
+          target,
+          ...version ? { version } : {},
+          outdated: source?.outdated === true,
+          updating: source?.updating === true
+        };
+      }
+    }
+    if (sourceType === "local") {
+      const localPath = typeof source?.path === "string" && source.path.trim() ? source.path.trim() : undefined;
+      return {
+        kind: "local",
+        ...localPath ? { path: localPath } : {}
+      };
+    }
+    return {
+      kind: "other",
+      ...sourceType ? { sourceType } : {}
+    };
+  }
+  return { kind: "not_found" };
+}
+function shouldRunAutoUpdateCheck(prefs, nowMs = Date.now(), intervalMs = UPDATE_CHECK_INTERVAL_MS) {
+  if (prefs?.autoCheck === false)
+    return false;
+  const lastCheckedAt = prefs?.lastCheckedAt;
+  if (typeof lastCheckedAt === "number" && Number.isFinite(lastCheckedAt) && lastCheckedAt > 0) {
+    if (nowMs - lastCheckedAt < intervalMs)
+      return false;
+  }
+  return true;
+}
+function formatUpdateAvailableMessage(version) {
+  return version ? `An update is available for ${AGY_PLUGIN_ID} (current: ${version}).` : `An update is available for ${AGY_PLUGIN_ID}.`;
+}
+function formatUpToDateMessage(version) {
+  return version ? `${AGY_PLUGIN_ID} is up to date (${version}).` : `${AGY_PLUGIN_ID} is up to date.`;
+}
+function formatLocalInstallMessage(localPath) {
+  return localPath ? `${AGY_PLUGIN_ID} is loaded from a local path (${localPath}); in-app updates apply only to package installs.` : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+}
 
 // src/gui-helpers.ts
 var GUI_PROVIDER_ID = "agy-client";
@@ -815,6 +890,21 @@ function buildComposerPillView(input) {
     icon: "refresh",
     run: input.actions.refreshSession
   });
+  if (input.actions.checkForUpdates) {
+    rows.push(input.updateAvailable ? {
+      id: "update",
+      label: "Update available",
+      detail: "Install",
+      icon: "download",
+      tone: "success",
+      run: input.actions.checkForUpdates
+    } : {
+      id: "update",
+      label: "Check for updates",
+      icon: "download",
+      run: input.actions.checkForUpdates
+    });
+  }
   return {
     label,
     icon,
@@ -827,7 +917,18 @@ function buildComposerPillView(input) {
 // src/gui.ts
 var QUOTA_REFRESH_MS = 5 * 60 * 1000;
 var RECONNECT_DEBOUNCE_MS = 2000;
+var AUTO_UPDATE_DELAY_MS = 1500;
+var UpdatePrefsSchema = import_effect.Schema.Struct({
+  autoCheck: import_effect.Schema.Boolean,
+  lastCheckedAt: import_effect.Schema.Number
+});
 var gui_default = import_gui.Plugin.define({
+  stores: {
+    updatePrefs: import_gui.Store.global(UpdatePrefsSchema, {
+      autoCheck: true,
+      lastCheckedAt: 0
+    })
+  },
   setup(ctx) {
     const opts = resolveGuiOptions(ctx.options);
     if (!opts.enabled)
@@ -838,9 +939,36 @@ var gui_default = import_gui.Plugin.define({
         manualQuotas: {},
         pushedQuotas: {},
         blocks: {},
-        alerts: {}
+        alerts: {},
+        updateAvailable: false
       }
     });
+    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const updatePrefsStore = ctx.stores?.updatePrefs;
+    let updateStatus = "idle";
+    let autoUpdateTimer;
+    function getUpdatePrefs() {
+      const value = updatePrefsStore?.value;
+      return {
+        autoCheck: typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck,
+        lastCheckedAt: typeof value?.lastCheckedAt === "number" && Number.isFinite(value.lastCheckedAt) ? value.lastCheckedAt : fallbackUpdatePrefs.lastCheckedAt
+      };
+    }
+    function setUpdatePrefs(patch) {
+      if (typeof patch.autoCheck === "boolean")
+        fallbackUpdatePrefs.autoCheck = patch.autoCheck;
+      if (typeof patch.lastCheckedAt === "number")
+        fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
+      if (!updatePrefsStore)
+        return;
+      updatePrefsStore.update((draft) => {
+        if (typeof patch.autoCheck === "boolean")
+          draft.autoCheck = patch.autoCheck;
+        if (typeof patch.lastCheckedAt === "number")
+          draft.lastCheckedAt = patch.lastCheckedAt;
+        return;
+      });
+    }
     const lastQuotaFetchByServer = new Map;
     const lastClientByServer = new Map;
     let stopActiveSubscription;
@@ -1074,6 +1202,134 @@ var gui_default = import_gui.Plugin.define({
         });
       }
     }
+    async function runCheckForUpdates(options) {
+      if (ctx.signal.aborted)
+        return;
+      if (updateStatus !== "idle") {
+        if (options.manual) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description: updateStatus === "updating" ? "An opencode-agy-client update is already installing." : "An update check is already in progress.",
+            variant: "default"
+          });
+        }
+        return;
+      }
+      updateStatus = "checking";
+      try {
+        const target = resolveTarget(options.session, ctx.signal);
+        const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
+        const reqOptions = ctx.signal ? { signal: ctx.signal } : undefined;
+        const listed = await target.client.plugin.list(locationInput, reqOptions);
+        if (ctx.signal.aborted)
+          return;
+        const install = findAgyPluginInstall(listed);
+        if (install.kind !== "package") {
+          updateGuiState((draft) => {
+            draft.updateAvailable = false;
+          });
+          if (options.manual) {
+            ctx.toast.show({
+              title: "Antigravity Updates",
+              description: install.kind === "local" ? formatLocalInstallMessage(install.path) : "opencode-agy-client is not loaded as an npm package.",
+              variant: "default"
+            });
+          }
+          return;
+        }
+        const checked = await target.client.plugin.check({
+          ...locationInput ?? {},
+          target: install.target
+        }, reqOptions);
+        if (ctx.signal.aborted)
+          return;
+        setUpdatePrefs({ lastCheckedAt: Date.now() });
+        const checkedInstall = findAgyPluginInstall(checked);
+        const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
+        updateGuiState((draft) => {
+          draft.updateAvailable = resolvedInstall.outdated;
+        });
+        if (resolvedInstall.outdated) {
+          if (!options.manual) {
+            ctx.toast.show({
+              title: "Antigravity Update Available",
+              description: formatUpdateAvailableMessage(resolvedInstall.version),
+              variant: "default",
+              duration: 1e4,
+              actions: [
+                {
+                  label: "Install update",
+                  run: () => {
+                    runCheckForUpdates({ manual: true, session: options.session });
+                  }
+                }
+              ]
+            });
+            return;
+          }
+          const confirmed = await ctx.dialogs.confirm({
+            title: "Antigravity Update Available",
+            description: `${formatUpdateAvailableMessage(resolvedInstall.version)} OpenCode will download the update and reload the plugin.`,
+            confirm: "Install update",
+            cancel: "Later"
+          });
+          if (ctx.signal.aborted || !confirmed)
+            return;
+          updateStatus = "updating";
+          const loadingToast = ctx.toast.show({
+            title: "Updating opencode-agy-client",
+            description: "Downloading and installing update...",
+            variant: "loading",
+            persistent: true
+          });
+          try {
+            await target.client.plugin.update({
+              ...locationInput ?? {},
+              targets: [resolvedInstall.target]
+            }, reqOptions);
+          } finally {
+            loadingToast.dismiss();
+          }
+          if (ctx.signal.aborted)
+            return;
+          updateGuiState((draft) => {
+            draft.updateAvailable = false;
+          });
+          ctx.toast.show({
+            title: "Antigravity Updated",
+            description: "opencode-agy-client updated. Reload or restart OpenCode Desktop if needed for GUI changes.",
+            variant: "success"
+          });
+          return;
+        }
+        if (options.manual) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description: formatUpToDateMessage(resolvedInstall.version),
+            variant: "default"
+          });
+        }
+      } catch (err) {
+        if (options.manual && !ctx.signal.aborted) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description: formatRpcError(err),
+            variant: "error"
+          });
+        }
+      } finally {
+        updateStatus = "idle";
+      }
+    }
+    function toggleAutoUpdateCheck() {
+      const next = !getUpdatePrefs().autoCheck;
+      setUpdatePrefs({ autoCheck: next });
+      ctx.toast.show({
+        title: "Antigravity Updates",
+        description: next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.",
+        variant: "default"
+      });
+    }
     if (opts.commands) {
       ctx.add(import_gui.Command, {
         id: "status",
@@ -1111,6 +1367,24 @@ var gui_default = import_gui.Plugin.define({
         section: "session",
         run: () => runRefresh()
       });
+      ctx.add(import_gui.Command, {
+        id: "update.check",
+        title: "Antigravity: Check for updates",
+        description: "Check for opencode-agy-client updates and install if available",
+        keywords: "antigravity agy update upgrade version check",
+        group: "Antigravity",
+        section: "general",
+        run: () => runCheckForUpdates({ manual: true })
+      });
+      ctx.add(import_gui.Command, () => ({
+        id: "update.auto",
+        title: getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
+        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+        keywords: "antigravity agy update auto check toggle",
+        group: "Antigravity",
+        section: "general",
+        run: () => toggleAutoUpdateCheck()
+      }));
     }
     if (opts.quotaPill) {
       const quotaFetch = import_gui.createLatest(() => {
@@ -1259,6 +1533,7 @@ var gui_default = import_gui.Plugin.define({
             hasError: Boolean(alert) || isActiveServer && quotaFetch.error !== undefined,
             ...block ? { block } : {},
             ...alert ? { alert } : {},
+            updateAvailable: Boolean(guiState.updateAvailable),
             nowMs: now,
             actions: {
               showStatus: () => {
@@ -1272,13 +1547,27 @@ var gui_default = import_gui.Plugin.define({
               },
               refreshSession: () => {
                 runRefresh(session);
+              },
+              checkForUpdates: () => {
+                runCheckForUpdates({ manual: true, session });
               }
             }
           });
         }
       });
     }
+    if (shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
+      autoUpdateTimer = setTimeout(() => {
+        if (!ctx.signal.aborted && shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
+          runCheckForUpdates({ manual: false });
+        }
+      }, AUTO_UPDATE_DELAY_MS);
+    }
     return () => {
+      if (autoUpdateTimer !== undefined) {
+        clearTimeout(autoUpdateTimer);
+        autoUpdateTimer = undefined;
+      }
       stopSubscription();
     };
   }

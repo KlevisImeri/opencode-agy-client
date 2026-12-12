@@ -1,14 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
+  UPDATE_CHECK_INTERVAL_MS,
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
+  findAgyPluginInstall,
   formatCompactCooldown,
+  formatLocalInstallMessage,
   formatQuotaBadge,
   formatQuotaSidebar,
+  formatUpdateAvailableMessage,
+  formatUpToDateMessage,
   isBlockActive,
   parseBlockState,
   parseQuotaUpdatedEventData,
+  shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   type AgyBlockState,
@@ -390,5 +396,109 @@ describe("structured RPC events and block state helpers", () => {
 
     disposeListen();
     expect(listenHandler).toBeUndefined();
+  });
+});
+
+describe("plugin update helpers", () => {
+  test("findAgyPluginInstall detects package, local, other, and missing entries across { data } or arrays", () => {
+    expect(
+      findAgyPluginInstall({
+        data: [
+          { id: "other", source: { type: "package", target: "other@1.0.0" } },
+          {
+            id: "opencode-agy-client",
+            source: {
+              type: "package",
+              target: "opencode-agy-client@latest",
+              version: "0.7.1",
+              outdated: true,
+              updating: false,
+            },
+          },
+        ],
+      }),
+    ).toEqual({
+      kind: "package",
+      target: "opencode-agy-client@latest",
+      version: "0.7.1",
+      outdated: true,
+      updating: false,
+    });
+
+    expect(
+      findAgyPluginInstall([
+        {
+          source: { type: "package", target: "opencode-agy-client" },
+        },
+      ]),
+    ).toEqual({
+      kind: "package",
+      target: "opencode-agy-client",
+      outdated: false,
+      updating: false,
+    });
+
+    expect(
+      findAgyPluginInstall({
+        data: [
+          {
+            id: "opencode-agy-client",
+            source: { type: "local", path: "D:\\work\\opencode-agy-client" },
+          },
+        ],
+      }),
+    ).toEqual({
+      kind: "local",
+      path: "D:\\work\\opencode-agy-client",
+    });
+
+    expect(
+      findAgyPluginInstall([
+        {
+          source: { type: "local", path: "/tmp/opencode-agy-client/" },
+        },
+      ]),
+    ).toEqual({
+      kind: "local",
+      path: "/tmp/opencode-agy-client/",
+    });
+
+    expect(
+      findAgyPluginInstall({
+        data: [{ id: "opencode-agy-client", source: { type: "builtin" } }],
+      }),
+    ).toEqual({
+      kind: "other",
+      sourceType: "builtin",
+    });
+
+    expect(findAgyPluginInstall({ data: [] })).toEqual({ kind: "not_found" });
+    expect(findAgyPluginInstall(undefined)).toEqual({ kind: "not_found" });
+  });
+
+  test("shouldRunAutoUpdateCheck respects toggle and 24-hour interval", () => {
+    const now = 1_700_000_000_000;
+    expect(shouldRunAutoUpdateCheck(undefined, now)).toBe(true);
+    expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: 0 }, now)).toBe(true);
+    expect(shouldRunAutoUpdateCheck({ autoCheck: false, lastCheckedAt: 0 }, now)).toBe(false);
+    expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS + 1 }, now)).toBe(
+      false,
+    );
+    expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS }, now)).toBe(true);
+  });
+
+  test("update message formatters include optional version or path details", () => {
+    expect(formatUpdateAvailableMessage("0.7.1")).toBe(
+      "An update is available for opencode-agy-client (current: 0.7.1).",
+    );
+    expect(formatUpdateAvailableMessage()).toBe("An update is available for opencode-agy-client.");
+    expect(formatUpToDateMessage("0.7.1")).toBe("opencode-agy-client is up to date (0.7.1).");
+    expect(formatUpToDateMessage()).toBe("opencode-agy-client is up to date.");
+    expect(formatLocalInstallMessage("D:\\repo")).toBe(
+      "opencode-agy-client is loaded from a local path (D:\\repo); in-app updates apply only to package installs.",
+    );
+    expect(formatLocalInstallMessage()).toBe(
+      "opencode-agy-client is loaded from a local path; in-app updates apply only to package installs.",
+    );
   });
 });

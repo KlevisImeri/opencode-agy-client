@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Schema } from "effect";
 import { Host } from "@opencode/plugin/host";
 import { Rpc } from "@opencode/plugin/rpc";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
@@ -414,6 +415,39 @@ describe("GUI pure helpers", () => {
     expect(errorView!.tone).toBe("warning");
     expect(errorView!.icon).toBe("warning");
     expect(errorView!.rows?.find((r) => r.id === "quota")?.detail).toBe("unavailable");
+
+    const checkRowView = buildComposerPillView({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+      actions: { ...actions, checkForUpdates: () => {} },
+    });
+    expect(checkRowView!.rows?.find((r) => r.id === "update")).toMatchObject({
+      id: "update",
+      label: "Check for updates",
+      icon: "download",
+    });
+
+    const updateAvailableView = buildComposerPillView({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      updateAvailable: true,
+      nowMs: NOW_MS,
+      actions: { ...actions, checkForUpdates: () => {} },
+    });
+    expect(updateAvailableView!.rows?.find((r) => r.id === "update")).toMatchObject({
+      id: "update",
+      label: "Update available",
+      detail: "Install",
+      icon: "download",
+      tone: "success",
+    });
   });
 });
 
@@ -428,7 +462,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     const allowed = new Set([...pluginSharedModules, ...pluginWindowModules]);
     const code = readFileSync(bundlePath, "utf8");
     const required = [...new Set([...code.matchAll(/\brequire\((["'])([^"']+)\1\)/g)].map((m) => m[2]))].sort();
-    expect(required).toEqual(["@opencode/plugin/gui", "@opencode/plugin/rpc", "solid-js"]);
+    expect(required).toEqual(["@opencode/plugin/gui", "@opencode/plugin/rpc", "effect", "solid-js"]);
     for (const spec of required) {
       expect(allowed.has(spec)).toBe(true);
     }
@@ -463,6 +497,9 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       Plugin: { define: (def: unknown) => def },
       Command: CommandToken,
       ComposerPill: ComposerPillToken,
+      Store: {
+        global: (_schema: unknown, initial: unknown) => ({ initial }),
+      },
       createKeyed(
         source: () => unknown,
         fn: (value: unknown) => void,
@@ -538,6 +575,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     const fakeRequire = (id: string) => {
       if (id === "@opencode/plugin/gui") return mockGuiSdk;
       if (id === "@opencode/plugin/rpc") return { Rpc };
+      if (id === "effect") return { Schema };
       if (id === "solid-js") {
         return {
           createComponent: (Comp: (props: any) => any, props: any) => Comp(props),
@@ -583,6 +621,43 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     function makeMockClient(server: string, options?: { failQuota?: unknown; statusBlock?: unknown }) {
       return {
+        plugin: {
+          list: async (input?: unknown) => {
+            pluginCalls.push({ server, method: "list", input });
+            return {
+              data: [
+                {
+                  id: "opencode-agy-client",
+                  source: {
+                    type: "package",
+                    target: "opencode-agy-client@latest",
+                    version: "0.7.1",
+                    ...(pluginOutdated ? { outdated: true } : {}),
+                  },
+                },
+              ],
+            };
+          },
+          check: async (input?: unknown) => {
+            pluginCalls.push({ server, method: "check", input });
+            return {
+              data: [
+                {
+                  id: "opencode-agy-client",
+                  source: {
+                    type: "package",
+                    target: "opencode-agy-client@latest",
+                    version: "0.7.1",
+                    ...(pluginOutdated ? { outdated: true } : {}),
+                  },
+                },
+              ],
+            };
+          },
+          update: async (input: unknown) => {
+            pluginCalls.push({ server, method: "update", input });
+          },
+        },
         rpc: () => ({
           status: async (input: unknown, callOptions: unknown) => {
             rpcCalls.push({ server, method: "status", input, options: callOptions });
@@ -612,6 +687,8 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       };
     }
 
+    let pluginOutdated = false;
+    const pluginCalls: Array<{ server: string; method: string; input: unknown }> = [];
     const sidecarData = makeMockData();
     const remoteData = makeMockData();
     const sidecarClient = makeMockClient("sidecar");
@@ -647,11 +724,28 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     const memoryStores = new Map<string, any>();
     const pluginAbort = new AbortController();
 
+    const confirmCalls: any[] = [];
+    let confirmResult = true;
+    const updatePrefsValue = { autoCheck: false, lastCheckedAt: 0 };
     const ctx = {
       id: "opencode-agy-client",
       options: {},
       signal: pluginAbort.signal,
       client: sidecarClient,
+      stores: {
+        updatePrefs: {
+          get value() {
+            return updatePrefsValue;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => {
+            mutate(updatePrefsValue);
+          },
+          set: (next: any) => {
+            Object.assign(updatePrefsValue, next);
+          },
+        },
+      },
       sessions: { current: () => currentSession, list: () => (currentSession ? [currentSession] : []) },
       screen: { current: () => (currentSession ? currentScreen : undefined) },
       servers: {
@@ -709,6 +803,10 @@ describe("GUI entrypoint bundle and runtime contract", () => {
         alert: async (opts: unknown) => {
           alerts.push(opts);
         },
+        confirm: async (opts: unknown) => {
+          confirmCalls.push(opts);
+          return confirmResult;
+        },
       },
       toast: {
         show: (opts: unknown) => {
@@ -728,11 +826,15 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(cleanup === undefined || typeof cleanup === "function").toBe(true);
     expect(typeof (cleanup as any)?.then).not.toBe("function");
 
-    expect(commands.map((c) => c.title)).toEqual([
+    const readCommand = (item: any) => (typeof item === "function" ? item() : item);
+
+    expect(commands.map((c) => readCommand(c).title)).toEqual([
       "Antigravity: Show status",
       "Antigravity: Show verbose status",
       "Antigravity: Show quota",
       "Antigravity: Refresh ACP session",
+      "Antigravity: Check for updates",
+      "Antigravity: Automatic update checks (Off)",
     ]);
     expect(pills.length).toBe(1);
 
@@ -904,6 +1006,188 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     // Cleanup tears down any active timer/subscription cleanly
     if (typeof cleanup === "function") cleanup();
+
+    // Update commands: up-to-date, outdated + confirm + update, local install, and auto-check toggle
+    const updateAbort = new AbortController();
+    const updateToasts: any[] = [];
+    const updateConfirms: any[] = [];
+    const updateCommands: any[] = [];
+    const updatePills: any[] = [];
+    const updateClientCalls: Array<{ method: string; input: unknown }> = [];
+    const updatePrefsState = { autoCheck: false, lastCheckedAt: 0 };
+    let mockInstallMode: "package-current" | "package-outdated" | "local" = "package-current";
+    let mockConfirmAnswer = true;
+
+    const updatePluginClient = {
+      plugin: {
+        list: async (input?: unknown) => {
+          updateClientCalls.push({ method: "list", input });
+          if (mockInstallMode === "local") {
+            return {
+              data: [
+                {
+                  id: "opencode-agy-client",
+                  source: { type: "local", path: "D:\\dev\\opencode-agy-client" },
+                },
+              ],
+            };
+          }
+          return {
+            data: [
+              {
+                id: "opencode-agy-client",
+                source: {
+                  type: "package",
+                  target: "opencode-agy-client@latest",
+                  version: "0.7.1",
+                  ...(mockInstallMode === "package-outdated" ? { outdated: true } : {}),
+                },
+              },
+            ],
+          };
+        },
+        check: async (input?: unknown) => {
+          updateClientCalls.push({ method: "check", input });
+          return {
+            data: [
+              {
+                id: "opencode-agy-client",
+                source: {
+                  type: "package",
+                  target: "opencode-agy-client@latest",
+                  version: "0.7.1",
+                  ...(mockInstallMode === "package-outdated" ? { outdated: true } : {}),
+                },
+              },
+            ],
+          };
+        },
+        update: async (input: unknown) => {
+          updateClientCalls.push({ method: "update", input });
+        },
+      },
+      rpc: () => ({}),
+    };
+
+    const updateCtx = {
+      ...ctx,
+      signal: updateAbort.signal,
+      client: updateClientCalls ? updatePluginClient : sidecarClient,
+      sessions: { current: () => undefined, list: () => [] },
+      screen: { current: () => undefined },
+      stores: {
+        updatePrefs: {
+          get value() {
+            return updatePrefsState;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => {
+            mutate(updatePrefsState);
+          },
+          set: (next: any) => {
+            Object.assign(updatePrefsState, next);
+          },
+        },
+      },
+      dialogs: {
+        ...ctx.dialogs,
+        confirm: async (opts: unknown) => {
+          updateConfirms.push(opts);
+          return mockConfirmAnswer;
+        },
+      },
+      toast: {
+        show: (opts: unknown) => {
+          updateToasts.push(opts);
+          return { dismiss: () => {} };
+        },
+      },
+      add: (registry: any, item: any) => {
+        if (registry === CommandToken) updateCommands.push(item);
+        if (registry === ComposerPillToken) updatePills.push(item);
+        return () => {};
+      },
+    };
+
+    const updateCleanup = pluginDef.setup(updateCtx);
+    const checkCmd = updateCommands.map(readCommand).find((c: any) => c.id === "update.check");
+    const autoCmd = updateCommands.find((c: any) => readCommand(c).id === "update.auto");
+    expect(readCommand(autoCmd).title).toBe("Antigravity: Automatic update checks (Off)");
+
+    // 1. Toggle automatic update checks on and off
+    readCommand(autoCmd).run();
+    expect(updatePrefsState.autoCheck).toBe(true);
+    expect(readCommand(autoCmd).title).toBe("Antigravity: Automatic update checks (On)");
+    readCommand(autoCmd).run();
+    expect(updatePrefsState.autoCheck).toBe(false);
+
+    // 2. Manual check when up to date
+    await checkCmd.run();
+    expect(updateClientCalls.map((c) => c.method)).toEqual(["list", "check"]);
+    expect(updatePrefsState.lastCheckedAt).toBeGreaterThan(0);
+    expect(updateToasts.at(-1)).toMatchObject({
+      title: "Antigravity Updates",
+      description: "opencode-agy-client is up to date (0.7.1).",
+    });
+
+    // 3. Manual check when outdated -> confirm -> installs via plugin.update
+    mockInstallMode = "package-outdated";
+    await checkCmd.run();
+    expect(updateConfirms).toHaveLength(1);
+    expect(updateClientCalls.map((c) => c.method)).toEqual(["list", "check", "list", "check", "update"]);
+    expect(updateClientCalls.at(-1)?.input).toEqual({ targets: ["opencode-agy-client@latest"] });
+    expect(updateToasts.at(-1)).toMatchObject({
+      title: "Antigravity Updated",
+      variant: "success",
+    });
+
+    // 4. Local install skips check/update cleanly
+    mockInstallMode = "local";
+    const callsBeforeLocal = updateClientCalls.length;
+    await checkCmd.run();
+    expect(updateClientCalls.slice(callsBeforeLocal).map((c) => c.method)).toEqual(["list"]);
+    expect(updateToasts.at(-1)?.description).toContain("loaded from a local path");
+
+    // 5. Background auto-check on setup shows toast with Install action when outdated
+    mockInstallMode = "package-outdated";
+    const bgAbort = new AbortController();
+    const bgToasts: any[] = [];
+    const bgPrefsState = { autoCheck: true, lastCheckedAt: 0 };
+    const bgCleanup = pluginDef.setup({
+      ...updateCtx,
+      signal: bgAbort.signal,
+      stores: {
+        updatePrefs: {
+          get value() {
+            return bgPrefsState;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => {
+            mutate(bgPrefsState);
+          },
+          set: (next: any) => {
+            Object.assign(bgPrefsState, next);
+          },
+        },
+      },
+      toast: {
+        show: (opts: unknown) => {
+          bgToasts.push(opts);
+          return { dismiss: () => {} };
+        },
+      },
+      add: () => () => {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1650));
+    expect(bgToasts.some((t) => t.title === "Antigravity Update Available" && t.actions?.[0]?.label === "Install update")).toBe(
+      true,
+    );
+    expect(bgPrefsState.lastCheckedAt).toBeGreaterThan(0);
+
+    bgAbort.abort();
+    if (typeof bgCleanup === "function") bgCleanup();
+    updateAbort.abort();
+    if (typeof updateCleanup === "function") updateCleanup();
 
     // gui: false disables command and pill registration
     const disabledCommands: any[] = [];

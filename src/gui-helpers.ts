@@ -78,6 +78,7 @@ export interface GuiComposerPillActions {
   readonly showVerboseStatus: () => void;
   readonly showQuota: () => void;
   readonly refreshSession: () => void;
+  readonly checkForUpdates?: () => void;
 }
 
 export interface GuiComposerPillInput {
@@ -88,6 +89,7 @@ export interface GuiComposerPillInput {
   readonly hasError: boolean;
   readonly block?: AgyBlockState;
   readonly alert?: string;
+  readonly updateAvailable?: boolean;
   readonly nowMs?: number;
   readonly actions: GuiComposerPillActions;
 }
@@ -436,6 +438,26 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
       run: input.actions.refreshSession,
     },
   );
+
+  if (input.actions.checkForUpdates) {
+    rows.push(
+      input.updateAvailable
+        ? {
+            id: "update",
+            label: "Update available",
+            detail: "Install",
+            icon: "download",
+            tone: "success",
+            run: input.actions.checkForUpdates,
+          }
+        : {
+            id: "update",
+            label: "Check for updates",
+            icon: "download",
+            run: input.actions.checkForUpdates,
+          },
+    );
+  }
 
   return {
     label,

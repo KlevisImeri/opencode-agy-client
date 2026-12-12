@@ -3,10 +3,12 @@ import {
   Command,
   ComposerPill,
   Plugin,
+  Store,
   createKeyed,
   createLatest,
   type MountedSession,
 } from "@opencode/plugin/gui";
+import { Schema } from "effect";
 import { createComponent } from "solid-js";
 import { AgyRpc, type AgyBlockState } from "./rpc.js";
 import {
@@ -28,16 +30,29 @@ import {
 } from "./gui-helpers.js";
 import {
   extractBlockStateFromRpcError,
+  findAgyPluginInstall,
+  formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,
+  formatUpdateAvailableMessage,
+  formatUpToDateMessage,
   isBlockActive,
   parseBlockState,
+  shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
+  type PluginUpdatePrefs,
+  type PluginUpdateStatus,
 } from "./tui-helpers.js";
 
 const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const RECONNECT_DEBOUNCE_MS = 2_000;
+const AUTO_UPDATE_DELAY_MS = 1500;
+
+const UpdatePrefsSchema = Schema.Struct({
+  autoCheck: Schema.Boolean,
+  lastCheckedAt: Schema.Number,
+});
 
 interface GuiQuotaMemoryState {
   refreshTick: number;
@@ -45,9 +60,16 @@ interface GuiQuotaMemoryState {
   pushedQuotas: Record<string, GuiQuotaSnapshot | undefined>;
   blocks: Record<string, AgyBlockState | undefined>;
   alerts: Record<string, string | undefined>;
+  updateAvailable: boolean;
 }
 
 export default Plugin.define({
+  stores: {
+    updatePrefs: Store.global(UpdatePrefsSchema, {
+      autoCheck: true,
+      lastCheckedAt: 0,
+    }),
+  },
   setup(ctx) {
     const opts = resolveGuiOptions(ctx.options);
     if (!opts.enabled) return;
@@ -59,8 +81,36 @@ export default Plugin.define({
         pushedQuotas: {},
         blocks: {},
         alerts: {},
+        updateAvailable: false,
       },
     });
+
+    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const updatePrefsStore = ctx.stores?.updatePrefs;
+    let updateStatus: PluginUpdateStatus = "idle";
+    let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function getUpdatePrefs(): PluginUpdatePrefs {
+      const value = updatePrefsStore?.value;
+      return {
+        autoCheck: typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck,
+        lastCheckedAt:
+          typeof value?.lastCheckedAt === "number" && Number.isFinite(value.lastCheckedAt)
+            ? value.lastCheckedAt
+            : fallbackUpdatePrefs.lastCheckedAt,
+      };
+    }
+
+    function setUpdatePrefs(patch: Partial<PluginUpdatePrefs>): void {
+      if (typeof patch.autoCheck === "boolean") fallbackUpdatePrefs.autoCheck = patch.autoCheck;
+      if (typeof patch.lastCheckedAt === "number") fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
+      if (!updatePrefsStore) return;
+      updatePrefsStore.update((draft) => {
+        if (typeof patch.autoCheck === "boolean") draft.autoCheck = patch.autoCheck;
+        if (typeof patch.lastCheckedAt === "number") draft.lastCheckedAt = patch.lastCheckedAt;
+        return undefined;
+      });
+    }
 
     const lastQuotaFetchByServer = new Map<string, number>();
     const lastClientByServer = new Map<string, unknown>();
@@ -323,6 +373,159 @@ export default Plugin.define({
       }
     }
 
+    async function runCheckForUpdates(options: {
+      readonly manual: boolean;
+      readonly session?: MountedSession;
+    }): Promise<void> {
+      if (ctx.signal.aborted) return;
+      if (updateStatus !== "idle") {
+        if (options.manual) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description:
+              updateStatus === "updating"
+                ? "An opencode-agy-client update is already installing."
+                : "An update check is already in progress.",
+            variant: "default",
+          });
+        }
+        return;
+      }
+
+      updateStatus = "checking";
+      try {
+        const target = resolveTarget(options.session, ctx.signal);
+        const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
+        const reqOptions = ctx.signal ? { signal: ctx.signal } : undefined;
+
+        const listed = await target.client.plugin.list(locationInput, reqOptions);
+        if (ctx.signal.aborted) return;
+
+        const install = findAgyPluginInstall(listed);
+        if (install.kind !== "package") {
+          updateGuiState((draft) => {
+            draft.updateAvailable = false;
+          });
+          if (options.manual) {
+            ctx.toast.show({
+              title: "Antigravity Updates",
+              description:
+                install.kind === "local"
+                  ? formatLocalInstallMessage(install.path)
+                  : "opencode-agy-client is not loaded as an npm package.",
+              variant: "default",
+            });
+          }
+          return;
+        }
+
+        const checked = await target.client.plugin.check(
+          {
+            ...(locationInput ?? {}),
+            target: install.target,
+          },
+          reqOptions,
+        );
+        if (ctx.signal.aborted) return;
+
+        setUpdatePrefs({ lastCheckedAt: Date.now() });
+
+        const checkedInstall = findAgyPluginInstall(checked);
+        const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
+        updateGuiState((draft) => {
+          draft.updateAvailable = resolvedInstall.outdated;
+        });
+
+        if (resolvedInstall.outdated) {
+          if (!options.manual) {
+            ctx.toast.show({
+              title: "Antigravity Update Available",
+              description: formatUpdateAvailableMessage(resolvedInstall.version),
+              variant: "default",
+              duration: 10_000,
+              actions: [
+                {
+                  label: "Install update",
+                  run: () => {
+                    void runCheckForUpdates({ manual: true, session: options.session });
+                  },
+                },
+              ],
+            });
+            return;
+          }
+
+          const confirmed = await ctx.dialogs.confirm({
+            title: "Antigravity Update Available",
+            description: `${formatUpdateAvailableMessage(resolvedInstall.version)} OpenCode will download the update and reload the plugin.`,
+            confirm: "Install update",
+            cancel: "Later",
+          });
+          if (ctx.signal.aborted || !confirmed) return;
+
+          updateStatus = "updating";
+          const loadingToast = ctx.toast.show({
+            title: "Updating opencode-agy-client",
+            description: "Downloading and installing update...",
+            variant: "loading",
+            persistent: true,
+          });
+          try {
+            await target.client.plugin.update(
+              {
+                ...(locationInput ?? {}),
+                targets: [resolvedInstall.target],
+              },
+              reqOptions,
+            );
+          } finally {
+            loadingToast.dismiss();
+          }
+          if (ctx.signal.aborted) return;
+
+          updateGuiState((draft) => {
+            draft.updateAvailable = false;
+          });
+          ctx.toast.show({
+            title: "Antigravity Updated",
+            description: "opencode-agy-client updated. Reload or restart OpenCode Desktop if needed for GUI changes.",
+            variant: "success",
+          });
+          return;
+        }
+
+        if (options.manual) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description: formatUpToDateMessage(resolvedInstall.version),
+            variant: "default",
+          });
+        }
+      } catch (err) {
+        if (options.manual && !ctx.signal.aborted) {
+          ctx.toast.show({
+            title: "Antigravity Updates",
+            description: formatRpcError(err),
+            variant: "error",
+          });
+        }
+      } finally {
+        updateStatus = "idle";
+      }
+    }
+
+    function toggleAutoUpdateCheck(): void {
+      const next = !getUpdatePrefs().autoCheck;
+      setUpdatePrefs({ autoCheck: next });
+      ctx.toast.show({
+        title: "Antigravity Updates",
+        description: next
+          ? "Automatic update checks enabled (checks every 24h)."
+          : "Automatic update checks disabled.",
+        variant: "default",
+      });
+    }
+
     if (opts.commands) {
       ctx.add(Command, {
         id: "status",
@@ -363,6 +566,28 @@ export default Plugin.define({
         section: "session",
         run: () => runRefresh(),
       });
+
+      ctx.add(Command, {
+        id: "update.check",
+        title: "Antigravity: Check for updates",
+        description: "Check for opencode-agy-client updates and install if available",
+        keywords: "antigravity agy update upgrade version check",
+        group: "Antigravity",
+        section: "general",
+        run: () => runCheckForUpdates({ manual: true }),
+      });
+
+      ctx.add(Command, () => ({
+        id: "update.auto",
+        title: getUpdatePrefs().autoCheck
+          ? "Antigravity: Automatic update checks (On)"
+          : "Antigravity: Automatic update checks (Off)",
+        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+        keywords: "antigravity agy update auto check toggle",
+        group: "Antigravity",
+        section: "general" as const,
+        run: () => toggleAutoUpdateCheck(),
+      }));
     }
 
     if (opts.quotaPill) {
@@ -523,6 +748,7 @@ export default Plugin.define({
             hasError: Boolean(alert) || (isActiveServer && quotaFetch.error !== undefined),
             ...(block ? { block } : {}),
             ...(alert ? { alert } : {}),
+            updateAvailable: Boolean(guiState.updateAvailable),
             nowMs: now,
             actions: {
               showStatus: () => {
@@ -537,13 +763,28 @@ export default Plugin.define({
               refreshSession: () => {
                 void runRefresh(session);
               },
+              checkForUpdates: () => {
+                void runCheckForUpdates({ manual: true, session });
+              },
             },
           });
         },
       });
     }
 
+    if (shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
+      autoUpdateTimer = setTimeout(() => {
+        if (!ctx.signal.aborted && shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
+          void runCheckForUpdates({ manual: false });
+        }
+      }, AUTO_UPDATE_DELAY_MS);
+    }
+
     return () => {
+      if (autoUpdateTimer !== undefined) {
+        clearTimeout(autoUpdateTimer);
+        autoUpdateTimer = undefined;
+      }
       stopSubscription();
     };
   },

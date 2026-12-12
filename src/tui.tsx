@@ -5,18 +5,24 @@ import { AgyRpc, type AgyBlockState } from "./rpc.js";
 import {
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
+  findAgyPluginInstall,
+  formatLocalInstallMessage,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatQuotaSidebar,
   formatRpcError,
+  formatUpdateAvailableMessage,
+  formatUpToDateMessage,
   hasOpencodeQuotaPlugin,
   isBlockActive,
   parseBlockState,
   resolveTuiOptions,
+  shouldRunAutoUpdateCheck,
   shouldShowQuotaIndicator,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   type AgyTuiOptions,
+  type PluginUpdateStatus,
   type QuotaBadgeLevel,
   type QuotaBadgeView,
   type QuotaEntryLike,
@@ -27,6 +33,7 @@ import {
 
 const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_MS = 5 * 60 * 1000;
+const AUTO_UPDATE_DELAY_MS = 1500;
 
 export default Plugin.define({
   id: "opencode-agy-client.tui",
@@ -50,7 +57,16 @@ export default Plugin.define({
 
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
+    let updateStatus: PluginUpdateStatus = "idle";
+    let disposed = false;
     const quotaSeq = createQuotaSequenceGuard();
+
+    const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", {
+      initial: {
+        autoCheck: true,
+        lastCheckedAt: 0,
+      },
+    });
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
       initial: {
@@ -159,9 +175,14 @@ export default Plugin.define({
       return route?.type === "session" ? route.sessionID : undefined;
     }
 
+    function currentLocation(sessionID?: string) {
+      const resolvedSessionID = sessionID ?? currentSessionID();
+      const sessionLocation = resolvedSessionID ? context.data.session.get(resolvedSessionID)?.location : undefined;
+      return sessionLocation ?? context.location ?? context.data.location.default();
+    }
+
     function currentRpcOptions(sessionID?: string): { readonly location: { readonly directory: string } } | undefined {
-      const sessionLocation = sessionID ? context.data.session.get(sessionID)?.location : undefined;
-      const location = sessionLocation ?? context.location ?? context.data.location.default();
+      const location = currentLocation(sessionID);
       return location?.directory ? { location: { directory: location.directory } } : undefined;
     }
 
@@ -352,6 +373,135 @@ export default Plugin.define({
       }
     }
 
+    async function runCheckForUpdates(options: { readonly manual: boolean }): Promise<void> {
+      if (disposed) return;
+      if (updateStatus !== "idle") {
+        if (options.manual) {
+          context.ui.toast.show({
+            title: "Antigravity Updates",
+            message:
+              updateStatus === "updating"
+                ? "An opencode-agy-client update is already installing."
+                : "An update check is already in progress.",
+            variant: "info",
+          });
+        }
+        return;
+      }
+
+      updateStatus = "checking";
+      try {
+        const location = currentLocation();
+        const locationInput = location ? { location } : undefined;
+        const listed = await context.client.plugin.list(locationInput);
+        if (disposed) return;
+
+        const install = findAgyPluginInstall(listed);
+        if (install.kind !== "package") {
+          if (options.manual) {
+            context.ui.toast.show({
+              title: "Antigravity Updates",
+              message:
+                install.kind === "local"
+                  ? formatLocalInstallMessage(install.path)
+                  : "opencode-agy-client is not loaded as an npm package.",
+              variant: "info",
+            });
+          }
+          return;
+        }
+
+        const checked = await context.client.plugin.check({
+          ...(location ? { location } : {}),
+          target: install.target,
+        });
+        if (disposed) return;
+
+        await setUpdatePrefs((draft) => {
+          draft.lastCheckedAt = Date.now();
+        }).catch(() => undefined);
+        if (disposed) return;
+
+        const checkedInstall = findAgyPluginInstall(checked);
+        const resolvedInstall = checkedInstall.kind === "package" ? checkedInstall : install;
+
+        if (resolvedInstall.outdated) {
+          if (!options.manual) {
+            context.ui.toast.show({
+              title: "Antigravity Update Available",
+              message: `${formatUpdateAvailableMessage(resolvedInstall.version)} Run "Antigravity: Check for updates" to install.`,
+              variant: "info",
+              duration: 8000,
+            });
+            return;
+          }
+
+          const confirmed = await context.ui.dialog.confirm({
+            title: "Antigravity Update Available",
+            message: `${formatUpdateAvailableMessage(resolvedInstall.version)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`,
+            label: {
+              confirm: "Install update",
+              cancel: "Later",
+            },
+          });
+          if (disposed || confirmed !== true) return;
+
+          updateStatus = "updating";
+          context.ui.toast.show({
+            title: "Antigravity Update",
+            message: "Updating opencode-agy-client...",
+            variant: "info",
+          });
+
+          await context.client.plugin.update({
+            ...(location ? { location } : {}),
+            targets: [resolvedInstall.target],
+          });
+          if (disposed) return;
+
+          context.ui.toast.show({
+            title: "Antigravity Update",
+            message: "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.",
+            variant: "success",
+          });
+          return;
+        }
+
+        if (options.manual) {
+          context.ui.toast.show({
+            title: "Antigravity Updates",
+            message: formatUpToDateMessage(resolvedInstall.version),
+            variant: "info",
+          });
+        }
+      } catch (err) {
+        if (options.manual && !disposed) {
+          context.ui.toast.show({
+            title: "Antigravity Updates",
+            message: formatRpcError(err),
+            variant: "error",
+          });
+        }
+      } finally {
+        updateStatus = "idle";
+      }
+    }
+
+    async function toggleAutoUpdateCheck(): Promise<void> {
+      const next = !updatePrefs.autoCheck;
+      await setUpdatePrefs((draft) => {
+        draft.autoCheck = next;
+      });
+      if (disposed) return;
+      context.ui.toast.show({
+        title: "Antigravity Updates",
+        message: next
+          ? "Automatic update checks enabled (checks every 24h)."
+          : "Automatic update checks disabled.",
+        variant: "info",
+      });
+    }
+
     if (opts.commands) {
       context.keymap.layer(() => ({
         mode: "global",
@@ -384,6 +534,22 @@ export default Plugin.define({
             palette: true,
             run: runRefresh,
           },
+          {
+            id: "agy-client.update.check",
+            title: "Antigravity: Check for updates",
+            group: "Antigravity",
+            palette: true,
+            run: () => runCheckForUpdates({ manual: true }),
+          },
+          {
+            id: "agy-client.update.auto",
+            title: updatePrefs.autoCheck
+              ? "Antigravity: Automatic update checks (On)"
+              : "Antigravity: Automatic update checks (Off)",
+            group: "Antigravity",
+            palette: true,
+            run: () => toggleAutoUpdateCheck(),
+          },
         ],
       }));
     }
@@ -397,7 +563,22 @@ export default Plugin.define({
     const showIndicator = shouldShowQuotaIndicator(opts.quotaIndicator, quotaPluginActive);
     const showSidebar = opts.sidebar;
 
-    const cleanups: Array<() => void> = [() => quotaSeq.invalidate()];
+    const cleanups: Array<() => void> = [
+      () => {
+        disposed = true;
+      },
+      () => quotaSeq.invalidate(),
+    ];
+
+    if (shouldRunAutoUpdateCheck(updatePrefs, Date.now())) {
+      const autoUpdateTimer = setTimeout(() => {
+        if (!disposed && shouldRunAutoUpdateCheck(updatePrefs, Date.now())) {
+          void runCheckForUpdates({ manual: false });
+        }
+      }, AUTO_UPDATE_DELAY_MS);
+      autoUpdateTimer.unref?.();
+      cleanups.push(() => clearTimeout(autoUpdateTimer));
+    }
 
     if (showIndicator) {
       const disposeSlot = context.ui.slot({

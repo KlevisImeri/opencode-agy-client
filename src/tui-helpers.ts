@@ -655,3 +655,126 @@ export function subscribeAgyRpcEvents(
     }
   };
 }
+
+export const AGY_PLUGIN_ID = "opencode-agy-client" as const;
+export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+export type PluginUpdateStatus = "idle" | "checking" | "updating";
+
+export interface PluginUpdatePrefs {
+  readonly autoCheck: boolean;
+  readonly lastCheckedAt: number;
+}
+
+export type AgyPluginInstallInfo =
+  | {
+      readonly kind: "package";
+      readonly target: string;
+      readonly version?: string;
+      readonly outdated: boolean;
+      readonly updating: boolean;
+    }
+  | {
+      readonly kind: "local";
+      readonly path?: string;
+    }
+  | {
+      readonly kind: "other";
+      readonly sourceType?: string;
+    }
+  | {
+      readonly kind: "not_found";
+    };
+
+const AGY_TARGET_PATTERN = /^opencode-agy-client(?:@|$)/i;
+const AGY_LOCAL_PATH_PATTERN = /(?:^|[\\/])opencode-agy-client$/i;
+
+function extractPluginList(plugins: unknown): unknown[] {
+  if (Array.isArray(plugins)) return plugins;
+  if (isRecord(plugins) && Array.isArray(plugins.data)) return plugins.data;
+  return [];
+}
+
+function matchesAgyPluginEntry(entry: Record<string, unknown>): boolean {
+  if (entry.id === AGY_PLUGIN_ID) return true;
+  if (!isRecord(entry.source)) return false;
+  const target = typeof entry.source.target === "string" ? entry.source.target.trim() : "";
+  if (target && AGY_TARGET_PATTERN.test(target)) return true;
+  const localPath = typeof entry.source.path === "string" ? entry.source.path.trim().replace(/[\\/]+$/, "") : "";
+  return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+}
+
+/**
+ * Inspects `client.plugin.list()` or `client.plugin.check()` output to resolve how
+ * `opencode-agy-client` is installed and whether OpenCode marks it as outdated.
+ */
+export function findAgyPluginInstall(plugins: unknown): AgyPluginInstallInfo {
+  for (const item of extractPluginList(plugins)) {
+    if (!isRecord(item) || !matchesAgyPluginEntry(item)) continue;
+    const source = isRecord(item.source) ? item.source : undefined;
+    const sourceType = typeof source?.type === "string" && source.type.trim() ? source.type.trim() : undefined;
+    if (sourceType === "package") {
+      const target = typeof source?.target === "string" ? source.target.trim() : "";
+      if (target) {
+        const version = typeof source?.version === "string" && source.version.trim() ? source.version.trim() : undefined;
+        return {
+          kind: "package",
+          target,
+          ...(version ? { version } : {}),
+          outdated: source?.outdated === true,
+          updating: source?.updating === true,
+        };
+      }
+    }
+    if (sourceType === "local") {
+      const localPath = typeof source?.path === "string" && source.path.trim() ? source.path.trim() : undefined;
+      return {
+        kind: "local",
+        ...(localPath ? { path: localPath } : {}),
+      };
+    }
+    return {
+      kind: "other",
+      ...(sourceType ? { sourceType } : {}),
+    };
+  }
+  return { kind: "not_found" };
+}
+
+/**
+ * Returns `true` when client-side automatic update checks are enabled and the 24-hour
+ * cooldown window since `lastCheckedAt` has elapsed.
+ */
+export function shouldRunAutoUpdateCheck(
+  prefs: { readonly autoCheck?: boolean; readonly lastCheckedAt?: number } | undefined,
+  nowMs = Date.now(),
+  intervalMs = UPDATE_CHECK_INTERVAL_MS,
+): boolean {
+  if (prefs?.autoCheck === false) return false;
+  const lastCheckedAt = prefs?.lastCheckedAt;
+  if (typeof lastCheckedAt === "number" && Number.isFinite(lastCheckedAt) && lastCheckedAt > 0) {
+    if (nowMs - lastCheckedAt < intervalMs) return false;
+  }
+  return true;
+}
+
+/** Formats the message shown when `plugin.check()` reports `outdated: true`. */
+export function formatUpdateAvailableMessage(version?: string): string {
+  return version
+    ? `An update is available for ${AGY_PLUGIN_ID} (current: ${version}).`
+    : `An update is available for ${AGY_PLUGIN_ID}.`;
+}
+
+/** Formats the message shown when `plugin.check()` confirms the plugin is current. */
+export function formatUpToDateMessage(version?: string): string {
+  return version
+    ? `${AGY_PLUGIN_ID} is up to date (${version}).`
+    : `${AGY_PLUGIN_ID} is up to date.`;
+}
+
+/** Formats the message shown when a manual check runs against a local-path install. */
+export function formatLocalInstallMessage(localPath?: string): string {
+  return localPath
+    ? `${AGY_PLUGIN_ID} is loaded from a local path (${localPath}); in-app updates apply only to package installs.`
+    : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+}
