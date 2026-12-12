@@ -3,10 +3,15 @@ import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 
 const VALID_TOKEN = "q".repeat(40);
+const FAKE_MISSING_AGY_BIN = "__nonexistent_agy_binary_for_tear_test__";
 
 interface App {
   readonly handle: AgyQuotaBridgeHandle;
   readonly sockets: Set<net.Socket>;
+  readonly prevAgyBin: string | undefined;
+  globalBlocked: boolean;
+  unblockedGrants: number;
+  fetchCalledWhileBlocked: number;
   closeStarted: boolean;
   firstCloseDone: boolean;
   closeTimedOut: boolean;
@@ -14,6 +19,8 @@ interface App {
 }
 
 interface Snap {
+  readonly globalBlocked: boolean;
+  readonly fetchCalledWhileBlocked: number;
   readonly closeStarted: boolean;
   readonly firstCloseDone: boolean;
   readonly closeTimedOut: boolean;
@@ -26,6 +33,8 @@ type Act =
   | { readonly op: "reqUnauthorized" }
   | { readonly op: "reqBadOrigin" }
   | { readonly op: "reqWrongMethod" }
+  | { readonly op: "toggleGlobalBlock" }
+  | { readonly op: "reqAuthorized" }
   | { readonly op: "close" };
 
 type Reply =
@@ -33,24 +42,53 @@ type Reply =
   | { readonly op: "reqUnauthorized"; readonly status: number | "err" }
   | { readonly op: "reqBadOrigin"; readonly status: number | "err" }
   | { readonly op: "reqWrongMethod"; readonly status: number | "err" }
+  | { readonly op: "toggleGlobalBlock"; readonly globalBlocked: boolean }
+  | {
+      readonly op: "reqAuthorized";
+      readonly status: number | "err";
+      readonly blockedBefore: boolean;
+      readonly blockedAfter: boolean;
+    }
   | { readonly op: "close"; readonly timedOut: boolean };
 
 const quotaHost = host<App, Act, Reply, Snap>({
   async open() {
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => "1.6.0",
-      token: VALID_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-    });
-    return {
-      handle,
+    const prevAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = FAKE_MISSING_AGY_BIN;
+    const app: App = {
+      handle: undefined as unknown as AgyQuotaBridgeHandle,
       sockets: new Set(),
+      prevAgyBin,
+      globalBlocked: false,
+      unblockedGrants: 0,
+      fetchCalledWhileBlocked: 0,
       closeStarted: false,
       firstCloseDone: false,
       closeTimedOut: false,
       secondCloseReturnedEarly: false,
     };
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => {
+        if (app.unblockedGrants <= 0) {
+          app.fetchCalledWhileBlocked += 1;
+        } else {
+          app.unblockedGrants -= 1;
+        }
+        return "1.6.0";
+      },
+      getQuotaPauseReason: () => {
+        if (app.globalBlocked) {
+          return "Antigravity global cooldown active (55s remaining) after upstream API error (PERMISSION_DENIED).";
+        }
+        app.unblockedGrants += 1;
+        return undefined;
+      },
+      token: VALID_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+    });
+    (app as { handle: AgyQuotaBridgeHandle }).handle = handle;
+    return app;
   },
   async act(app, a): Promise<Reply> {
     if (a.op === "openPartialConn") {
@@ -97,6 +135,22 @@ const quotaHost = host<App, Act, Reply, Snap>({
         return { op: "reqWrongMethod", status: "err" };
       }
     }
+    if (a.op === "toggleGlobalBlock") {
+      app.globalBlocked = !app.globalBlocked;
+      return { op: "toggleGlobalBlock", globalBlocked: app.globalBlocked };
+    }
+    if (a.op === "reqAuthorized") {
+      const blockedBefore = app.globalBlocked;
+      try {
+        const res = await fetch(app.handle.url, {
+          headers: { Authorization: `Bearer ${VALID_TOKEN}` },
+        });
+        await res.text().catch(() => {});
+        return { op: "reqAuthorized", status: res.status, blockedBefore, blockedAfter: app.globalBlocked };
+      } catch {
+        return { op: "reqAuthorized", status: "err", blockedBefore, blockedAfter: app.globalBlocked };
+      }
+    }
     const isSecond = app.closeStarted;
     app.closeStarted = true;
     const closePromise = app.handle.close().then(() => {
@@ -118,6 +172,8 @@ const quotaHost = host<App, Act, Reply, Snap>({
   },
   observe(app): Snap {
     return {
+      globalBlocked: app.globalBlocked,
+      fetchCalledWhileBlocked: app.fetchCalledWhileBlocked,
       closeStarted: app.closeStarted,
       firstCloseDone: app.firstCloseDone,
       closeTimedOut: app.closeTimedOut,
@@ -128,12 +184,17 @@ const quotaHost = host<App, Act, Reply, Snap>({
   async close(app) {
     for (const s of app.sockets) s.destroy();
     await app.handle.close().catch(() => {});
+    if (app.prevAgyBin === undefined) {
+      delete process.env.AGY_BIN;
+    } else {
+      process.env.AGY_BIN = app.prevAgyBin;
+    }
   },
 });
 
 export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>({
   id: "quota-bridge-close",
-  maxSteps: 6,
+  maxSteps: 8,
   concurrency: 2,
   hosts: { quotaHost },
   state: () => ({}),
@@ -141,11 +202,13 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
     const snap = w.snapshots.quotaHost;
     if (snap.firstCloseDone) return [choice({ op: "close" }, 1)];
     return [
-      choice({ op: "openPartialConn" }, 3),
+      choice({ op: "openPartialConn" }, 2),
       choice({ op: "reqUnauthorized" }, 2),
       choice({ op: "reqBadOrigin" }, 2),
       choice({ op: "reqWrongMethod" }, 2),
-      choice({ op: "close" }, 3),
+      choice({ op: "toggleGlobalBlock" }, 3),
+      choice({ op: "reqAuthorized" }, 4),
+      choice({ op: "close" }, 2),
     ];
   },
   act(w, a) {
@@ -165,9 +228,28 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
       const ok = snap.closeStarted ? reply.status === 405 || reply.status === "err" : reply.status === 405;
       assert(ok, "wrong-method-returns-405", `expected 405 (or err during close), got ${reply.status}`);
     }
+    if (sent.action.op === "reqAuthorized" && reply.op === "reqAuthorized") {
+      if (reply.blockedBefore && reply.blockedAfter) {
+        const ok = snap.closeStarted ? reply.status === 503 || reply.status === "err" : reply.status === 503;
+        assert(ok, "global-block-returns-503", `expected 503 while globally blocked, got ${reply.status}`);
+      } else if (!reply.blockedBefore && !reply.blockedAfter) {
+        const ok = snap.closeStarted ? reply.status === 502 || reply.status === "err" : reply.status === 502;
+        assert(ok, "unblocked-recovers-past-pause-gate", `expected 502 (reached fetchQuota) when unblocked, got ${reply.status}`);
+      } else {
+        const ok = snap.closeStarted
+          ? reply.status === 503 || reply.status === 502 || reply.status === "err"
+          : reply.status === 503 || reply.status === 502;
+        assert(ok, "toggled-block-returns-503-or-502", `expected 503 or 502 during block toggle, got ${reply.status}`);
+      }
+    }
   },
   check(w) {
     const snap = w.snapshots.quotaHost;
+    assert(
+      snap.fetchCalledWhileBlocked === 0,
+      "no-fetch-quota-while-blocked",
+      `fetchAgyQuotaStructured was invoked ${snap.fetchCalledWhileBlocked} time(s) while global block was active`,
+    );
     assert(
       !snap.closeTimedOut,
       "close-does-not-hang-on-open-socket",

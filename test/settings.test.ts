@@ -2,11 +2,20 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 
 import plugin from "../src/index.js";
 import { QUOTA_BRIDGE_TOKEN_ENV } from "../src/quota-bridge.js";
 import { AGY_RPC_EVENT_TYPES, AgyRpc } from "../src/rpc.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
+import {
+  applyPatchToOverrides,
+  parseBasePluginSettings,
+  resolveQuotaBridgeTokenState,
+  sanitizeStoredOverrides,
+  toPublicOverrides,
+} from "../src/settings-store.js";
 
 interface RpcErrorEnvelope {
   readonly __rpcError: true;
@@ -642,3 +651,122 @@ describe("AgySessionBridge.updateRuntimeConfig", () => {
     }
   });
 });
+
+// --- Slice A #4: resolveQuotaBridgeTokenState & quotaBridge.token validation/masking PBT ---
+
+const shortTokenGen = gen
+  .oneOf(gen.int({ min: 5, max: 27 }), gen.constant(27))
+  .flatMap((suffixLen) =>
+    gen.string({ charset: "alphanumeric", minLength: suffixLen, maxLength: suffixLen }).map((s) => `tok_${s}`),
+  );
+
+const validTokenGen = gen
+  .oneOf(gen.int({ min: 28, max: 40 }), gen.constant(28))
+  .flatMap((suffixLen) =>
+    gen.string({ charset: "alphanumeric", minLength: suffixLen, maxLength: suffixLen }).map((s) => `tok_${s}`),
+  );
+
+propTest(
+  "resolveQuotaBridgeTokenState and token validation reject tokens shorter than 32 chars without leaking raw text",
+  property(shortTokenGen, (shortToken) => {
+    expect(shortToken.trim().length).toBeLessThan(32);
+
+    const base = parseBasePluginSettings({ quotaBridge: { token: shortToken } });
+    expect(base.configQuotaToken).toBeUndefined();
+
+    const sanitized = sanitizeStoredOverrides({ quotaBridge: { token: shortToken } });
+    expect(sanitized.quotaBridge?.token).toBeUndefined();
+
+    const patchRes = applyPatchToOverrides({}, { quotaBridge: { token: shortToken } }, () => undefined);
+    expect(patchRes.ok).toBe(false);
+    if (!patchRes.ok) {
+      expect(patchRes.code).toBe("invalid_token");
+      expect(patchRes.message).not.toContain(shortToken);
+    }
+
+    const resolved = resolveQuotaBridgeTokenState(base, { quotaBridge: { token: shortToken } }, undefined);
+    expect(resolved).toEqual({
+      info: {
+        configured: false,
+        source: "none",
+        readOnly: false,
+      },
+      effectiveToken: undefined,
+    });
+    expect(JSON.stringify(resolved.info)).not.toContain(shortToken);
+  })
+    .example(["tok_" + "a".repeat(27)])
+    .example(["short-token-1234"]),
+);
+
+const optionalValidTokenGen = gen.oneOf(gen.constant<string | undefined>(undefined), validTokenGen);
+
+propTest(
+  "resolveQuotaBridgeTokenState validates, masks, and enforces env > storage > config > none precedence for >=32-char tokens",
+  property(
+    optionalValidTokenGen,
+    optionalValidTokenGen,
+    optionalValidTokenGen,
+    (envToken, storageToken, configToken) => {
+      const base = parseBasePluginSettings(configToken ? { quotaBridge: { token: configToken } } : {});
+      expect(base.configQuotaToken).toBe(configToken);
+
+      const overrides = storageToken ? { quotaBridge: { token: storageToken } } : {};
+      const publicOverrides = toPublicOverrides(overrides);
+      if (storageToken) {
+        expect(publicOverrides.quotaBridge?.hasTokenOverride).toBe(true);
+        expect(JSON.stringify(publicOverrides)).not.toContain(storageToken);
+      }
+
+      const resolved = resolveQuotaBridgeTokenState(base, overrides, envToken);
+      const serializedInfo = JSON.stringify(resolved.info);
+
+      if (envToken) {
+        expect(resolved.effectiveToken).toBe(envToken);
+        expect(resolved.info).toEqual({
+          configured: true,
+          source: "env",
+          readOnly: true,
+          masked: `••••••••${envToken.slice(-4)}`,
+        });
+        expect(serializedInfo).not.toContain(envToken);
+        const lockedPatch = applyPatchToOverrides({}, { quotaBridge: { token: envToken } }, () => envToken);
+        expect(lockedPatch.ok).toBe(false);
+        if (!lockedPatch.ok) expect(lockedPatch.code).toBe("token_env_locked");
+      } else if (storageToken) {
+        expect(resolved.effectiveToken).toBe(storageToken);
+        expect(resolved.info).toEqual({
+          configured: true,
+          source: "storage",
+          readOnly: false,
+          masked: `••••••••${storageToken.slice(-4)}`,
+        });
+        expect(serializedInfo).not.toContain(storageToken);
+        const okPatch = applyPatchToOverrides({}, { quotaBridge: { token: storageToken } }, () => undefined);
+        expect(okPatch.ok).toBe(true);
+      } else if (configToken) {
+        expect(resolved.effectiveToken).toBe(configToken);
+        expect(resolved.info).toEqual({
+          configured: true,
+          source: "config",
+          readOnly: false,
+          masked: `••••••••${configToken.slice(-4)}`,
+        });
+        expect(serializedInfo).not.toContain(configToken);
+      } else {
+        expect(resolved).toEqual({
+          info: {
+            configured: false,
+            source: "none",
+            readOnly: false,
+          },
+          effectiveToken: undefined,
+        });
+      }
+    },
+  )
+    .example([undefined, "s".repeat(28) + "1234", "c".repeat(28) + "9876"])
+    .example(["e".repeat(28) + "abcd", "s".repeat(28) + "1234", "c".repeat(28) + "9876"])
+    .example([undefined, undefined, "c".repeat(28) + "9876"])
+    .example([undefined, undefined, undefined]),
+);

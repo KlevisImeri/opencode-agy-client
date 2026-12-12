@@ -14,12 +14,14 @@ interface FakeProc {
   readonly bridgeId: number;
   isClosed: boolean;
   disposed: boolean;
+  staleMcpEpoch: boolean;
 }
 
 interface BridgeApp {
   bridge: AgySessionBridge;
   mainBridgeId: number;
   nextBridgeId: number;
+  mcpEpoch: number;
   readonly cwd: string;
   readonly store: Map<string, unknown>;
   nextProcId: number;
@@ -27,6 +29,9 @@ interface BridgeApp {
   readonly disposedBridgeIds: Set<number>;
   spawnedAfterDispose: number | null;
   retireKilledPrompt: string | null;
+  reusedStaleMcpProc: number | null;
+  expectedResumeAcpId: string | null;
+  missedResumeAfterMcpRotation: boolean;
   shutDown: boolean;
   turnCountS1: number;
 }
@@ -37,17 +42,22 @@ interface Snap {
   readonly orphanProcCount: number;
   readonly spawnedAfterDispose: number | null;
   readonly retireKilledPrompt: string | null;
+  readonly reusedStaleMcpProc: number | null;
+  readonly missedResumeAfterMcpRotation: boolean;
 }
 
 type Act =
   | { readonly op: "prompt" }
   | { readonly op: "deleteSession" }
   | { readonly op: "reload" }
+  | { readonly op: "reloadWithRotatedMcp" }
   | { readonly op: "shutdown" }
   | { readonly op: "promptMidStartDispose" }
   | { readonly op: "retireVsLivePrompt" };
 
 type Reply = { readonly op: string; readonly detail?: string };
+
+const SESSION_STORAGE_KEY_S1 = "opencode-agy-client:session:s1";
 
 function makeCtx(app: BridgeApp, sessionDelayMs = 0): BridgeContext {
   return {
@@ -93,6 +103,7 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       bridgeId: ownerBridgeId,
       isClosed: false,
       disposed: false,
+      staleMcpEpoch: false,
       agentVersion: "1.6.0",
       supportsEmbeddedContext: () => true,
       supportsImage: () => true,
@@ -109,12 +120,25 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       async newSession() {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
+        if (
+          ownerBridgeId === app.mainBridgeId &&
+          app.expectedResumeAcpId !== null &&
+          app.store.get(SESSION_STORAGE_KEY_S1) === app.expectedResumeAcpId
+        ) {
+          app.missedResumeAfterMcpRotation = true;
+        }
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      async resumeSession() {
+      async resumeSession(sessionId: string) {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
-        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
+        if (ownerBridgeId === app.mainBridgeId && app.expectedResumeAcpId !== null) {
+          if (sessionId !== app.expectedResumeAcpId && app.store.get(SESSION_STORAGE_KEY_S1) === app.expectedResumeAcpId) {
+            app.missedResumeAfterMcpRotation = true;
+          }
+          app.expectedResumeAcpId = null;
+        }
+        return { sessionId: sessionId || `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
       async forkSession() {
         await yieldTick();
@@ -122,11 +146,14 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       },
       async setConfigOption() { await yieldTick(); return { configOptions: [] }; },
       async setModel() { await yieldTick(); return {}; },
-      async prompt() {
+      async prompt(sessionId: string) {
+        if (proc.staleMcpEpoch) {
+          app.reusedStaleMcpProc = proc.id;
+        }
         if (promptDelayMs > 0) await sleep(promptDelayMs);
         else await yieldTick();
         if (proc.isClosed) throw new Error("proc closed mid-prompt");
-        handlers.onUpdate?.(`acp-${id}`, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        handlers.onUpdate?.(sessionId || `acp-${id}`, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
         return { stopReason: "end_turn" };
       },
       notifyCancel() {},
@@ -148,22 +175,48 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
 
 function createBridge(
   app: BridgeApp,
-  opts?: { sessionDelayMs?: number; promptDelayMs?: number; slowRevokeBroker?: boolean; disableHandover?: boolean },
+  opts?: { sessionDelayMs?: number; promptDelayMs?: number; slowRevokeBroker?: boolean; disableHandover?: boolean; mcpEpoch?: number },
 ): { readonly bridge: AgySessionBridge; readonly id: number } {
   const id = ++app.nextBridgeId;
+  const epoch = opts?.mcpEpoch ?? app.mcpEpoch;
   const fakeBroker = opts?.slowRevokeBroker
     ? {
         isEnabled: true,
         hasActiveRuns: () => false,
-        async buildMcpServer() { return { type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/mcp/s1", headers: [] }; },
+        ownsChildSession: () => false,
+        hasOtherActiveRuns: () => false,
+        consumeSettledChildIds: () => new Set<string>(),
+        async buildMcpServer() {
+          return {
+            type: "http",
+            name: "opencode-subagent",
+            url: `http://127.0.0.1:${4000 + epoch}/mcp/s1`,
+            headers: [{ name: "Authorization", value: `Bearer tok-${epoch}` }],
+          };
+        },
         async revokeSession() { await sleep(30); },
       }
-    : undefined;
+    : {
+        isEnabled: true,
+        hasActiveRuns: () => false,
+        ownsChildSession: () => false,
+        hasOtherActiveRuns: () => false,
+        consumeSettledChildIds: () => new Set<string>(),
+        async buildMcpServer() {
+          return {
+            type: "http",
+            name: "opencode-subagent",
+            url: `http://127.0.0.1:${4000 + epoch}/mcp/s1`,
+            headers: [{ name: "Authorization", value: `Bearer tok-${epoch}` }],
+          };
+        },
+        async revokeSession() {},
+      };
   const bridge = new AgySessionBridge(makeCtx(app, opts?.sessionDelayMs), app.cwd, {
     codeMode: false,
     skills: false,
     ...(opts?.disableHandover ? { disableHandover: true } : {}),
-    ...(fakeBroker ? { subagentBroker: fakeBroker as any } : {}),
+    subagentBroker: fakeBroker as any,
     createProc: makeCreateProc(app, id, opts?.promptDelayMs),
   });
   return { bridge, id };
@@ -203,6 +256,7 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       bridge: null as any,
       mainBridgeId: 0,
       nextBridgeId: 0,
+      mcpEpoch: 1,
       cwd: process.cwd(),
       store: new Map(),
       nextProcId: 0,
@@ -210,6 +264,9 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       disposedBridgeIds: new Set(),
       spawnedAfterDispose: null,
       retireKilledPrompt: null,
+      reusedStaleMcpProc: null,
+      expectedResumeAcpId: null,
+      missedResumeAfterMcpRotation: false,
       shutDown: false,
       turnCountS1: 0,
     };
@@ -225,6 +282,7 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       return { op: a.op, detail: finish };
     }
     if (a.op === "deleteSession") {
+      app.expectedResumeAcpId = null;
       await app.bridge.deleteSession("s1");
       app.turnCountS1 = 0;
       return { op: a.op };
@@ -242,9 +300,33 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       }
       return { op: a.op };
     }
+    if (a.op === "reloadWithRotatedMcp") {
+      const oldBridge = app.bridge;
+      const oldId = app.mainBridgeId;
+      const savedAcpId = app.store.get(SESSION_STORAGE_KEY_S1);
+      app.disposedBridgeIds.add(oldId);
+      for (const p of app.procs.values()) {
+        if (p.bridgeId === oldId && !p.disposed) {
+          p.staleMcpEpoch = true;
+        }
+      }
+      app.mcpEpoch += 1;
+      await oldBridge.disposeAll({ allowHandover: true });
+      if (app.bridge === oldBridge) {
+        if (typeof savedAcpId === "string" && savedAcpId && app.store.get(SESSION_STORAGE_KEY_S1) === savedAcpId) {
+          app.expectedResumeAcpId = savedAcpId;
+        }
+        const next = createBridge(app, { mcpEpoch: app.mcpEpoch });
+        app.bridge = next.bridge;
+        app.mainBridgeId = next.id;
+        app.shutDown = false;
+      }
+      return { op: a.op, detail: `epoch=${app.mcpEpoch}` };
+    }
     if (a.op === "shutdown") {
       const oldBridge = app.bridge;
       app.disposedBridgeIds.add(app.mainBridgeId);
+      app.expectedResumeAcpId = null;
       app.shutDown = true;
       await oldBridge.disposeAll({ allowHandover: false });
       await clearReloadHandoverForLocation(app.cwd);
@@ -294,6 +376,8 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       orphanProcCount,
       spawnedAfterDispose: app.spawnedAfterDispose,
       retireKilledPrompt: app.retireKilledPrompt,
+      reusedStaleMcpProc: app.reusedStaleMcpProc,
+      missedResumeAfterMcpRotation: app.missedResumeAfterMcpRotation,
     };
   },
   async close(app) {
@@ -304,19 +388,20 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
 
 export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycleHost }>({
   id: "bridge-handover-retire",
-  maxSteps: 6,
+  maxSteps: 8,
   concurrency: 2,
   hosts: { lifecycleHost },
   state: () => ({}),
   choices(w): Choice<Act>[] {
     const snap = w.snapshots.lifecycleHost;
     if (snap.shutDown) {
-      return [choice({ op: "reload" }, 2)];
+      return [choice({ op: "reload" }, 2), choice({ op: "reloadWithRotatedMcp" }, 1)];
     }
     return [
-      choice({ op: "prompt" }, 3),
+      choice({ op: "prompt" }, 4),
       choice({ op: "deleteSession" }, 2),
       choice({ op: "reload" }, 2),
+      choice({ op: "reloadWithRotatedMcp" }, 3),
       choice({ op: "shutdown" }, 1),
       choice({ op: "promptMidStartDispose" }, 1),
       choice({ op: "retireVsLivePrompt" }, 1),
@@ -336,6 +421,16 @@ export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycl
       snap.retireKilledPrompt === null,
       "retire-never-kills-active-turn",
       `retireIdleChildSession killed a concurrently started active turn: ${snap.retireKilledPrompt}`,
+    );
+    assert(
+      snap.reusedStaleMcpProc === null,
+      "rotated-mcp-discards-parked-proc",
+      `parked ACP process #${snap.reusedStaleMcpProc} was reused after loopback MCP URL/token rotation`,
+    );
+    assert(
+      !snap.missedResumeAfterMcpRotation,
+      "rotated-mcp-still-resumes-acp-session",
+      "bridge started a fresh ACP session instead of resuming the saved ACP session ID after rotated MCP reload",
     );
     assert(
       snap.orphanProcCount === 0,

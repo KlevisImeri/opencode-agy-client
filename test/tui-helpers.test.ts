@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
 import {
   AUTH_METHOD_OPTIONS,
@@ -21,6 +23,7 @@ import {
   formatMcpListSummary,
   formatQuotaBadge,
   formatQuotaBridgeTokenStatus,
+  formatQuotaDialogMessage,
   formatQuotaIndicatorLabel,
   formatQuotaSidebar,
   formatSettingsError,
@@ -34,6 +37,8 @@ import {
   parseQuotaUpdatedEventData,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  resolveActiveBlockForBadge,
+  resolveTuiOptions,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
@@ -961,3 +966,299 @@ describe("TUI settings helpers", () => {
     expect(listedCalls).toBe(0);
   });
 });
+
+// --- Slice D #15: createQuotaSequenceGuard monotonic & invalidation PBT ---
+
+const guardOpGen = gen.array(gen.constantFrom("next", "invalidate"), { minLength: 1, maxLength: 16 });
+
+propTest(
+  "createQuotaSequenceGuard only accepts the highest active sequence number and never revives older tokens",
+  property(guardOpGen, (ops) => {
+    const guard = createQuotaSequenceGuard();
+    const issued: number[] = [];
+    const retired = new Set<number>();
+    let activeSeq: number | undefined;
+    let prevCurrent = guard.current();
+    expect(prevCurrent).toBe(0);
+    expect(guard.isLatest(0)).toBe(false);
+    expect(guard.isLatest(-1)).toBe(false);
+
+    for (const op of ops) {
+      if (op === "next") {
+        if (activeSeq !== undefined) retired.add(activeSeq);
+        const seq = guard.next();
+        expect(seq).toBeGreaterThan(prevCurrent);
+        expect(guard.current()).toBe(seq);
+        issued.push(seq);
+        activeSeq = seq;
+        prevCurrent = seq;
+      } else {
+        if (activeSeq !== undefined) retired.add(activeSeq);
+        guard.invalidate();
+        expect(guard.current()).toBeGreaterThan(prevCurrent);
+        activeSeq = undefined;
+        prevCurrent = guard.current();
+      }
+
+      for (const token of issued) {
+        expect(guard.isLatest(token)).toBe(token === activeSeq);
+      }
+      for (const old of retired) {
+        expect(guard.isLatest(old)).toBe(false);
+      }
+      expect(guard.isLatest(0)).toBe(false);
+      expect(guard.isLatest(-1)).toBe(false);
+      expect(guard.isLatest(guard.current() + 1)).toBe(false);
+    }
+  })
+    .example([["next", "next", "invalidate", "next"]])
+    .example([["invalidate", "next", "invalidate"]]),
+);
+
+// --- Slice D #16: resolveTuiOptions and quota bar formatters PBT ---
+
+const arbitraryRawValue = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(null),
+  gen.bool(),
+  gen.int({ min: -2, max: 2 }),
+  gen.constantFrom("", "auto", "true", "false"),
+  gen.constant([] as unknown),
+);
+
+const arbitraryTuiRawOptions = gen.oneOf(
+  arbitraryRawValue,
+  gen.record({
+    tui: gen.oneOf(
+      arbitraryRawValue,
+      gen.record({
+        enabled: arbitraryRawValue,
+        commands: arbitraryRawValue,
+        quotaIndicator: arbitraryRawValue,
+        sidebar: arbitraryRawValue,
+      }),
+    ),
+  }),
+);
+
+propTest(
+  "resolveTuiOptions is total over arbitrary input shapes and enforces enabled-off cascade",
+  property(arbitraryTuiRawOptions, (raw) => {
+    const resolved = resolveTuiOptions(raw);
+    expect(typeof resolved.enabled).toBe("boolean");
+    expect(typeof resolved.commands).toBe("boolean");
+    expect(typeof resolved.sidebar).toBe("boolean");
+    expect(resolved.quotaIndicator === "auto" || typeof resolved.quotaIndicator === "boolean").toBe(true);
+    if (!resolved.enabled) {
+      expect(resolved.commands).toBe(false);
+      expect(resolved.quotaIndicator).toBe(false);
+      expect(resolved.sidebar).toBe(false);
+    }
+  })
+    .example([undefined])
+    .example([null])
+    .example([{ tui: false }])
+    .example([{ tui: { enabled: false, commands: true, quotaIndicator: true, sidebar: true } }])
+    .example([{ tui: { enabled: true, quotaIndicator: "invalid" } }]),
+);
+
+const BASE_NOW_MS = 1_700_000_000_000;
+
+const percentGen = gen.oneOf(
+  gen.int({ min: -25, max: 125 }),
+  gen.constantFrom(0, 15, 16, 35, 36, 100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY),
+);
+
+const resetIsoGen = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(""),
+  gen.constant("not-a-date"),
+  gen.int({ min: -120, max: 3000 }).map((mins) => new Date(BASE_NOW_MS + mins * 60_000).toISOString()),
+);
+
+const quotaEntryGen = gen
+  .tuple(
+    gen.constantFrom("gemini-pro", "claude-sonnet", "gpt-oss", ""),
+    gen.constantFrom("Gemini 5h", "Claude 5h", "GPT 5h", "   ", ""),
+    percentGen,
+    resetIsoGen,
+  )
+  .map(
+    ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
+      name,
+      label,
+      percentRemaining,
+      ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
+    }),
+  );
+
+const quotaEntriesGen = gen.array(quotaEntryGen, { minLength: 0, maxLength: 6 });
+const modelIdGen = gen.constantFrom(undefined, "", "gemini-3-pro", "claude-sonnet-4", "gpt-5", "other-model");
+const fallbackTextGen = gen.constantFrom("", "   ", "Quota temporarily unavailable");
+
+propTest(
+  "formatQuotaBadge, formatQuotaSidebar, and formatQuotaDialogMessage produce exact bar widths without NaN or throwing",
+  property(quotaEntriesGen, modelIdGen, fallbackTextGen, (entries, modelID, fallbackText) => {
+    const validCount = entries.filter((e) => typeof e.percentRemaining === "number" && Number.isFinite(e.percentRemaining)).length;
+    const allFinite = entries.length > 0 && validCount === entries.length;
+
+    const badge = formatQuotaBadge(entries, modelID, BASE_NOW_MS);
+    if (validCount === 0) {
+      expect(badge).toBeUndefined();
+    } else if (allFinite) {
+      expect(badge).toBeDefined();
+    }
+    if (badge !== undefined) {
+      expect(badge.filled.length + badge.empty.length).toBe(5);
+      expect(badge.filled).toMatch(/^█*$/);
+      expect(badge.empty).toMatch(/^░*$/);
+      expect(badge.pctText).toMatch(/^ \d{1,3}%$/);
+      const badgePct = Number(badge.pctText.trim().slice(0, -1));
+      expect(badgePct).toBeGreaterThanOrEqual(0);
+      expect(badgePct).toBeLessThanOrEqual(100);
+      expect(badge.level).toBe(badgePct <= 15 ? "low" : badgePct <= 35 ? "warn" : "ok");
+      expect(`${badge.prefix}${badge.pctText}${badge.resetText}`).not.toContain("NaN");
+      expect(`${badge.prefix}${badge.pctText}${badge.resetText}`).not.toContain("Infinity");
+    }
+
+    const sidebar = formatQuotaSidebar(entries, { nowMs: BASE_NOW_MS });
+    if (validCount === 0) {
+      expect(sidebar).toBeUndefined();
+    } else {
+      expect(sidebar).toBeDefined();
+      expect(sidebar!.rows).toHaveLength(validCount);
+      for (const row of sidebar!.rows) {
+        expect(row.filled.length + row.empty.length).toBe(24);
+        expect(row.filled).toMatch(/^█*$/);
+        expect(row.empty).toMatch(/^░*$/);
+        expect(row.pct).toBeGreaterThanOrEqual(0);
+        expect(row.pct).toBeLessThanOrEqual(100);
+        expect(row.pctText).toBe(`${row.pct}%`);
+        expect(`${row.label}${row.pctText}${row.resetText}`).not.toContain("NaN");
+        expect(`${row.label}${row.pctText}${row.resetText}`).not.toContain("Infinity");
+      }
+    }
+
+    const dialog = formatQuotaDialogMessage(entries, fallbackText, BASE_NOW_MS);
+    expect(dialog).not.toContain("NaN");
+    expect(dialog).not.toContain("Infinity");
+    if (validCount === 0) {
+      expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available.");
+    } else {
+      const lines = dialog.split("\n");
+      expect(lines).toHaveLength(validCount);
+      for (const line of lines) {
+        expect(line).toMatch(/[█░]{10}/);
+        expect(line).toMatch(/\d{1,3}%/);
+      }
+    }
+  })
+    .example([
+      [{ name: "gemini", label: "Gemini 5h", percentRemaining: Number.NaN }],
+      "gemini-3-pro",
+      "",
+    ])
+    .example([
+      [
+        { name: "gemini", label: "Gemini 5h", percentRemaining: -10 },
+        { name: "claude", label: "Claude 5h", percentRemaining: 150, resetTimeIso: "not-a-date" },
+      ],
+      "claude-sonnet-4",
+      "fallback",
+    ]),
+);
+
+// --- Slice D #17: parseBlockState, isBlockActive, and resolveActiveBlockForBadge PBT ---
+
+const malformedBlockInput = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(null),
+  gen.bool(),
+  gen.int({ min: -5, max: 5 }),
+  gen.constantFrom("", "cooldown", "tos_disabled"),
+  gen.constant([] as unknown),
+  gen.constant({} as unknown),
+  gen.constantFrom({ kind: "unknown" }, { kind: 123 }, { data: { kind: "invalid" } }, { data: null }),
+);
+
+propTest(
+  "parseBlockState returns undefined for malformed inputs without throwing",
+  property(malformedBlockInput, (raw) => {
+    expect(parseBlockState(raw)).toBeUndefined();
+  })
+    .example([null])
+    .example([undefined])
+    .example([{ kind: "unknown" }])
+    .example([{ data: { kind: "invalid" } }]),
+);
+
+const blockKindGen = gen.constantFrom<"none" | "cooldown" | "tos_disabled">("none", "cooldown", "tos_disabled");
+const deltaMsGen = gen.oneOf(
+  gen.int({ min: -60_000, max: 60_000 }),
+  gen.constantFrom(-1, 0, 1),
+);
+const maybeUntilGen = gen.oneOf(
+  gen.constant(undefined),
+  deltaMsGen.map((d) => BASE_NOW_MS + d),
+  gen.constantFrom(0, -100, Number.NaN, Number.POSITIVE_INFINITY),
+);
+const alertTextGen = gen.constantFrom(
+  undefined,
+  "",
+  "429 cooldown active",
+  "Account disabled for Terms of Service violation",
+  "generic error",
+);
+
+propTest(
+  "isBlockActive and resolveActiveBlockForBadge keep tos_disabled active regardless of untilMs and expire cooldown iff untilMs <= nowMs",
+  property(blockKindGen, maybeUntilGen, alertTextGen, gen.bool(), (kind, rawUntilMs, alert, wrapInData) => {
+    const raw = { kind, ...(rawUntilMs !== undefined ? { untilMs: rawUntilMs } : {}), message: "line1\nline2" };
+    const parsed = parseBlockState(wrapInData ? { data: raw } : raw);
+    expect(parsed).toBeDefined();
+    expect(parsed!.kind).toBe(kind);
+    expect(parsed!.message).toBe("line1 line2");
+
+    const hasValidUntil = typeof rawUntilMs === "number" && Number.isFinite(rawUntilMs) && rawUntilMs > 0;
+    expect(parsed!.untilMs).toBe(hasValidUntil ? rawUntilMs : undefined);
+
+    const active = isBlockActive(parsed, BASE_NOW_MS);
+    if (kind === "none") {
+      expect(active).toBe(false);
+    } else if (kind === "tos_disabled") {
+      expect(active).toBe(true);
+    } else {
+      // cooldown: active iff untilMs is absent or strictly greater than nowMs
+      const expectedCooldownActive = parsed!.untilMs === undefined ? true : parsed!.untilMs > BASE_NOW_MS;
+      expect(active).toBe(expectedCooldownActive);
+    }
+
+    const badgeBlock = resolveActiveBlockForBadge({ block: parsed, alert }, BASE_NOW_MS);
+    if (kind === "tos_disabled") {
+      expect(badgeBlock).toEqual({ kind: "tos_disabled" });
+    } else if (kind === "cooldown") {
+      if (active) {
+        expect(badgeBlock).toEqual({
+          kind: "cooldown",
+          ...(parsed!.untilMs !== undefined ? { untilMs: parsed!.untilMs } : {}),
+        });
+      } else {
+        // Expired explicit cooldown must NOT be re-triggered by stale alert text
+        expect(badgeBlock).toBeUndefined();
+      }
+    } else {
+      // kind === "none" falls back to alert text classification
+      if (alert && /terms of service/i.test(alert)) {
+        expect(badgeBlock).toEqual({ kind: "tos_disabled" });
+      } else if (alert && /429|cooldown/i.test(alert)) {
+        expect(badgeBlock).toEqual({ kind: "cooldown" });
+      } else {
+        expect(badgeBlock).toBeUndefined();
+      }
+    }
+  })
+    .example(["tos_disabled", BASE_NOW_MS - 60_000, undefined, false])
+    .example(["cooldown", BASE_NOW_MS, "429 cooldown active", false])
+    .example(["cooldown", BASE_NOW_MS + 1, undefined, true])
+    .example(["cooldown", BASE_NOW_MS - 1, "Account disabled for Terms of Service violation", false]),
+);

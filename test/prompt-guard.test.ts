@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { APICallError } from "@ai-sdk/provider";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
@@ -10,9 +11,18 @@ import {
   decideHistorySync,
   fingerprintPromptGroups,
   formatCooldownDuration,
+  isGlobalBreakerError,
+  isTosDisabledError,
   parseQuotaRetrySeconds,
+  summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
 import { isSensitiveRelativePath } from "../src/security.mjs";
+import {
+  createAcpApiCallError,
+  mapAcpStopReason,
+  toUpstreamApiCallError,
+  type UnifiedFinishReason,
+} from "../src/session-errors.js";
 
 const ndjsonFragment = gen.constantFrom(
   "hello",
@@ -439,3 +449,754 @@ describe("quota error parsing, classification, and cooldown duration formatting"
     expect(formatCooldownDuration(93_600)).toBe("1d 2h");
   });
 });
+
+const FIXED_QUOTA_NOW_MS = Date.parse("2026-12-12T03:00:00.000Z");
+
+const compoundDurationCase = gen
+  .tuple(
+    gen.int({ min: 0, max: 3 }),
+    gen.int({ min: 0, max: 5 }),
+    gen.int({ min: 0, max: 5 }),
+    gen.int({ min: 0, max: 5 }),
+    gen.constantFrom("", " ", ", ", " and "),
+    gen.constantFrom(
+      "Please retry in ",
+      "Quota resets in ",
+      "Try again after ",
+      "Rate limit reached in ",
+      "RetryDelay: ",
+      '{"retryDelay": "',
+    ),
+  )
+  .map(([days, hours, mins, rawSecs, sep, prefix]) => {
+    const secs = days === 0 && hours === 0 && mins === 0 && rawSecs === 0 ? 1 : rawSecs;
+    const parts: string[] = [];
+    if (days > 0) parts.push(`${days}d`);
+    if (hours > 0) parts.push(`${hours}h`);
+    if (mins > 0) parts.push(`${mins}m`);
+    if (secs > 0) parts.push(`${secs}s`);
+    const suffix = prefix.startsWith("{") ? '"}' : ".";
+    const expected = days * 86_400 + hours * 3_600 + mins * 60 + secs;
+    return { text: `${prefix}${parts.join(sep)}${suffix}`, expected: expected as number | undefined };
+  });
+
+const structuredNumericRetryCase = gen
+  .tuple(
+    gen.int({ min: 1, max: 600 }),
+    gen.constantFrom(0, 0.2, 0.75),
+    gen.constantFrom("Retry-After: ", "RetryDelay: ", '{"retryDelay": "'),
+  )
+  .map(([whole, frac, prefix]) => {
+    const total = whole + frac;
+    const expected = Math.ceil(total);
+    if (prefix === '{"retryDelay": "') {
+      return { text: `${prefix}${total}s"}`, expected: expected as number | undefined };
+    }
+    if (prefix === "RetryDelay: ") {
+      return { text: `${prefix}${total}s`, expected: expected as number | undefined };
+    }
+    return { text: `${prefix}${whole}`, expected: whole as number | undefined };
+  });
+
+const futureIsoRetryCase = gen
+  .tuple(
+    gen.oneOf(gen.constantFrom(1, 59, 60, 300, 3_600, 19_104), gen.int({ min: 1, max: 10_000 })),
+    gen.constantFrom("Quota resets at ", '"quotaResetTimeStamp": "', "Retry-After: ", ""),
+  )
+  .map(([deltaSec, prefix]) => {
+    const iso = new Date(FIXED_QUOTA_NOW_MS + deltaSec * 1000).toISOString();
+    const suffix = prefix.endsWith('"') ? '"' : "";
+    return { text: `${prefix}${iso}${suffix}`, expected: deltaSec as number | undefined };
+  });
+
+const nonDurationRetryCase = gen.oneOf(
+  gen
+    .constantFrom(
+      "",
+      "   ",
+      "5-hour usage limit reached",
+      "API error (attempt 2): RESOURCE_EXHAUSTED (code 429)",
+      "RetryDelay: 0s",
+      "Retry-After: 0",
+      "Please retry in 0s",
+      "[2026-12-12T03:00:00Z] Error: rate limited in 3 attempts",
+    )
+    .map((text) => ({ text, expected: undefined as number | undefined })),
+  gen.int({ min: 0, max: 3_600 }).map((pastSec) => ({
+    text: `Quota resets at ${new Date(FIXED_QUOTA_NOW_MS - pastSec * 1000).toISOString()}`,
+    expected: undefined as number | undefined,
+  })),
+);
+
+const quotaRetryCase = gen.oneOf(
+  compoundDurationCase,
+  structuredNumericRetryCase,
+  futureIsoRetryCase,
+  nonDurationRetryCase,
+);
+
+propTest(
+  "parseQuotaRetrySeconds parses durations, structured delays, and future ISO timestamps, and rejects zero/past/non-duration text",
+  property(quotaRetryCase, ({ text, expected }) => {
+    expect(parseQuotaRetrySeconds(text, FIXED_QUOTA_NOW_MS)).toBe(expected);
+  })
+    .example([{ text: "RESOURCE_EXHAUSTED (code 429): Please retry in 5h18m24s.", expected: 19_104 }])
+    .example([{ text: '{"retryDelay": "19104.2s"}', expected: 19_105 }])
+    .example([{ text: '"retryDelay": "0s", "quotaResetTimeStamp": "2026-12-12T04:00:00Z"', expected: 3_600 }])
+    .example([{ text: "5-hour usage limit reached", expected: undefined }])
+    .example([{ text: "Quota resets at 2026-12-12T02:00:00Z", expected: undefined }]),
+);
+
+const quotaClassifyCase = gen.oneOf(
+  gen
+    .tuple(
+      gen.constantFrom(
+        "Quota exceeded for metric: free_tier_requests, limit: 0, model: gemini-2.5-pro.",
+        "This model is not available on your current plan. Upgrade to a paid tier.",
+        "model_not_available: zero-quota on this account",
+      ),
+      gen.constantFrom("", " Please retry in 10s.", " Too many requests. Retry in 600s."),
+    )
+    .map(([base, tail]) => ({ text: `${base}${tail}`, expectedKind: "unavailable" as const })),
+  gen
+    .tuple(
+      gen.constantFrom(
+        "5-hour usage limit reached",
+        "Individual quota reached",
+        "Daily quota exceeded",
+        "QUOTA_EXHAUSTED",
+      ),
+      gen.constantFrom("", ". Please retry in 15s.", ". Please retry in 5h18m24s."),
+    )
+    .map(([base, tail]) => ({ text: `${base}${tail}`, expectedKind: "allowance" as const })),
+  gen
+    .tuple(
+      gen.constantFrom("RESOURCE_EXHAUSTED (code 429)", "Too many requests (code 429)", "Rate limited"),
+      gen.int({ min: 300, max: 3_600 }),
+    )
+    .map(([base, sec]) => ({ text: `${base}: RetryDelay: ${sec}s`, expectedKind: "allowance" as const })),
+  gen
+    .tuple(
+      gen.constantFrom(
+        "Quota exceeded for quota metric 'requests per minute'",
+        "Too many requests (code 429)",
+        "API error (attempt 1): RESOURCE_EXHAUSTED (code 429)",
+      ),
+      gen.oneOf(gen.constant(""), gen.int({ min: 1, max: 299 }).map((sec) => `. Retry in ${sec}s.`)),
+    )
+    .map(([base, tail]) => ({ text: `${base}${tail}`, expectedKind: "burst" as const })),
+);
+
+propTest(
+  "classifyQuotaError partitions unavailable, allowance, and burst errors and preserves retrySeconds",
+  property(quotaClassifyCase, ({ text, expectedKind }) => {
+    const result = classifyQuotaError(text, FIXED_QUOTA_NOW_MS);
+    const expectedRetry = parseQuotaRetrySeconds(text, FIXED_QUOTA_NOW_MS);
+    expect(result.kind).toBe(expectedKind);
+    expect(result.retrySeconds).toBe(expectedRetry);
+    expect("retrySeconds" in result).toBe(expectedRetry !== undefined);
+  })
+    .example([
+      {
+        text: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.",
+        expectedKind: "unavailable",
+      },
+    ])
+    .example([{ text: "5-hour usage limit reached. Please retry in 5h18m24s.", expectedKind: "allowance" }])
+    .example([{ text: "RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", expectedKind: "allowance" }])
+    .example([{ text: "Too many requests (code 429), try again in 120s", expectedKind: "burst" }]),
+);
+
+const breakerMessageCase = gen.oneOf(
+  gen
+    .tuple(
+      gen.constantFrom("", "API error: ", "PERMISSION_DENIED: "),
+      gen.constantFrom(
+        "disabled in this account for violation of Terms of Service",
+        "DISABLED IN THIS ACCOUNT FOR VIOLATION OF TERMS OF SERVICE",
+      ),
+      gen.constantFrom("", " (code 403)", " — contact support"),
+    )
+    .map(([pre, core, post]) => ({
+      message: `${pre}${core}${post}`,
+      expectedTos: true,
+      expectedGlobal: true,
+    })),
+  gen
+    .tuple(
+      gen.constantFrom("API error ", "Upstream "),
+      gen.constantFrom("(code 403)", "PERMISSION_DENIED", "permission_denied"),
+      gen.constantFrom("", ": access denied"),
+    )
+    .map(([pre, core, post]) => ({
+      message: `${pre}${core}${post}`,
+      expectedTos: false,
+      expectedGlobal: true,
+    })),
+  gen
+    .constantFrom(
+      "RESOURCE_EXHAUSTED (code 429)",
+      "5-hour usage limit reached",
+      "Rate limit exceeded",
+      "Temporary 503 failure",
+      "",
+    )
+    .map((message) => ({
+      message,
+      expectedTos: false,
+      expectedGlobal: false,
+    })),
+);
+
+propTest(
+  "isTosDisabledError and isGlobalBreakerError partition ToS, 403/PERMISSION_DENIED, and non-breaker messages",
+  property(breakerMessageCase, ({ message, expectedTos, expectedGlobal }) => {
+    const isTos = isTosDisabledError(message);
+    const isGlobal = isGlobalBreakerError(message);
+    expect(isTos).toBe(expectedTos);
+    expect(isGlobal).toBe(expectedGlobal);
+    if (isTos) expect(isGlobal).toBe(true);
+  })
+    .example([
+      {
+        message: "Antigravity has been disabled in this account for violation of Terms of Service",
+        expectedTos: true,
+        expectedGlobal: true,
+      },
+    ])
+    .example([{ message: "API error (attempt 1): PERMISSION_DENIED (code 403)", expectedTos: false, expectedGlobal: true }])
+    .example([{ message: "RESOURCE_EXHAUSTED (code 429)", expectedTos: false, expectedGlobal: false }]),
+);
+
+const cooldownSecondsGen = gen.oneOf(
+  gen.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -100, -0.5, 0, 0.1, 0.9, 1, 59, 60, 61, 120, 3_599, 3_600, 3_660, 86_399, 86_400, 90_000),
+  gen.int({ min: 1, max: 200_000 }),
+);
+
+propTest(
+  "formatCooldownDuration never emits NaN and formats compact durations consistently across all boundaries",
+  property(cooldownSecondsGen, (seconds) => {
+    const out = formatCooldownDuration(seconds);
+    expect(out).not.toContain("NaN");
+    expect(out).not.toContain("Infinity");
+    expect(out).not.toContain("-");
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      expect(out).toBe("0s");
+      return;
+    }
+    const total = Math.ceil(seconds);
+    if (total <= 60) {
+      expect(out).toBe(`${total}s`);
+    } else if (total < 3_600) {
+      expect(out).toMatch(/^\d+m(?: \d+s)?$/);
+      expect(parseQuotaRetrySeconds(`retry in ${out}`, FIXED_QUOTA_NOW_MS)).toBe(total);
+    } else if (total < 86_400) {
+      expect(out).toMatch(/^\d+h(?: \d+m)?$/);
+      const expectedHours = Math.floor(total / 3_600);
+      const expectedMins = Math.floor((total % 3_600) / 60);
+      expect(out).toBe(expectedMins > 0 ? `${expectedHours}h ${expectedMins}m` : `${expectedHours}h`);
+    } else {
+      expect(out).toMatch(/^\d+d(?: \d+h)?$/);
+      const expectedDays = Math.floor(total / 86_400);
+      const expectedHours = Math.floor((total % 86_400) / 3_600);
+      expect(out).toBe(expectedHours > 0 ? `${expectedDays}d ${expectedHours}h` : `${expectedDays}d`);
+    }
+  })
+    .example([0])
+    .example([-10])
+    .example([Number.NaN])
+    .example([60])
+    .example([61])
+    .example([3_600])
+    .example([19_104])
+    .example([86_400]),
+);
+
+const titleWord = gen.constantFrom(
+  "fix",
+  "audit",
+  "session",
+  "bridge",
+  "quota",
+  "retry,",
+  "fallback:",
+  "timeout;",
+  "check!",
+  "ready?",
+  "step-",
+  "done.",
+  "café",
+  "日本語",
+);
+
+const titlePhrase = gen
+  .array(titleWord, { minLength: 1, maxLength: 14 })
+  .map((words) => words.join(" "));
+
+const titleCase = gen.oneOf(
+  gen
+    .tuple(titlePhrase, gen.constantFrom("string", "parts"), gen.bool())
+    .map(([phrase, contentShape, includeLeadingNonUser]) => {
+      const userMsg =
+        contentShape === "string"
+          ? { role: "user", content: `  ${phrase.replaceAll(" ", "  \n ")}  ` }
+          : { role: "user", content: [{ type: "text", text: phrase }] };
+      const messages = includeLeadingNonUser
+        ? [{ role: "system", content: "You are helpful." }, { role: "assistant", content: "ignored" }, userMsg]
+        : [userMsg];
+      return { messages, expectedSource: phrase.replace(/\s+/g, " ").trim() as string | undefined };
+    }),
+  gen
+    .tuple(titlePhrase, gen.bool())
+    .map(([phrase, withLeadIn]) => ({
+      messages: [
+        {
+          role: "user",
+          content: withLeadIn
+            ? `Here is the first message of the conversation:\n<message>\n${phrase}\n</message>`
+            : `<message>${phrase}</message>`,
+        },
+      ],
+      expectedSource: phrase.replace(/\s+/g, " ").trim() as string | undefined,
+    })),
+  gen
+    .tuple(titlePhrase, titlePhrase, gen.bool())
+    .map(([orig, recentUser, withLeadIn]) => ({
+      messages: [
+        {
+          role: "user",
+          content: `${withLeadIn ? "Here is the conversation so far:\n" : ""}<conversation>\nOriginal request: ${orig}\nRecent conversation:\nUser: ${recentUser}\nAssistant: Done.\n</conversation>`,
+        },
+      ],
+      expectedSource: orig.replace(/\s+/g, " ").trim() as string | undefined,
+    })),
+  gen
+    .tuple(titlePhrase, gen.bool())
+    .map(([recentUser, withLeadIn]) => ({
+      messages: [
+        {
+          role: "user",
+          content: `${withLeadIn ? "Here is the conversation so far:\n" : ""}<conversation>\nRecent conversation:\nAssistant: Ready.\nUser: ${recentUser}\n</conversation>`,
+        },
+      ],
+      expectedSource: recentUser.replace(/\s+/g, " ").trim() as string | undefined,
+    })),
+  gen
+    .constantFrom(
+      [],
+      [{ role: "system", content: "sys" }],
+      [{ role: "assistant", content: "hello" }],
+      [{ role: "user", content: "   \n\t  " }],
+      [{ role: "user", content: "<conversation>\n   \n</conversation>" }],
+      [{ role: "user", content: [{ type: "file", filename: "a.txt" }] }],
+    )
+    .map((messages) => ({ messages, expectedSource: undefined as string | undefined })),
+);
+
+propTest(
+  "summarizeTitleFromMessages unwraps conversation/message prompts, trims cleanly at word boundaries, and returns undefined on blank inputs",
+  property(titleCase, ({ messages, expectedSource }) => {
+    const title = summarizeTitleFromMessages(messages);
+    if (expectedSource === undefined) {
+      expect(title).toBeUndefined();
+      return;
+    }
+    expect(title).toBeDefined();
+    const actual = title!;
+    expect(actual.length).toBeGreaterThan(0);
+    expect(actual.length).toBeLessThanOrEqual(60);
+    expect(actual).toBe(actual.trim());
+    expect(actual).not.toMatch(/[\r\n]|\s{2,}/);
+    expect(actual).not.toContain("<conversation>");
+    expect(actual).not.toContain("</conversation>");
+    expect(actual).not.toContain("<message>");
+    expect(actual).not.toContain("</message>");
+    expect(actual).not.toContain("Original request:");
+
+    if (expectedSource.length <= 60) {
+      expect(actual).toBe(expectedSource);
+    } else {
+      expect(actual.endsWith("...")).toBe(true);
+      const head = actual.slice(0, -3);
+      expect(head.length).toBeGreaterThan(0);
+      expect(head).not.toMatch(/[\s,.;:!?-]$/);
+      const slice = expectedSource.slice(0, 57);
+      const lastSpace = slice.lastIndexOf(" ");
+      const expectedHead = (lastSpace >= 24 ? slice.slice(0, lastSpace) : slice).replace(/[\s,.;:!?-]+$/, "");
+      expect(actual).toBe(`${expectedHead || slice.trimEnd()}...`);
+    }
+  })
+    .example([
+      {
+        messages: [
+          {
+            role: "user",
+            content:
+              "Here is the conversation so far:\n<conversation>\nOriginal request: Investigate intermittent authentication timeout, retry, and fallback behavior in session bridge\nRecent conversation:\nUser: follow up\n</conversation>",
+          },
+        ],
+        expectedSource:
+          "Investigate intermittent authentication timeout, retry, and fallback behavior in session bridge",
+      },
+    ])
+    .example([
+      {
+        messages: [{ role: "user", content: "<conversation>\n   \n</conversation>" }],
+        expectedSource: undefined,
+      },
+    ]),
+);
+
+const VALID_UNIFIED_FINISH_REASONS = new Set<UnifiedFinishReason>(["stop", "length", "content-filter", "error", "other"]);
+
+const stopReasonInput = gen.oneOf(
+  gen.constant(undefined as string | undefined),
+  gen.constantFrom("", "   ", "\t\n"),
+  gen.constantFrom("end_turn", "cancelled", "max_turn_requests", "max_tokens", "refusal", "error"),
+  gen
+    .constantFrom("end_turn", "cancelled", "max_tokens", "refusal", "error", "custom_stop")
+    .map((reason) => `  ${reason}  `),
+  gen.string({ maxLength: 24 }),
+);
+
+propTest(
+  "mapAcpStopReason is total over arbitrary strings and returns a valid UnifiedFinishReason",
+  property(stopReasonInput, (raw) => {
+    const mapped = mapAcpStopReason(raw);
+    expect(VALID_UNIFIED_FINISH_REASONS.has(mapped.unified)).toBe(true);
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) {
+      expect(mapped).toEqual({ unified: "stop", raw: "end_turn" });
+      return;
+    }
+    expect(mapped.raw).toBe(trimmed);
+    if (trimmed === "max_tokens") expect(mapped.unified).toBe("length");
+    else if (trimmed === "refusal") expect(mapped.unified).toBe("content-filter");
+    else if (trimmed === "error") expect(mapped.unified).toBe("error");
+    else expect(mapped.unified).toBe("stop");
+  })
+    .example([undefined])
+    .example(["   "])
+    .example(["max_tokens"])
+    .example(["refusal"])
+    .example(["error"])
+    .example(["cancelled"])
+    .example(["unknown_reason"]),
+);
+
+const upstreamSecretGen = gen
+  .tuple(
+    gen.constantFrom("ghp_", "Bearer ", "sk-", "AIza"),
+    gen.string({ charset: "alphanumeric", minLength: 24, maxLength: 32 }),
+  )
+  .map(([prefix, body]) => ({ full: `${prefix}${body}`, secret: body }));
+
+const upstreamErrorSpecGen = gen.constantFrom(
+  {
+    template: "prompt is too long for this model",
+    statusCode: 400,
+    errorCode: "context_length_exceeded",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "413 payload too large",
+    statusCode: 413,
+    errorCode: "request_too_large",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "Request blocked by content filtering",
+    statusCode: 400,
+    errorCode: "content_policy_violation",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "disabled in this account for violation of Terms of Service. Retry in 60s.",
+    statusCode: 403,
+    errorCode: "permission_denied",
+    expectNoRetryAfter: true,
+  },
+  {
+    template: "PERMISSION_DENIED (code 403)",
+    statusCode: 403,
+    errorCode: "permission_denied",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "401 unauthenticated: invalid api key",
+    statusCode: 401,
+    errorCode: "authentication_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s",
+    statusCode: 429,
+    errorCode: "rate_limit_exceeded",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "429 5-hour usage limit reached, retry in 600s",
+    statusCode: 429,
+    errorCode: "insufficient_quota",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "503 service unavailable",
+    statusCode: 503,
+    errorCode: "overloaded_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "529 overloaded",
+    statusCode: 529,
+    errorCode: "overloaded_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "504 gateway timeout",
+    statusCode: 504,
+    errorCode: "server_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "404 unknown model key",
+    statusCode: 404,
+    errorCode: "model_not_found",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "400 INVALID_ARGUMENT",
+    statusCode: 400,
+    errorCode: "invalid_request_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "upstream 502 failure",
+    statusCode: 502,
+    errorCode: "server_error",
+    expectNoRetryAfter: false,
+  },
+  {
+    template: "unexpected upstream failure",
+    statusCode: 500,
+    errorCode: "server_error",
+    expectNoRetryAfter: false,
+  },
+);
+
+const upstreamErrorCase = gen
+  .tuple(
+    upstreamErrorSpecGen,
+    upstreamSecretGen,
+    gen.constantFrom("error", "string", "retryable-api-error", "non-retryable-api-error"),
+    gen.constantFrom(undefined, -5, 0, Number.NaN, 12.2),
+  )
+  .map(([spec, secret, wrapper, directRetryAfter]) => ({ spec, secret, wrapper, directRetryAfter }));
+
+propTest(
+  "toUpstreamApiCallError and createAcpApiCallError always return non-retryable APICallError and scrub embedded secrets",
+  property(upstreamErrorCase, ({ spec, secret, wrapper, directRetryAfter }) => {
+    const rawMessage = `${spec.template} (${secret.full})`;
+    if (wrapper === "retryable-api-error") {
+      const input = new APICallError({
+        message: spec.template,
+        url: "acp://agy",
+        requestBodyValues: {},
+        statusCode: 200,
+        isRetryable: true,
+      });
+      const out = toUpstreamApiCallError(input);
+      expect(APICallError.isInstance(out)).toBe(true);
+      expect(out.isRetryable).toBe(false);
+      expect(out.statusCode).toBe(500);
+      expect(out.cause).toBe(input);
+      return;
+    }
+    if (wrapper === "non-retryable-api-error") {
+      const input = createAcpApiCallError({
+        message: rawMessage,
+        statusCode: spec.statusCode,
+        errorCode: spec.errorCode,
+        retryAfterSeconds: directRetryAfter,
+      });
+      expect(input.isRetryable).toBe(false);
+      expect(input.message).not.toContain(secret.secret);
+      expect(input.responseBody ?? "").not.toContain(secret.secret);
+      if (typeof directRetryAfter === "number" && Number.isFinite(directRetryAfter) && directRetryAfter > 0) {
+        expect(input.responseHeaders?.["retry-after"]).toBe(String(Math.ceil(directRetryAfter)));
+      } else {
+        expect(input.responseHeaders?.["retry-after"]).toBeUndefined();
+      }
+      expect(toUpstreamApiCallError(input)).toBe(input);
+      return;
+    }
+
+    const input = wrapper === "error" ? new Error(rawMessage) : rawMessage;
+    const out = toUpstreamApiCallError(input);
+    expect(APICallError.isInstance(out)).toBe(true);
+    expect(out.isRetryable).toBe(false);
+    expect(out.statusCode).toBe(spec.statusCode);
+    expect(out.message).not.toContain(secret.secret);
+    expect(out.responseBody ?? "").not.toContain(secret.secret);
+    const parsedBody = JSON.parse(out.responseBody ?? "{}") as { error?: { code?: string; message?: string } };
+    expect(parsedBody.error?.code).toBe(spec.errorCode);
+    if (spec.expectNoRetryAfter) {
+      expect(out.responseHeaders?.["retry-after"]).toBeUndefined();
+    }
+  })
+    .example([
+      {
+        spec: {
+          template: "disabled in this account for violation of Terms of Service. Retry in 60s.",
+          statusCode: 403,
+          errorCode: "permission_denied",
+          expectNoRetryAfter: true,
+        },
+        secret: { full: "Bearer SuperSecretToken1234567890abcd", secret: "SuperSecretToken1234567890abcd" },
+        wrapper: "error",
+        directRetryAfter: undefined,
+      },
+    ])
+    .example([
+      {
+        spec: {
+          template: "RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s",
+          statusCode: 429,
+          errorCode: "rate_limit_exceeded",
+          expectNoRetryAfter: false,
+        },
+        secret: { full: "ghp_1234567890abcdef1234567890abcd", secret: "1234567890abcdef1234567890abcd" },
+        wrapper: "non-retryable-api-error",
+        directRetryAfter: 15.2,
+      },
+    ]),
+);
+
+const interruptedHistoryCase = gen
+  .tuple(
+    gen.array(historyText, { minLength: 1, maxLength: 3 }),
+    gen.array(historyText, { minLength: 1, maxLength: 3 }),
+    gen.constantFrom(
+      "trailing-text-only",
+      "external-after-partial",
+      "partial-with-unmatched-tool-call",
+      "partial-with-matched-acp-tool",
+      "partial-with-separate-tool-result",
+      "unmatched-tool-in-prefix",
+      "mutated-prefix",
+    ),
+  )
+  .map(([prefixTexts, partialTexts, scenario]) => ({ prefixTexts, partialTexts, scenario }));
+
+propTest(
+  "decideHistorySync handles interrupted partial assistant turns, external catch-up, and tool-call safety",
+  property(interruptedHistoryCase, ({ prefixTexts, partialTexts, scenario }) => {
+    const prefix: any[] = [];
+    for (const [index, text] of prefixTexts.entries()) {
+      prefix.push({ role: "user", content: [{ type: "text", text: `turn ${index}: ${text}` }] });
+      if (index < prefixTexts.length - 1) {
+        prefix.push({
+          role: "assistant",
+          providerMetadata: { "agy-client": { sessionID: `s${index}` } },
+          content: [{ type: "text", text: `reply ${index}` }],
+        });
+      }
+    }
+    const partials = partialTexts.map((text, index) => ({
+      role: "assistant",
+      content: [{ type: "text", text: `partial ${index}: ${text}` }],
+    }));
+
+    if (scenario === "unmatched-tool-in-prefix") {
+      const prefixWithUnmatched = [
+        ...prefix,
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc_unmatched", toolName: "read", input: { path: "a.ts" } }],
+        },
+        { role: "user", content: [{ type: "text", text: "follow up" }] },
+      ];
+      const saved = fingerprintPromptGroups(prefixWithUnmatched).map(({ hash, role }) => ({ hash, role }));
+      expect(decideHistorySync([...prefixWithUnmatched, ...partials], saved, { interrupted: true })).toEqual({
+        kind: "changed",
+      });
+      return;
+    }
+
+    const saved = fingerprintPromptGroups(prefix).map(({ hash, role }) => ({ hash, role }));
+
+    if (scenario === "trailing-text-only") {
+      expect(decideHistorySync([...prefix, ...partials], saved, { interrupted: true })).toEqual({ kind: "continue" });
+      expect(decideHistorySync([...prefix, ...partials], saved)).toEqual({
+        kind: "catch-up",
+        deltaStart: prefix.length,
+      });
+      return;
+    }
+
+    if (scenario === "external-after-partial") {
+      const prior = [
+        ...prefix,
+        ...partials,
+        { role: "user", content: [{ type: "text", text: "external follow-up" }] },
+        { role: "assistant", content: [{ type: "text", text: "external reply" }] },
+      ];
+      expect(decideHistorySync(prior, saved, { interrupted: true })).toEqual({
+        kind: "catch-up",
+        deltaStart: prefix.length + partials.length,
+      });
+      return;
+    }
+
+    if (scenario === "partial-with-unmatched-tool-call") {
+      const partialWithTool = {
+        role: "assistant",
+        content: [
+          { type: "text", text: "running tool..." },
+          { type: "tool-call", toolCallId: "tc_1", toolName: "read", input: { path: "README.md" } },
+        ],
+      };
+      expect(decideHistorySync([...prefix, partialWithTool], saved, { interrupted: true })).toEqual({
+        kind: "changed",
+      });
+      return;
+    }
+
+    if (scenario === "partial-with-matched-acp-tool") {
+      const acpPartialWithMatchedTool = {
+        role: "assistant",
+        providerMetadata: { "agy-client": { acp: true } },
+        content: [
+          { type: "tool-call", toolCallId: "tc_2", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+          { type: "tool-result", toolCallId: "tc_2", toolName: "read", output: { status: "cancelled" } },
+        ],
+      };
+      expect(decideHistorySync([...prefix, acpPartialWithMatchedTool], saved, { interrupted: true })).toEqual({
+        kind: "changed",
+      });
+      return;
+    }
+
+    if (scenario === "partial-with-separate-tool-result") {
+      const prior = [
+        ...prefix,
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc_3", toolName: "read", input: { path: "README.md" } }],
+        },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_3", toolName: "read", output: "ok" }] },
+      ];
+      expect(decideHistorySync(prior, saved, { interrupted: true })).toEqual({ kind: "changed" });
+      return;
+    }
+
+    const mutated = prefix.map((msg, index) =>
+      index === 0 ? { ...msg, content: [{ type: "text", text: `${msg.content[0].text} edited` }] } : msg,
+    );
+    expect(decideHistorySync([...mutated, ...partials], saved, { interrupted: true })).toEqual({ kind: "changed" });
+  })
+    .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply before cancel"], scenario: "trailing-text-only" }])
+    .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "external-after-partial" }])
+    .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "partial-with-unmatched-tool-call" }])
+    .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "unmatched-tool-in-prefix" }]),
+);

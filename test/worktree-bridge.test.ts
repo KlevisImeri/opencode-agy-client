@@ -2,12 +2,15 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import { AgySessionBridge, deriveToolTitle, normalizeToolDisplayName } from "../src/session-bridge.js";
 import { isBlockedSubagentName } from "../src/subagent-broker.js";
 import {
   WorktreeBridgeHost,
   buildOpenCodeWorktreeInstructionBlock,
   isOpenCodeWorktreeToolName,
+  normalizeRecordedWorktrees,
   type OpenCodeWorktreeHostContext,
 } from "../src/worktree-bridge.js";
 
@@ -884,3 +887,138 @@ describe("session-bridge worktree integration", () => {
     expect(isBlockedSubagentName("mcp_opencode-skill_load")).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Tear Property-Based Tests — Worktree Tool Matching & Recorded Worktree Normalization
+// ---------------------------------------------------------------------------
+
+const worktreeHex8Gen = gen
+  .array(gen.constantFrom(..."0123456789abcdefABCDEF"), { minLength: 8, maxLength: 8 })
+  .map((chars) => chars.join(""));
+
+propTest(
+  "isOpenCodeWorktreeToolName matches optional 8-hex suffixes without false positives",
+  property(
+    gen.record({
+      prefix: gen.constantFrom("", "mcp_", "MCP_"),
+      server: gen.constantFrom("opencode-worktree", "opencode_worktree", "OpenCode-Worktree"),
+      hex8: gen.option(worktreeHex8Gen),
+      tool: gen.constantFrom("", "_worktree_list", "_worktree_create", "_worktree_remove", "_session_move"),
+      pad: gen.constantFrom("", "  "),
+      invalidName: gen.oneOf(
+        worktreeHex8Gen.map((h) => `mcp_opencode-worktree_${h.slice(0, 7)}_worktree_create`),
+        worktreeHex8Gen.map((h) => `mcp_opencode-worktree_${h}f_session_move`),
+        gen.constantFrom(
+          "mcp_opencode-worktree_zzzzzzzz_worktree_list",
+          "opencode-worktree_other",
+          "opencode-worktree_list",
+          "my_opencode-worktree_session_move",
+          "mcp_opencode-skill_load",
+          "worktree_list",
+          "",
+        ),
+      ),
+    }),
+    ({ prefix, server, hex8, tool, pad, invalidName }) => {
+      const valid = `${pad}${prefix}${server}${hex8 ? `_${hex8}` : ""}${tool}${pad}`;
+      expect(isOpenCodeWorktreeToolName(valid)).toBe(true);
+      expect(isOpenCodeWorktreeToolName(invalidName)).toBe(false);
+    },
+  )
+    .example([
+      {
+        prefix: "mcp_",
+        server: "opencode-worktree",
+        hex8: "31d11329",
+        tool: "_worktree_create",
+        pad: "",
+        invalidName: "mcp_opencode-worktree_31d1132_worktree_create",
+      },
+    ])
+    .example([
+      {
+        prefix: "",
+        server: "opencode_worktree",
+        hex8: "deadbeef",
+        tool: "_session_move",
+        pad: " ",
+        invalidName: "opencode-worktree_other",
+      },
+    ]),
+);
+
+const worktreeItemGen = gen.oneOf(
+  gen.record({
+    directory: gen.constantFrom("/repo/wt-a", "/repo/wt-b", "C:\\work\\wt-1"),
+    strategy: gen.oneOf(gen.constant(undefined), gen.constantFrom("branch", "  root  ", "   ", "", 42 as any)),
+  }),
+  gen.constantFrom(null, undefined, 42, "str", {}, { directory: "" }, { directory: "   " }, { directory: 123 }),
+);
+
+propTest(
+  "normalizeRecordedWorktrees is idempotent, unwraps { data }, trims strategies, and drops malformed entries",
+  property(
+    gen.record({
+      items: gen.array(worktreeItemGen, { minLength: 0, maxLength: 6 }),
+      wrapper: gen.constantFrom("array", "data", "malformed_null", "malformed_obj"),
+    }),
+    ({ items, wrapper }) => {
+      const input =
+        wrapper === "array"
+          ? items
+          : wrapper === "data"
+            ? { data: items }
+            : wrapper === "malformed_null"
+              ? null
+              : { data: "not-an-array" };
+
+      const normalized = normalizeRecordedWorktrees(input);
+
+      if (wrapper === "malformed_null" || wrapper === "malformed_obj") {
+        expect(normalized).toEqual([]);
+      } else {
+        const expected = items
+          .filter(
+            (item): item is { directory: string; strategy?: unknown } =>
+              Boolean(item && typeof item === "object" && typeof (item as any).directory === "string" && (item as any).directory.trim()),
+          )
+          .map((item) => ({
+            directory: item.directory,
+            ...(typeof item.strategy === "string" && item.strategy.trim() ? { strategy: item.strategy.trim() } : {}),
+          }));
+        expect(normalized).toEqual(expected);
+      }
+
+      for (const entry of normalized) {
+        expect(typeof entry.directory).toBe("string");
+        expect(entry.directory.trim().length).toBeGreaterThan(0);
+        if ("strategy" in entry) {
+          expect(typeof entry.strategy).toBe("string");
+          expect(entry.strategy!.length).toBeGreaterThan(0);
+          expect(entry.strategy).toBe(entry.strategy!.trim());
+        }
+      }
+
+      // Idempotency on both direct array and { data } wrapper
+      expect(normalizeRecordedWorktrees(normalized)).toEqual(normalized);
+      expect(normalizeRecordedWorktrees({ data: normalized })).toEqual(normalized);
+    },
+  )
+    .example([
+      {
+        items: [
+          { directory: "/wt/a", strategy: "  branch  " },
+          { directory: "   " },
+          null,
+          { directory: "/wt/b", strategy: "   " },
+        ],
+        wrapper: "data",
+      },
+    ])
+    .example([
+      {
+        items: [{ directory: "/wt/a", strategy: "root" }],
+        wrapper: "malformed_obj",
+      },
+    ]),
+);

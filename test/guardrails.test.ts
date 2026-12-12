@@ -11,11 +11,25 @@ import plugin from "../src/index.js";
 import {
   CODE_MODE_TIMEOUT_MS,
   buildForwardedMcpServers,
+  parseClampedTimeoutMs,
   resolveCodeModeMcpTargets,
   resolveValidatedProxiedMcpCwd,
 } from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
+import {
+  extractQuestionAnswersFromForm,
+  formatQuestionAnswersMarkdown,
+  formatQuestionToolOutput,
+  mapElicitationToOpenCodeForm,
+  mapFormAnswerToElicitationContent,
+} from "../src/session-forms.js";
+import {
+  canonicalizePluginMcpToolName,
+  isCodeModeToolName,
+  resolveWorktreeToolKind,
+} from "../src/session-permissions.js";
+import { normalizeToolInput } from "../src/session-tools.js";
 import {
   AgySessionBridge,
   COOLDOWN_MAX_MS,
@@ -5769,3 +5783,774 @@ describe("subagent batch suppression deduplication", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Tear Property-Based Tests — Tool Canonicalization, Forms, Code Mode Config & Instructions
+// ---------------------------------------------------------------------------
+
+const hex8Gen = gen
+  .array(gen.constantFrom(..."0123456789abcdefABCDEF"), { minLength: 8, maxLength: 8 })
+  .map((chars) => chars.join(""));
+
+const pluginMcpServerGen = gen.constantFrom(
+  "code",
+  "opencode-code-mode",
+  "opencode_code_mode",
+  "opencode-skill",
+  "opencode_skill",
+  "opencode-worktree",
+  "opencode_worktree",
+  "opencode-subagent",
+  "opencode_subagent",
+  "opencode-delegate",
+  "opencode_delegate",
+);
+
+const thirdPartyMcpServerGen = gen.constantFrom("custom", "github", "postgres", "my-mcp");
+
+propTest(
+  "canonicalizePluginMcpToolName, unwrapLazyMcpToolCall, and isBlockedSubagentName strip 8-hex suffixes idempotently",
+  property(
+    gen.record({
+      pluginServer: pluginMcpServerGen,
+      thirdPartyServer: thirdPartyMcpServerGen,
+      hex8: hex8Gen,
+      mcpPrefix: gen.constantFrom("", "mcp_"),
+      tool: gen.constantFrom("execute", "run", "load", "worktree_create", "query"),
+      badSuffix: gen.constantFrom("1234567", "123456789", "zzzzzzzz"),
+      args: gen.oneOf(
+        gen.constant(undefined),
+        gen.constant(null),
+        gen.record({ key: gen.constantFrom("a", "b") }),
+      ),
+    }),
+    ({ pluginServer, thirdPartyServer, hex8, mcpPrefix, tool, badSuffix, args }) => {
+      const hashedPlugin = `${mcpPrefix}${pluginServer}_${hex8}_${tool}`;
+      const expectedPlugin = `${mcpPrefix}${pluginServer}_${tool}`;
+      const canonical = canonicalizePluginMcpToolName(hashedPlugin);
+      expect(canonical).toBe(expectedPlugin);
+      expect(canonicalizePluginMcpToolName(canonical)).toBe(canonical);
+
+      // Bare server name with 8-hex suffix (end-of-string boundary)
+      const bareHashed = `${mcpPrefix}${pluginServer}_${hex8}`;
+      expect(canonicalizePluginMcpToolName(bareHashed)).toBe(`${mcpPrefix}${pluginServer}`);
+
+      // Non-8-hex suffixes and third-party servers are preserved unchanged
+      const badHashed = `${mcpPrefix}${pluginServer}_${badSuffix}_${tool}`;
+      expect(canonicalizePluginMcpToolName(badHashed)).toBe(badHashed);
+      const thirdPartyHashed = `${mcpPrefix}${thirdPartyServer}_${hex8}_${tool}`;
+      expect(canonicalizePluginMcpToolName(thirdPartyHashed)).toBe(thirdPartyHashed);
+
+      // unwrapLazyMcpToolCall strips 8-hex suffixes on plugin servers and preserves third-party names
+      const unwrappedPlugin = unwrapLazyMcpToolCall("call_mcp_tool", {
+        ServerName: `${pluginServer}_${hex8}`,
+        ToolName: tool,
+        Arguments: args,
+      });
+      expect(unwrappedPlugin).toEqual({
+        effectiveName: `mcp_${pluginServer}_${tool}`,
+        effectiveInput: args ?? {},
+        unwrapped: true,
+      });
+
+      const unwrappedThirdParty = unwrapLazyMcpToolCall("call_mcp_tool", {
+        ServerName: `${thirdPartyServer}_${hex8}`,
+        ToolName: tool,
+        Arguments: args,
+      });
+      expect(unwrappedThirdParty).toEqual({
+        effectiveName: `mcp_${thirdPartyServer}_${hex8}_${tool}`,
+        effectiveInput: args ?? {},
+        unwrapped: true,
+      });
+
+      const nonWrapper = unwrapLazyMcpToolCall("read_file", { Path: "README.md" });
+      expect(nonWrapper).toEqual({
+        effectiveName: "read_file",
+        effectiveInput: { Path: "README.md" },
+        unwrapped: false,
+      });
+
+      // isBlockedSubagentName blocks subagent/delegate/worktree servers with arbitrary 8-hex suffixes
+      const blockedServer =
+        pluginServer.includes("subagent") || pluginServer.includes("delegate") || pluginServer.includes("worktree");
+      if (blockedServer) {
+        expect(isBlockedSubagentName(`${pluginServer}_${hex8}`)).toBe(true);
+        expect(isBlockedSubagentName("any_tool", `${pluginServer}_${hex8}`)).toBe(true);
+        if (pluginServer.includes("-")) {
+          expect(isBlockedSubagentName(`mcp_${pluginServer}_${hex8}_${tool}`)).toBe(true);
+        }
+      }
+      expect(isBlockedSubagentName(`${thirdPartyServer}_${hex8}_${tool}`, thirdPartyServer)).toBe(false);
+    },
+  )
+    .example([
+      {
+        pluginServer: "code",
+        thirdPartyServer: "custom",
+        hex8: "f5437ac6",
+        mcpPrefix: "mcp_",
+        tool: "execute",
+        badSuffix: "1234567",
+        args: { key: "a" },
+      },
+    ])
+    .example([
+      {
+        pluginServer: "opencode-subagent",
+        thirdPartyServer: "custom",
+        hex8: "ddd60268",
+        mcpPrefix: "mcp_",
+        tool: "run",
+        badSuffix: "123456789",
+        args: undefined,
+      },
+    ])
+    .example([
+      {
+        pluginServer: "opencode-worktree",
+        thirdPartyServer: "github",
+        hex8: "31d11329",
+        mcpPrefix: "",
+        tool: "worktree_create",
+        badSuffix: "zzzzzzzz",
+        args: null,
+      },
+    ]),
+);
+
+propTest(
+  "isCodeModeToolName, resolveWorktreeToolKind, and normalizeToolDisplayName enforce anchored matching and display mappings",
+  property(
+    gen.record({
+      hex8: hex8Gen,
+      validCodeMode: gen.constantFrom(
+        "code_execute",
+        "mcp_code_execute",
+        "opencode-code-mode",
+        "mcp_opencode-code-mode_execute",
+        "opencode_code_mode_execute",
+        "antigravity.opencode_execute",
+        "opencode_execute",
+      ),
+      hashedCodeMode: gen.constantFrom("code", "mcp_code", "opencode-code-mode", "mcp_opencode-code-mode"),
+      nonCodeMode: gen.constantFrom(
+        "my_code_execute",
+        "code_execute_extra",
+        "prefix_opencode-code-mode",
+        "opencode_execute_v2",
+        "mcp_custom_code_execute",
+        "execute",
+      ),
+      worktreePair: gen.constantFrom(
+        { suffix: "worktree_list", expected: "list" as const },
+        { suffix: "worktree_create", expected: "create" as const },
+        { suffix: "worktree_remove", expected: "remove" as const },
+        { suffix: "session_move", expected: "session_move" as const },
+      ),
+      builtinPair: gen.constantFrom(
+        { raw: "ask_question", expected: "ask question" },
+        { raw: "ASK_QUESTION", expected: "ask question" },
+        { raw: "run_command", expected: "shell" },
+        { raw: "read_file", expected: "read" },
+        { raw: "edit_file", expected: "edit" },
+        { raw: "update_steps", expected: "steps" },
+        { raw: "exit_plan_mode", expected: "plan handoff" },
+      ),
+    }),
+    ({ hex8, validCodeMode, hashedCodeMode, nonCodeMode, worktreePair, builtinPair }) => {
+      expect(isCodeModeToolName(validCodeMode)).toBe(true);
+      expect(normalizeToolDisplayName(validCodeMode)).toBe("execute");
+
+      const hashedCm = `${hashedCodeMode}_${hex8}_execute`;
+      expect(isCodeModeToolName(hashedCm)).toBe(true);
+      expect(normalizeToolDisplayName(hashedCm)).toBe("execute");
+
+      expect(isCodeModeToolName(nonCodeMode)).toBe(false);
+
+      const wtName = `mcp_opencode-worktree_${hex8}_${worktreePair.suffix}`;
+      expect(resolveWorktreeToolKind(wtName)).toBe(worktreePair.expected);
+      expect(resolveWorktreeToolKind(`mcp_opencode-worktree_${hex8}_other`)).toBeUndefined();
+
+      expect(normalizeToolDisplayName(builtinPair.raw)).toBe(builtinPair.expected);
+      expect(normalizeToolDisplayName(`mcp_opencode-skill_${hex8}_load`)).toBe("skill");
+      expect(normalizeToolDisplayName(`mcp_opencode-subagent_${hex8}_run`)).toBe("subagent");
+    },
+  ).example([
+    {
+      hex8: "f5437ac6",
+      validCodeMode: "mcp_code_execute",
+      hashedCodeMode: "mcp_code",
+      nonCodeMode: "my_code_execute",
+      worktreePair: { suffix: "session_move", expected: "session_move" },
+      builtinPair: { raw: "ask_question", expected: "ask question" },
+    },
+  ]),
+);
+
+propTest(
+  "normalizeToolInput and deriveToolTitle preserve toolSummary without overwriting existing description",
+  property(
+    gen.record({
+      displayName: gen.constantFrom("shell", "read", "grep", "glob", "edit", "write", "webfetch", "websearch", "custom"),
+      summary: gen.constantFrom("Run unit tests", "Inspect config file", "Search workspace symbols"),
+      pad: gen.constantFrom("", "  "),
+      existingDesc: gen.option(gen.constantFrom("Existing description", "Keep me", "")),
+      startLine: gen.int({ min: 1, max: 20 }),
+      lineSpan: gen.int({ min: 0, max: 20 }),
+      genericTitle: gen.constantFrom(true, false),
+    }),
+    ({ displayName, summary, pad, existingDesc, startLine, lineSpan, genericTitle }) => {
+      const paddedSummary = `${pad}${summary}${pad}`;
+      const raw: Record<string, unknown> = {
+        toolSummary: paddedSummary,
+        ...(existingDesc !== undefined ? { description: existingDesc } : {}),
+        ...(displayName === "shell" ? { CommandLine: "bun test", WaitMsBeforeAsync: 5000 } : {}),
+        ...(displayName === "read" ? { Path: "src/index.ts", StartLine: startLine, EndLine: startLine + lineSpan } : {}),
+      };
+
+      const normalized = normalizeToolInput(raw, displayName) as Record<string, unknown>;
+      expect("toolSummary" in normalized).toBe(false);
+      if (existingDesc === undefined) {
+        expect(normalized.description).toBe(summary);
+      } else {
+        expect(normalized.description).toBe(existingDesc);
+      }
+      if (displayName === "shell") {
+        expect(normalized.command).toBe("bun test");
+        expect("CommandLine" in normalized).toBe(false);
+        expect("WaitMsBeforeAsync" in normalized).toBe(false);
+      }
+      if (displayName === "read") {
+        expect(normalized.path).toBe("src/index.ts");
+        expect(normalized.offset).toBe(startLine);
+        expect(normalized.limit).toBe(lineSpan + 1);
+        expect("StartLine" in normalized).toBe(false);
+        expect("EndLine" in normalized).toBe(false);
+      }
+
+      const explicitTitle = "Explicit custom title";
+      const title = deriveToolTitle(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          name: "run_command",
+          title: genericTitle ? "Run run_command" : explicitTitle,
+          rawInput: { toolSummary: paddedSummary },
+        },
+        displayName,
+      );
+      expect(title.length).toBeGreaterThan(0);
+      expect(title.length).toBeLessThanOrEqual(120);
+      expect(title).toBe(genericTitle ? summary : explicitTitle);
+    },
+  )
+    .example([
+      {
+        displayName: "shell",
+        summary: "Run unit tests",
+        pad: "  ",
+        existingDesc: undefined,
+        startLine: 1,
+        lineSpan: 5,
+        genericTitle: true,
+      },
+    ])
+    .example([
+      {
+        displayName: "read",
+        summary: "Inspect config file",
+        pad: "",
+        existingDesc: "Keep me",
+        startLine: 10,
+        lineSpan: 0,
+        genericTitle: false,
+      },
+    ]),
+);
+
+const formFieldSpecGen = gen.record({
+  key: gen.constantFrom("choice", "targets", "confirm", "count", "note"),
+  kind: gen.constantFrom("single_enum", "multi_enum", "boolean", "integer", "string"),
+  withOther: gen.constantFrom(true, false),
+  pickCustom: gen.constantFrom(true, false),
+  customText: gen.constantFrom("custom-entry", "other option"),
+});
+
+propTest(
+  "elicitation form mapping, answer round-tripping, and question formatters satisfy full contract",
+  property(
+    gen.record({
+      message: gen.constantFrom("", "   ", "Pick your setup", "Confirm deployment"),
+      specs: gen.array(formFieldSpecGen, { minLength: 0, maxLength: 4 }),
+    }),
+    ({ message, specs }) => {
+      const properties: Record<string, any> = {};
+      const seenKeys = new Set<string>();
+      const uniqueSpecs: typeof specs = [];
+      for (const spec of specs) {
+        if (seenKeys.has(spec.key)) continue;
+        seenKeys.add(spec.key);
+        uniqueSpecs.push(spec);
+        if (spec.kind === "single_enum") {
+          properties[spec.key] = {
+            type: "string",
+            title: `Select ${spec.key}`,
+            oneOf: [
+              { const: "opt_a", title: "Option A" },
+              { const: "opt_b", title: "Option B" },
+            ],
+          };
+          if (spec.withOther) properties[`${spec.key}_other`] = { type: "string", title: "Other" };
+        } else if (spec.kind === "multi_enum") {
+          properties[spec.key] = {
+            type: "array",
+            title: `Choose ${spec.key}`,
+            items: {
+              oneOf: [
+                { const: "m1", title: "Multi One" },
+                { const: "m2", title: "Multi Two" },
+              ],
+            },
+          };
+          if (spec.withOther) properties[`${spec.key}_other`] = { type: "string", title: "Other" };
+        } else if (spec.kind === "boolean") {
+          properties[spec.key] = { type: "boolean", title: `Enable ${spec.key}` };
+        } else if (spec.kind === "integer") {
+          properties[spec.key] = { type: "integer", title: `Count ${spec.key}`, minimum: 0, maximum: 10 };
+        } else {
+          properties[spec.key] = { type: "string", title: `Enter ${spec.key}` };
+        }
+      }
+
+      const mapped = mapElicitationToOpenCodeForm({
+        message,
+        requestedSchema: { type: "object", properties },
+      });
+
+      expect(mapped.title.length).toBeGreaterThan(0);
+      expect(mapped.fields.length).toBeGreaterThanOrEqual(1);
+
+      const allowedTypes = new Set(["string", "multiselect", "boolean", "integer", "number"]);
+      for (const field of mapped.fields) {
+        expect(allowedTypes.has(field.type)).toBe(true);
+      }
+
+      // metadata.kind partition matches session-bridge handleElicitationRequest
+      const isQuestionForm = mapped.fields.every((f) => f.type === "string" || f.type === "multiselect");
+      const kind: "question" | "mcp-elicitation" = isQuestionForm ? "question" : "mcp-elicitation";
+      const hasNonQuestionSpec = uniqueSpecs.some((s) => s.kind === "boolean" || s.kind === "integer");
+      expect(kind).toBe(hasNonQuestionSpec ? "mcp-elicitation" : "question");
+
+      // Folded _other keys are excluded from fields and marked custom: true on parent field
+      for (const [parentKey, meta] of mapped.foldedOtherKeys) {
+        expect(mapped.fields.some((f) => f.key === meta.otherKey)).toBe(false);
+        const parentField = mapped.fields.find((f) => f.key === parentKey);
+        expect(parentField?.custom).toBe(true);
+      }
+
+      // Build form answers and verify mapFormAnswerToElicitationContent + extractQuestionAnswersFromForm
+      const answer: Record<string, unknown> = {};
+      for (const spec of uniqueSpecs) {
+        if (spec.kind === "single_enum") {
+          answer[spec.key] = spec.withOther && spec.pickCustom ? spec.customText : "opt_a";
+        } else if (spec.kind === "multi_enum") {
+          answer[spec.key] = spec.withOther && spec.pickCustom ? ["m1", spec.customText] : ["m1", "m2"];
+        } else if (spec.kind === "boolean") {
+          answer[spec.key] = true;
+        } else if (spec.kind === "integer") {
+          answer[spec.key] = 3;
+        } else {
+          answer[spec.key] = "plain value";
+        }
+      }
+
+      const content = mapFormAnswerToElicitationContent(answer, mapped.foldedOtherKeys);
+      for (const spec of uniqueSpecs) {
+        if (spec.kind === "single_enum" && spec.withOther) {
+          if (spec.pickCustom) {
+            expect(content[`${spec.key}_other`]).toBe(spec.customText);
+            expect(content[spec.key]).toBeUndefined();
+          } else {
+            expect(content[spec.key]).toBe("opt_a");
+            expect(content[`${spec.key}_other`]).toBeUndefined();
+          }
+        } else if (spec.kind === "multi_enum" && spec.withOther) {
+          expect(content[spec.key]).toEqual(spec.pickCustom ? ["m1"] : ["m1", "m2"]);
+          if (spec.pickCustom) expect(content[`${spec.key}_other`]).toBe(spec.customText);
+          else expect(content[`${spec.key}_other`]).toBeUndefined();
+        }
+      }
+
+      const extracted = extractQuestionAnswersFromForm(mapped.fields, answer);
+      expect(extracted).toHaveLength(mapped.fields.length);
+      for (const spec of uniqueSpecs) {
+        const idx = mapped.fields.findIndex((f) => f.key === spec.key);
+        if (spec.kind === "single_enum" && !(spec.withOther && spec.pickCustom)) {
+          expect(extracted[idx]?.answers).toEqual(["Option A"]);
+        } else if (spec.kind === "multi_enum" && spec.withOther && spec.pickCustom) {
+          expect(extracted[idx]?.answers).toEqual(["Multi One", spec.customText]);
+        }
+      }
+
+      const toolOutput = formatQuestionToolOutput(extracted);
+      expect(toolOutput.startsWith("User has answered your questions: ")).toBe(true);
+      expect(toolOutput.endsWith(".")).toBe(true);
+
+      const md = formatQuestionAnswersMarkdown(extracted);
+      expect(md.length).toBeGreaterThan(0);
+      for (const line of md.split("\n")) {
+        expect(line.startsWith(">")).toBe(true);
+      }
+    },
+  )
+    .example([
+      {
+        message: "Pick your setup",
+        specs: [
+          { key: "choice", kind: "single_enum", withOther: true, pickCustom: true, customText: "custom-entry" },
+          { key: "targets", kind: "multi_enum", withOther: true, pickCustom: true, customText: "other option" },
+        ],
+      },
+    ])
+    .example([
+      {
+        message: "Confirm deployment",
+        specs: [{ key: "confirm", kind: "boolean", withOther: false, pickCustom: false, customText: "" }],
+      },
+    ]),
+);
+
+propTest(
+  "formatQuestionToolOutput and formatQuestionAnswersMarkdown scrub secrets, escape asterisks, and never throw",
+  property(
+    gen.array(
+      gen.record({
+        question: gen.constantFrom("API key?", "Line 1\nLine 2", "Choose *option*"),
+        answers: gen.array(
+          gen.constantFrom("yes", "a*b*c", "token=ghp_1234567890abcdef1234567890abcdef", "line1\nline2"),
+          { minLength: 0, maxLength: 2 },
+        ),
+      }),
+      { minLength: 0, maxLength: 3 },
+    ),
+    (items) => {
+      const output = formatQuestionToolOutput(items);
+      expect(output.startsWith("User has answered your questions: ")).toBe(true);
+      expect(output).not.toContain("ghp_1234567890abcdef1234567890abcdef");
+      if (items.some((item) => item.answers.length === 0)) {
+        expect(output).toContain("Unanswered");
+      }
+
+      const md = formatQuestionAnswersMarkdown(items);
+      expect(md).not.toContain("ghp_1234567890abcdef1234567890abcdef");
+      if (items.length === 0) {
+        expect(md).toBe("");
+      } else {
+        for (const line of md.split("\n")) {
+          expect(line.startsWith(">")).toBe(true);
+        }
+        if (items.some((item) => item.answers.includes("a*b*c"))) {
+          expect(md).toContain("a\\*b\\*c");
+        }
+      }
+    },
+  ).example([
+    [
+      { question: "API key?", answers: ["token=ghp_1234567890abcdef1234567890abcdef", "a*b*c"] },
+      { question: "Optional?", answers: [] },
+    ],
+  ]),
+);
+
+propTest(
+  "parseClampedTimeoutMs returns undefined for invalid values and clamps positive numbers to [1000, CODE_MODE_TIMEOUT_MS]",
+  property(
+    gen.oneOf(
+      gen.int({ min: -50, max: 200_000 }),
+      gen.constantFrom(0, 0.5, 999, 1_000, 1_000.9, CODE_MODE_TIMEOUT_MS, CODE_MODE_TIMEOUT_MS + 1, NaN, Infinity, -Infinity, null, undefined, "5000", {}),
+    ),
+    (raw) => {
+      const result = parseClampedTimeoutMs(raw);
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        expect(result).toBeUndefined();
+      } else {
+        expect(result).toBe(Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw))));
+        expect(result!).toBeGreaterThanOrEqual(1_000);
+        expect(result!).toBeLessThanOrEqual(CODE_MODE_TIMEOUT_MS);
+        expect(Number.isInteger(result!)).toBe(true);
+      }
+    },
+  )
+    .example([0])
+    .example([-1])
+    .example([500])
+    .example([CODE_MODE_TIMEOUT_MS + 5000])
+    .example([NaN])
+    .example(["5000"]),
+);
+
+const RESERVED_MCP_NAMES_LOWER = new Set([
+  "code",
+  "opencode",
+  "opencode-code-mode",
+  "opencode-skill",
+  "opencode-subagent",
+  "opencode-delegate",
+  "opencode-worktree",
+]);
+
+const mcpNamePoolGen = gen.constantFrom(
+  "alpha",
+  "beta",
+  "gamma",
+  "code",
+  "CODE",
+  "opencode",
+  "OpenCode-Skill",
+  "OPENCODE-WORKTREE",
+  "opencode-subagent",
+  "opencode-delegate",
+  "opencode-code-mode",
+);
+
+const mcpConfigSpecGen = gen.record({
+  name: mcpNamePoolGen,
+  kind: gen.constantFrom("local", "local_invalid", "remote_https", "remote_http", "remote_file", "remote_ftp", "remote_bad_url"),
+  disabled: gen.constantFrom(true, false),
+  codemodeFalse: gen.constantFrom(true, false),
+  oauth: gen.constantFrom(true, false),
+  startupTimeout: gen.oneOf(gen.constant(undefined), gen.constantFrom(-1, 500, 5_000, 300_000)),
+});
+
+propTest(
+  "resolveCodeModeMcpTargets and buildForwardedMcpServers enforce reserved names, codemode:false, URL protocols, and deny-overrides-allow",
+  property(
+    gen.record({
+      specs: gen.array(mcpConfigSpecGen, { minLength: 0, maxLength: 6 }),
+      allow: gen.array(mcpNamePoolGen, { minLength: 0, maxLength: 5 }),
+      deny: gen.array(mcpNamePoolGen, { minLength: 0, maxLength: 3 }),
+      enabled: gen.constantFrom(true, false),
+    }),
+    ({ specs, allow, deny, enabled }) => {
+      const entries: Array<readonly [string, any]> = specs.map((spec) => {
+        if (spec.kind === "local") {
+          return [
+            spec.name,
+            {
+              type: "local",
+              command: ["node", `${spec.name}.js`],
+              ...(spec.disabled ? { disabled: true } : {}),
+              ...(spec.codemodeFalse ? { codemode: false } : {}),
+              ...(spec.startupTimeout !== undefined ? { timeout: { startup: spec.startupTimeout } } : {}),
+            },
+          ];
+        }
+        if (spec.kind === "local_invalid") {
+          return [spec.name, { type: "local", command: [] }];
+        }
+        const urlMap = {
+          remote_https: "https://mcp.example.com/rpc",
+          remote_http: "http://127.0.0.1:8787/mcp",
+          remote_file: "file:///etc/passwd",
+          remote_ftp: "ftp://example.com/mcp",
+          remote_bad_url: "not a valid url",
+        } as const;
+        return [
+          spec.name,
+          {
+            type: "remote",
+            url: urlMap[spec.kind],
+            ...(spec.disabled ? { disabled: true } : {}),
+            ...(spec.codemodeFalse ? { codemode: false } : {}),
+            ...(spec.oauth ? { oauth: true } : {}),
+          },
+        ];
+      });
+
+      const allowSet = new Set(allow);
+      const denySet = new Set(deny);
+
+      const proxied = resolveCodeModeMcpTargets(entries, { enabled, mcpAllow: allow, mcpDeny: deny });
+      if (!enabled || allow.length === 0) {
+        expect(proxied).toEqual([]);
+      } else {
+        for (const target of proxied) {
+          expect(target.type).toBe("stdio");
+          expect(RESERVED_MCP_NAMES_LOWER.has(target.name.toLowerCase())).toBe(false);
+          expect(allowSet.has(target.name)).toBe(true);
+          expect(denySet.has(target.name)).toBe(false);
+          if (target.startupTimeoutMs !== undefined) {
+            expect(target.startupTimeoutMs).toBeGreaterThanOrEqual(1_000);
+            expect(target.startupTimeoutMs).toBeLessThanOrEqual(CODE_MODE_TIMEOUT_MS);
+          }
+        }
+        const expectedProxiedNames = specs
+          .filter(
+            (s) =>
+              s.kind === "local" &&
+              !s.disabled &&
+              !s.codemodeFalse &&
+              !RESERVED_MCP_NAMES_LOWER.has(s.name.toLowerCase()) &&
+              allowSet.has(s.name) &&
+              !denySet.has(s.name),
+          )
+          .map((s) => s.name);
+        expect(proxied.map((t) => t.name)).toEqual(expectedProxiedNames);
+      }
+
+      const forwarded = buildForwardedMcpServers(entries, { enabled, allow, deny });
+      expect(forwarded.servers.map((s) => s.name)).toEqual(forwarded.names);
+      if (!enabled || allow.length === 0) {
+        expect(forwarded.servers).toEqual([]);
+      } else {
+        for (const server of forwarded.servers) {
+          expect(RESERVED_MCP_NAMES_LOWER.has(server.name.toLowerCase())).toBe(false);
+          expect(allowSet.has(server.name)).toBe(true);
+          expect(denySet.has(server.name)).toBe(false);
+          if (server.type === "http") {
+            const proto = new URL(server.url).protocol;
+            expect(proto === "http:" || proto === "https:").toBe(true);
+          }
+        }
+        const expectedForwardedNames = specs
+          .filter(
+            (s) =>
+              !s.disabled &&
+              !RESERVED_MCP_NAMES_LOWER.has(s.name.toLowerCase()) &&
+              allowSet.has(s.name) &&
+              !denySet.has(s.name) &&
+              (s.kind === "local" || ((s.kind === "remote_https" || s.kind === "remote_http") && !s.oauth)),
+          )
+          .map((s) => s.name);
+        expect(forwarded.names).toEqual(expectedForwardedNames);
+      }
+    },
+  ).example([
+    {
+      specs: [
+        { name: "OpenCode-Skill", kind: "local", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: 500 },
+        { name: "alpha", kind: "local", disabled: false, codemodeFalse: true, oauth: false, startupTimeout: 5000 },
+        { name: "beta", kind: "local", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: 300_000 },
+        { name: "gamma", kind: "remote_file", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: undefined },
+      ],
+      allow: ["OpenCode-Skill", "alpha", "beta", "gamma"],
+      deny: ["beta"],
+      enabled: true,
+    },
+  ]),
+);
+
+const instructionEntrySpecGen = gen.record({
+  key: gen.constantFrom(
+    "core/codemode-agents",
+    "core/secrets",
+    "core/date",
+    "core/environment",
+    "core/instructions",
+    "core/cwd-instructions",
+    "plugin/custom",
+    "workflow/extra",
+  ),
+  fileTarget: gen.constantFrom("native", "non_native", "plain"),
+  oversized: gen.constantFrom(true, false),
+});
+
+propTest(
+  "extractOpenCodeInstructions drops skipped core keys, deduplicates native rule paths, and enforces 32,000-char cap",
+  property(
+    gen.array(instructionEntrySpecGen, { minLength: 0, maxLength: 6 }),
+    (specs) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-instr-pbt-"));
+      try {
+        const cwd = path.join(dir, "ws");
+        const homeDir = path.join(dir, "home");
+        fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+        fs.mkdirSync(homeDir, { recursive: true });
+        const nativeAgents = path.join(cwd, "AGENTS.md");
+        const nonNativeRules = path.join(cwd, "EXTRA_RULES.md");
+        fs.writeFileSync(nativeAgents, "# Native AGENTS\n", "utf8");
+        fs.writeFileSync(nonNativeRules, "# Extra rules\n", "utf8");
+
+        const skippedMarkers: string[] = [];
+        const nativeMarkers: string[] = [];
+        const expectedDynamicMarkers: string[] = [];
+        const expectedCoreMarkers: string[] = [];
+
+        const instructions = specs.map((spec, idx) => {
+          const marker = `MARKER_${idx}_${spec.key.replace(/[^a-z0-9]/gi, "_")}`;
+          const pad = spec.oversized ? "x".repeat(12_000) : "";
+          const isSkipped =
+            spec.key === "core/codemode-agents" ||
+            spec.key === "core/secrets" ||
+            spec.key === "core/date" ||
+            spec.key === "core/environment";
+          const isFileBacked = spec.key === "core/instructions" || spec.key === "core/cwd-instructions";
+
+          let text = `${marker}${pad}`;
+          if (isFileBacked && spec.fileTarget === "native") {
+            text = `Instructions from: ${nativeAgents}\n${marker}${pad}`;
+            nativeMarkers.push(marker);
+          } else if (isFileBacked && spec.fileTarget === "non_native") {
+            text = `Instructions from: ${nonNativeRules}\n${marker}${pad}`;
+            expectedCoreMarkers.push(marker);
+          } else if (isSkipped) {
+            skippedMarkers.push(marker);
+          } else if (spec.key.startsWith("core/")) {
+            expectedCoreMarkers.push(marker);
+          } else {
+            expectedDynamicMarkers.push(marker);
+          }
+          return { key: spec.key, text };
+        });
+
+        const system = [
+          { text: "base-system" },
+          { metadata: { experimental: { instructions } } },
+        ];
+        const result = extractOpenCodeInstructions(system, { cwd, homeDir });
+
+        expect(extractOpenCodeInstructions([{ text: "only-base" }], { cwd, homeDir })).toBeUndefined();
+
+        if (result === undefined) {
+          expect(expectedDynamicMarkers).toHaveLength(0);
+          expect(expectedCoreMarkers).toHaveLength(0);
+        } else {
+          expect(result.length).toBeLessThanOrEqual(32_000);
+          for (const marker of skippedMarkers) {
+            expect(result).not.toContain(marker);
+          }
+          for (const marker of nativeMarkers) {
+            expect(result).not.toContain(marker);
+          }
+          if (!specs.some((s) => s.oversized)) {
+            for (const marker of [...expectedDynamicMarkers, ...expectedCoreMarkers]) {
+              expect(result).toContain(marker);
+            }
+            if (expectedDynamicMarkers.length > 0 && expectedCoreMarkers.length > 0) {
+              expect(result.indexOf(expectedDynamicMarkers[0]!)).toBeLessThan(result.indexOf(expectedCoreMarkers[0]!));
+            }
+          }
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  )
+    .example([
+      [
+        { key: "core/codemode-agents", fileTarget: "plain", oversized: false },
+        { key: "core/secrets", fileTarget: "plain", oversized: false },
+        { key: "core/instructions", fileTarget: "native", oversized: false },
+        { key: "core/instructions", fileTarget: "non_native", oversized: false },
+        { key: "plugin/custom", fileTarget: "plain", oversized: false },
+      ],
+    ])
+    .example([
+      [
+        { key: "plugin/custom", fileTarget: "plain", oversized: true },
+        { key: "workflow/extra", fileTarget: "plain", oversized: true },
+        { key: "core/instructions", fileTarget: "non_native", oversized: true },
+      ],
+    ]),
+);
