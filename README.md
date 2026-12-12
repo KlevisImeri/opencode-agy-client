@@ -198,6 +198,7 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | `gui` | `true` | Set to `false` to disable the `./gui-experimental` OpenCode Desktop (Electron) entrypoint, or pass `{ enabled, commands, quotaPill }`. |
 | `gui.commands` | `true` | Set to `false` to hide Antigravity command-palette commands in OpenCode Desktop. |
 | `gui.quotaPill` | `true` | Set to `false` to hide the composer quota pill in OpenCode Desktop. |
+| `updates.autoCheck` | `true` | Set to `false` to disable automatic 24-hour background update checks in TUI and Desktop GUI. |
 | `quotaBridge.enabled` | `true` | Set to `false` to disable the loopback HTTP quota bridge (`127.0.0.1/quota`). |
 | `quotaBridge.port` | `0` | Fixed port (`1` to `65535`) or `0` for an ephemeral port. Falls back to an ephemeral port on collision. |
 | `quotaBridge.token` | generated | Bearer token (at least 32 characters) for the quota bridge. |
