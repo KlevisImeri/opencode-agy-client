@@ -6,7 +6,7 @@ import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-htt
 
 const DEFAULT_QUOTA_BRIDGE_PORT = 0;
 const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 
 interface QuotaV1PercentRow {
   readonly kind: "percent";
@@ -44,6 +44,7 @@ export interface AgyQuotaBridgeHandle {
   readonly port: number;
   readonly requestedPort: number;
   readonly token: string;
+  readonly wroteEnvToken: boolean;
   readonly active: boolean;
   readonly close: () => Promise<void>;
 }
@@ -281,6 +282,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     port: boundPort,
     requestedPort,
     token,
+    wroteEnvToken,
     get active(): boolean {
       return !closed;
     },
