@@ -1,9 +1,17 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
-import { dispatchBaseMcpMethod, LoopbackMcpHttpServer, RpcError, sha256, type McpSessionCapability } from "./mcp-http.js";
+import {
+  LoopbackMcpHttpServer,
+  canonicalizePath,
+  dispatchMcpRpc,
+  mcpTextResult,
+  normalizePathKey,
+  unwrapSdkList,
+  type McpSessionCapability,
+  type McpTextToolResult,
+} from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
 const WORKTREE_MCP_SERVER_NAME = "opencode-worktree";
@@ -12,7 +20,6 @@ export const WORKTREE_TOOL_CREATE = "worktree_create";
 export const WORKTREE_TOOL_REMOVE = "worktree_remove";
 export const WORKTREE_TOOL_SESSION_MOVE = "session_move";
 
-const SERVER_VERSION = "0.7.1";
 const MAX_STRING_ARG_CHARS = 512;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
@@ -84,7 +91,6 @@ export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string
   return lines.join("\n");
 }
 
-type ToolResult = { readonly content: Array<{ readonly type: "text"; readonly text: string }>; readonly isError?: boolean };
 type Validated<T> = { readonly value: T } | { readonly error: string };
 
 interface WorktreeSessionCapability extends McpSessionCapability {
@@ -167,8 +173,8 @@ interface WorktreeHostOptions {
   readonly enabled?: boolean;
 }
 
-function fail(error: string): ToolResult {
-  return { isError: true, content: [{ type: "text", text: scrubSecrets(error) }] };
+function fail(error: string): McpTextToolResult {
+  return mcpTextResult(scrubSecrets(error), true);
 }
 
 function scrubValue(value: unknown): unknown {
@@ -182,21 +188,8 @@ function scrubValue(value: unknown): unknown {
   return value;
 }
 
-function ok(value: unknown): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(scrubValue(value), null, 2) }] };
-}
-
-function pathKey(value: string): string {
-  const resolved = path.resolve(value);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function canonicalizeDirectory(value: string): string {
-  try {
-    return fs.realpathSync(value);
-  } catch {
-    return path.resolve(value);
-  }
+function ok(value: unknown): McpTextToolResult {
+  return mcpTextResult(JSON.stringify(scrubValue(value), null, 2));
 }
 
 function expandDirectory(raw: string, cwd: string): string {
@@ -238,7 +231,7 @@ function readArguments(raw: unknown): Validated<Record<string, unknown>> {
 }
 
 export function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
-  const items: readonly unknown[] = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown } | undefined)?.data) ? ((raw as { data: readonly unknown[] }).data) : [];
+  const items = unwrapSdkList(raw);
   const out: RecordedWorktree[] = [];
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
@@ -293,27 +286,15 @@ export class WorktreeBridgeHost {
   }
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
-    if (!this.isEnabled || this.httpServer.disposed) return undefined;
-    if (this.getAvailableToolNames().length === 0) return undefined;
-    try {
-      await this.httpServer.ensureStarted();
-    } catch (err) {
-      if (this.httpServer.disposed) return undefined;
-      throw err;
-    }
-    if (this.httpServer.disposed) return undefined;
+    if (!this.isEnabled || this.getAvailableToolNames().length === 0) return undefined;
     const resolvedCwd = path.resolve(cwd);
-    const existing = this.httpServer.capabilities.get(sessionID);
-    const sameCwd = existing !== undefined && pathKey(existing.cwd) === pathKey(resolvedCwd);
-    const token = sameCwd ? existing.token : crypto.randomBytes(32).toString("hex");
-    const tokenHash = sameCwd ? existing.tokenHash : sha256(token);
-    this.httpServer.capabilities.set(sessionID, { sessionID, cwd: resolvedCwd, token, tokenHash });
-    return {
-      type: "http",
-      name: WORKTREE_MCP_SERVER_NAME,
-      url: this.httpServer.urlForSession(sessionID),
-      headers: [{ name: "Authorization", value: `Bearer ${token}` }],
-    };
+    return this.httpServer.issueSessionServer({
+      serverName: WORKTREE_MCP_SERVER_NAME,
+      sessionID,
+      returnUndefinedOnDisposed: true,
+      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(resolvedCwd),
+      create: (base) => ({ ...base, cwd: resolvedCwd }),
+    });
   }
 
   async revokeSession(sessionID: string): Promise<void> {
@@ -352,29 +333,17 @@ export class WorktreeBridgeHost {
   }
 
   private async handleRpc(cap: WorktreeSessionCapability, message: any, _signal: AbortSignal): Promise<unknown> {
-    const method = String(message.method);
-    const params = message.params ?? {};
-    const base = await dispatchBaseMcpMethod({
+    return dispatchMcpRpc({
       serverName: WORKTREE_MCP_SERVER_NAME,
-      version: SERVER_VERSION,
-      method,
-      params,
+      message,
       getInstructions: () => this.getInstructions(),
+      listTools: () => this.listTools(),
+      callTool: (toolName, rawArgs) => {
+        const args = readArguments(rawArgs);
+        if ("error" in args) return fail(args.error);
+        return this.callTool(cap, toolName, args.value);
+      },
     });
-    if (base !== undefined) return base;
-
-    if (method === "tools/list") {
-      return { tools: this.listTools() };
-    }
-
-    if (method === "tools/call") {
-      const toolName = typeof params?.name === "string" ? params.name : "";
-      const args = readArguments(params?.arguments);
-      if ("error" in args) return fail(args.error);
-      return this.callTool(cap, toolName, args.value);
-    }
-
-    throw new RpcError(-32601, `Method not found: ${method}`);
   }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
@@ -468,7 +437,7 @@ export class WorktreeBridgeHost {
     return tools;
   }
 
-  private async callTool(cap: WorktreeSessionCapability, toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
+  private async callTool(cap: WorktreeSessionCapability, toolName: string, args: Record<string, unknown>): Promise<McpTextToolResult> {
     switch (toolName) {
       case WORKTREE_TOOL_LIST:
         return this.callList(args);
@@ -483,7 +452,7 @@ export class WorktreeBridgeHost {
     }
   }
 
-  private async callList(args: Record<string, unknown>): Promise<ToolResult> {
+  private async callList(args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateOptionalArgs(args, ["refresh"] as const);
     if ("error" in parsed) return fail(parsed.error);
     const refreshRaw = parsed.value.refresh;
@@ -504,7 +473,7 @@ export class WorktreeBridgeHost {
     return ok({ worktrees: normalizeRecordedWorktrees(raw) });
   }
 
-  private async callCreate(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<ToolResult> {
+  private async callCreate(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateOptionalArgs(args, ["name", "branch", "from", "directory"] as const);
     if ("error" in parsed) return fail(parsed.error);
     const create = this.openCodeCtx.worktree?.create;
@@ -518,7 +487,7 @@ export class WorktreeBridgeHost {
       if ("error" in validated) return fail(validated.error);
       if (field === "directory") {
         const resolved = expandDirectory(validated.value, cap.cwd);
-        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizeDirectory(resolved))) {
+        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizePath(resolved))) {
           return fail(`Refused sensitive path "${field}".`);
         }
         input.directory = resolved;
@@ -540,7 +509,7 @@ export class WorktreeBridgeHost {
             `Parameter "from" must be an existing source directory ("${resolved}" is not a directory). Pass "branch" to select a starting ref (branch, tag, or commit).`,
           );
         }
-        if (isSensitiveResource(canonicalizeDirectory(resolved))) return fail(`Refused sensitive path "${field}".`);
+        if (isSensitiveResource(canonicalizePath(resolved))) return fail(`Refused sensitive path "${field}".`);
         input.from = resolved;
         continue;
       }
@@ -554,7 +523,7 @@ export class WorktreeBridgeHost {
     return ok({ directory: scrubSecrets(directory.trim()) });
   }
 
-  private async callRemove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<ToolResult> {
+  private async callRemove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateOptionalArgs(args, ["directory", "force"] as const);
     if ("error" in parsed) return fail(parsed.error);
     const directoryArg = validateStringArg(parsed.value.directory, "directory");
@@ -574,14 +543,14 @@ export class WorktreeBridgeHost {
       return fail("worktree_remove is unavailable in this OpenCode host.");
     }
 
-    const target = canonicalizeDirectory(expandDirectory(directoryArg.value, cap.cwd));
+    const target = canonicalizePath(expandDirectory(directoryArg.value, cap.cwd));
     let recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
-    let match = recorded.find((entry) => pathKey(canonicalizeDirectory(entry.directory)) === pathKey(target));
+    let match = recorded.find((entry) => normalizePathKey(canonicalizePath(entry.directory)) === normalizePathKey(target));
     if (!match && typeof worktree.refresh === "function") {
       try {
         await worktree.refresh.call(worktree, { projectID });
         recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
-        match = recorded.find((entry) => pathKey(canonicalizeDirectory(entry.directory)) === pathKey(target));
+        match = recorded.find((entry) => normalizePathKey(canonicalizePath(entry.directory)) === normalizePathKey(target));
       } catch {
         // Keep the recorded-worktree gate intact if refresh fails.
       }
@@ -591,9 +560,9 @@ export class WorktreeBridgeHost {
         `Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`,
       );
     }
-    const matchedDirectory = canonicalizeDirectory(match.directory);
-    const canonicalCwd = canonicalizeDirectory(cap.cwd);
-    if (pathKey(matchedDirectory) === pathKey(canonicalCwd) || isPathInsideRoot(pathKey(matchedDirectory), pathKey(canonicalCwd))) {
+    const matchedDirectory = canonicalizePath(match.directory);
+    const canonicalCwd = canonicalizePath(cap.cwd);
+    if (normalizePathKey(matchedDirectory) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDirectory), normalizePathKey(canonicalCwd))) {
       return fail(
         `Refused to remove "${scrubSecrets(matchedDirectory)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`,
       );
@@ -630,7 +599,7 @@ export class WorktreeBridgeHost {
     return ok({ removed: true, directory: scrubSecrets(matchedDirectory), force });
   }
 
-  private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<ToolResult> {
+  private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateOptionalArgs(args, ["directory"] as const);
     if ("error" in parsed) return fail(parsed.error);
     const directoryArg = validateStringArg(parsed.value.directory, "directory");
@@ -646,7 +615,7 @@ export class WorktreeBridgeHost {
       return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`);
     }
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
-    const canonical = canonicalizeDirectory(resolved);
+    const canonical = canonicalizePath(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) {
       return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
     }

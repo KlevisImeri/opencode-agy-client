@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { scrubSecrets } from "./binary.js";
@@ -7,8 +6,11 @@ import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
   RpcError,
-  dispatchBaseMcpMethod,
-  sha256,
+  canonicalizePath,
+  dispatchMcpRpc,
+  mcpTextResult,
+  normalizePathKey,
+  unwrapSdkListOrUndefined,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
@@ -134,7 +136,6 @@ interface SubagentRun {
   readonly continueSessionID?: string;
   readonly controller: AbortController;
   childSessionID?: string;
-  toolCalls: number;
   detached: boolean;
   succeeded: boolean;
   childSettled: boolean;
@@ -146,7 +147,7 @@ interface SubagentRun {
 
 interface CompletedRunRecord {
   readonly parentSessionID: string;
-  readonly status: "completed" | "failed" | "cancelled" | "timed_out";
+  readonly status: "completed" | "failed" | "cancelled";
   readonly finishedAt: number;
 }
 
@@ -172,7 +173,6 @@ class SubagentFailure extends Error {
   }
 }
 
-const SERVER_VERSION = "0.7.1";
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_PROMPT_BYTES = 128 * 1024;
 const SUBAGENT_MAX_OUTPUT_BYTES = 32_768;
@@ -280,15 +280,6 @@ export function hasSensitiveShellToken(command: string): boolean {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function canonicalPath(input: string): string {
-  const resolved = path.resolve(input);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
 function sanitizeText(text: string, secrets: string[] = [], maxChars = MAX_ERROR_CHARS): string {
   const stripped = text
     .slice(0, 1_000_000)
@@ -296,17 +287,6 @@ function sanitizeText(text: string, secrets: string[] = [], maxChars = MAX_ERROR
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
     .replace(/\r\n?/g, "\n");
   return scrubSecrets(stripped, secrets).trim().slice(0, maxChars);
-}
-
-function limitUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  const full = Buffer.from(text, "utf8");
-  if (full.byteLength <= maxBytes) return { text, truncated: false };
-  const marker = "\n[truncated]";
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  if (maxBytes <= markerBytes) return { text: Buffer.from(marker, "utf8").subarray(0, maxBytes).toString("utf8"), truncated: true };
-  let prefix = full.subarray(0, maxBytes - markerBytes).toString("utf8");
-  while (Buffer.byteLength(prefix, "utf8") > maxBytes - markerBytes) prefix = prefix.slice(0, -1);
-  return { text: `${prefix.replace(/\uFFFD+$/u, "")}${marker}`, truncated: true };
 }
 
 function errorText(error: unknown): string {
@@ -369,8 +349,8 @@ function resolveResourcePath(cwd: string, resource: string): string | undefined 
   }
   if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
   if (value === "*" || value === ".") return cwd;
-  if (value.startsWith("~")) return canonicalPath(path.join(os.homedir(), value.slice(1).replace(/^[\\/]+/, "")));
-  return path.isAbsolute(value) ? canonicalPath(value) : canonicalPath(path.join(cwd, value));
+  if (value.startsWith("~")) return canonicalizePath(path.join(os.homedir(), value.slice(1).replace(/^[\\/]+/, "")));
+  return path.isAbsolute(value) ? canonicalizePath(value) : canonicalizePath(path.join(cwd, value));
 }
 
 function matchPermissionResource(pattern: string, value: string): boolean {
@@ -510,7 +490,7 @@ export class SubagentBroker {
     options?: { readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined> },
   ) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("SubagentBroker requires a workspace root");
-    this.workspaceRoot = canonicalPath(workspaceRoot);
+    this.workspaceRoot = canonicalizePath(workspaceRoot);
     this.resolveSessionProviderID = options?.resolveSessionProviderID;
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "SubagentBroker",
@@ -556,7 +536,7 @@ export class SubagentBroker {
   ): Promise<{ readonly resolvedAgent: string; readonly boundCwd: string }> {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
-    const normalizedCwd = canonicalPath(cwd);
+    const normalizedCwd = canonicalizePath(cwd);
     if (!isPathInsideRoot(this.workspaceRoot, normalizedCwd)) {
       throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
     }
@@ -573,8 +553,26 @@ export class SubagentBroker {
         : typeof parent.agent === "string" && parent.agent.trim()
           ? parent.agent.trim()
           : "build";
-    const boundCwd = canonicalPath(parent.location!.directory);
+    const boundCwd = canonicalizePath(parent.location!.directory);
     return { resolvedAgent, boundCwd };
+  }
+
+  private capabilityOptions(parentSessionID: string, boundCwd: string, resolvedAgent: string) {
+    return {
+      sessionID: parentSessionID,
+      tokenEncoding: "base64url" as const,
+      canReuse: (existing: Capability) =>
+        normalizePathKey(existing.cwd) === normalizePathKey(boundCwd) && existing.parentAgent === resolvedAgent,
+      onBeforeRotate: async () => {
+        await this.revokeSession(parentSessionID).catch(() => {});
+      },
+      create: (base: McpSessionCapability): Capability => ({
+        ...base,
+        parentSessionID,
+        parentAgent: resolvedAgent,
+        cwd: boundCwd,
+      }),
+    };
   }
 
   private async issueValidatedCapability(
@@ -583,24 +581,14 @@ export class SubagentBroker {
     resolvedAgent: string,
   ): Promise<SubagentCapability> {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
-    const existing = this.mcpServer.capabilities.get(parentSessionID);
-    const sameCwd = existing && (process.platform === "win32" ? existing.cwd.toLowerCase() === boundCwd.toLowerCase() : existing.cwd === boundCwd);
-    if (existing && sameCwd && existing.parentAgent === resolvedAgent) {
-      return { ...existing };
+    try {
+      return { ...(await this.mcpServer.issueCapability(this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent))) };
+    } catch (error) {
+      if (this.disposed || this.mcpServer.disposed) {
+        throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+      }
+      throw error;
     }
-    if (existing) await this.revokeSession(parentSessionID).catch(() => {});
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
-    const token = crypto.randomBytes(32).toString("base64url");
-    const cap: Capability = {
-      sessionID: parentSessionID,
-      parentSessionID,
-      parentAgent: resolvedAgent,
-      cwd: boundCwd,
-      token,
-      tokenHash: sha256(token),
-    };
-    this.mcpServer.capabilities.set(parentSessionID, cap);
-    return { ...cap };
   }
 
   async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
@@ -618,16 +606,20 @@ export class SubagentBroker {
       return undefined;
     }
     await this.start();
-    const capability = await this.issueValidatedCapability(parentSessionID, boundCwd, resolvedAgent);
     if (this.disposed || this.mcpServer.disposed) {
       throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     }
-    return {
-      type: "http",
-      name: SUBAGENT_SERVER_NAME,
-      url: this.mcpServer.urlForSession(parentSessionID),
-      headers: [{ name: "Authorization", value: `Bearer ${capability.token}` }],
-    };
+    try {
+      return await this.mcpServer.issueSessionServer({
+        ...this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent),
+        serverName: SUBAGENT_SERVER_NAME,
+      });
+    } catch (error) {
+      if (this.disposed || this.mcpServer.disposed) {
+        throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+      }
+      throw error;
+    }
   }
 
   consumeSettledChildIds(childSessionIDs: readonly string[]): Set<string> {
@@ -650,12 +642,8 @@ export class SubagentBroker {
     return this.reloadCancelledChildren.has(childSessionID) || this.childRuns.has(childSessionID);
   }
 
-  private normalizedWorkspaceKey(): string {
-    return process.platform === "win32" ? this.workspaceRoot.toLowerCase() : this.workspaceRoot;
-  }
-
   private interruptedRunsStorageKey(): string {
-    const hash = crypto.createHash("sha256").update(this.normalizedWorkspaceKey()).digest("hex").slice(0, 16);
+    const hash = crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16);
     return `${INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY}:${hash}`;
   }
 
@@ -663,8 +651,7 @@ export class SubagentBroker {
     if (!isRecord(item)) return false;
     const parentCwd = typeof item.parentCwd === "string" ? item.parentCwd.trim() : "";
     if (!parentCwd) return false;
-    const normalized = canonicalPath(parentCwd);
-    return (process.platform === "win32" ? normalized.toLowerCase() : normalized) === this.normalizedWorkspaceKey();
+    return normalizePathKey(canonicalizePath(parentCwd)) === normalizePathKey(this.workspaceRoot);
   }
 
   /** Hydrates recently reload-interrupted child IDs immediately on startup so early parent notifications are suppressed before restore runs. */
@@ -745,7 +732,7 @@ export class SubagentBroker {
     ]);
     const rawDefault = isRecord(defaultRes) && "data" in defaultRes ? defaultRes.data : defaultRes;
     defaultModel = parseModelObject(rawDefault);
-    const rawList = isRecord(listRes) && Array.isArray(listRes.data) ? listRes.data : Array.isArray(listRes) ? listRes : undefined;
+    const rawList = unwrapSdkListOrUndefined(listRes);
     if (rawList) {
       listedModels = true;
       for (const entry of rawList) {
@@ -762,7 +749,7 @@ export class SubagentBroker {
   }
 
   private async discoverAgentCatalog(cwd: string): Promise<AgentCatalog> {
-    const key = canonicalPath(cwd);
+    const key = canonicalizePath(cwd);
     const cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
 
@@ -1012,22 +999,14 @@ export class SubagentBroker {
       const parentCwd = typeof item.parentCwd === "string" ? item.parentCwd.trim() : "";
       const description = typeof item.description === "string" ? item.description.trim() : "";
       const agent = typeof item.agent === "string" ? item.agent.trim() : "";
-      const model = isRecord(item.model)
-        ? {
-            providerID: typeof item.model.providerID === "string" ? item.model.providerID.trim() : "",
-            id: typeof item.model.id === "string" ? item.model.id.trim() : "",
-            ...(typeof item.model.variant === "string" && item.model.variant.trim() ? { variant: item.model.variant.trim() } : {}),
-          }
-        : undefined;
+      const model = parseModelObject(item.model);
       const readOnly = Boolean(item.readOnly);
       if (
         !parentSessionID ||
         !childSessionID ||
         !parentCwd ||
         !agent ||
-        !model?.providerID ||
-        !model.id ||
-        model.providerID.toLowerCase() === ACP_PROVIDER_ID ||
+        !model ||
         seenChildren.has(childSessionID) ||
         this.childRuns.has(childSessionID)
       ) {
@@ -1058,32 +1037,21 @@ export class SubagentBroker {
       const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
       const priorAssistantCount = Array.isArray(messages) ? messages.filter((m) => m?.type === "assistant").length : 0;
 
-      const run: SubagentRun = {
-        runID: typeof item.runID === "string" && item.runID.trim() ? item.runID.trim() : crypto.randomUUID(),
-        parentSessionID,
-        parentAgent: typeof parent.agent === "string" && parent.agent.trim() ? parent.agent.trim() : "build",
-        parentCwd,
-        description: description || "Resumed subagent task",
-        agent,
-        model,
-        readOnly,
-        autoAllowedByParentAgent: false,
-        continueSessionID: childSessionID,
-        controller: new AbortController(),
-        childSessionID,
-        toolCalls: 0,
-        detached: true,
-        succeeded: false,
-        childSettled: false,
-      };
-      this.runs.set(run.runID, run);
-      let parentSet = this.parentRuns.get(parentSessionID);
-      if (!parentSet) {
-        parentSet = new Set();
-        this.parentRuns.set(parentSessionID, parentSet);
-      }
-      parentSet.add(run.runID);
-      this.childRuns.set(childSessionID, run);
+      const run = this.beginRun(
+        {
+          parentSessionID,
+          parentAgent: typeof parent.agent === "string" && parent.agent.trim() ? parent.agent.trim() : "build",
+          cwd: parentCwd,
+        },
+        description || "Resumed subagent task",
+        { id: agent, model, readOnly, description: "" },
+        {
+          runID: typeof item.runID === "string" && item.runID.trim() ? item.runID.trim() : undefined,
+          continueSessionID: childSessionID,
+          childSessionID,
+          detached: true,
+        },
+      );
       this.reloadCancelledChildren.set(childSessionID, Date.now());
 
       const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
@@ -1108,113 +1076,87 @@ export class SubagentBroker {
       drop(item);
       await persistRemaining();
 
-      run.completionPromise = (async () => {
-        try {
-          await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, "");
-          run.succeeded = true;
-        } catch (error) {
-          if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-          this.handleRunFailure(run, error);
-        } finally {
-          this.finishRun(run);
-        }
-      })();
+      run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorAssistantCount, "");
     }
   }
 
   private formatMcpErrorResult(code: string, message: string, secret?: string) {
-    return {
-      content: [{ type: "text", text: JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2) }],
-      isError: true,
-    };
+    return mcpTextResult(
+      JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2),
+      true,
+    );
   }
 
-  private formatMcpSuccessResult(toolName: string, result: { readonly content: string; readonly metadata: Record<string, unknown> }) {
-    let text = result.content;
-    if (toolName === SUBAGENT_TOOL_NAME && typeof result.metadata?.childSessionID === "string" && result.metadata.childSessionID) {
-      text += `\n\n[subagent session: ${result.metadata.childSessionID} | agent: ${String(result.metadata.agent || "unknown")} | status: ${String(result.metadata.status || "completed")}]`;
-    }
-    return { content: [{ type: "text", text }], isError: false };
+  private formatMcpSuccessResult(
+    text: string,
+    summary?: { readonly childSessionID: string; readonly agent: string; readonly status: string },
+  ) {
+    const body = summary?.childSessionID
+      ? `${text}\n\n[subagent session: ${summary.childSessionID} | agent: ${summary.agent || "unknown"} | status: ${summary.status || "completed"}]`
+      : text;
+    return mcpTextResult(body, false);
   }
 
   private async handleMcpRpc(capability: Capability, message: any, abortSignal: AbortSignal): Promise<unknown> {
-    const method = message.method;
-    const params = message.params ?? {};
-    const base = await dispatchBaseMcpMethod({
+    return dispatchMcpRpc({
       serverName: SUBAGENT_SERVER_NAME,
-      version: SERVER_VERSION,
-      method,
-      params,
+      message,
       getInstructions: async () => {
         const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
         return buildSubagentInstructions([...subagents.values()], { isCustomSubagentPolicy: primary?.hasExplicitSubagentPolicy });
       },
-    });
-    if (base !== undefined) return base;
-
-    if (method === "tools/list") {
-      const { subagents } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
-      return { tools: buildSubagentTools([...subagents.values()]) };
-    }
-    if (method === "tools/call") {
-      const toolName = params.name;
-      if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) {
-        throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
-      }
-      if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "SubagentRun broker was disposed", capability.token);
-
-      try {
-        const validated = this.validateInput(isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName });
-        if (validated.action === "cancel") {
-          return this.formatMcpSuccessResult(toolName, await this.cancelSubagentRunsByRequest(capability, validated.sessionID));
+      listTools: async () => {
+        const { subagents } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
+        return buildSubagentTools([...subagents.values()]);
+      },
+      callTool: async (toolName, rawArgs) => {
+        if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) {
+          throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         }
+        if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "SubagentRun broker was disposed", capability.token);
 
-        const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
-        const target = await this.resolveSubagentTarget(validated, subagents, capability);
-        const autoAllowedByParentAgent = Boolean(primary && evaluateExplicitPermission(primary.permissions, "subagent", target.id) === "allow");
-        const run = this.beginRun(capability, validated.description, target, {
-          continueSessionID: validated.sessionID,
-          autoAllowedByParentAgent,
-        });
-        const onDisconnect = () => {
-          if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Subagent client disconnected").catch(() => {});
-        };
-        abortSignal.addEventListener("abort", onDisconnect, { once: true });
-
-        let launched = false;
         try {
-          const started = await this.startChildPrompt(run, validated.prompt);
-          run.detached = true;
-          launched = true;
-          run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
-          return this.formatMcpSuccessResult(toolName, {
-            content: [
-              `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
-              "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
-              "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
-              "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
-            ].join("\n"),
-            metadata: {
-              agent: run.agent,
-              providerID: run.model.providerID,
-              modelID: run.model.id,
-              ...(run.model.variant ? { variant: run.model.variant } : {}),
-              childSessionID: started.childSessionID,
-              runID: run.runID,
-              status: "running",
-              background: true,
-              continued: Boolean(run.continueSessionID),
-            },
+          const validated = this.validateInput(isRecord(rawArgs) ? { ...rawArgs, action: toolName } : { action: toolName });
+          if (validated.action === "cancel") {
+            return this.formatMcpSuccessResult(await this.cancelSubagentRunsByRequest(capability, validated.sessionID));
+          }
+
+          const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
+          const target = await this.resolveSubagentTarget(validated, subagents, capability);
+          const autoAllowedByParentAgent = Boolean(primary && evaluateExplicitPermission(primary.permissions, "subagent", target.id) === "allow");
+          const run = this.beginRun(capability, validated.description, target, {
+            continueSessionID: validated.sessionID,
+            autoAllowedByParentAgent,
           });
-        } finally {
-          abortSignal.removeEventListener("abort", onDisconnect);
-          if (!launched) this.finishRun(run);
+          const onDisconnect = () => {
+            if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Subagent client disconnected").catch(() => {});
+          };
+          abortSignal.addEventListener("abort", onDisconnect, { once: true });
+
+          let launched = false;
+          try {
+            const started = await this.startChildPrompt(run, validated.prompt);
+            run.detached = true;
+            launched = true;
+            run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability.token);
+            return this.formatMcpSuccessResult(
+              [
+                `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
+                "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+                "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+                "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+              ].join("\n"),
+              { childSessionID: started.childSessionID, agent: run.agent, status: "running" },
+            );
+          } finally {
+            abortSignal.removeEventListener("abort", onDisconnect);
+            if (!launched) this.finishRun(run);
+          }
+        } catch (error) {
+          return this.formatMcpErrorResult(error instanceof SubagentFailure ? error.code : "SUBAGENT_FAILED", errorText(error), capability.token);
         }
-      } catch (error) {
-        return this.formatMcpErrorResult(error instanceof SubagentFailure ? error.code : "SUBAGENT_FAILED", errorText(error), capability.token);
-      }
-    }
-    throw new RpcError(-32601, `Unsupported method: ${String(method)}`);
+      },
+    });
   }
 
   private validateInput(raw: unknown): ValidatedSubagentInput {
@@ -1258,17 +1200,24 @@ export class SubagentBroker {
   }
 
   private beginRun(
-    cap: Capability,
+    cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">,
     description: string,
     target: ResolvedSubagentTarget,
-    options?: { readonly continueSessionID?: string; readonly autoAllowedByParentAgent?: boolean },
+    options?: {
+      readonly runID?: string;
+      readonly continueSessionID?: string;
+      readonly childSessionID?: string;
+      readonly autoAllowedByParentAgent?: boolean;
+      readonly detached?: boolean;
+    },
   ): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
-    if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
-      throw new SubagentFailure("BUSY", `OpenCode subagent child session "${options.continueSessionID}" already has an active run`);
+    const claimedChildID = options?.childSessionID ?? options?.continueSessionID;
+    if (claimedChildID && this.childRuns.has(claimedChildID)) {
+      throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimedChildID}" already has an active run`);
     }
     const run: SubagentRun = {
-      runID: crypto.randomUUID(),
+      runID: options?.runID || crypto.randomUUID(),
       parentSessionID: cap.parentSessionID,
       parentAgent: cap.parentAgent,
       parentCwd: cap.cwd,
@@ -1279,12 +1228,12 @@ export class SubagentBroker {
       autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
-      toolCalls: 0,
-      detached: false,
+      ...(options?.childSessionID ? { childSessionID: options.childSessionID } : {}),
+      detached: options?.detached ?? false,
       succeeded: false,
       childSettled: false,
     };
-    if (options?.continueSessionID) this.childRuns.set(options.continueSessionID, run);
+    if (claimedChildID) this.childRuns.set(claimedChildID, run);
     this.runs.set(run.runID, run);
     let parentSet = this.parentRuns.get(cap.parentSessionID);
     if (!parentSet) {
@@ -1444,27 +1393,24 @@ export class SubagentBroker {
   private handleRunFailure(run: SubagentRun, error: unknown): void {
     const code = error instanceof SubagentFailure ? error.code : run.abortCode ?? "SUBAGENT_FAILED";
     const status: CompletedRunRecord["status"] =
-      code === "TIMEOUT"
-        ? "timed_out"
-        : ["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED"].includes(code)
-          ? "cancelled"
-          : "failed";
+      ["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED"].includes(code)
+        ? "cancelled"
+        : "failed";
     this.recordCompletedRun(run, status);
   }
 
-  private async finalizeChildOutput(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string) {
-    const final = await this.waitForChild(run, childSessionID, priorAssistantCount);
-    const limited = limitUtf8(sanitizeText(final.text, [token], 1_000_000), SUBAGENT_MAX_OUTPUT_BYTES);
-    if (!limited.text.trim()) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+  private async finalizeChildOutput(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string): Promise<void> {
+    const text = await this.waitForChild(run, childSessionID, priorAssistantCount);
+    const sanitized = sanitizeText(text, token ? [token] : [], 1_000_000);
+    if (!sanitized.trim()) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
     this.throwIfAborted(run);
     run.childSettled = true;
     this.recordCompletedRun(run, "completed");
-    return { text: limited.text, truncated: limited.truncated, finish: final.finish };
   }
 
-  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, capability: Capability): Promise<void> {
+  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string): Promise<void> {
     try {
-      await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, capability.token);
+      await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, token);
       run.succeeded = true;
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
@@ -1474,22 +1420,22 @@ export class SubagentBroker {
     }
   }
 
-  private async cancelSubagentRunsByRequest(capability: Capability, sessionID: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
+  private async cancelSubagentRunsByRequest(capability: Capability, sessionID: string): Promise<string> {
     const run = this.childRuns.get(sessionID);
     if (!run) {
       this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
       const done = this.completedRuns.get(sessionID);
       if (done?.parentSessionID === capability.parentSessionID) {
-        return { content: `OpenCode subagent child session "${sessionID}" already finished with status "${done.status}".`, metadata: { cancelled: [], alreadyFinished: sessionID, status: done.status } };
+        return `OpenCode subagent child session "${sessionID}" already finished with status "${done.status}".`;
       }
-      return { content: `No active subagent found for child session "${sessionID}".`, metadata: { cancelled: [] } };
+      return `No active subagent found for child session "${sessionID}".`;
     }
     if (run.parentSessionID !== capability.parentSessionID) {
       throw new SubagentFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
     }
     this.markSettledChild(sessionID);
     await this.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
-    return { content: `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`, metadata: { cancelled: [sessionID] } };
+    return `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`;
   }
 
   private async validateParent(parentSessionID: string, cwd: string): Promise<SessionInfo> {
@@ -1507,10 +1453,10 @@ export class SubagentBroker {
       throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
     }
     const dir = info.location?.directory;
-    if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalPath(dir))) {
+    if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalizePath(dir))) {
       throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
     }
-    if (!isPathInsideRoot(canonicalPath(dir), canonicalPath(cwd))) {
+    if (!isPathInsideRoot(canonicalizePath(dir), canonicalizePath(cwd))) {
       throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
     }
     return info;
@@ -1560,7 +1506,7 @@ export class SubagentBroker {
     } catch {}
   }
 
-  private async waitForChild(run: SubagentRun, childSessionID: string, priorAssistantCount = 0): Promise<{ text: string; finish?: string }> {
+  private async waitForChild(run: SubagentRun, childSessionID: string, priorAssistantCount = 0): Promise<string> {
     for (let attempt = 0; attempt < 12; attempt += 1) {
       this.throwIfAborted(run);
       await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
@@ -1588,7 +1534,7 @@ export class SubagentBroker {
             .join("\n");
           if (text.trim()) {
             this.throwIfAborted(run);
-            return { text, finish: typeof assistant.finish === "string" ? assistant.finish : undefined };
+            return text;
           }
           if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
             throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
@@ -1690,7 +1636,6 @@ export class SubagentBroker {
   private beforeTool(event: any): void {
     const run = this.childRuns.get(event.sessionID);
     if (!run) return;
-    ++run.toolCalls;
     const namespace = typeof event.info?.options?.namespace === "string" ? event.info.options.namespace.trim() : undefined;
     const rawTool = String(event.tool ?? "unknown");
     const lower = rawTool.toLowerCase();

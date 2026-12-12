@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +12,7 @@ import {
   CODE_MODE_TIMEOUT_MS,
   CODE_MODE_TOOL_NAME,
   normalizeCodeModeOptions,
+  parseClampedTimeoutMs,
   resolveCodeModeMcpTargets,
   resolveNodeBinary,
   resolveValidatedProxiedMcpCwd,
@@ -23,10 +23,13 @@ import {
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
+  MCP_SERVER_VERSION,
   RpcError,
   createNdjsonLineParser,
-  dispatchBaseMcpMethod,
-  sha256,
+  dispatchMcpRpc,
+  mcpTextResult,
+  normalizePathKey,
+  unwrapSdkList,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
@@ -34,7 +37,6 @@ import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
-const HOST_VERSION = "0.7.1";
 const OPENCODE_NAMESPACE = "opencode";
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_EXECUTIONS = 4;
@@ -228,27 +230,7 @@ function resolveStdioSpawn(command: string, args: readonly string[]): { readonly
   return { command, args };
 }
 
-function clampCodeModeTimeoutMs(raw: unknown, fallback: number): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return fallback;
-  return Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw)));
-}
-
 function proxiedTargetSignature(target: CodeModeProxiedMcpTarget): string {
-  if (target.type !== "stdio") {
-    const headers = target.headers ?? {};
-    const sortedHeaders = Object.keys(headers)
-      .sort()
-      .map((k) => [k, headers[k]]);
-    return JSON.stringify({
-      type: target.type,
-      name: target.name,
-      url: target.url,
-      headers: sortedHeaders,
-      startupTimeoutMs: target.startupTimeoutMs ?? null,
-      catalogTimeoutMs: target.catalogTimeoutMs ?? null,
-      executionTimeoutMs: target.executionTimeoutMs ?? null,
-    });
-  }
   const env = target.env ?? {};
   const sortedEnv = Object.keys(env)
     .sort()
@@ -283,7 +265,7 @@ class StdioMcpProxyClient {
   allowedNames: ReadonlySet<string> = new Set();
 
   private constructor(
-    readonly target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
+    readonly target: CodeModeProxiedMcpTarget,
     private readonly proc: ChildProcessWithoutNullStreams,
     maxTransportBytes: number,
     onExit: () => void,
@@ -355,11 +337,11 @@ class StdioMcpProxyClient {
   }
 
   private getStartupTimeoutMs(): number {
-    return clampCodeModeTimeoutMs(this.target.startupTimeoutMs, 30_000);
+    return parseClampedTimeoutMs(this.target.startupTimeoutMs) ?? 30_000;
   }
 
   private getCatalogTimeoutMs(): number {
-    return clampCodeModeTimeoutMs(this.target.catalogTimeoutMs, this.getStartupTimeoutMs());
+    return parseClampedTimeoutMs(this.target.catalogTimeoutMs) ?? this.getStartupTimeoutMs();
   }
 
   invalidateTools(): void {
@@ -376,7 +358,7 @@ class StdioMcpProxyClient {
       const startGen = this.toolsGeneration;
       const catalogTimeout =
         maxTimeoutMs !== undefined
-          ? Math.min(this.getCatalogTimeoutMs(), clampCodeModeTimeoutMs(maxTimeoutMs, this.getCatalogTimeoutMs()))
+          ? Math.min(this.getCatalogTimeoutMs(), parseClampedTimeoutMs(maxTimeoutMs) ?? this.getCatalogTimeoutMs())
           : this.getCatalogTimeoutMs();
       const refresh = (async () => {
         const listed = (await this.request("tools/list", {}, catalogTimeout)) as { readonly tools?: unknown };
@@ -433,7 +415,7 @@ class StdioMcpProxyClient {
   }
 
   static async connect(
-    target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
+    target: CodeModeProxiedMcpTarget,
     maxTransportBytes: number,
     onExit: (client: StdioMcpProxyClient) => void,
     baseDir?: string,
@@ -453,7 +435,7 @@ class StdioMcpProxyClient {
       const startupTimeout = client.getStartupTimeoutMs();
       await client.request(
         "initialize",
-        { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: HOST_VERSION } },
+        { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } },
         startupTimeout,
       );
       if (proc.stdin.writable && !client.closed) {
@@ -514,7 +496,6 @@ export class CodeModeHost {
   >();
   private reaperTimer?: ReturnType<typeof setInterval>;
   private lastResolvedNodeBinary?: string;
-  private isDisposed = false;
   private disposePromise?: Promise<void>;
   private websearchStateInitialized = false;
   private websearchEnabled = false;
@@ -598,11 +579,7 @@ export class CodeModeHost {
         this.websearchProviders = [];
         return false;
       }
-      const list = Array.isArray(rawProviders)
-        ? rawProviders
-        : Array.isArray(rawProviders?.data)
-          ? rawProviders.data
-          : [];
+      const list = unwrapSdkList(rawProviders);
       const providers: Array<{ readonly id: string; readonly name: string }> = [];
       const seen = new Set<string>();
       for (const item of list) {
@@ -710,7 +687,7 @@ export class CodeModeHost {
   private collectProxiedEnvSecrets(): string[] {
     const secrets: string[] = [];
     for (const target of this.resolveMcpTargets()) {
-      if (target.type === "stdio") secrets.push(...collectEnvSecrets(target.env));
+      secrets.push(...collectEnvSecrets(target.env));
     }
     return secrets;
   }
@@ -718,7 +695,7 @@ export class CodeModeHost {
   /** Registers a session capability and returns the HTTP MCP entry for `agy acp`. */
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
-    if (this.isDisposed || this.server.disposed) throw new Error("CodeModeHost has been disposed");
+    if (this.server.disposed) throw new Error("CodeModeHost has been disposed");
     if (!fs.existsSync(WORKER_PATH)) {
       throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     }
@@ -738,41 +715,12 @@ export class CodeModeHost {
     if (!this.websearchStateInitialized || this.openCodeCtx?.needsWebsearchRefresh?.() === true) {
       await this.refreshWebsearchState(resolvedCwd);
     }
-    await this.server.ensureStarted();
-    if (this.isDisposed || this.server.disposed) {
-      throw new Error("CodeModeHost has been disposed");
-    }
-    const existing = this.server.capabilities.get(sessionID);
-    let token: string;
-    let tokenHash: Buffer;
-    if (existing) {
-      const cwdChanged =
-        process.platform === "win32"
-          ? existing.cwd.toLowerCase() !== resolvedCwd.toLowerCase()
-          : existing.cwd !== resolvedCwd;
-      if (cwdChanged) {
-        token = crypto.randomBytes(24).toString("hex");
-        tokenHash = sha256(token);
-      } else {
-        token = existing.token;
-        tokenHash = existing.tokenHash;
-      }
-    } else {
-      token = crypto.randomBytes(24).toString("hex");
-      tokenHash = sha256(token);
-    }
-    this.server.capabilities.set(sessionID, {
+    return this.server.issueSessionServer({
+      serverName: CODE_MODE_SERVER_NAME,
       sessionID,
-      cwd: resolvedCwd,
-      token,
-      tokenHash,
+      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(resolvedCwd),
+      create: (base) => ({ ...base, cwd: resolvedCwd }),
     });
-    return {
-      type: "http",
-      name: CODE_MODE_SERVER_NAME,
-      url: this.server.urlForSession(sessionID),
-      headers: [{ name: "Authorization", value: `Bearer ${token}` }],
-    };
   }
 
   async revokeSession(sessionID: string): Promise<void> {
@@ -791,7 +739,6 @@ export class CodeModeHost {
 
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
-    this.isDisposed = true;
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
@@ -876,12 +823,12 @@ export class CodeModeHost {
   private formatToolResult(payload: unknown, isError = false) {
     const text = JSON.stringify(payload);
     if (Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) {
-      return {
-        content: [{ type: "text", text: JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }) }],
-        isError: true,
-      };
+      return mcpTextResult(
+        JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }),
+        true,
+      );
     }
-    return { content: [{ type: "text", text: scrubSecrets(text, this.collectProxiedEnvSecrets()) }], isError };
+    return mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
   }
 
   /** Immediately closes connected or in-flight proxied stdio MCP clients that were removed or reconfigured. */
@@ -889,9 +836,7 @@ export class CodeModeHost {
     const targets = this.resolveMcpTargets();
     const desiredSignatureByName = new Map<string, string>();
     for (const target of targets) {
-      if (target.type === "stdio") {
-        desiredSignatureByName.set(target.name, proxiedTargetSignature(target));
-      }
+      desiredSignatureByName.set(target.name, proxiedTargetSignature(target));
     }
     const toClose: StdioMcpProxyClient[] = [];
     for (const [name, client] of this.proxiedClients) {
@@ -932,8 +877,7 @@ export class CodeModeHost {
   }
 
   private async getOrConnectProxiedClient(target: CodeModeProxiedMcpTarget): Promise<StdioMcpProxyClient> {
-    if (this.isDisposed || this.server.disposed) throw new Error("CodeModeHost disposed");
-    if (target.type !== "stdio") throw new Error(`Unsupported proxied MCP transport for "${target.name}"`);
+    if (this.server.disposed) throw new Error("CodeModeHost disposed");
     const targetSignature = proxiedTargetSignature(target);
     const existing = this.proxiedClients.get(target.name);
     if (existing) {
@@ -946,7 +890,7 @@ export class CodeModeHost {
       this.pendingTerminations.add(closePromise);
       void closePromise.finally(() => this.pendingTerminations.delete(closePromise));
       await closePromise;
-      if (this.isDisposed || this.server.disposed) throw new Error("CodeModeHost disposed");
+      if (this.server.disposed) throw new Error("CodeModeHost disposed");
     }
     const inflight = this.proxiedConnectLocks.get(target.name);
     if (inflight) {
@@ -970,10 +914,10 @@ export class CodeModeHost {
         },
         this.defaultCwd,
       );
-      if (this.isDisposed || this.server.disposed || lock.stale) {
+      if (this.server.disposed || lock.stale) {
         await client.close();
         throw new Error(
-          this.isDisposed || this.server.disposed
+          this.server.disposed
             ? "CodeModeHost disposed"
             : `MCP server "${target.name}" was reconfigured or removed during connect`,
         );
@@ -1086,11 +1030,7 @@ export class CodeModeHost {
     ]);
 
     const providerNames = new Map<string, string>();
-    const rawProviders = Array.isArray((providersRes as any)?.data)
-      ? (providersRes as any).data
-      : Array.isArray(providersRes)
-        ? providersRes
-        : [];
+    const rawProviders = unwrapSdkList(providersRes);
     for (const p of rawProviders) {
       if (p && typeof p === "object" && typeof p.id === "string" && p.id.trim()) {
         providerNames.set(p.id.trim(), typeof p.name === "string" && p.name.trim() ? p.name.trim() : p.id.trim());
@@ -1109,7 +1049,7 @@ export class CodeModeHost {
       readonly status: "alpha" | "beta" | "deprecated" | "active";
     }
 
-    const rawModels = Array.isArray((modelsRes as any)?.data) ? (modelsRes as any).data : Array.isArray(modelsRes) ? modelsRes : [];
+    const rawModels = unwrapSdkList(modelsRes);
     const normalized: PublicModelItem[] = [];
     for (const entry of rawModels) {
       if (!entry || typeof entry !== "object" || entry.enabled === false) continue;
@@ -1472,13 +1412,13 @@ export class CodeModeHost {
     const remainingMs = Math.max(1_000, deadlineMs - Date.now());
     const executionTimeoutMs =
       target.executionTimeoutMs !== undefined
-        ? Math.min(remainingMs, clampCodeModeTimeoutMs(target.executionTimeoutMs, remainingMs))
+        ? Math.min(remainingMs, parseClampedTimeoutMs(target.executionTimeoutMs) ?? remainingMs)
         : remainingMs;
     return client.callTool(toolName, input.args ?? {}, executionTimeoutMs);
   }
 
   private acquireExecutionSlot(sessionID: string): Promise<void> {
-    if (this.isDisposed || this.server.disposed) {
+    if (this.server.disposed) {
       return Promise.reject(new Error("CodeModeHost has been disposed"));
     }
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) {
@@ -1520,7 +1460,6 @@ export class CodeModeHost {
     const currentCap = this.server.capabilities.get(cap.sessionID);
     if (
       abortSignal.aborted ||
-      this.isDisposed ||
       this.server.disposed ||
       !currentCap ||
       currentCap.token !== cap.token
@@ -1677,44 +1616,37 @@ export class CodeModeHost {
   }
 
   private async handleRpc(cap: SessionCapability, message: any, abortSignal: AbortSignal): Promise<unknown> {
-    const method = message.method;
-    const params = message.params ?? {};
     const proxiedNames = this.getProxiedMcpNames();
-    const base = await dispatchBaseMcpMethod({
+    return dispatchMcpRpc({
       serverName: CODE_MODE_SERVER_NAME,
-      version: HOST_VERSION,
-      method,
-      params,
+      message,
       getInstructions: () => this.buildInstructions(proxiedNames),
-    });
-    if (base !== undefined) return base;
-    if (method === "tools/list") return { tools: [this.buildToolDefinition(proxiedNames)] };
-    if (method === "tools/call") {
-      if (params.name !== CODE_MODE_TOOL_NAME && params.name !== "opencode_execute") {
-        throw new RpcError(-32602, `Unknown tool: ${String(params.name)}`);
-      }
-      const args = params.arguments;
-      if (!args || typeof args !== "object" || Array.isArray(args)) throw new RpcError(-32602, "tool arguments must be an object");
-      if (typeof (args as any).code !== "string") throw new RpcError(-32602, "code must be a string");
-      try {
-        return this.formatToolResult(await this.runInWorker(cap, (args as any).code, abortSignal));
-      } catch (error) {
-        if (error instanceof CodeModeDiagnosticError) {
-          return this.formatToolResult(
-            {
-              error: formatError(error, this.collectProxiedEnvSecrets()),
-              kind: error.diagnostic.kind,
-              ...(error.diagnostic.location ? { location: error.diagnostic.location } : {}),
-              ...(error.diagnostic.suggestions?.length ? { suggestions: error.diagnostic.suggestions } : {}),
-              ...(error.logs?.length ? { logs: error.logs } : {}),
-              ...(error.logsTruncated ? { logsTruncated: true } : {}),
-            },
-            true,
-          );
+      listTools: () => [this.buildToolDefinition(proxiedNames)],
+      callTool: async (toolName, args) => {
+        if (toolName !== CODE_MODE_TOOL_NAME) {
+          throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         }
-        return this.formatToolResult({ error: formatError(error) }, true);
-      }
-    }
-    throw new RpcError(-32601, `Unsupported method: ${String(method)}`);
+        if (!args || typeof args !== "object" || Array.isArray(args)) throw new RpcError(-32602, "tool arguments must be an object");
+        if (typeof (args as any).code !== "string") throw new RpcError(-32602, "code must be a string");
+        try {
+          return this.formatToolResult(await this.runInWorker(cap, (args as any).code, abortSignal));
+        } catch (error) {
+          if (error instanceof CodeModeDiagnosticError) {
+            return this.formatToolResult(
+              {
+                error: formatError(error, this.collectProxiedEnvSecrets()),
+                kind: error.diagnostic.kind,
+                ...(error.diagnostic.location ? { location: error.diagnostic.location } : {}),
+                ...(error.diagnostic.suggestions?.length ? { suggestions: error.diagnostic.suggestions } : {}),
+                ...(error.logs?.length ? { logs: error.logs } : {}),
+                ...(error.logsTruncated ? { logsTruncated: true } : {}),
+              },
+              true,
+            );
+          }
+          return this.formatToolResult({ error: formatError(error) }, true);
+        }
+      },
+    });
   }
 }
