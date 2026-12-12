@@ -845,6 +845,13 @@ function subscribeAgyRpcEvents(data, handlers) {
     if (state)
       handlers.onStateChanged(state);
   };
+  const handleSettingsEvent = (event) => {
+    if (!active || !handlers.onSettingsChanged)
+      return;
+    const payload = parseSettingsChangedEventData(event);
+    if (payload)
+      handlers.onSettingsChanged(payload);
+  };
   if (typeof data.on === "function") {
     if (handlers.onQuotaUpdated) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
@@ -853,6 +860,11 @@ function subscribeAgyRpcEvents(data, handlers) {
     }
     if (handlers.onStateChanged) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
+      if (typeof dispose === "function")
+        cleanups.push(dispose);
+    }
+    if (handlers.onSettingsChanged) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
       if (typeof dispose === "function")
         cleanups.push(dispose);
     }
@@ -866,6 +878,8 @@ function subscribeAgyRpcEvents(data, handlers) {
         handleQuotaEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
         handleStateEvent(details);
+      } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
+        handleSettingsEvent(details);
       }
     });
     if (typeof dispose === "function")
@@ -955,6 +969,125 @@ function formatUpToDateMessage(version) {
 }
 function formatLocalInstallMessage(localPath) {
   return localPath ? `${AGY_PLUGIN_ID} is loaded from a local path (${localPath}); in-app updates apply only to package installs.` : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+}
+var AUTH_METHOD_OPTIONS = [
+  "",
+  "oauth-personal",
+  "oauth-business",
+  "gemini-api-key",
+  "agent-platform"
+];
+var VALID_SETTINGS_ERROR_CODES = new Set([
+  "token_env_locked",
+  "invalid_token",
+  "invalid_auth_method",
+  "invalid_input",
+  "storage_failed"
+]);
+function isQuotaIndicatorSetting(value) {
+  return value === "auto" || typeof value === "boolean";
+}
+function isAuthMethodSetting(value) {
+  return typeof value === "string" && AUTH_METHOD_OPTIONS.includes(value);
+}
+function parseStringArray(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const seen = new Set;
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      seen.add(item.trim());
+    }
+  }
+  return [...seen];
+}
+function parseAvailableMcpServers(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const result = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim())
+      continue;
+    const type = item.type === "local" || item.type === "remote" || item.type === "unknown" ? item.type : "unknown";
+    const status = item.status === "connected" || item.status === "pending" || item.status === "disabled" || item.status === "failed" || item.status === "needs_auth" || item.status === "unknown" ? item.status : "unknown";
+    result.push({
+      name: item.name.trim(),
+      type,
+      status,
+      ...typeof item.disabled === "boolean" ? { disabled: item.disabled } : {},
+      ...typeof item.codemode === "boolean" ? { codemode: item.codemode } : {},
+      codeModeEligible: item.codeModeEligible === true,
+      forwardEligible: item.forwardEligible === true
+    });
+  }
+  return result;
+}
+function parseQuotaBridgeTokenInfo(raw) {
+  if (!isRecord(raw))
+    return;
+  const source = raw.source === "env" || raw.source === "storage" || raw.source === "config" || raw.source === "none" ? raw.source : undefined;
+  if (!source || typeof raw.configured !== "boolean" || typeof raw.readOnly !== "boolean")
+    return;
+  return {
+    configured: raw.configured,
+    source,
+    readOnly: raw.readOnly,
+    ...typeof raw.masked === "string" && raw.masked.trim() ? { masked: raw.masked.trim() } : {}
+  };
+}
+function parseSettingsChangedEventData(raw) {
+  if (!isRecord(raw))
+    return;
+  const payload = !isRecord(raw.effective) && isRecord(raw.data) ? raw.data : raw;
+  if (!isRecord(payload.effective))
+    return;
+  const eff = payload.effective;
+  if (!isRecord(eff.tui) || !isQuotaIndicatorSetting(eff.tui.quotaIndicator) || typeof eff.tui.sidebar !== "boolean" || typeof eff.tui.commands !== "boolean" || !isRecord(eff.gui) || typeof eff.gui.quotaPill !== "boolean" || typeof eff.gui.commands !== "boolean" || !isRecord(eff.updates) || typeof eff.updates.autoCheck !== "boolean" || !isRecord(eff.codeMode) || typeof eff.codeMode.enabled !== "boolean" || typeof eff.skills !== "boolean" || typeof eff.worktrees !== "boolean" || !isRecord(eff.quotaBridge) || typeof eff.quotaBridge.enabled !== "boolean" || !isAuthMethodSetting(eff.authMethod) || !isRecord(eff.mcpForward) || typeof eff.mcpForward.enabled !== "boolean") {
+    return;
+  }
+  const quotaBridgeToken = parseQuotaBridgeTokenInfo(payload.quotaBridgeToken);
+  if (!quotaBridgeToken)
+    return;
+  const overrides = isRecord(payload.overrides) ? payload.overrides : {};
+  const updatedAt = typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  return {
+    effective: {
+      tui: {
+        quotaIndicator: eff.tui.quotaIndicator,
+        sidebar: eff.tui.sidebar,
+        commands: eff.tui.commands
+      },
+      gui: {
+        quotaPill: eff.gui.quotaPill,
+        commands: eff.gui.commands
+      },
+      updates: {
+        autoCheck: eff.updates.autoCheck
+      },
+      codeMode: {
+        enabled: eff.codeMode.enabled,
+        mcpAllow: parseStringArray(eff.codeMode.mcpAllow),
+        mcpDeny: parseStringArray(eff.codeMode.mcpDeny)
+      },
+      skills: eff.skills,
+      worktrees: eff.worktrees,
+      quotaBridge: {
+        enabled: eff.quotaBridge.enabled
+      },
+      authMethod: eff.authMethod,
+      mcpForward: {
+        enabled: eff.mcpForward.enabled,
+        allow: parseStringArray(eff.mcpForward.allow),
+        deny: parseStringArray(eff.mcpForward.deny)
+      }
+    },
+    overrides,
+    quotaBridgeToken,
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
+    updatedAt,
+    requiresRefresh: payload.requiresRefresh === true,
+    changedKeys: parseStringArray(payload.changedKeys)
+  };
 }
 
 // src/gui-helpers.ts
@@ -1371,7 +1504,7 @@ var VALID_MCP_STATUSES = new Set([
   "needs_auth",
   "unknown"
 ]);
-function parseStringArray(raw) {
+function parseStringArray2(raw) {
   if (!Array.isArray(raw))
     return [];
   const out = [];
@@ -1424,8 +1557,8 @@ function parseEffectiveSettings(raw) {
     },
     codeMode: {
       enabled: codeMode.enabled !== false,
-      mcpAllow: parseStringArray(codeMode.mcpAllow),
-      mcpDeny: parseStringArray(codeMode.mcpDeny)
+      mcpAllow: parseStringArray2(codeMode.mcpAllow),
+      mcpDeny: parseStringArray2(codeMode.mcpDeny)
     },
     skills: raw.skills !== false,
     worktrees: raw.worktrees !== false,
@@ -1435,8 +1568,8 @@ function parseEffectiveSettings(raw) {
     authMethod: parseAuthMethod(raw.authMethod),
     mcpForward: {
       enabled: mcpForward.enabled === true,
-      allow: parseStringArray(mcpForward.allow),
-      deny: parseStringArray(mcpForward.deny)
+      allow: parseStringArray2(mcpForward.allow),
+      deny: parseStringArray2(mcpForward.deny)
     }
   };
 }
@@ -1472,9 +1605,9 @@ function parseSettingsOverrides(raw) {
     if (typeof raw.codeMode.enabled === "boolean")
       codeMode.enabled = raw.codeMode.enabled;
     if (Array.isArray(raw.codeMode.mcpAllow))
-      codeMode.mcpAllow = parseStringArray(raw.codeMode.mcpAllow);
+      codeMode.mcpAllow = parseStringArray2(raw.codeMode.mcpAllow);
     if (Array.isArray(raw.codeMode.mcpDeny))
-      codeMode.mcpDeny = parseStringArray(raw.codeMode.mcpDeny);
+      codeMode.mcpDeny = parseStringArray2(raw.codeMode.mcpDeny);
     if (Object.keys(codeMode).length > 0)
       out.codeMode = codeMode;
   }
@@ -1500,15 +1633,15 @@ function parseSettingsOverrides(raw) {
     if (typeof raw.mcpForward.enabled === "boolean")
       mcpForward.enabled = raw.mcpForward.enabled;
     if (Array.isArray(raw.mcpForward.allow))
-      mcpForward.allow = parseStringArray(raw.mcpForward.allow);
+      mcpForward.allow = parseStringArray2(raw.mcpForward.allow);
     if (Array.isArray(raw.mcpForward.deny))
-      mcpForward.deny = parseStringArray(raw.mcpForward.deny);
+      mcpForward.deny = parseStringArray2(raw.mcpForward.deny);
     if (Object.keys(mcpForward).length > 0)
       out.mcpForward = mcpForward;
   }
   return out;
 }
-function parseQuotaBridgeTokenInfo(raw) {
+function parseQuotaBridgeTokenInfo2(raw) {
   const record = isRecord2(raw) ? raw : {};
   const source = typeof record.source === "string" && VALID_TOKEN_SOURCES.has(record.source) ? record.source : "none";
   const masked = typeof record.masked === "string" && record.masked.trim() ? record.masked.trim() : undefined;
@@ -1519,7 +1652,7 @@ function parseQuotaBridgeTokenInfo(raw) {
     ...masked ? { masked } : {}
   };
 }
-function parseAvailableMcpServers(raw) {
+function parseAvailableMcpServers2(raw) {
   if (!Array.isArray(raw))
     return [];
   const servers = [];
@@ -1551,8 +1684,8 @@ function parseSettingsSnapshot(raw) {
   return {
     effective,
     overrides: parseSettingsOverrides(payload.overrides),
-    quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
-    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
+    quotaBridgeToken: parseQuotaBridgeTokenInfo2(payload.quotaBridgeToken),
+    availableMcpServers: parseAvailableMcpServers2(payload.availableMcpServers),
     updatedAt
   };
 }
@@ -1566,7 +1699,7 @@ function parseSettingsChangedEvent(raw) {
   return {
     ...snapshot,
     requiresRefresh: payload.requiresRefresh === true,
-    changedKeys: parseStringArray(payload.changedKeys)
+    changedKeys: parseStringArray2(payload.changedKeys)
   };
 }
 function subscribeAgySettingsChanged(data, onSettingsChanged) {
@@ -1691,8 +1824,8 @@ function buildMcpServerRows(availableServers, allow, deny, scope) {
 }
 function applyMcpServerMode(allow, deny, serverName, mode) {
   const target = serverName.trim();
-  const nextAllow = parseStringArray(allow).filter((name) => name !== target);
-  const nextDeny = parseStringArray(deny).filter((name) => name !== target);
+  const nextAllow = parseStringArray2(allow).filter((name) => name !== target);
+  const nextDeny = parseStringArray2(deny).filter((name) => name !== target);
   if (target) {
     if (mode === "allow")
       nextAllow.push(target);

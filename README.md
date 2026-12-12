@@ -11,8 +11,8 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 - **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external MCP servers until you add them to `codeMode.mcpAllow`.
 - **OpenCode subagents**: Lets `agy` delegate tasks to your configured non-`agy-client` OpenCode subagents automatically (omitted on Antigravity Orchestrator models).
 - **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`, including explicit permission-gated loading of `autoinvoke: false` skills) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
-- **TUI commands, quota badge, and sidebar panel**: Adds Antigravity actions to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
-- **Desktop GUI (`./gui-experimental`)**: Adds Antigravity command-palette actions with scrollable status/quota dialogs and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
+- **TUI commands, settings dialog, quota badge, and sidebar panel**: Adds Antigravity actions and an interactive `Antigravity: Settings` dialog to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
+- **Desktop GUI (`./gui-experimental`)**: Adds a native `Antigravity` settings page in OpenCode Desktop Settings, command-palette actions with scrollable status/quota dialogs, and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
 
 ## Requirements
 
@@ -85,7 +85,17 @@ Forwarded Antigravity workflow commands (require an `agy-client/*` model): `/agy
 
 ## Configuration
 
-A minimal install needs no plugin options. Add an `options` block when you want to expose OpenCode MCP servers to `agy`, configure the quota bridge, or disable built-in bridges.
+A minimal install needs no plugin options. You can configure runtime settings interactively in OpenCode Desktop or the TUI, or add an `options` block in `opencode.jsonc` when you want to expose OpenCode MCP servers to `agy`, configure the quota bridge, or disable built-in bridges.
+
+### Settings UI (Desktop & TUI)
+
+- **OpenCode Desktop**: Open **Settings → Antigravity** (always registered when `gui.enabled !== false`, even if `gui.quotaPill` or `gui.commands` is `false`).
+- **OpenCode TUI**: Open the command palette and run **Antigravity: Settings** (always registered when `tui.enabled !== false`, even if `tui.commands`, `tui.sidebar`, or `tui.quotaIndicator` is `false`).
+- **Precedence**: `saved UI settings > opencode.jsonc > defaults`. Resetting from the UI clears saved runtime overrides and reverts to your `opencode.jsonc` options and plugin defaults.
+- **Live vs. `/agy-refresh`**:
+  - UI toggles (`gui.*`, `tui.*`), automatic update checks (`updates.autoCheck`), and local quota bridge settings (`quotaBridge.enabled`, `quotaBridge.token`) apply immediately without restarting active sessions.
+  - Bridge toggles (`codeMode.enabled`, `skills`, `worktrees`), MCP allow/deny lists (`codeMode.mcpAllow`/`mcpDeny`, `mcpForward.*`), and fallback `authMethod` changes apply to new ACP sessions automatically; run `/agy-refresh` (or use the banner action) for active sessions.
+- **Quota bridge token security**: Raw tokens are never returned or displayed after saving—the UI only shows masked status and source (`env`, `storage`, `config`, or `none`). When `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` is set in the environment, `quotaBridge.token` is read-only and takes precedence over saved or config tokens.
 
 ### Code Mode and MCP servers
 
@@ -203,7 +213,7 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | `ANTIGRAVITY_ACP_AUTH_METHOD` | Fallback auth method override (`authMethod` option takes precedence). |
 | `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js `24+` or Bun `1.4+` executable for Code Mode workers. |
 | `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Loopback quota bridge port (`1` to `65535`; `quotaBridge.port` takes precedence). |
-| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Bearer token for the quota bridge (`quotaBridge.token` takes precedence). |
+| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Bearer token for the quota bridge (takes precedence over saved UI and `quotaBridge.token` config values and locks the UI token input read-only). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Forwarded to Code Mode workers when set. |
 
 </details>
