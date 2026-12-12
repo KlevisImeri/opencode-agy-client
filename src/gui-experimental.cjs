@@ -375,7 +375,7 @@ var AgyRpc = import_rpc.Rpc.define({
             properties: {
               enabled: { type: "boolean" },
               commands: { type: "boolean" },
-              quotaIndicator: { anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }] },
+              quotaIndicator: QUOTA_INDICATOR_SCHEMA,
               sidebar: { type: "boolean" }
             },
             required: ["enabled", "commands", "quotaIndicator"],
