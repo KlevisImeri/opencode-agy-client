@@ -864,6 +864,16 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     }
   });
 
+  test("bundle wires session_reset handling, block-transition toasts, and inline quota bridge validation", () => {
+    const code = readFileSync(bundlePath, "utf8");
+    expect(code).toContain("ACP session reset.");
+    expect(code).toContain("Antigravity paused");
+    expect(code).toContain("Antigravity resumed");
+    expect(code).toContain("renderQuotaBridgeValidation");
+    expect(code).toContain("props.message().trim()");
+    expect(code).toMatch(/AGY_RPC_EVENT_TYPES\.sessionReset|session_reset/);
+  });
+
   test("evaluated CJS bundle uses data stream, reconnect-aware createKeyed, in-memory quota push, block pausing, and scrollable modals with Copy", async () => {
     const code = readFileSync(bundlePath, "utf8");
 
@@ -1278,6 +1288,16 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(pillWhileTos.rows[0].id).toBe("alert");
     expect(pillWhileTos.rows[0].detail).toBe("ToS");
 
+    // A blocked transition toasts once; repeating the same block state stays silent
+    expect(toasts.filter((t) => t.title === "Antigravity paused")).toHaveLength(1);
+    expect(toasts.at(-1)).toMatchObject({ title: "Antigravity paused", variant: "default" });
+    remoteData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "tos_disabled", message: "Antigravity disabled for ToS violation." },
+    });
+    await flushReactive();
+    expect(toasts.filter((t) => t.title === "Antigravity paused")).toHaveLength(1);
+
     // Clearing state_changed resumes and triggers one fresh quota fetch
     const quotaCallsBeforeClear = rpcCalls.filter((c) => c.method === "quota").length;
     remoteData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
@@ -1286,6 +1306,51 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     });
     await flushReactive();
     expect(rpcCalls.filter((c) => c.method === "quota").length).toBe(quotaCallsBeforeClear + 1);
+    expect(toasts.filter((t) => t.title === "Antigravity resumed")).toHaveLength(1);
+    expect(toasts.at(-1)).toMatchObject({ title: "Antigravity resumed", variant: "success" });
+
+    // session_reset clears cached block/quota state for the reset session and toasts once
+    expect(remoteData.listeners.has(AGY_RPC_EVENT_TYPES.sessionReset)).toBe(true);
+    remoteData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "cooldown", untilMs: Date.now() + 120_000, message: "cooldown active" },
+    });
+    await flushReactive();
+    expect(memoryStores.get("agy-quota-state-v2").blocks.remote).toEqual({
+      kind: "cooldown",
+      untilMs: expect.any(Number),
+      message: "cooldown active",
+    });
+    const toastsBeforeReset = toasts.length;
+    remoteData.emit(AGY_RPC_EVENT_TYPES.sessionReset, {
+      type: AGY_RPC_EVENT_TYPES.sessionReset,
+      data: { sessionID: "ses_gui_1" },
+    });
+    await flushReactive();
+    expect(toasts.length).toBe(toastsBeforeReset + 1);
+    expect(toasts.at(-1)).toEqual({
+      title: "Antigravity",
+      description: "ACP session reset.",
+      variant: "default",
+    });
+    expect(memoryStores.get("agy-quota-state-v2").blocks.remote).toBeUndefined();
+    expect(memoryStores.get("agy-quota-state-v2").alerts.remote).toBeUndefined();
+
+    // A ToS disable latch survives a session reset because it belongs to the account, not the session
+    remoteData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "tos_disabled", message: "disabled for ToS" },
+    });
+    await flushReactive();
+    remoteData.emit(AGY_RPC_EVENT_TYPES.sessionReset, {
+      type: AGY_RPC_EVENT_TYPES.sessionReset,
+      data: { sessionID: "ses_gui_1" },
+    });
+    await flushReactive();
+    expect(memoryStores.get("agy-quota-state-v2").blocks.remote).toEqual({
+      kind: "tos_disabled",
+      message: "disabled for ToS",
+    });
 
     // Disconnecting server tears down subscriptions; reconnecting with a new client re-subscribes & refetches
     const unsubBeforeDisconnect = remoteData.unsubCount;
@@ -2164,8 +2229,20 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(tokenInput.type).toBe("password");
     expect(saveBtn.disabled).toBe(true);
 
+    tokenInput.onInput("short");
+    expect(
+      findRow("Quota Bridge", `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`),
+    ).toBeDefined();
+    tokenInput.onInput(`  ${"a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH)}  `);
+    expect(
+      findRow("Quota Bridge", "Quota Bridge token must not contain leading or trailing whitespace."),
+    ).toBeDefined();
+
     const rawSecret = "secret-token-value-with-more-than-32-chars";
     tokenInput.onInput(rawSecret);
+    expect(
+      findRow("Quota Bridge", `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`),
+    ).toBeUndefined();
     expect(saveBtn.disabled).toBe(false);
     saveBtn.onClick();
     await Promise.resolve();
@@ -2194,9 +2271,15 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     portInput.onInput("65536");
     expect(portInput.invalid).toBe(true);
     expect(portSave.disabled).toBe(true);
+    expect(
+      findRow("Quota Bridge", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).")?.kind,
+    ).toBe("SettingsRow");
     portInput.onInput("47921");
     expect(portInput.invalid).toBe(false);
     expect(portSave.disabled).toBe(false);
+    expect(
+      findRow("Quota Bridge", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)."),
+    ).toBeUndefined();
     portSave.onClick();
     await Promise.resolve();
     await Promise.resolve();

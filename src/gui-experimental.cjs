@@ -596,6 +596,36 @@ function isBlockActive(block, nowMs = Date.now()) {
   }
   return true;
 }
+function formatBlockTransitionNotice(previous, next, nowMs = Date.now()) {
+  const wasBlocked = isBlockActive(previous, nowMs);
+  const isBlocked = isBlockActive(next, nowMs);
+  if (wasBlocked === isBlocked)
+    return;
+  if (isBlocked) {
+    return {
+      transition: "blocked",
+      title: "Antigravity paused",
+      message: next?.kind === "tos_disabled" ? "Antigravity access is disabled on this account for a Terms of Service violation." : "Antigravity quota is paused for a cooldown."
+    };
+  }
+  return {
+    transition: "unblocked",
+    title: "Antigravity resumed",
+    message: "Antigravity quota requests are running again."
+  };
+}
+var SESSION_RESET_TOAST_MESSAGE = "ACP session reset.";
+function parseSessionResetEvent(raw) {
+  if (!isRecord(raw))
+    return;
+  const payload = isRecord(raw.data) ? raw.data : raw;
+  const sessionID = typeof payload.sessionID === "string" && payload.sessionID.trim() ? payload.sessionID.trim() : undefined;
+  const directory = typeof payload.directory === "string" && payload.directory.trim() ? payload.directory.trim() : undefined;
+  return {
+    ...sessionID !== undefined ? { sessionID } : {},
+    ...directory !== undefined ? { directory } : {}
+  };
+}
 function extractBlockStateFromRpcError(err) {
   const message = formatRpcError(err);
   if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind) && err.data.kind !== "none") {
@@ -892,6 +922,13 @@ function subscribeAgyRpcEvents(data, handlers) {
     if (state)
       handlers.onStateChanged(state);
   };
+  const handleSessionResetEvent = (event) => {
+    if (!active || !handlers.onSessionReset)
+      return;
+    const payload = parseSessionResetEvent(event);
+    if (payload)
+      handlers.onSessionReset(payload);
+  };
   const handleSettingsEvent = (event) => {
     if (!active || !handlers.onSettingsChanged)
       return;
@@ -910,6 +947,11 @@ function subscribeAgyRpcEvents(data, handlers) {
       if (typeof dispose === "function")
         cleanups.push(dispose);
     }
+    if (handlers.onSessionReset) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
+      if (typeof dispose === "function")
+        cleanups.push(dispose);
+    }
     if (handlers.onSettingsChanged) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
       if (typeof dispose === "function")
@@ -925,6 +967,8 @@ function subscribeAgyRpcEvents(data, handlers) {
         handleQuotaEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
         handleStateEvent(details);
+      } else if (type === AGY_RPC_EVENT_TYPES.sessionReset) {
+        handleSessionResetEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
         handleSettingsEvent(details);
       }
@@ -2046,6 +2090,28 @@ var gui_default = import_gui.Plugin.define({
     let stopActiveSubscription;
     let stopActiveSettingsSubscription;
     let activeSettingsConnection;
+    function serverIdForSessionID(sessionID) {
+      if (!sessionID)
+        return;
+      const match = ctx.sessions.list().find((entry) => entry.id === sessionID);
+      const id = match?.server?.id;
+      return typeof id === "string" && id.trim() !== "" ? id.trim() : undefined;
+    }
+    function clearServerQuotaState(serverId) {
+      lastQuotaFetchByServer.delete(serverId);
+      updateGuiState((draft) => {
+        draft.blocks ??= {};
+        draft.alerts ??= {};
+        draft.manualQuotas ??= {};
+        draft.pushedQuotas ??= {};
+        delete draft.manualQuotas[serverId];
+        delete draft.pushedQuotas[serverId];
+        if (draft.blocks[serverId]?.kind === "tos_disabled")
+          return;
+        delete draft.blocks[serverId];
+        delete draft.alerts[serverId];
+      });
+    }
     function bumpRefreshTick() {
       updateGuiState((draft) => {
         draft.refreshTick += 1;
@@ -2654,6 +2720,19 @@ var gui_default = import_gui.Plugin.define({
           applySettingsSnapshot(event, {
             requiresRefresh: event.requiresRefresh
           });
+        },
+        onSessionReset: (payload) => {
+          if (subController.signal.aborted)
+            return;
+          const resetServerId = serverIdForSessionID(payload.sessionID) ?? conn.serverId;
+          clearServerQuotaState(resetServerId);
+          if (resetServerId === conn.serverId)
+            bumpRefreshTick();
+          ctx.toast.show({
+            title: "Antigravity",
+            description: SESSION_RESET_TOAST_MESSAGE,
+            variant: "default"
+          });
         }
       });
       const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
@@ -2841,8 +2920,17 @@ var gui_default = import_gui.Plugin.define({
         onStateChanged: (block) => {
           if (subController.signal.aborted)
             return;
-          const wasBlocked = isBlockActive(guiState.blocks?.[conn.serverId], Date.now());
+          const previousBlock = guiState.blocks?.[conn.serverId];
+          const wasBlocked = isBlockActive(previousBlock, Date.now());
+          const transition = formatBlockTransitionNotice(previousBlock, block, Date.now());
           applyServerBlock(conn.serverId, block);
+          if (transition) {
+            ctx.toast.show({
+              title: transition.title,
+              description: transition.message,
+              variant: transition.transition === "blocked" ? "default" : "success"
+            });
+          }
           if (block.kind === "none" && wasBlocked) {
             bumpRefreshTick();
           }
@@ -2969,6 +3057,24 @@ var gui_default = import_gui.Plugin.define({
         if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
           fetchSettings(undefined, { silent: false });
         }
+        const portValidationMessage = () => {
+          const draft = currentPortDraft();
+          if (!draft.trim())
+            return "";
+          const validation = validateQuotaBridgePortInput(draft);
+          return "message" in validation ? validation.message : "";
+        };
+        const tokenValidationMessage = () => {
+          const draft = guiState.tokenDraft;
+          if (!draft.trim())
+            return "";
+          const validation = validateQuotaBridgeTokenInput(draft);
+          return "message" in validation ? validation.message : "";
+        };
+        const renderQuotaBridgeValidation = (message) => import_solid_js.createComponent((props) => {
+          const text = props.message().trim();
+          return text ? import_solid_js.createComponent(ui.SettingsRow, { title: text }) : [];
+        }, { message });
         return import_solid_js.createComponent(ui.SettingsLayout, {
           title: "Antigravity",
           description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings. Saved settings take precedence over built-in defaults.",
@@ -3436,6 +3542,7 @@ var gui_default = import_gui.Plugin.define({
                       ];
                     }
                   }),
+                  renderQuotaBridgeValidation(portValidationMessage),
                   import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-quota-bridge-token",
                     title: "Quota bridge access token",
@@ -3502,7 +3609,8 @@ var gui_default = import_gui.Plugin.define({
                       }
                       return controls;
                     }
-                  })
+                  }),
+                  renderQuotaBridgeValidation(tokenValidationMessage)
                 ];
               }
             }));
