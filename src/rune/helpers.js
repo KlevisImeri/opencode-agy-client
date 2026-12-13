@@ -16,6 +16,13 @@ var QUOTA_UPDATED_EVENT = "rpc." + PROVIDER_ID + ".quota_updated";
 var SETTINGS_CHANGED_EVENT = "rpc." + PROVIDER_ID + ".settings_changed";
 var SESSION_RESET_EVENT = "rpc." + PROVIDER_ID + ".session_reset";
 
+var AGY_RPC_EVENT_TYPES = {
+  quotaUpdated: QUOTA_UPDATED_EVENT,
+  stateChanged: STATE_CHANGED_EVENT,
+  sessionReset: SESSION_RESET_EVENT,
+  settingsChanged: SETTINGS_CHANGED_EVENT,
+};
+
 var TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
 var COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
 var AGY_TARGET_PATTERN = /^opencode-agy-client(?:@|$)/i;
@@ -134,6 +141,23 @@ function isBlockActive(block, nowMs) {
   var now = typeof nowMs === "number" ? nowMs : Date.now();
   if (positiveNumber(block.untilMs)) return now < block.untilMs;
   return true;
+}
+
+/**
+ * Formats a concise single-line alert for an active cooldown or ToS block, using the block
+ * message when present and a kind-specific default otherwise.
+ */
+function formatBlockAlert(block, nowMs) {
+  if (!isRecord(block)) return "";
+  var message = typeof block.message === "string" ? normalizeSingleLine(block.message) : "";
+  if (message !== "") return message;
+  if (block.kind === "tos_disabled") {
+    return "Antigravity access is disabled on this account for a Terms of Service violation.";
+  }
+  if (block.kind === "cooldown") {
+    return "Antigravity cooldown active" + formatCompactDuration(block.untilMs, nowMs) + ".";
+  }
+  return "";
 }
 
 /** Extracts a single-line message from an RPC failure of any shape. */
@@ -352,6 +376,7 @@ function buildComposerPillView(input) {
       label: sidebarAlert.text,
       icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning",
       tone: sidebarAlert.level === "low" ? "danger" : "warning",
+      kind: "info",
     };
     if (activeBlock && activeBlock.kind === "tos_disabled") alertRow.detail = "ToS";
     else if (activeBlock && activeBlock.kind === "cooldown") {
@@ -373,18 +398,47 @@ function buildComposerPillView(input) {
         icon: quotaLevelToPillIcon(level),
         tone: quotaLevelToPillTone(level),
         detail: pct + "%" + formatBadgeReset(entry, pct, nowMs),
+        kind: "info",
       });
     }
   }
 
   if (input.actions) {
-    rows.push({ id: "status", label: "Show status", icon: "info", run: input.actions.showStatus });
-    rows.push({ id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus });
-    var quotaRow = { id: "quota", label: "Show quota", icon: "speed-test" };
+    rows.push({
+      id: "status",
+      label: "Show status",
+      icon: "info",
+      kind: "action",
+      actionId: "status",
+      run: input.actions.showStatus,
+    });
+    rows.push({
+      id: "status-verbose",
+      label: "Show verbose status",
+      icon: "code-lines",
+      kind: "action",
+      actionId: "statusVerbose",
+      run: input.actions.showVerboseStatus,
+    });
+    var quotaRow = {
+      id: "quota",
+      label: "Show quota",
+      icon: "speed-test",
+      kind: "action",
+      actionId: "quota",
+      run: input.actions.showQuota,
+    };
     if (quotaDetail !== undefined) quotaRow.detail = quotaDetail;
     if (tone !== undefined) quotaRow.tone = tone;
     rows.push(quotaRow);
-    rows.push({ id: "refresh", label: "Refresh ACP session", icon: "refresh", run: input.actions.refreshSession });
+    rows.push({
+      id: "refresh",
+      label: "Refresh ACP session",
+      icon: "refresh",
+      kind: "action",
+      actionId: "refreshSession",
+      run: input.actions.refreshSession,
+    });
     if (input.actions.checkForUpdates) {
       if (input.updateAvailable) {
         rows.push({
@@ -393,10 +447,19 @@ function buildComposerPillView(input) {
           detail: "Install",
           icon: "download",
           tone: "success",
+          kind: "action",
+          actionId: "checkForUpdates",
           run: input.actions.checkForUpdates,
         });
       } else {
-        rows.push({ id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates });
+        rows.push({
+          id: "update",
+          label: "Check for updates",
+          icon: "download",
+          kind: "action",
+          actionId: "checkForUpdates",
+          run: input.actions.checkForUpdates,
+        });
       }
     }
   }
@@ -1018,6 +1081,14 @@ function formatUpdateAvailableMessage(version) {
     : "An update is available for " + AGY_PLUGIN_ID + ".";
 }
 
+/** Formats the background update notice with the command that installs the update. */
+function formatUpdateAvailableHintMessage(version) {
+  return (
+    formatUpdateAvailableMessage(version) +
+    " Run Antigravity: Check for updates, or open Settings > Antigravity, to install it."
+  );
+}
+
 function formatUpToDateMessage(version) {
   return version
     ? AGY_PLUGIN_ID + " is up to date (" + version + ")."
@@ -1186,6 +1257,7 @@ module.exports = {
   QUOTA_UPDATED_EVENT: QUOTA_UPDATED_EVENT,
   SETTINGS_CHANGED_EVENT: SETTINGS_CHANGED_EVENT,
   SESSION_RESET_EVENT: SESSION_RESET_EVENT,
+  AGY_RPC_EVENT_TYPES: AGY_RPC_EVENT_TYPES,
   AGY_SETTINGS_SEARCH_ENTRIES: AGY_SETTINGS_SEARCH_ENTRIES,
   TUI_QUOTA_INDICATOR_OPTIONS: TUI_QUOTA_INDICATOR_OPTIONS,
   AUTH_METHOD_OPTIONS: AUTH_METHOD_OPTIONS,
@@ -1216,7 +1288,9 @@ module.exports = {
   unwrapRpcPayload: unwrapRpcPayload,
   shouldRunAutoUpdateCheck: shouldRunAutoUpdateCheck,
   findAgyPluginInfo: findAgyPluginInfo,
+  formatBlockAlert: formatBlockAlert,
   formatUpdateAvailableMessage: formatUpdateAvailableMessage,
+  formatUpdateAvailableHintMessage: formatUpdateAvailableHintMessage,
   formatUpToDateMessage: formatUpToDateMessage,
   formatLocalInstallMessage: formatLocalInstallMessage,
   quotaIndicatorToSelectValue: quotaIndicatorToSelectValue,

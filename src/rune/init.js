@@ -184,26 +184,29 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function mutateSettings(patch, successMessage) {
-        if (disposed || state.saving) return;
+        if (disposed || state.saving) return false;
         state.saving = true;
         state.settingsError = "";
         fire();
+        let saved = false;
         try {
             const result = helpers.parseSettingsChangedEvent(await callAgyRpc("updateSettings", patch, undefined));
-            if (disposed) return;
+            if (disposed) return false;
             if (result) {
                 state.snapshot = result;
                 state.needsRefresh = result.requiresRefresh === true;
                 applySnapshotDrafts();
             }
             if (successMessage) Toast.Success("Antigravity", successMessage);
+            saved = true;
         } catch (err) {
-            if (disposed) return;
+            if (disposed) return false;
             state.settingsError = helpers.formatSettingsError(err);
             Toast.Error("Antigravity", state.settingsError);
         }
         state.saving = false;
         fire();
+        return saved;
     }
 
     async function saveQuotaBridgePort() {
@@ -224,13 +227,15 @@ module.exports = plugin.defineWindow((ctx) => {
             Toast.Error("Antigravity", check.message);
             return;
         }
-        await mutateSettings({ quotaBridge: { token: check.token } }, "Quota bridge token saved.");
-        tokenEditor.SetText("");
+        if (await mutateSettings({ quotaBridge: { token: check.token } }, "Quota bridge token saved.")) {
+            tokenEditor.SetText("");
+        }
     }
 
     async function clearQuotaBridgeToken() {
-        await mutateSettings({ quotaBridge: { token: null } }, "Quota bridge token cleared.");
-        tokenEditor.SetText("");
+        if (await mutateSettings({ quotaBridge: { token: null } }, "Quota bridge token cleared.")) {
+            tokenEditor.SetText("");
+        }
     }
 
     async function resetAllSettings() {
@@ -282,7 +287,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (disposed) return;
             if (result.block) applyBlock(result.block);
             const markdown = result.markdown !== undefined ? result.markdown : result.summary;
-            Dialog.Open("status", { title: title, markdown: markdown, copy: markdown });
+            Dialog.Open(verbose ? "status.verbose" : "status", { title: title, markdown: markdown });
         } catch (err) {
             if (disposed) return;
             Toast.Error(title, helpers.formatRpcError(err));
@@ -301,10 +306,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const text = typeof record.text === "string" ? record.text : "";
             const now = System.Now();
             applyQuota(session ? session.id : "", entries, text, now);
-            Dialog.Open("quota", {
-                title: "Antigravity Quota",
-                text: helpers.formatQuotaDialogMessage(entries, text, now),
-            });
+            Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(entries, text, now) });
         } catch (err) {
             if (disposed) return;
             applyBlock(helpers.extractRpcError(err));
@@ -415,7 +417,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
 
         if (!manual) {
-            Toast.Info("Antigravity Update Available", helpers.formatUpdateAvailableMessage(current.version));
+            Toast.Info("Antigravity Update Available", helpers.formatUpdateAvailableHintMessage(current.version));
             return;
         }
 
@@ -880,6 +882,10 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
+    function renderValidationText(message) {
+        return ui.text(message, { size: 12, color: "status-danger", wrap: true });
+    }
+
     function renderPortControl(view) {
         const portInfo = state.snapshot.quotaBridgePort;
         if (portInfo.readOnly) {
@@ -894,7 +900,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const portCheck = helpers.validateQuotaBridgePortInput(portEditor.Text());
         const invalid = portEditor.Text().trim() !== "" && !portCheck.ok;
-        return ui.row({ key: "agy-quota-bridge-port-controls", gap: 8, align: "center" }, [
+        const controls = ui.row({ key: "agy-quota-bridge-port-controls-row", gap: 8, align: "center" }, [
             ui.field({
                 key: "agy-quota-bridge-port-field",
                 editor: portEditor,
@@ -916,6 +922,11 @@ module.exports = plugin.defineWindow((ctx) => {
                     void saveQuotaBridgePort();
                 }),
             }),
+        ]);
+        if (!invalid) return controls;
+        return ui.col({ key: "agy-quota-bridge-port-controls", w: "full", gap: 4 }, [
+            controls,
+            renderValidationText(portCheck.message),
         ]);
     }
 
@@ -975,7 +986,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 }),
             );
         }
-        return ui.row({ key: "agy-quota-bridge-token-controls", gap: 8, align: "center" }, controls);
+        const tokenRow = ui.row({ key: "agy-quota-bridge-token-controls-row", gap: 8, align: "center" }, controls);
+        if (!invalid) return tokenRow;
+        return ui.col({ key: "agy-quota-bridge-token-controls", w: "full", gap: 4 }, [
+            tokenRow,
+            renderValidationText(tokenCheck.message),
+        ]);
     }
 
     function renderQuotaBridgeSection(view) {
@@ -1264,16 +1280,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 },
             },
         });
-        if (view !== undefined) {
-            // helpers.js mirrors gui-helpers.ts except that its "Show quota" row has no run, so the menu adds it here.
-            for (const row of view.rows) {
-                if (row.id === "quota" && typeof row.run !== "function") {
-                    row.run = () => {
-                        void runQuota();
-                    };
-                }
-            }
-        }
         return view;
     }
 
@@ -1291,7 +1297,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const infoRows = [];
                 const actionRows = [];
                 for (const row of pillView.rows) {
-                    if (typeof row.run === "function") actionRows.push(row);
+                    if (row.kind === "action") actionRows.push(row);
                     else infoRows.push(row);
                 }
                 const children = [];
@@ -1377,53 +1383,71 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
+    function copyDialogText(text, title) {
+        try {
+            System.CopyText(text);
+        } catch (err) {
+            Toast.Error(title, helpers.formatRpcError(err));
+            return;
+        }
+        Toast.Info(title);
+    }
+
+    function renderStatusDialog(view, props) {
+        const data = helpers.isRecord(props.data) ? props.data : {};
+        const markdown = typeof data.markdown === "string" ? data.markdown : "";
+        const heading = typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Status";
+        return ui.col({ key: "agy-status-dialog", w: "full", h: "full", gap: 12 }, [
+            ui.dialogHeader({ title: heading, description: "Antigravity ACP bridge and session status" }),
+            ui.col(
+                {
+                    key: "agy-status-dialog-body",
+                    w: "full",
+                    grow: 1,
+                    minH: 0,
+                    scrollY: true,
+                    gap: 8,
+                    px: 16,
+                    py: 4,
+                },
+                [ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true })],
+            ),
+            ui.row({ key: "agy-status-dialog-actions", w: "full", gap: 8, justify: "end", px: 16, pt: 4, pb: 16 }, [
+                ui.button({
+                    key: "agy-status-dialog-copy",
+                    text: "Copy",
+                    icon: "copy",
+                    variant: "neutral",
+                    size: "small",
+                    onPress: view.Handler(() => {
+                        copyDialogText(markdown, "Copied Antigravity status");
+                    }),
+                }),
+                ui.button({
+                    key: "agy-status-dialog-close",
+                    text: "Close",
+                    variant: "contrast",
+                    size: "small",
+                    onPress: view.Handler(() => {
+                        Dialog.Close();
+                    }),
+                }),
+            ]),
+        ]);
+    }
+
     ctx.AddDialog({
         id: "status",
         title: "Antigravity Status",
         size: "large",
-        render: (view, props) => {
-            const data = helpers.isRecord(props.data) ? props.data : {};
-            const markdown = typeof data.markdown === "string" ? data.markdown : "";
-            const heading = typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Status";
-            return ui.col({ key: "agy-status-dialog", w: "full", h: "full", gap: 12 }, [
-                ui.dialogHeader({ title: heading, description: "Antigravity ACP bridge and session status" }),
-                ui.col(
-                    {
-                        key: "agy-status-dialog-body",
-                        w: "full",
-                        grow: 1,
-                        minH: 0,
-                        scrollY: true,
-                        gap: 8,
-                        px: 16,
-                        py: 4,
-                    },
-                    [ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true })],
-                ),
-                ui.row({ key: "agy-status-dialog-actions", w: "full", gap: 8, justify: "end", px: 16, pt: 4, pb: 16 }, [
-                    ui.button({
-                        key: "agy-status-dialog-copy",
-                        text: "Copy",
-                        icon: "copy",
-                        variant: "neutral",
-                        size: "small",
-                        onPress: view.Handler(() => {
-                            System.CopyText(markdown);
-                            Toast.Info("Copied Antigravity status");
-                        }),
-                    }),
-                    ui.button({
-                        key: "agy-status-dialog-close",
-                        text: "Close",
-                        variant: "contrast",
-                        size: "small",
-                        onPress: view.Handler(() => {
-                            Dialog.Close();
-                        }),
-                    }),
-                ]),
-            ]);
-        },
+        render: renderStatusDialog,
+    });
+
+    ctx.AddDialog({
+        id: "status.verbose",
+        title: "Antigravity Status (Verbose)",
+        size: "x-large",
+        render: renderStatusDialog,
     });
 
     ctx.AddDialog({
@@ -1450,8 +1474,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         variant: "neutral",
                         size: "small",
                         onPress: view.Handler(() => {
-                            System.CopyText(text);
-                            Toast.Info("Copied Antigravity quota");
+                            copyDialogText(text, "Copied Antigravity quota");
                         }),
                     }),
                     ui.button({
@@ -1469,7 +1492,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     connections.push(
-        Server.OnEvent(helpers.SETTINGS_CHANGED_EVENT).Connect((event) => {
+        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.settingsChanged).Connect((event) => {
             if (disposed) return;
             const parsed = helpers.parseSettingsChangedEvent(event.data);
             if (!parsed) return;
@@ -1479,7 +1502,7 @@ module.exports = plugin.defineWindow((ctx) => {
     );
 
     connections.push(
-        Server.OnEvent(helpers.QUOTA_UPDATED_EVENT).Connect((event) => {
+        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.quotaUpdated).Connect((event) => {
             if (disposed) return;
             const payload = helpers.isRecord(event.data) ? event.data : undefined;
             if (!payload || !Array.isArray(payload.entries)) return;
@@ -1497,9 +1520,45 @@ module.exports = plugin.defineWindow((ctx) => {
     );
 
     connections.push(
-        Server.OnEvent(helpers.STATE_CHANGED_EVENT).Connect((event) => {
+        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.stateChanged).Connect((event) => {
             if (disposed) return;
-            applyBlock(helpers.parseBlockState(event.data));
+            const now = System.Now();
+            const wasBlocked = helpers.isBlockActive(state.block, now);
+            const nextBlock = helpers.parseBlockState(event.data);
+            if (!nextBlock) return;
+            applyBlock(nextBlock);
+            const isBlocked = helpers.isBlockActive(nextBlock, now);
+            if (wasBlocked === isBlocked) return;
+            if (isBlocked) {
+                const alert = helpers.formatBlockAlert(nextBlock, now);
+                if (nextBlock.kind === "tos_disabled") Toast.Error("Antigravity", alert);
+                else Toast.Info("Antigravity", alert);
+                return;
+            }
+            Toast.Info("Antigravity", "Antigravity block cleared. Refreshing quota.");
+            void refreshQuota(true);
+        }),
+    );
+
+    connections.push(
+        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.sessionReset).Connect((event) => {
+            if (disposed) return;
+            const payload = helpers.isRecord(event.data) ? event.data : {};
+            const resetSessionId = typeof payload.sessionID === "string" ? payload.sessionID.trim() : "";
+            const session = routedSession();
+            const routedId = session ? session.id : "";
+            const targetsRouted = resetSessionId === "" || resetSessionId === routedId;
+            const targetsCached = resetSessionId !== "" && resetSessionId === state.quotaSessionId;
+            if (!targetsRouted && !targetsCached) return;
+            const blocked = helpers.isBlockActive(state.block, System.Now());
+            state.quotaEntries = [];
+            state.quotaText = "";
+            state.quotaUpdatedAt = 0;
+            state.quotaLoading = false;
+            if (!blocked) state.alert = "";
+            fire();
+            Toast.Info("Antigravity", "ACP session reset.");
+            if (session && targetsRouted && !blocked) void refreshQuota(true);
         }),
     );
 

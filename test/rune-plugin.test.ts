@@ -323,6 +323,41 @@ describe("Rune helper units", () => {
     expect(helpers.isBlockActive({ kind: "cooldown" }, NOW)).toBe(true);
   });
 
+  test("AGY_RPC_EVENT_TYPES matches the server RPC event names", () => {
+    expect(helpers.AGY_RPC_EVENT_TYPES).toEqual({
+      quotaUpdated: "rpc.agy-client.quota_updated",
+      stateChanged: "rpc.agy-client.state_changed",
+      sessionReset: "rpc.agy-client.session_reset",
+      settingsChanged: "rpc.agy-client.settings_changed",
+    });
+    expect(helpers.AGY_RPC_EVENT_TYPES.stateChanged).toBe(helpers.STATE_CHANGED_EVENT);
+    expect(helpers.AGY_RPC_EVENT_TYPES.sessionReset).toBe(helpers.SESSION_RESET_EVENT);
+  });
+
+  test("formatBlockAlert prefers the block message and falls back per block kind", () => {
+    expect(helpers.formatBlockAlert({ kind: "cooldown", message: "  Antigravity cooldown active.\nRetry later.  " })).toBe(
+      "Antigravity cooldown active. Retry later.",
+    );
+    expect(helpers.formatBlockAlert({ kind: "tos_disabled" })).toBe(
+      "Antigravity access is disabled on this account for a Terms of Service violation.",
+    );
+    expect(helpers.formatBlockAlert({ kind: "cooldown" })).toBe("Antigravity cooldown active.");
+    expect(helpers.formatBlockAlert({ kind: "cooldown", untilMs: NOW + 90_000 }, NOW)).toBe(
+      "Antigravity cooldown active · 2m.",
+    );
+    expect(helpers.formatBlockAlert({ kind: "none" })).toBe("");
+    expect(helpers.formatBlockAlert(undefined)).toBe("");
+  });
+
+  test("formatUpdateAvailableHintMessage adds the install command hint", () => {
+    expect(helpers.formatUpdateAvailableHintMessage("1.2.3")).toBe(
+      "An update is available for opencode-agy-client (current: 1.2.3). Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
+    );
+    expect(helpers.formatUpdateAvailableHintMessage(undefined)).toBe(
+      "An update is available for opencode-agy-client. Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
+    );
+  });
+
   test("buildComposerPillView renders healthy and low quota buckets", () => {
     const actions = {
       showStatus() {},
@@ -344,13 +379,44 @@ describe("Rune helper units", () => {
     expect(healthy.icon).toBe("antigravity");
     expect(healthy.tone).toBe("success");
     expect(healthy.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", tone: "success", detail: "82%" },
-      { id: "status", label: "Show status", icon: "info", run: actions.showStatus },
-      { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: actions.showVerboseStatus },
-      { id: "quota", label: "Show quota", icon: "speed-test", detail: "82%", tone: "success" },
-      { id: "refresh", label: "Refresh ACP session", icon: "refresh", run: actions.refreshSession },
-      { id: "update", label: "Check for updates", icon: "download", run: actions.checkForUpdates },
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", tone: "success", detail: "82%", kind: "info" },
+      { id: "status", label: "Show status", icon: "info", kind: "action", actionId: "status", run: actions.showStatus },
+      {
+        id: "status-verbose",
+        label: "Show verbose status",
+        icon: "code-lines",
+        kind: "action",
+        actionId: "statusVerbose",
+        run: actions.showVerboseStatus,
+      },
+      {
+        id: "quota",
+        label: "Show quota",
+        icon: "speed-test",
+        detail: "82%",
+        tone: "success",
+        kind: "action",
+        actionId: "quota",
+        run: actions.showQuota,
+      },
+      {
+        id: "refresh",
+        label: "Refresh ACP session",
+        icon: "refresh",
+        kind: "action",
+        actionId: "refreshSession",
+        run: actions.refreshSession,
+      },
+      {
+        id: "update",
+        label: "Check for updates",
+        icon: "download",
+        kind: "action",
+        actionId: "checkForUpdates",
+        run: actions.checkForUpdates,
+      },
     ]);
+    expect(healthy.rows.filter((row: any) => row.kind === "action").every((row: any) => typeof row.run === "function")).toBe(true);
 
     const low = helpers.buildComposerPillView({
       providerID: PROVIDER_ID,
@@ -361,7 +427,9 @@ describe("Rune helper units", () => {
     expect(low.label).toBe("AGY 5%");
     expect(low.tone).toBe("danger");
     expect(low.icon).toBe("circle-exclamation");
-    expect(low.rows).toEqual([{ id: "bucket-0", label: "Gemini 2.5 Pro", icon: "circle-exclamation", tone: "danger", detail: "5%" }]);
+    expect(low.rows).toEqual([
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "circle-exclamation", tone: "danger", detail: "5%", kind: "info" },
+    ]);
 
     const otherProvider = helpers.buildComposerPillView({ providerID: "opencode", entries: [], nowMs: NOW });
     expect(otherProvider).toBeUndefined();
@@ -393,6 +461,7 @@ describe("Rune helper units", () => {
       icon: "warning",
       tone: "warning",
       detail: "paused · 45s",
+      kind: "info",
     });
     expect(cooldown.rows[1].id).toBe("bucket-0");
 
@@ -409,6 +478,7 @@ describe("Rune helper units", () => {
       icon: "circle-exclamation",
       tone: "danger",
       detail: "ToS",
+      kind: "info",
     });
 
     const loading = helpers.buildComposerPillView({ providerID: PROVIDER_ID, nowMs: NOW, loading: true, idleIcon: "antigravity" });
@@ -435,6 +505,8 @@ describe("Rune helper units", () => {
       detail: "Install",
       icon: "download",
       tone: "success",
+      kind: "action",
+      actionId: "checkForUpdates",
       run: actions.checkForUpdates,
     });
   });
@@ -556,7 +628,9 @@ async function flushMicrotasks(times = 12) {
   for (let i = 0; i < times; i += 1) await Promise.resolve();
 }
 
-function createRuneHarness(options: { confirmResult?: boolean; uiCode?: boolean } = {}) {
+function createRuneHarness(
+  options: { confirmResult?: boolean; uiCode?: boolean; pluginList?: any[]; checkedPluginList?: any[]; copyThrows?: boolean } = {},
+) {
   const confirmResult = options.confirmResult !== false;
   const rpcCalls: { rpcId: string; method: string; input: any; options: any }[] = [];
   const rpcHandlers = new Map<string, (input: any, options: any) => Promise<any>>();
@@ -745,15 +819,16 @@ function createRuneHarness(options: { confirmResult?: boolean; uiCode?: boolean 
         return NOW;
       },
       CopyText(text: string) {
+        if (options.copyThrows === true) throw new Error("Clipboard unavailable.");
         copied.push(text);
       },
     },
     Plugins: {
       async ListAsync(_directory: any) {
-        return [];
+        return options.pluginList ?? [];
       },
       async CheckUpdatesAsync(_target: any) {
-        return [];
+        return options.checkedPluginList ?? [];
       },
       async UpdateAsync(_targets: any) {
         return true;
@@ -995,6 +1070,199 @@ describe("Rune host runtime", () => {
     expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge token cleared."] });
   });
 
+  test("Quota Bridge inputs show inline validation text while their value is invalid", async () => {
+    const harness = await bootWithSettings({
+      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd\u2026wxyz" },
+      quotaBridgePort: { port: 8123, source: "storage", readOnly: false },
+    });
+    const page = harness.settingsPages[0];
+    const texts = (tree: any) =>
+      collectNodes(tree)
+        .filter((node) => node.type === "text")
+        .map((node) => node.props.text);
+    const portMessage = "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).";
+    const tokenShortMessage = "Quota Bridge token must be at least 32 characters.";
+    const tokenWhitespaceMessage = "Quota Bridge token must not contain leading or trailing whitespace.";
+
+    expect(texts(page.render(harness.view))).not.toContain(portMessage);
+    findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("70000");
+    expect(findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.invalid).toBe(true);
+    expect(texts(page.render(harness.view))).toContain(portMessage);
+
+    findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("8080");
+    expect(findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.invalid).toBe(false);
+    expect(texts(page.render(harness.view))).not.toContain(portMessage);
+
+    const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");
+    tokenField.props.editor.SetText("short");
+    expect(texts(page.render(harness.view))).toContain(tokenShortMessage);
+
+    tokenField.props.editor.SetText(" padded-token-value-that-is-long-enough ");
+    expect(texts(page.render(harness.view))).toContain(tokenWhitespaceMessage);
+
+    tokenField.props.editor.SetText("t".repeat(40));
+    const validTexts = texts(page.render(harness.view));
+    expect(validTexts).not.toContain(tokenShortMessage);
+    expect(validTexts).not.toContain(tokenWhitespaceMessage);
+  });
+
+  test("token save and clear keep the draft when the settings RPC fails", async () => {
+    const harness = await bootWithSettings({
+      overrides: { quotaBridge: { hasTokenOverride: true } },
+      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd\u2026wxyz" },
+    });
+    harness.rpcHandlers.set("updateSettings", async () => {
+      throw { type: "settings_error", data: { code: "storage_failed", message: "Settings storage is unavailable." } };
+    });
+    const page = harness.settingsPages[0];
+    const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");
+    const token = "t".repeat(40);
+
+    tokenField.props.editor.SetText(token);
+    findByKey(page.render(harness.view), "agy-quota-bridge-token-save").props.onPress();
+    await flushMicrotasks();
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Settings storage is unavailable."] });
+    expect(tokenField.props.editor.Text()).toBe(token);
+
+    findByKey(page.render(harness.view), "agy-quota-bridge-token-clear").props.onPress();
+    await flushMicrotasks();
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Settings storage is unavailable."] });
+    expect(tokenField.props.editor.Text()).toBe(token);
+  });
+
+  test("state_changed toasts once per block transition and refreshes quota on clear", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    const toastCount = harness.toasts.length;
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    expect(harness.toasts).toHaveLength(toastCount);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.toasts).toHaveLength(toastCount + 1);
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "Antigravity cooldown active."] });
+    const blockedCalls = quotaCalls();
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 30000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.toasts).toHaveLength(toastCount + 1);
+    expect(quotaCalls()).toBe(blockedCalls);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    await flushMicrotasks();
+    expect(harness.toasts).toHaveLength(toastCount + 2);
+    expect(harness.toasts.at(-1)).toEqual({
+      level: "info",
+      args: ["Antigravity", "Antigravity block cleared. Refreshing quota."],
+    });
+    expect(quotaCalls()).toBe(blockedCalls + 1);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "tos_disabled",
+      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+    });
+    expect(harness.toasts.at(-1)).toEqual({
+      level: "error",
+      args: ["Antigravity", "Antigravity access is disabled on this account for a Terms of Service violation."],
+    });
+  });
+
+  test("session_reset clears cached quota, toasts, and refreshes the active session", async () => {
+    let percentRemaining = 82;
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining }],
+        text: "raw quota text",
+      }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    const toastCount = harness.toasts.length;
+
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s9" });
+    await flushMicrotasks();
+    expect(harness.toasts).toHaveLength(toastCount);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+
+    const quotaCalls = harness.rpcCalls.filter((call) => call.method === "quota").length;
+    percentRemaining = 40;
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "ACP session reset."] });
+    expect(harness.rpcCalls.filter((call) => call.method === "quota").length).toBe(quotaCalls + 1);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 40%");
+
+    harness.sessions.routed = undefined;
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(harness.rpcCalls.filter((call) => call.method === "quota").length).toBe(quotaCalls + 1);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
+  });
+
+  test("copy failures report an error toast without a success toast", async () => {
+    const harness = createRuneHarness({ copyThrows: true });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    const statusTree = harness.dialogs[0].render(harness.view, { data: { markdown: "# Status" } });
+    findByKey(statusTree, "agy-status-dialog-copy").props.onPress();
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Copied Antigravity status", "Clipboard unavailable."] });
+    expect(harness.toasts.some((toast) => toast.level === "info")).toBe(false);
+    expect(harness.copied).toEqual([]);
+  });
+
+  test("the automatic update check names the command that installs the update", async () => {
+    const harness = createRuneHarness({
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        {
+          id: "opencode-agy-client",
+          source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true },
+        },
+      ],
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
+    expect(autoCheck.seconds).toBe(1.5);
+    autoCheck.run();
+    await flushMicrotasks();
+
+    expect(harness.toasts.at(-1)).toEqual({
+      level: "info",
+      args: [
+        "Antigravity Update Available",
+        "An update is available for opencode-agy-client (current: 9.9.9). Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
+      ],
+    });
+  });
+
   test("Reset all confirms through the dialog and calls resetSettings", async () => {
     const harness = await bootWithSettings({ overrides: { gui: { quotaPill: false } } });
     harness.rpcHandlers.set("resetSettings", async () => rpcOutput(settingsPayload()));
@@ -1088,6 +1356,7 @@ describe("Rune host runtime", () => {
       icon: "warning",
       tone: "warning",
       detail: "paused · 45s",
+      kind: "info",
     });
 
     const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
@@ -1258,13 +1527,14 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(harness.dialogOpens.at(-1)).toEqual({
       id: "status",
-      data: { title: "Antigravity Status", markdown: "# Antigravity\nAll good", copy: "# Antigravity\nAll good" },
+      data: { title: "Antigravity Status", markdown: "# Antigravity\nAll good" },
     });
     expect(lastInput(harness, "status")).toEqual({ sessionID: "s3" });
     expect(harness.rpcCalls.filter((call) => call.method === "status").at(-1)?.options).toEqual({ directory: "C:\\ws" });
 
     harness.commands.find((command) => command.id === "status.verbose").run();
     await flushMicrotasks();
+    expect(harness.dialogOpens.at(-1)?.id).toBe("status.verbose");
     expect(harness.dialogOpens.at(-1)?.data.title).toBe("Antigravity Status (Verbose)");
     expect(lastInput(harness, "status")).toEqual({ sessionID: "s3", verbose: true });
 
@@ -1272,7 +1542,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     const quotaDialog = harness.dialogOpens.at(-1);
     expect(quotaDialog.id).toBe("quota");
-    expect(quotaDialog.data.title).toBe("Antigravity Quota");
+    expect(Object.keys(quotaDialog.data)).toEqual(["text"]);
     expect(quotaDialog.data.text).toContain("Gemini");
     expect(quotaDialog.data.text).toContain("40%");
     expect(quotaDialog.data.text).toContain("resets in 2h 0m");
@@ -1287,7 +1557,7 @@ describe("Rune host runtime", () => {
 
   test("status and quota dialogs copy through System.CopyText", async () => {
     const harness = await bootWithSettings();
-    expect(harness.dialogs.map((dialog) => dialog.id)).toEqual(["status", "quota"]);
+    expect(harness.dialogs.map((dialog) => dialog.id)).toEqual(["status", "status.verbose", "quota"]);
 
     const statusDialog = harness.dialogs[0];
     expect(statusDialog.title).toBe("Antigravity Status");
@@ -1300,7 +1570,16 @@ describe("Rune host runtime", () => {
     const markdownNode = collectNodes(statusTree).find((node) => node.type === "markdown");
     expect(markdownNode?.props.source).toBe("# Status");
 
-    const quotaDialog = harness.dialogs[1];
+    const verboseDialog = harness.dialogs[1];
+    expect(verboseDialog.title).toBe("Antigravity Status (Verbose)");
+    expect(verboseDialog.size).toBe("x-large");
+    const verboseTree = verboseDialog.render(harness.view, { data: { markdown: "# Verbose" } });
+    expect(collectNodes(verboseTree).find((node) => node.type === "markdown")?.props.source).toBe("# Verbose");
+    findByKey(verboseTree, "agy-status-dialog-copy").props.onPress();
+    expect(harness.copied.at(-1)).toBe("# Verbose");
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Copied Antigravity status"] });
+
+    const quotaDialog = harness.dialogs[2];
     const quotaTree = quotaDialog.render(harness.view, { data: { text: "Gemini  ████░░░░░░   40%" } });
     const codeNode = collectNodes(quotaTree).find((node) => node.type === "code");
     expect(codeNode?.props.content).toBe("Gemini  ████░░░░░░   40%");
@@ -1327,6 +1606,7 @@ describe("Rune host runtime", () => {
       "rpc.agy-client.settings_changed",
       "rpc.agy-client.quota_updated",
       "rpc.agy-client.state_changed",
+      "rpc.agy-client.session_reset",
       "connected",
       "routed-changed",
     ]);
