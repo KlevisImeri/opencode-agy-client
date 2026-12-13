@@ -1,31 +1,34 @@
 import { isKnownAcpAuthMethod } from "./binary.js";
 import {
   buildForwardedMcpServers,
-  normalizeCodeModeOptions,
   resolveCodeModeMcpTargets,
   type CodeModeOptions,
   type McpForwardOptions,
 } from "./code-mode-config.js";
-import { resolveGuiOptions } from "./gui-helpers.js";
-import { isValidQuotaBridgeToken, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
+import {
+  isValidQuotaBridgePort,
+  isValidQuotaBridgeToken,
+  QUOTA_BRIDGE_PORT_ENV,
+  QUOTA_BRIDGE_TOKEN_ENV,
+} from "./quota-bridge.js";
 import type {
   AgyAuthMethodSetting,
   AgyAvailableMcpServer,
   AgyAvailableMcpServerStatus,
   AgyAvailableMcpServerType,
   AgyEffectiveSettings,
+  AgyQuotaBridgePortInfo,
   AgyQuotaBridgeTokenInfo,
   AgyQuotaIndicatorSetting,
   AgyResetSettingsInput,
   AgySettingsErrorCode,
   AgySettingsOverrides,
   AgySettingsSection,
-  AgySettingsSnapshot,
   AgyUpdateSettingsInput,
 } from "./rpc.js";
-import { resolveTuiOptions } from "./tui-helpers.js";
 
 export const SETTINGS_STORAGE_KEY = "opencode-agy-client:settings:v1";
+export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migrated:v1";
 
 const INTERNAL_MCP_SERVER_NAMES = new Set([
   "code",
@@ -37,7 +40,7 @@ const INTERNAL_MCP_SERVER_NAMES = new Set([
   "opencode-worktree",
 ]);
 
-type SettingFieldKind = "boolean" | "quotaIndicator" | "stringList" | "authMethod";
+type SettingFieldKind = "boolean" | "quotaIndicator" | "stringList" | "authMethod" | "port";
 
 interface SettingFieldSpec {
   readonly key: string;
@@ -75,6 +78,7 @@ const SETTING_FIELDS: readonly SettingFieldSpec[] = [
   { key: "skills", section: "skills", kind: "boolean", requiresRefresh: true },
   { key: "worktrees", section: "worktrees", kind: "boolean", requiresRefresh: true },
   { key: "quotaBridge.enabled", section: "quotaBridge", field: "enabled", kind: "boolean" },
+  { key: "quotaBridge.port", section: "quotaBridge", field: "port", kind: "port" },
   { key: "authMethod", section: "authMethod", kind: "authMethod", requiresRefresh: true },
   { key: "mcpForward.enabled", section: "mcpForward", field: "enabled", kind: "boolean", requiresRefresh: true },
   {
@@ -133,6 +137,7 @@ export interface StoredSettingsOverrides {
   worktrees?: boolean;
   quotaBridge?: {
     enabled?: boolean;
+    port?: number;
     token?: string;
   };
   authMethod?: AgyAuthMethodSetting;
@@ -143,11 +148,18 @@ export interface StoredSettingsOverrides {
   };
 }
 
-export interface BasePluginSettings {
-  readonly effective: AgyEffectiveSettings;
-  readonly tuiBaseEnabled: boolean;
-  readonly configQuotaToken?: string;
-}
+/** Built-in defaults used whenever `ctx.storage` holds no override for a field. */
+export const DEFAULT_EFFECTIVE_SETTINGS: AgyEffectiveSettings = {
+  tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+  gui: { quotaPill: true, commands: true },
+  updates: { autoCheck: true },
+  codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
+  skills: true,
+  worktrees: true,
+  quotaBridge: { enabled: true, port: 0 },
+  authMethod: "",
+  mcpForward: { enabled: true, allow: [], deny: [] },
+};
 
 type ValidationResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -229,7 +241,13 @@ function sanitizeSpecValue(spec: SettingFieldSpec, raw: unknown): unknown {
       return Array.isArray(raw) ? normalizeStringList(raw) : undefined;
     case "authMethod":
       return normalizeAuthMethodValue(raw);
+    case "port":
+      return normalizeStoredPort(raw);
   }
+}
+
+function normalizeStoredPort(raw: unknown): number | undefined {
+  return isValidQuotaBridgePort(raw) && raw >= 1 ? raw : undefined;
 }
 
 function validateSpecPatchValue(spec: SettingFieldSpec, raw: unknown): ValidationResult<unknown> {
@@ -261,6 +279,16 @@ function validateSpecPatchValue(spec: SettingFieldSpec, raw: unknown): Validatio
               'authMethod must be "", "oauth-personal", "oauth-business", "gemini-api-key", or "agent-platform".',
           };
     }
+    case "port": {
+      const normalizedPort = normalizeStoredPort(raw);
+      return normalizedPort !== undefined
+        ? { ok: true, value: normalizedPort }
+        : {
+            ok: false,
+            code: "invalid_port",
+            message: "quotaBridge.port must be an integer from 1 to 65535 (or 0 / null for auto).",
+          };
+    }
   }
 }
 
@@ -269,60 +297,6 @@ function equalSpecValue(spec: SettingFieldSpec, a: unknown, b: unknown): boolean
     return sameStringList((a as readonly string[]) ?? [], (b as readonly string[]) ?? []);
   }
   return a === b;
-}
-
-export function parseBasePluginSettings(rawOpts: Record<string, any>): BasePluginSettings {
-  const tuiOpts = resolveTuiOptions(rawOpts);
-  const guiOpts = resolveGuiOptions(rawOpts);
-  const rawUpdates = isPlainRecord(rawOpts.updates) ? rawOpts.updates : undefined;
-  const rawCodeMode: CodeModeOptions | undefined =
-    rawOpts.codeMode === true
-      ? { enabled: true }
-      : rawOpts.codeMode === false
-        ? { enabled: false }
-        : isPlainRecord(rawOpts.codeMode)
-          ? (rawOpts.codeMode as CodeModeOptions)
-          : undefined;
-  const normalizedCodeMode = normalizeCodeModeOptions(rawCodeMode);
-  const rawMcpForward = isPlainRecord(rawOpts.mcpForward) ? rawOpts.mcpForward : undefined;
-  const rawQuotaBridge = isPlainRecord(rawOpts.quotaBridge) ? rawOpts.quotaBridge : undefined;
-  const configQuotaToken = isValidQuotaBridgeToken(rawQuotaBridge?.token) ? rawQuotaBridge.token : undefined;
-  const authMethod = normalizeAuthMethodValue(rawOpts.authMethod) ?? "";
-
-  return {
-    tuiBaseEnabled: tuiOpts.enabled,
-    configQuotaToken,
-    effective: {
-      tui: {
-        quotaIndicator: tuiOpts.quotaIndicator,
-        sidebar: tuiOpts.sidebar,
-        commands: tuiOpts.commands,
-      },
-      gui: {
-        quotaPill: guiOpts.quotaPill,
-        commands: guiOpts.commands,
-      },
-      updates: {
-        autoCheck: rawUpdates?.autoCheck !== false,
-      },
-      codeMode: {
-        enabled: normalizedCodeMode.enabled,
-        mcpAllow: [...normalizedCodeMode.mcpAllow],
-        mcpDeny: [...normalizedCodeMode.mcpDeny],
-      },
-      skills: rawOpts.skills !== false,
-      worktrees: rawOpts.worktrees !== false,
-      quotaBridge: {
-        enabled: rawQuotaBridge?.enabled !== false,
-      },
-      authMethod,
-      mcpForward: {
-        enabled: rawMcpForward?.enabled !== false,
-        allow: normalizeStringList(rawMcpForward?.allow),
-        deny: normalizeStringList(rawMcpForward?.deny),
-      },
-    },
-  };
 }
 
 export function sanitizeStoredOverrides(raw: unknown): StoredSettingsOverrides {
@@ -375,15 +349,154 @@ export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettin
   return out as AgySettingsOverrides;
 }
 
-export function mergeEffectiveSettings(base: BasePluginSettings, overrides: StoredSettingsOverrides): AgyEffectiveSettings {
+export function mergeEffectiveSettings(
+  overrides: StoredSettingsOverrides,
+  externalEnvPort?: number,
+): AgyEffectiveSettings {
   const merged: Record<string, any> = {};
   for (const spec of SETTING_FIELDS) {
     const overrideVal = readSpecValue(overrides as Record<string, any>, spec);
     const effectiveVal =
-      overrideVal !== undefined ? overrideVal : readSpecValue(base.effective as unknown as Record<string, any>, spec);
+      overrideVal !== undefined
+        ? overrideVal
+        : readSpecValue(DEFAULT_EFFECTIVE_SETTINGS as unknown as Record<string, any>, spec);
     writeSpecValue(merged, spec, cloneSpecValue(spec, effectiveVal));
   }
+  const quotaBridge = isPlainRecord(merged.quotaBridge) ? merged.quotaBridge : {};
+  merged.quotaBridge = {
+    ...quotaBridge,
+    port: resolveQuotaBridgePortState(overrides, externalEnvPort).effectivePort,
+  };
   return merged as AgyEffectiveSettings;
+}
+
+function cloneOverrideSection(value: unknown): unknown {
+  if (Array.isArray(value)) return [...value];
+  if (!isPlainRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === undefined) continue;
+    out[key] = Array.isArray(entry) ? [...entry] : entry;
+  }
+  return out;
+}
+
+/** Returns `true` when `ctx.options` still carries any `opencode.json(c)` plugin options. */
+export function hasLegacyPluginOptions(rawOpts: unknown): boolean {
+  return isPlainRecord(rawOpts) && Object.keys(rawOpts).length > 0;
+}
+
+/**
+ * Converts `opencode.json(c)` plugin options into stored overrides, keeping only values that
+ * differ from the built-in defaults. Invalid quota bridge values produce warnings instead of
+ * disabling the bridge.
+ */
+export function importLegacyPluginOptions(rawOpts: unknown): {
+  readonly imported: StoredSettingsOverrides;
+  readonly warnings: string[];
+} {
+  const warnings: string[] = [];
+  const imported: StoredSettingsOverrides = {};
+  if (!isPlainRecord(rawOpts)) return { imported, warnings };
+
+  const rawTui = rawOpts.tui;
+  if (rawTui === false || (isPlainRecord(rawTui) && rawTui.enabled === false)) {
+    imported.tui = { quotaIndicator: false, sidebar: false, commands: false };
+  } else if (isPlainRecord(rawTui)) {
+    const tui: { quotaIndicator?: AgyQuotaIndicatorSetting; sidebar?: boolean; commands?: boolean } = {};
+    if (rawTui.quotaIndicator === true || rawTui.quotaIndicator === false) tui.quotaIndicator = rawTui.quotaIndicator;
+    if (rawTui.sidebar === false) tui.sidebar = false;
+    if (rawTui.commands === false) tui.commands = false;
+    if (Object.keys(tui).length > 0) imported.tui = tui;
+  }
+
+  const rawGui = rawOpts.gui;
+  if (rawGui === false || (isPlainRecord(rawGui) && rawGui.enabled === false)) {
+    imported.gui = { quotaPill: false, commands: false };
+  } else if (isPlainRecord(rawGui)) {
+    const gui: { quotaPill?: boolean; commands?: boolean } = {};
+    if (rawGui.quotaPill === false) gui.quotaPill = false;
+    if (rawGui.commands === false) gui.commands = false;
+    if (Object.keys(gui).length > 0) imported.gui = gui;
+  }
+
+  const rawUpdates = isPlainRecord(rawOpts.updates) ? rawOpts.updates : undefined;
+  if (rawUpdates?.autoCheck === false) imported.updates = { autoCheck: false };
+
+  const rawCodeMode = rawOpts.codeMode;
+  if (rawCodeMode === false) {
+    imported.codeMode = { enabled: false };
+  } else if (isPlainRecord(rawCodeMode)) {
+    const codeMode: { enabled?: boolean; mcpAllow?: string[]; mcpDeny?: string[] } = {};
+    if (rawCodeMode.enabled === false) codeMode.enabled = false;
+    const allow = normalizeStringList(rawCodeMode.mcpAllow);
+    if (allow.length > 0) codeMode.mcpAllow = allow;
+    const deny = normalizeStringList(rawCodeMode.mcpDeny);
+    if (deny.length > 0) codeMode.mcpDeny = deny;
+    if (Object.keys(codeMode).length > 0) imported.codeMode = codeMode;
+  }
+
+  if (rawOpts.skills === false) imported.skills = false;
+  if (rawOpts.worktrees === false) imported.worktrees = false;
+
+  const rawQuotaBridge = isPlainRecord(rawOpts.quotaBridge) ? rawOpts.quotaBridge : undefined;
+  if (rawQuotaBridge) {
+    const quotaBridge: { enabled?: boolean; port?: number; token?: string } = {};
+    if (rawQuotaBridge.enabled === false) quotaBridge.enabled = false;
+    const rawPort = rawQuotaBridge.port;
+    if (rawPort !== undefined) {
+      if (isValidQuotaBridgePort(rawPort) && rawPort >= 1) quotaBridge.port = rawPort;
+      else if (rawPort !== 0) {
+        warnings.push("Invalid quotaBridge.port in opencode.json(c); it was not imported.");
+      }
+    }
+    const rawToken = rawQuotaBridge.token;
+    if (rawToken !== undefined) {
+      if (isValidQuotaBridgeToken(rawToken)) quotaBridge.token = rawToken;
+      else warnings.push("Invalid quotaBridge.token in opencode.json(c); it was not imported.");
+    }
+    if (Object.keys(quotaBridge).length > 0) imported.quotaBridge = quotaBridge;
+  }
+
+  const authMethod = normalizeAuthMethodValue(rawOpts.authMethod);
+  if (authMethod) imported.authMethod = authMethod;
+
+  const rawMcpForward = isPlainRecord(rawOpts.mcpForward) ? rawOpts.mcpForward : undefined;
+  if (rawMcpForward) {
+    const mcpForward: { enabled?: boolean; allow?: string[]; deny?: string[] } = {};
+    if (rawMcpForward.enabled === false) mcpForward.enabled = false;
+    const allow = normalizeStringList(rawMcpForward.allow);
+    if (allow.length > 0) mcpForward.allow = allow;
+    const deny = normalizeStringList(rawMcpForward.deny);
+    if (deny.length > 0) mcpForward.deny = deny;
+    if (Object.keys(mcpForward).length > 0) imported.mcpForward = mcpForward;
+  }
+
+  return { imported: pruneEmptyOverrides(imported), warnings };
+}
+
+/** Merges imported `opencode.json(c)` options underneath existing stored overrides so stored values win. */
+export function mergeImportedOverrides(
+  existing: StoredSettingsOverrides,
+  imported: StoredSettingsOverrides,
+): StoredSettingsOverrides {
+  const out: Record<string, any> = {};
+  const sections = new Set([...Object.keys(imported), ...Object.keys(existing)]);
+  for (const section of sections) {
+    const importedValue = (imported as Record<string, any>)[section];
+    const existingValue = (existing as Record<string, any>)[section];
+    if (isPlainRecord(importedValue) || isPlainRecord(existingValue)) {
+      const merged = {
+        ...(isPlainRecord(importedValue) ? (cloneOverrideSection(importedValue) as Record<string, unknown>) : {}),
+        ...(isPlainRecord(existingValue) ? (cloneOverrideSection(existingValue) as Record<string, unknown>) : {}),
+      };
+      if (Object.keys(merged).length > 0) out[section] = merged;
+      continue;
+    }
+    const chosen = existingValue !== undefined ? existingValue : importedValue;
+    if (chosen !== undefined) out[section] = cloneOverrideSection(chosen);
+  }
+  return pruneEmptyOverrides(out as StoredSettingsOverrides);
 }
 
 export function diffEffectiveSettings(
@@ -405,7 +518,6 @@ export function diffEffectiveSettings(
 }
 
 export function resolveQuotaBridgeTokenState(
-  base: BasePluginSettings,
   overrides: StoredSettingsOverrides,
   externalEnvToken: string | undefined,
 ): { readonly info: AgyQuotaBridgeTokenInfo; readonly effectiveToken?: string } {
@@ -432,17 +544,6 @@ export function resolveQuotaBridgeTokenState(
       effectiveToken: storedToken,
     };
   }
-  if (isValidQuotaBridgeToken(base.configQuotaToken)) {
-    return {
-      info: {
-        configured: true,
-        source: "config",
-        readOnly: false,
-        masked: maskSecretToken(base.configQuotaToken),
-      },
-      effectiveToken: base.configQuotaToken,
-    };
-  }
   return {
     info: {
       configured: false,
@@ -453,10 +554,35 @@ export function resolveQuotaBridgeTokenState(
   };
 }
 
+/** Resolves the effective quota bridge port with precedence `env > storage > default (0, automatic)`. */
+export function resolveQuotaBridgePortState(
+  overrides: StoredSettingsOverrides,
+  externalEnvPort: number | undefined,
+): { readonly info: AgyQuotaBridgePortInfo; readonly effectivePort: number } {
+  if (externalEnvPort !== undefined) {
+    return {
+      info: { port: externalEnvPort, source: "env", readOnly: true },
+      effectivePort: externalEnvPort,
+    };
+  }
+  const storedPort = overrides.quotaBridge?.port;
+  if (isValidQuotaBridgePort(storedPort) && storedPort >= 1) {
+    return {
+      info: { port: storedPort, source: "storage", readOnly: false },
+      effectivePort: storedPort,
+    };
+  }
+  return {
+    info: { port: 0, source: "default", readOnly: false },
+    effectivePort: 0,
+  };
+}
+
 export function applyPatchToOverrides(
   current: StoredSettingsOverrides,
   patch: AgyUpdateSettingsInput,
   getExternalEnvQuotaToken: () => string | undefined,
+  getExternalEnvQuotaPort?: () => number | undefined,
 ): OverridesMutationResult {
   if (!isPlainRecord(patch)) {
     return { ok: false, code: "invalid_input", message: "Settings update payload must be an object." };
@@ -480,8 +606,33 @@ export function applyPatchToOverrides(
     if (!isPlainRecord(sectionPatch)) {
       return { ok: false, code: "invalid_input", message: `${section} settings must be an object.` };
     }
+
+    if (section === "quotaBridge" && sectionPatch.port !== undefined) {
+      if (getExternalEnvQuotaPort?.() !== undefined) {
+        return {
+          ok: false,
+          code: "port_env_locked",
+          message: `quotaBridge.port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set in the environment.`,
+        };
+      }
+      const port = sectionPatch.port;
+      if (port === null || port === 0) {
+        if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge.port;
+      } else if (isValidQuotaBridgePort(port)) {
+        if (!isPlainRecord(next.quotaBridge)) next.quotaBridge = {};
+        next.quotaBridge.port = port;
+      } else {
+        return {
+          ok: false,
+          code: "invalid_port",
+          message: "quotaBridge.port must be an integer from 1 to 65535 (or 0 / null for auto).",
+        };
+      }
+    }
+
     for (const spec of specs) {
       if (!spec.field) continue;
+      if (section === "quotaBridge" && spec.field === "port") continue;
       const fieldRaw = sectionPatch[spec.field];
       if (fieldRaw === undefined) continue;
       const validated = validateSpecPatchValue(spec, fieldRaw);

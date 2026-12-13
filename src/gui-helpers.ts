@@ -17,6 +17,7 @@ import type {
 import {
   type AgyAuthMethodSetting,
   type AgyAvailableMcpServer,
+  type AgyQuotaBridgePortInfo,
   type AgyQuotaBridgeTokenInfo,
   type AgyQuotaIndicatorSetting,
 } from "./rpc.js";
@@ -147,7 +148,7 @@ export function parseQuotaResponse(raw: unknown): GuiQuotaResponse {
   return { text, entries };
 }
 
-/** Normalizes optional `gui` settings from `opencode.json` plugin options. */
+/** Normalizes an optional `gui` options object into the flags the GUI entry acts on. */
 export function resolveGuiOptions(rawOptions: unknown): AgyGuiOptions {
   const root = isRecord(rawOptions) ? rawOptions : {};
   const rawGui = root.gui;
@@ -596,9 +597,15 @@ export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
     keywords: "antigravity agy quotaBridge token secret bearer auth",
   },
   {
+    id: "agy-quota-bridge-port",
+    title: "Quota bridge port",
+    description: "Pin the local quota bridge to a fixed loopback port, or use an automatic ephemeral port",
+    keywords: "antigravity agy quotaBridge port loopback http fixed ephemeral auto",
+  },
+  {
     id: "agy-settings-reset",
     title: "Reset Antigravity settings",
-    description: "Clear saved Antigravity setting overrides and revert to opencode.jsonc and defaults",
+    description: "Clear saved Antigravity setting overrides and revert to defaults",
     keywords: "antigravity agy reset defaults overrides clear",
   },
 ];
@@ -765,8 +772,17 @@ export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeToken
   if (tokenInfo.configured && tokenInfo.source === "storage") {
     return `Saved token override${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to replace it, or clear the override.`;
   }
-  if (tokenInfo.configured && tokenInfo.source === "config") {
-    return `Configured via opencode.jsonc${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to override it.`;
-  }
   return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+}
+
+/** Formats Quota Bridge port metadata for Desktop Settings. `0` means an automatic ephemeral port. */
+export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (ephemeral)";
+  if (portInfo.readOnly) {
+    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Unset the environment variable to manage the port here.`;
+  }
+  if (portInfo.source === "storage") {
+    return `Pinned to loopback port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
+  }
+  return "Automatic ephemeral loopback port. Enter a port from 1 to 65535 to pin it, or 0 for Auto.";
 }

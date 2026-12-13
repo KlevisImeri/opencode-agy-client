@@ -12,7 +12,7 @@ import {
 import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
 
 const DEFAULT_QUOTA_BRIDGE_PORT = 0;
-const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
+export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
 export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 
 interface QuotaV1PercentRow {
@@ -93,15 +93,26 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
 
 /** Resolves the quota bridge port: explicit option, then env, then ephemeral default 0. */
 function resolvePort(optionsPort: number | undefined): number {
-  if (optionsPort !== undefined && Number.isInteger(optionsPort) && optionsPort >= 0 && optionsPort <= 65535) {
+  if (isValidQuotaBridgePort(optionsPort) && optionsPort >= 1) {
     return optionsPort;
   }
-  const raw = process.env[QUOTA_BRIDGE_PORT_ENV];
-  if (raw !== undefined) {
-    const parsed = Number(raw);
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) return parsed;
-  }
-  return DEFAULT_QUOTA_BRIDGE_PORT; // 0 = ephemeral fallback
+  return parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]) ?? DEFAULT_QUOTA_BRIDGE_PORT;
+}
+
+/**
+ * Returns `true` for a Quota Bridge port override the plugin accepts: an integer from 0 to 65535,
+ * where `0` means an automatic ephemeral port.
+ */
+export function isValidQuotaBridgePort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 65535;
+}
+
+/** Parses `OPENCODE_AGY_QUOTA_BRIDGE_PORT` into an explicit integer port from 1 to 65535. */
+export function parseEnvQuotaBridgePort(raw: string | undefined): number | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  const parsed = Number(text);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : undefined;
 }
 
 function listenOnce(server: Server, port: number): Promise<void> {

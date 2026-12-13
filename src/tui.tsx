@@ -22,7 +22,6 @@ import {
   isSettingsCommandReachable,
   moveSelectableIndex,
   parseBlockState,
-  resolveLocalAutoCheckOption,
   resolveTuiOptions,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
@@ -30,6 +29,7 @@ import {
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   toggleMcpServerInList,
+  validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
   type AgyMcpListKind,
   type AgyTuiOptions,
@@ -53,20 +53,11 @@ export default Plugin.define({
   id: "opencode-agy-client.tui",
   async setup(context) {
     const rpc = context.client.rpc(AgyRpc);
-    const hasLocalTui =
-      typeof context.options === "object" &&
-      context.options !== null &&
-      "tui" in context.options &&
-      context.options.tui !== undefined;
-    const localOpts = hasLocalTui ? resolveTuiOptions(context.options) : undefined;
-    if (localOpts && !localOpts.enabled) return;
-
     const serverStatus: any = await rpc.status({}).catch(() => undefined);
     const initialOpts: AgyTuiOptions = serverStatus?.tui
       ? resolveTuiOptions({ tui: serverStatus.tui })
-      : (localOpts ?? resolveTuiOptions(undefined));
+      : { enabled: true, commands: true, quotaIndicator: "auto", sidebar: true };
     const initialBlock = parseBlockState(serverStatus?.block);
-    if (!initialOpts.enabled) return;
 
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(initialOpts);
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
@@ -80,10 +71,9 @@ export default Plugin.define({
     let disposed = false;
     const quotaSeq = createQuotaSequenceGuard();
 
-    const localAutoCheck = resolveLocalAutoCheckOption(context.options);
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", {
       initial: {
-        autoCheck: localAutoCheck ?? true,
+        autoCheck: true,
         lastCheckedAt: 0,
       },
     });
@@ -740,10 +730,45 @@ export default Plugin.define({
           }
         }
 
+        async function promptAndSaveQuotaBridgePort(): Promise<void> {
+          const raw = await context.ui.dialog.prompt({
+            title: "Set Quota Bridge Port",
+            description:
+              "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic ephemeral port.",
+            placeholder: "1-65535, or 0 for Auto",
+          });
+          if (disposed) return;
+          if (raw === undefined) {
+            void openSettingsDialog({ selectedRowId: "quotaBridge.port" });
+            return;
+          }
+          const validated = validateQuotaBridgePortInput(raw);
+          if (!validated.ok) {
+            void openSettingsDialog({ selectedRowId: "quotaBridge.port", error: validated.message });
+            return;
+          }
+          try {
+            const res = await rpc.updateSettings({ quotaBridge: { port: validated.port } }, currentRpcOptions());
+            if (disposed) return;
+            applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+            void openSettingsDialog({
+              selectedRowId: "quotaBridge.port",
+              notice: validated.port === null ? "Quota Bridge port set to Auto." : "Quota Bridge port override saved.",
+            });
+          } catch (err) {
+            if (!disposed) {
+              void openSettingsDialog({
+                selectedRowId: "quotaBridge.port",
+                error: formatSettingsError(err),
+              });
+            }
+          }
+        }
+
         async function confirmAndResetOverrides(): Promise<void> {
           const confirmed = await context.ui.dialog.confirm({
             title: "Reset Antigravity Settings",
-            message: "Reset all runtime settings overrides back to opencode.jsonc and defaults?",
+            message: "Reset all runtime settings overrides back to defaults?",
             label: {
               confirm: "Reset overrides",
               cancel: "Cancel",
@@ -833,6 +858,15 @@ export default Plugin.define({
               void runSettingsMutation(() =>
                 rpc.updateSettings({ authMethod: cycleAuthMethod(eff.authMethod, direction) }, optsForCall),
               );
+              return;
+            case "quotaBridge.port":
+              if (snap.quotaBridgePort.readOnly) {
+                setErrorText(
+                  "Quota Bridge port is read-only because OPENCODE_AGY_QUOTA_BRIDGE_PORT is set in the environment.",
+                );
+                return;
+              }
+              void promptAndSaveQuotaBridgePort();
               return;
             case "quotaBridge.token":
               if (snap.quotaBridgeToken.readOnly) {
@@ -1022,6 +1056,22 @@ export default Plugin.define({
             setProp(txt, "wrapMode", "word");
             effect(() => setProp(txt, "fg", quotaColor("warn")));
             insert(txt, "Bridge, MCP, or auth settings changed. Run /agy-refresh to apply to active sessions.");
+            insert(box, txt);
+            return box;
+          },
+        });
+
+        // Legacy plugin options banner
+        const legacyBanner = createComponent(Show, {
+          get when() {
+            return settingsSnapshot()?.legacyOptionsNotice;
+          },
+          children: (msg: () => string) => {
+            const box = createElement("box");
+            const txt = createElement("text");
+            setProp(txt, "wrapMode", "word");
+            effect(() => setProp(txt, "fg", quotaColor("warn")));
+            insert(txt, () => msg());
             insert(box, txt);
             return box;
           },
@@ -1366,6 +1416,7 @@ export default Plugin.define({
         insert(footer, closeBtn);
 
         insert(root, header);
+        insert(root, legacyBanner);
         insert(root, refreshBanner);
         insert(root, errorBanner);
         insert(root, noticeBanner);

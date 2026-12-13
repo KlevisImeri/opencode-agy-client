@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Upgrade notes
+
+- **`opencode.json(c)` plugin `options` are imported once and then ignored.** On startup, an existing `options` block is copied into Antigravity Settings (`ctx.storage`) and a migration marker is written, so later startups never re-import or overwrite saved settings. Remove the `options` block from `opencode.json(c)` after the first startup; stale options are reported in `/agy-status` and in the Settings notice. The quota bridge port is now configurable as **Quota Bridge port** in Antigravity Settings (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`, which takes precedence and locks the field read-only).
+
 ## 0.7.1 - 2026-12-12
 
 ### Highlights

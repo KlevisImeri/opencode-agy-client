@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
@@ -7,12 +8,24 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 
 import plugin from "../src/index.js";
 import { clearAgyQuotaCache, fetchAgyQuotaStructured } from "../src/binary.js";
-import { isValidQuotaBridgeToken, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge } from "../src/quota-bridge.js";
+import {
+  isValidQuotaBridgeToken,
+  QUOTA_BRIDGE_PORT_ENV,
+  QUOTA_BRIDGE_TOKEN_ENV,
+  startAgyQuotaBridge,
+} from "../src/quota-bridge.js";
 import { AGY_RPC_EVENT_TYPES, AgyRpc } from "../src/rpc.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
 import {
+  DEFAULT_EFFECTIVE_SETTINGS,
+  SETTINGS_MIGRATED_STORAGE_KEY,
+  SETTINGS_STORAGE_KEY,
   applyPatchToOverrides,
-  parseBasePluginSettings,
+  hasLegacyPluginOptions,
+  importLegacyPluginOptions,
+  mergeEffectiveSettings,
+  mergeImportedOverrides,
+  resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
   sanitizeStoredOverrides,
   toPublicOverrides,
@@ -31,6 +44,21 @@ function isRpcError(value: unknown): value is RpcErrorEnvelope {
 
 function createTempWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "agy-settings-test-"));
+}
+
+async function getFreeLoopbackPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      probe.close(() => {
+        if (port > 0) resolve(port);
+        else reject(new Error("Could not allocate a free loopback port."));
+      });
+    });
+  });
 }
 
 async function setupMockPlugin(params?: {
@@ -138,12 +166,18 @@ async function setupMockPlugin(params?: {
 }
 
 const originalQuotaEnvToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+const originalQuotaEnvPort = process.env[QUOTA_BRIDGE_PORT_ENV];
 
 afterEach(() => {
   if (originalQuotaEnvToken === undefined) {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
   } else {
     process.env[QUOTA_BRIDGE_TOKEN_ENV] = originalQuotaEnvToken;
+  }
+  if (originalQuotaEnvPort === undefined) {
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+  } else {
+    process.env[QUOTA_BRIDGE_PORT_ENV] = originalQuotaEnvPort;
   }
 });
 
@@ -155,12 +189,24 @@ describe("AgyRpc settings schema", () => {
       "effective",
       "overrides",
       "quotaBridgeToken",
+      "quotaBridgePort",
       "availableMcpServers",
       "updatedAt",
+    ]);
+    expect(def.methods.getSettings.output.properties.effective.properties.quotaBridge.required).toEqual([
+      "enabled",
+      "port",
+    ]);
+    expect(def.methods.getSettings.output.properties.quotaBridgePort.properties.source.enum).toEqual([
+      "env",
+      "storage",
+      "default",
     ]);
     expect(def.methods.updateSettings.output.required).toContain("requiresRefresh");
     expect(def.methods.updateSettings.output.required).toContain("changedKeys");
     expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("token_env_locked");
+    expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("port_env_locked");
+    expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("invalid_port");
     expect(def.methods.resetSettings.input.properties.sections.items.enum).toContain("mcpForward");
     expect(def.events.settings_changed.schema.required).toContain("requiresRefresh");
     expect(def.events.settings_changed.schema.required).toContain("changedKeys");
@@ -168,122 +214,199 @@ describe("AgyRpc settings schema", () => {
 });
 
 describe("server settings persistence and RPC handlers", () => {
-  test("enforces precedence: storage > opencode.jsonc > defaults and persists across reload", async () => {
+  test("imports legacy opencode.json(c) options into storage once and reports the legacy notice", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    const legacyToken = "l".repeat(32) + "4242";
+    const harness = await setupMockPlugin({
+      options: {
+        tui: false,
+        gui: false,
+        updates: { autoCheck: false },
+        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+        skills: false,
+        worktrees: false,
+        authMethod: "oauth-personal",
+        quotaBridge: { enabled: false, port: 43210, token: legacyToken },
+      },
+    });
+
+    try {
+      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
+        tui: { quotaIndicator: false, sidebar: false, commands: false },
+        gui: { quotaPill: false, commands: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false, port: 43210, token: legacyToken },
+        authMethod: "oauth-personal",
+        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+      });
+      expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
+
+      const snap = await harness.callRpc("getSettings");
+      expect(snap.effective).toEqual({
+        tui: { quotaIndicator: false, sidebar: false, commands: false },
+        gui: { quotaPill: false, commands: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false, port: 43210 },
+        authMethod: "oauth-personal",
+        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+      });
+      expect(snap.overrides).toEqual({
+        tui: { quotaIndicator: false, sidebar: false, commands: false },
+        gui: { quotaPill: false, commands: false },
+        updates: { autoCheck: false },
+        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false, port: 43210, hasTokenOverride: true },
+        authMethod: "oauth-personal",
+        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+      });
+      expect(snap.quotaBridgeToken).toEqual({
+        configured: true,
+        source: "storage",
+        readOnly: false,
+        masked: "••••••••4242",
+      });
+      expect(snap.quotaBridgePort).toEqual({ port: 43210, source: "storage", readOnly: false });
+      expect(snap.legacyOptionsNotice).toContain("were imported into Antigravity Settings");
+      expect(JSON.stringify(snap)).not.toContain(legacyToken);
+
+      const status = await harness.callRpc("status");
+      expect(status.summary).toContain("Warning [config]");
+      expect(status.summary).toContain("were imported into Antigravity Settings");
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  test("existing saved overrides win over imported legacy options", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    const storedToken = "s".repeat(32) + "1111";
+    const importedToken = "i".repeat(32) + "2222";
+    const harness = await setupMockPlugin({
+      options: {
+        tui: { commands: false },
+        quotaBridge: { token: importedToken, port: 43211 },
+      },
+      initialStorage: {
+        [SETTINGS_STORAGE_KEY]: {
+          tui: { commands: true },
+          quotaBridge: { token: storedToken },
+        },
+      },
+    });
+
+    try {
+      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
+        tui: { commands: true },
+        quotaBridge: { token: storedToken, port: 43211 },
+      });
+      expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
+
+      const snap = await harness.callRpc("getSettings");
+      expect(snap.effective.tui.commands).toBe(true);
+      expect(snap.effective.quotaBridge.port).toBe(43211);
+      expect(snap.overrides).toEqual({
+        tui: { commands: true },
+        quotaBridge: { port: 43211, hasTokenOverride: true },
+      });
+      expect(snap.quotaBridgeToken).toEqual({
+        configured: true,
+        source: "storage",
+        readOnly: false,
+        masked: "••••••••1111",
+      });
+      expect(snap.quotaBridgePort).toEqual({ port: 43211, source: "storage", readOnly: false });
+      expect(JSON.stringify(snap)).not.toContain(storedToken);
+      expect(JSON.stringify(snap)).not.toContain(importedToken);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  test("legacy import is idempotent once the migration marker exists and keeps warning about stale options", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const dir = createTempWorkspace();
     const sharedStorage: Record<string, any> = {};
 
     const first = await setupMockPlugin({
       directory: dir,
-      options: {
-        tui: { quotaIndicator: false, sidebar: false, commands: true },
-        gui: { quotaPill: false, commands: true },
-        updates: { autoCheck: false },
-        codeMode: { enabled: true, mcpAllow: ["from-config"], mcpDeny: ["blocked-config"] },
-        skills: false,
-        worktrees: true,
-        quotaBridge: { enabled: false },
-        authMethod: "oauth-business",
-        mcpForward: { enabled: true, allow: ["fwd-config"], deny: ["deny-config"] },
-      },
+      options: { skills: false, quotaBridge: { port: 43212 } },
       initialStorage: sharedStorage,
     });
-
     try {
-      const initial = await first.callRpc("getSettings");
-      expect(initial.effective).toEqual({
-        tui: { quotaIndicator: false, sidebar: false, commands: true },
-        gui: { quotaPill: false, commands: true },
-        updates: { autoCheck: false },
-        codeMode: { enabled: true, mcpAllow: ["from-config"], mcpDeny: ["blocked-config"] },
+      expect(first.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
         skills: false,
-        worktrees: true,
-        quotaBridge: { enabled: false },
-        authMethod: "oauth-business",
-        mcpForward: { enabled: true, allow: ["fwd-config"], deny: ["deny-config"] },
+        quotaBridge: { port: 43212 },
       });
-      expect(initial.overrides).toEqual({});
-
-      // Override a subset via updateSettings
-      const updated = await first.callRpc("updateSettings", {
-        tui: { sidebar: true, quotaIndicator: "auto" },
-        updates: { autoCheck: true },
-        skills: true,
-        authMethod: "agent-platform",
-      });
-      expect(isRpcError(updated)).toBe(false);
-      expect(updated.requiresRefresh).toBe(true);
-      expect(updated.changedKeys).toEqual(["tui.quotaIndicator", "tui.sidebar", "updates.autoCheck", "skills", "authMethod"]);
-      expect(updated.effective.tui).toEqual({ quotaIndicator: "auto", sidebar: true, commands: true });
-      expect(updated.effective.gui).toEqual({ quotaPill: false, commands: true });
-      expect(updated.effective.updates).toEqual({ autoCheck: true });
-      expect(updated.effective.skills).toBe(true);
-      expect(updated.effective.authMethod).toBe("agent-platform");
-      expect(updated.overrides).toEqual({
-        tui: { quotaIndicator: "auto", sidebar: true },
-        updates: { autoCheck: true },
-        skills: true,
-        authMethod: "agent-platform",
-      });
-
-      // status RPC reflects updated tui settings immediately
-      const status = await first.callRpc("status");
-      expect(status.tui).toEqual({
-        enabled: true,
-        commands: true,
-        quotaIndicator: "auto",
-        sidebar: true,
-      });
-
-      // Verify settings_changed event emitted
-      const evt = first.emittedEvents.find((e) => e.type === "settings_changed");
-      expect(evt).toBeDefined();
-      expect(evt?.payload.requiresRefresh).toBe(true);
-      expect(evt?.payload.effective.skills).toBe(true);
-
-      // Copy persisted storage to a fresh plugin setup (simulating restart)
-      for (const [k, v] of first.storageMap.entries()) {
-        sharedStorage[k] = v;
-      }
+      for (const [key, value] of first.storageMap.entries()) sharedStorage[key] = value;
     } finally {
       await first.cleanup();
     }
 
     const second = await setupMockPlugin({
       directory: dir,
-      options: {
-        tui: { quotaIndicator: false, sidebar: false, commands: true },
-        gui: { quotaPill: false, commands: true },
-        updates: { autoCheck: false },
-        skills: false,
-        quotaBridge: { enabled: false },
-        authMethod: "oauth-business",
-      },
+      options: { worktrees: false, quotaBridge: { port: 43213 }, codeMode: { enabled: false } },
       initialStorage: sharedStorage,
     });
-
     try {
-      const reloaded = await second.callRpc("getSettings");
-      expect(reloaded.effective.tui.sidebar).toBe(true);
-      expect(reloaded.effective.tui.quotaIndicator).toBe("auto");
-      expect(reloaded.effective.updates.autoCheck).toBe(true);
-      expect(reloaded.effective.skills).toBe(true);
-      expect(reloaded.effective.authMethod).toBe("agent-platform");
-      // Non-overridden opencode.jsonc option still applies
-      expect(reloaded.effective.gui.quotaPill).toBe(false);
+      expect(second.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
+        skills: false,
+        quotaBridge: { port: 43212 },
+      });
+      const snap = await second.callRpc("getSettings");
+      expect(snap.effective.skills).toBe(false);
+      expect(snap.effective.worktrees).toBe(true);
+      expect(snap.effective.codeMode.enabled).toBe(true);
+      expect(snap.effective.quotaBridge.port).toBe(43212);
+      expect(snap.legacyOptionsNotice).toContain("no longer read");
+
+      const status = await second.callRpc("status");
+      expect(status.summary).toContain("Warning [config]");
+      expect(status.summary).toContain("no longer read");
+
+      for (const [key, value] of second.storageMap.entries()) sharedStorage[key] = value;
     } finally {
       await second.cleanup();
+    }
+
+    const third = await setupMockPlugin({ directory: dir, options: {}, initialStorage: sharedStorage });
+    try {
+      const snap = await third.callRpc("getSettings");
+      expect(snap.legacyOptionsNotice).toBeUndefined();
+      const status = await third.callRpc("status");
+      expect(status.summary).not.toContain("Warning [config]");
+    } finally {
+      await third.cleanup();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+
+    expect(hasLegacyPluginOptions({})).toBe(false);
+    expect(hasLegacyPluginOptions(undefined)).toBe(false);
+    expect(hasLegacyPluginOptions({ skills: false })).toBe(true);
+    expect(DEFAULT_EFFECTIVE_SETTINGS).toEqual(mergeEffectiveSettings({}));
   });
 
   test("UI-only updates set requiresRefresh: false and resetSettings clears keys, sections, or all overrides", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const harness = await setupMockPlugin({
-      options: {
-        tui: { sidebar: true },
-        gui: { quotaPill: true },
-        quotaBridge: { enabled: false },
+      initialStorage: {
+        [SETTINGS_STORAGE_KEY]: {
+          tui: { sidebar: true },
+          gui: { quotaPill: true },
+          quotaBridge: { enabled: false },
+        },
       },
     });
 
@@ -320,29 +443,96 @@ describe("server settings persistence and RPC handlers", () => {
     }
   });
 
-  test("masks quotaBridge.token, never leaks raw secret, and enforces OPENCODE_AGY_QUOTA_BRIDGE_TOKEN read-only lock", async () => {
+  test("quotaBridge.port validates, clears to Auto, env-locks, and reconciles the live bridge", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const configToken = "c".repeat(32) + "9876";
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    const portA = await getFreeLoopbackPort();
+    const portB = await getFreeLoopbackPort();
+    expect(portA).not.toBe(portB);
+    expect(resolveQuotaBridgePortState({}, undefined)).toEqual({
+      info: { port: 0, source: "default", readOnly: false },
+      effectivePort: 0,
+    });
+    expect(resolveQuotaBridgePortState({ quotaBridge: { port: portA } }, undefined)).toEqual({
+      info: { port: portA, source: "storage", readOnly: false },
+      effectivePort: portA,
+    });
+    expect(resolveQuotaBridgePortState({}, portB)).toEqual({
+      info: { port: portB, source: "env", readOnly: true },
+      effectivePort: portB,
+    });
+    const harness = await setupMockPlugin({});
+
+    try {
+      const initial = await harness.callRpc("getSettings");
+      expect(initial.effective.quotaBridge).toEqual({ enabled: true, port: 0 });
+      expect(initial.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+
+      for (const invalid of [70000, 1.5, -1, "4800"]) {
+        const bad = await harness.callRpc("updateSettings", { quotaBridge: { port: invalid } });
+        expect(isRpcError(bad)).toBe(true);
+        if (isRpcError(bad)) expect(bad.data.code).toBe("invalid_port");
+      }
+
+      const pinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
+      expect(isRpcError(pinned)).toBe(false);
+      expect(pinned.changedKeys).toEqual(["quotaBridge.port"]);
+      expect(pinned.effective.quotaBridge).toEqual({ enabled: true, port: portA });
+      expect(pinned.quotaBridgePort).toEqual({ port: portA, source: "storage", readOnly: false });
+      expect(pinned.overrides.quotaBridge).toEqual({ port: portA });
+      const pinnedStatus = await harness.callRpc("status", { verbose: true });
+      expect(pinnedStatus.summary).toContain(`http://127.0.0.1:${portA}/quota`);
+
+      const repinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portB } });
+      expect(repinned.quotaBridgePort).toEqual({ port: portB, source: "storage", readOnly: false });
+      const repinnedStatus = await harness.callRpc("status", { verbose: true });
+      expect(repinnedStatus.summary).toContain(`http://127.0.0.1:${portB}/quota`);
+      expect(repinnedStatus.summary).not.toContain(`http://127.0.0.1:${portA}/quota`);
+
+      const auto = await harness.callRpc("updateSettings", { quotaBridge: { port: 0 } });
+      expect(auto.effective.quotaBridge.port).toBe(0);
+      expect(auto.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+      expect(auto.overrides.quotaBridge).toBeUndefined();
+
+      const rePinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
+      expect(rePinned.effective.quotaBridge.port).toBe(portA);
+      const cleared = await harness.callRpc("updateSettings", { quotaBridge: { port: null } });
+      expect(cleared.effective.quotaBridge.port).toBe(0);
+      expect(cleared.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+
+      process.env[QUOTA_BRIDGE_PORT_ENV] = String(portB);
+      const envSnap = await harness.callRpc("getSettings");
+      expect(envSnap.effective.quotaBridge.port).toBe(portB);
+      expect(envSnap.quotaBridgePort).toEqual({ port: portB, source: "env", readOnly: true });
+      const locked = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
+      expect(isRpcError(locked)).toBe(true);
+      if (isRpcError(locked)) expect(locked.data.code).toBe("port_env_locked");
+
+      process.env[QUOTA_BRIDGE_PORT_ENV] = "not-a-port";
+      const ignoredEnv = await harness.callRpc("getSettings");
+      expect(ignoredEnv.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+    } finally {
+      delete process.env[QUOTA_BRIDGE_PORT_ENV];
+      await harness.cleanup();
+    }
+  });
+
+  test("masks quotaBridge.token with env > storage > none precedence and never leaks raw secrets", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const storageToken = "s".repeat(32) + "4321";
 
     const harness = await setupMockPlugin({
-      options: {
-        quotaBridge: { enabled: true, port: 0, token: configToken },
-      },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
 
     try {
-      // Initially comes from config, masked, readOnly: false
       const snap1 = await harness.callRpc("getSettings");
       expect(snap1.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "config",
+        configured: false,
+        source: "none",
         readOnly: false,
-        masked: "••••••••9876",
       });
-      expect(JSON.stringify(snap1)).not.toContain(configToken);
 
-      // Rejects too-short token
       const shortErr = await harness.callRpc("updateSettings", { quotaBridge: { token: "too-short" } });
       expect(isRpcError(shortErr)).toBe(true);
       if (isRpcError(shortErr)) {
@@ -350,7 +540,6 @@ describe("server settings persistence and RPC handlers", () => {
         expect(shortErr.data.code).toBe("invalid_token");
       }
 
-      // Accepts valid >=32-char token, stores it, restarts bridge, never leaks raw token
       const updated = await harness.callRpc("updateSettings", { quotaBridge: { token: storageToken } });
       expect(isRpcError(updated)).toBe(false);
       expect(updated.requiresRefresh).toBe(false);
@@ -365,26 +554,40 @@ describe("server settings persistence and RPC handlers", () => {
       expect(JSON.stringify(updated)).not.toContain(storageToken);
       expect(JSON.stringify(harness.emittedEvents)).not.toContain(storageToken);
 
-      // Clearing token reverts to config token
       const cleared = await harness.callRpc("updateSettings", { quotaBridge: { token: null } });
       expect(cleared.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "config",
+        configured: false,
+        source: "none",
         readOnly: false,
-        masked: "••••••••9876",
       });
-      expect(cleared.overrides.quotaBridge).toBeUndefined();
+      expect(cleared.overrides.quotaBridge).toEqual({ enabled: false });
     } finally {
       await harness.cleanup();
     }
 
-    // Now test with external OPENCODE_AGY_QUOTA_BRIDGE_TOKEN env var set
+    // A legacy opencode.json(c) token is imported into storage; no "config" source remains.
+    const legacyToken = "c".repeat(32) + "9876";
+    const legacyHarness = await setupMockPlugin({
+      options: { quotaBridge: { enabled: false, token: legacyToken } },
+    });
+    try {
+      const snap = await legacyHarness.callRpc("getSettings");
+      expect(snap.quotaBridgeToken).toEqual({
+        configured: true,
+        source: "storage",
+        readOnly: false,
+        masked: "••••••••9876",
+      });
+      expect(snap.legacyOptionsNotice).toBeDefined();
+      expect(JSON.stringify(snap)).not.toContain(legacyToken);
+    } finally {
+      await legacyHarness.cleanup();
+    }
+
     const envToken = "e".repeat(32) + "abcd";
     process.env[QUOTA_BRIDGE_TOKEN_ENV] = envToken;
     const lockedHarness = await setupMockPlugin({
-      options: {
-        quotaBridge: { enabled: true, port: 0 },
-      },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
     try {
       const snap = await lockedHarness.callRpc("getSettings");
@@ -411,11 +614,7 @@ describe("server settings persistence and RPC handlers", () => {
 
   test("ephemeral auto-generated quota bridge token is NOT misclassified as env-locked", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
-      options: {
-        quotaBridge: { enabled: true, port: 0 },
-      },
-    });
+    const harness = await setupMockPlugin({});
     try {
       // startAgyQuotaBridge wrote an ephemeral token to process.env, but getSettings must still show source: "none", readOnly: false
       const snap = await harness.callRpc("getSettings");
@@ -443,8 +642,8 @@ describe("server settings persistence and RPC handlers", () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const token = "q".repeat(32) + "7777";
     const harness = await setupMockPlugin({
-      options: {
-        quotaBridge: { enabled: false, port: 0, token },
+      initialStorage: {
+        [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false, token } },
       },
     });
     try {
@@ -478,7 +677,7 @@ describe("server settings persistence and RPC handlers", () => {
   test("discovers live MCP servers and excludes internal agy-client servers", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const harness = await setupMockPlugin({
-      options: { quotaBridge: { enabled: false } },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
       mcpConfigEntries: [
         ["code", { type: "local", command: ["node", "code.mjs"] }],
         ["opencode-skill", { type: "local", command: ["node", "skill.mjs"] }],
@@ -548,7 +747,7 @@ describe("server settings persistence and RPC handlers", () => {
   test("validates authMethod and resetSettings inputs with structured settings_error", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const harness = await setupMockPlugin({
-      options: { quotaBridge: { enabled: false } },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
     try {
       const badAuth = await harness.callRpc("updateSettings", { authMethod: "invalid-method" });
@@ -573,7 +772,7 @@ describe("server settings persistence and RPC handlers", () => {
     }
   });
 
-  test("a saved authMethod override of \"\" wins over opencode.jsonc authMethod at startup", async () => {
+  test("a saved authMethod override of \"\" wins over an imported legacy authMethod at startup", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const prevGeminiKey = process.env.GEMINI_API_KEY;
     const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
@@ -581,12 +780,13 @@ describe("server settings persistence and RPC handlers", () => {
     delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
     const harness = await setupMockPlugin({
       options: { authMethod: "gemini-api-key", quotaBridge: { enabled: false } },
-      initialStorage: { "opencode-agy-client:settings:v1": { authMethod: "" } },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { authMethod: "" } },
     });
     try {
       const snap = await harness.callRpc("getSettings");
       expect(snap.effective.authMethod).toBe("");
       expect(snap.overrides.authMethod).toBe("");
+      expect(snap.legacyOptionsNotice).toBeDefined();
 
       const status = await harness.callRpc("status", { verbose: true });
       expect(status.summary).toContain("cached-login");
@@ -601,7 +801,7 @@ describe("server settings persistence and RPC handlers", () => {
   test("emits settings_changed and bumps updatedAt when a patch adds an override that matches the base value", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const harness = await setupMockPlugin({
-      options: { quotaBridge: { enabled: false }, tui: { sidebar: true } },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
     try {
       const before = await harness.callRpc("getSettings");
@@ -631,7 +831,7 @@ describe("server settings persistence and RPC handlers", () => {
 });
 
 describe("quotaBridge.token strict validation and env-lock alignment", () => {
-  test("rejects padded, whitespace-only, and short tokens in config, storage, and update patches", async () => {
+  test("rejects padded, whitespace-only, and short tokens in legacy options, storage, and update patches", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const valid = "v".repeat(40);
     const padded = `  ${valid}  `;
@@ -643,8 +843,12 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
     expect(isValidQuotaBridgeToken(`${valid}  `)).toBe(false);
     expect(isValidQuotaBridgeToken(undefined)).toBe(false);
 
-    expect(parseBasePluginSettings({ quotaBridge: { token: padded } }).configQuotaToken).toBeUndefined();
-    expect(parseBasePluginSettings({ quotaBridge: { token: valid } }).configQuotaToken).toBe(valid);
+    const paddedImport = importLegacyPluginOptions({ quotaBridge: { token: padded } });
+    expect(paddedImport.imported.quotaBridge).toBeUndefined();
+    expect(paddedImport.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    const validImport = importLegacyPluginOptions({ quotaBridge: { token: valid } });
+    expect(validImport.imported.quotaBridge).toEqual({ token: valid });
+    expect(validImport.warnings).toEqual([]);
     expect(sanitizeStoredOverrides({ quotaBridge: { token: padded } }).quotaBridge).toBeUndefined();
     expect(sanitizeStoredOverrides({ quotaBridge: { token: valid } }).quotaBridge).toEqual({ token: valid });
 
@@ -664,7 +868,7 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
       expect(validPatch.next.quotaBridge).toEqual({ token: valid });
     }
 
-    const state = resolveQuotaBridgeTokenState(parseBasePluginSettings({ quotaBridge: { token: padded } }), {}, undefined);
+    const state = resolveQuotaBridgeTokenState({ quotaBridge: { token: padded } }, undefined);
     expect(state.info).toEqual({ configured: false, source: "none", readOnly: false });
     expect(state.effectiveToken).toBeUndefined();
   });
@@ -673,7 +877,9 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
     const storageToken = "s".repeat(40);
     for (const envValue of ["short-env-token", `${"e".repeat(40)}  `, " ".repeat(40)]) {
       process.env[QUOTA_BRIDGE_TOKEN_ENV] = envValue;
-      const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+      const harness = await setupMockPlugin({
+        initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      });
       try {
         const snap = await harness.callRpc("getSettings");
         expect(snap.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
@@ -787,12 +993,14 @@ const validTokenGen = gen
   );
 
 propTest(
-  "resolveQuotaBridgeTokenState and token validation reject tokens shorter than 32 chars without leaking raw text",
+  "legacy option import and token validation reject tokens shorter than 32 chars without leaking raw text",
   property(shortTokenGen, (shortToken) => {
     expect(shortToken.trim().length).toBeLessThan(32);
 
-    const base = parseBasePluginSettings({ quotaBridge: { token: shortToken } });
-    expect(base.configQuotaToken).toBeUndefined();
+    const legacy = importLegacyPluginOptions({ quotaBridge: { token: shortToken } });
+    expect(legacy.imported.quotaBridge).toBeUndefined();
+    expect(legacy.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(JSON.stringify(legacy.warnings)).not.toContain(shortToken);
 
     const sanitized = sanitizeStoredOverrides({ quotaBridge: { token: shortToken } });
     expect(sanitized.quotaBridge?.token).toBeUndefined();
@@ -804,7 +1012,7 @@ propTest(
       expect(patchRes.message).not.toContain(shortToken);
     }
 
-    const resolved = resolveQuotaBridgeTokenState(base, { quotaBridge: { token: shortToken } }, undefined);
+    const resolved = resolveQuotaBridgeTokenState({ quotaBridge: { token: shortToken } }, undefined);
     expect(resolved).toEqual({
       info: {
         configured: false,
@@ -822,23 +1030,30 @@ propTest(
 const optionalValidTokenGen = gen.oneOf(gen.constant<string | undefined>(undefined), validTokenGen);
 
 propTest(
-  "resolveQuotaBridgeTokenState validates, masks, and enforces env > storage > config > none precedence for >=32-char tokens",
+  "legacy option import plus resolveQuotaBridgeTokenState enforces env > storage > none precedence for >=32-char tokens",
   property(
     optionalValidTokenGen,
     optionalValidTokenGen,
     optionalValidTokenGen,
-    (envToken, storageToken, configToken) => {
-      const base = parseBasePluginSettings(configToken ? { quotaBridge: { token: configToken } } : {});
-      expect(base.configQuotaToken).toBe(configToken);
+    (envToken, storageToken, legacyToken) => {
+      const { imported, warnings } = importLegacyPluginOptions(
+        legacyToken ? { quotaBridge: { token: legacyToken } } : {},
+      );
+      expect(imported.quotaBridge?.token).toBe(legacyToken);
+      if (!legacyToken) expect(warnings).toEqual([]);
 
-      const overrides = storageToken ? { quotaBridge: { token: storageToken } } : {};
-      const publicOverrides = toPublicOverrides(overrides);
-      if (storageToken) {
+      const storedOverrides = mergeImportedOverrides(
+        storageToken ? { quotaBridge: { token: storageToken } } : {},
+        imported,
+      );
+      const effectiveToken = envToken ?? storageToken ?? legacyToken;
+      const publicOverrides = toPublicOverrides(storedOverrides);
+      if (effectiveToken && !envToken) {
         expect(publicOverrides.quotaBridge?.hasTokenOverride).toBe(true);
-        expect(JSON.stringify(publicOverrides)).not.toContain(storageToken);
+        expect(JSON.stringify(publicOverrides)).not.toContain(effectiveToken);
       }
 
-      const resolved = resolveQuotaBridgeTokenState(base, overrides, envToken);
+      const resolved = resolveQuotaBridgeTokenState(storedOverrides, envToken);
       const serializedInfo = JSON.stringify(resolved.info);
 
       if (envToken) {
@@ -853,26 +1068,17 @@ propTest(
         const lockedPatch = applyPatchToOverrides({}, { quotaBridge: { token: envToken } }, () => envToken);
         expect(lockedPatch.ok).toBe(false);
         if (!lockedPatch.ok) expect(lockedPatch.code).toBe("token_env_locked");
-      } else if (storageToken) {
-        expect(resolved.effectiveToken).toBe(storageToken);
+      } else if (effectiveToken) {
+        expect(resolved.effectiveToken).toBe(effectiveToken);
         expect(resolved.info).toEqual({
           configured: true,
           source: "storage",
           readOnly: false,
-          masked: `••••••••${storageToken.slice(-4)}`,
+          masked: `••••••••${effectiveToken.slice(-4)}`,
         });
-        expect(serializedInfo).not.toContain(storageToken);
-        const okPatch = applyPatchToOverrides({}, { quotaBridge: { token: storageToken } }, () => undefined);
+        expect(serializedInfo).not.toContain(effectiveToken);
+        const okPatch = applyPatchToOverrides({}, { quotaBridge: { token: effectiveToken } }, () => undefined);
         expect(okPatch.ok).toBe(true);
-      } else if (configToken) {
-        expect(resolved.effectiveToken).toBe(configToken);
-        expect(resolved.info).toEqual({
-          configured: true,
-          source: "config",
-          readOnly: false,
-          masked: `••••••••${configToken.slice(-4)}`,
-        });
-        expect(serializedInfo).not.toContain(configToken);
       } else {
         expect(resolved).toEqual({
           info: {
@@ -1114,7 +1320,9 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
 
   test("an agy usage 429 failure through rpc.quota trips the breaker and returns the cooldown block", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+    });
     try {
       await withFakeAgyBinary(async () => {
         await primeAgyUsageFailure(QUOTA_429_FAILURE);
@@ -1138,7 +1346,9 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
 
   test("an agy usage 403 ToS-disabled failure through rpc.quota returns the tos_disabled block", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+    });
     try {
       await withFakeAgyBinary(async () => {
         await primeAgyUsageFailure(TOS_403_FAILURE);
@@ -1159,7 +1369,9 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
   test("a quota-bridge 429 failure trips the breaker through onQuotaError", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const token = "z".repeat(32) + "5150";
-    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: true, port: 0, token } } });
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: true, token } } },
+    });
     try {
       await withFakeAgyBinary(async () => {
         await primeAgyUsageFailure(QUOTA_429_FAILURE);

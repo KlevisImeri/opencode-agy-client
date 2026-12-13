@@ -83,6 +83,11 @@ var BLOCK_STATE_SCHEMA = {
 var QUOTA_INDICATOR_SCHEMA = {
   anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }]
 };
+var QUOTA_BRIDGE_PORT_SCHEMA = {
+  type: "number",
+  minimum: 0,
+  maximum: 65535
+};
 var AUTH_METHOD_SCHEMA = {
   type: "string",
   enum: ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]
@@ -140,9 +145,10 @@ var EFFECTIVE_SETTINGS_SCHEMA = {
     quotaBridge: {
       type: "object",
       properties: {
-        enabled: { type: "boolean" }
+        enabled: { type: "boolean" },
+        port: QUOTA_BRIDGE_PORT_SCHEMA
       },
-      required: ["enabled"],
+      required: ["enabled", "port"],
       additionalProperties: false
     },
     authMethod: AUTH_METHOD_SCHEMA,
@@ -202,6 +208,7 @@ var SETTINGS_OVERRIDES_SCHEMA = {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
+        port: QUOTA_BRIDGE_PORT_SCHEMA,
         hasTokenOverride: { type: "boolean" }
       },
       additionalProperties: false
@@ -223,11 +230,21 @@ var QUOTA_BRIDGE_TOKEN_INFO_SCHEMA = {
   type: "object",
   properties: {
     configured: { type: "boolean" },
-    source: { type: "string", enum: ["env", "storage", "config", "none"] },
+    source: { type: "string", enum: ["env", "storage", "none"] },
     readOnly: { type: "boolean" },
     masked: { type: "string" }
   },
   required: ["configured", "source", "readOnly"],
+  additionalProperties: false
+};
+var QUOTA_BRIDGE_PORT_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    port: QUOTA_BRIDGE_PORT_SCHEMA,
+    source: { type: "string", enum: ["env", "storage", "default"] },
+    readOnly: { type: "boolean" }
+  },
+  required: ["port", "source", "readOnly"],
   additionalProperties: false
 };
 var AVAILABLE_MCP_SERVER_SCHEMA = {
@@ -248,6 +265,8 @@ var SETTINGS_SNAPSHOT_PROPERTIES = {
   effective: EFFECTIVE_SETTINGS_SCHEMA,
   overrides: SETTINGS_OVERRIDES_SCHEMA,
   quotaBridgeToken: QUOTA_BRIDGE_TOKEN_INFO_SCHEMA,
+  quotaBridgePort: QUOTA_BRIDGE_PORT_INFO_SCHEMA,
+  legacyOptionsNotice: { type: "string" },
   availableMcpServers: {
     type: "array",
     items: AVAILABLE_MCP_SERVER_SCHEMA
@@ -257,7 +276,7 @@ var SETTINGS_SNAPSHOT_PROPERTIES = {
 var SETTINGS_SNAPSHOT_SCHEMA = {
   type: "object",
   properties: SETTINGS_SNAPSHOT_PROPERTIES,
-  required: ["effective", "overrides", "quotaBridgeToken", "availableMcpServers", "updatedAt"],
+  required: ["effective", "overrides", "quotaBridgeToken", "quotaBridgePort", "availableMcpServers", "updatedAt"],
   additionalProperties: false
 };
 var SETTINGS_MUTATION_RESULT_SCHEMA = {
@@ -271,6 +290,7 @@ var SETTINGS_MUTATION_RESULT_SCHEMA = {
     "effective",
     "overrides",
     "quotaBridgeToken",
+    "quotaBridgePort",
     "availableMcpServers",
     "updatedAt",
     "requiresRefresh",
@@ -284,7 +304,15 @@ var SETTINGS_ERROR_SCHEMA = {
     message: { type: "string" },
     code: {
       type: "string",
-      enum: ["token_env_locked", "invalid_token", "invalid_auth_method", "invalid_input", "storage_failed"]
+      enum: [
+        "token_env_locked",
+        "invalid_token",
+        "port_env_locked",
+        "invalid_port",
+        "invalid_auth_method",
+        "invalid_input",
+        "storage_failed"
+      ]
     }
   },
   required: ["message"],
@@ -332,6 +360,7 @@ var UPDATE_SETTINGS_INPUT_SCHEMA = {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
+        port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
         token: { anyOf: [{ type: "string" }, { type: "null" }] }
       },
       additionalProperties: false
@@ -969,12 +998,6 @@ function findAgyPluginInstall(plugins) {
   }
   return { kind: "not_found" };
 }
-function resolveLocalAutoCheckOption(rawOptions) {
-  if (!isRecord(rawOptions))
-    return;
-  const updates = isRecord(rawOptions.updates) ? rawOptions.updates : undefined;
-  return updates && typeof updates.autoCheck === "boolean" ? updates.autoCheck : undefined;
-}
 function shouldRunAutoUpdateCheck(prefs, nowMs = Date.now(), intervalMs = UPDATE_CHECK_INTERVAL_MS) {
   if (prefs?.autoCheck === false)
     return false;
@@ -1070,12 +1093,15 @@ var AUTH_METHOD_OPTIONS = [
 var VALID_SETTINGS_ERROR_CODES = new Set([
   "token_env_locked",
   "invalid_token",
+  "port_env_locked",
+  "invalid_port",
   "invalid_auth_method",
   "invalid_input",
   "storage_failed"
 ]);
 var VALID_AUTH_METHODS = new Set(AUTH_METHOD_OPTIONS);
-var VALID_TOKEN_SOURCES = new Set(["env", "storage", "config", "none"]);
+var VALID_TOKEN_SOURCES = new Set(["env", "storage", "none"]);
+var VALID_PORT_SOURCES = new Set(["env", "storage", "default"]);
 var VALID_MCP_TYPES = new Set(["local", "remote", "unknown"]);
 var VALID_MCP_STATUSES = new Set([
   "connected",
@@ -1089,6 +1115,9 @@ function parseQuotaIndicator(raw) {
   if (raw === true || raw === false || raw === "auto")
     return raw;
   return "auto";
+}
+function parseQuotaBridgePortNumber(raw) {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : undefined;
 }
 function parseAuthMethod(raw) {
   if (typeof raw === "string" && VALID_AUTH_METHODS.has(raw)) {
@@ -1144,7 +1173,8 @@ function parseEffectiveSettings(raw) {
     skills: raw.skills !== false,
     worktrees: raw.worktrees !== false,
     quotaBridge: {
-      enabled: quotaBridge.enabled !== false
+      enabled: quotaBridge.enabled !== false,
+      port: parseQuotaBridgePortNumber(quotaBridge.port) ?? 0
     },
     authMethod: parseAuthMethod(raw.authMethod),
     mcpForward: {
@@ -1200,6 +1230,9 @@ function parseSettingsOverrides(raw) {
     const quotaBridge = {};
     if (typeof raw.quotaBridge.enabled === "boolean")
       quotaBridge.enabled = raw.quotaBridge.enabled;
+    const port = parseQuotaBridgePortNumber(raw.quotaBridge.port);
+    if (port !== undefined && port >= 1)
+      quotaBridge.port = port;
     if (typeof raw.quotaBridge.hasTokenOverride === "boolean") {
       quotaBridge.hasTokenOverride = raw.quotaBridge.hasTokenOverride;
     }
@@ -1254,6 +1287,15 @@ function parseQuotaBridgeTokenInfo(raw) {
     ...masked ? { masked } : {}
   };
 }
+function parseQuotaBridgePortInfo(raw) {
+  const record = isRecord(raw) ? raw : {};
+  const source = typeof record.source === "string" && VALID_PORT_SOURCES.has(record.source) ? record.source : "default";
+  return {
+    port: parseQuotaBridgePortNumber(record.port) ?? 0,
+    source,
+    readOnly: record.readOnly === true
+  };
+}
 function parseSettingsSnapshot(raw) {
   if (!isRecord(raw))
     return;
@@ -1262,10 +1304,13 @@ function parseSettingsSnapshot(raw) {
   if (!effective)
     return;
   const updatedAt = typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  const legacyOptionsNotice = typeof payload.legacyOptionsNotice === "string" && payload.legacyOptionsNotice.trim() ? payload.legacyOptionsNotice.trim() : undefined;
   return {
     effective,
     overrides: parseSettingsOverrides(payload.overrides),
     quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
+    quotaBridgePort: parseQuotaBridgePortInfo(payload.quotaBridgePort),
+    ...legacyOptionsNotice ? { legacyOptionsNotice } : {},
     availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt
   };
@@ -1282,6 +1327,16 @@ function parseSettingsChangedEvent(raw) {
     requiresRefresh: payload.requiresRefresh === true,
     changedKeys: parseStringArray(payload.changedKeys)
   };
+}
+function validateQuotaBridgePortInput(raw) {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "0")
+    return { ok: true, port: null };
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return { ok: false, message: "Quota Bridge port must be an integer from 1 to 65535 (or empty / 0 for Auto)." };
+  }
+  return { ok: true, port: parsed };
 }
 function validateQuotaBridgeTokenInput(raw) {
   if (raw !== raw.trim()) {
@@ -1315,6 +1370,12 @@ function formatSettingsError(err) {
     if (code === "invalid_token") {
       return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
     }
+    if (code === "port_env_locked") {
+      return "Quota bridge port is locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT.";
+    }
+    if (code === "invalid_port") {
+      return "Quota bridge port must be an integer from 1 to 65535 (or 0 / empty for Auto).";
+    }
     if (code === "invalid_auth_method") {
       return "Invalid authentication method.";
     }
@@ -1322,6 +1383,9 @@ function formatSettingsError(err) {
   const message = rawDataMsg || formatRpcError(err);
   if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) {
     return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
+  }
+  if (code === "port_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_PORT/i.test(message)) {
+    return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_PORT)`;
   }
   return message;
 }
@@ -1360,6 +1424,8 @@ function countSettingsOverrides(overrides) {
   if (overrides.quotaBridge) {
     if (overrides.quotaBridge.enabled !== undefined)
       count += 1;
+    if (overrides.quotaBridge.port !== undefined)
+      count += 1;
     if (overrides.quotaBridge.hasTokenOverride === true)
       count += 1;
   }
@@ -1397,18 +1463,6 @@ function parseQuotaResponse(raw) {
   const text = typeof record.text === "string" ? record.text : "";
   const entries = parseQuotaEntries(record.entries);
   return { text, entries };
-}
-function resolveGuiOptions(rawOptions) {
-  const root = isRecord2(rawOptions) ? rawOptions : {};
-  const rawGui = root.gui;
-  if (rawGui === false) {
-    return { enabled: false, commands: false, quotaPill: false };
-  }
-  const gui = isRecord2(rawGui) ? rawGui : {};
-  const enabled = gui.enabled !== false;
-  const commands = enabled && gui.commands !== false;
-  const quotaPill = enabled && gui.quotaPill !== false;
-  return { enabled, commands, quotaPill };
 }
 function resolveGuiSessionDirectory(session) {
   const candidates = [session?.location?.directory, session?.directory];
@@ -1743,9 +1797,15 @@ var AGY_SETTINGS_SEARCH_ENTRIES = [
     keywords: "antigravity agy quotaBridge token secret bearer auth"
   },
   {
+    id: "agy-quota-bridge-port",
+    title: "Quota bridge port",
+    description: "Pin the local quota bridge to a fixed loopback port, or use an automatic ephemeral port",
+    keywords: "antigravity agy quotaBridge port loopback http fixed ephemeral auto"
+  },
+  {
     id: "agy-settings-reset",
     title: "Reset Antigravity settings",
-    description: "Clear saved Antigravity setting overrides and revert to opencode.jsonc and defaults",
+    description: "Clear saved Antigravity setting overrides and revert to defaults",
     keywords: "antigravity agy reset defaults overrides clear"
   }
 ];
@@ -1875,10 +1935,17 @@ function formatQuotaBridgeTokenDescription(tokenInfo) {
   if (tokenInfo.configured && tokenInfo.source === "storage") {
     return `Saved token override${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to replace it, or clear the override.`;
   }
-  if (tokenInfo.configured && tokenInfo.source === "config") {
-    return `Configured via opencode.jsonc${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to override it.`;
-  }
   return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+}
+function formatQuotaBridgePortDescription(portInfo) {
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (ephemeral)";
+  if (portInfo.readOnly) {
+    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Unset the environment variable to manage the port here.`;
+  }
+  if (portInfo.source === "storage") {
+    return `Pinned to loopback port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
+  }
+  return "Automatic ephemeral loopback port. Enter a port from 1 to 65535 to pin it, or 0 for Auto.";
 }
 
 // src/gui.ts
@@ -1901,9 +1968,6 @@ var gui_default = import_gui.Plugin.define({
     })
   },
   setup(ctx) {
-    const opts = resolveGuiOptions(ctx.options);
-    if (!opts.enabled)
-      return;
     const agyIcon = ctx.icons.antigravity;
     const [guiState, updateGuiState] = ctx.storage.memory("agy-quota-state-v2", {
       initial: {
@@ -1915,20 +1979,21 @@ var gui_default = import_gui.Plugin.define({
         updateAvailable: false,
         updateStatus: "idle",
         effectiveGui: {
-          quotaPill: opts.quotaPill,
-          commands: opts.commands
+          quotaPill: true,
+          commands: true
         },
         settingsSnapshot: undefined,
         settingsLoading: false,
         settingsSaving: false,
         settingsError: undefined,
         settingsNeedsRefresh: false,
-        tokenDraft: ""
+        tokenDraft: "",
+        portDraft: ""
       }
     });
-    const fallbackUpdatePrefs = { autoCheck: resolveLocalAutoCheckOption(ctx.options) ?? true, lastCheckedAt: 0 };
+    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
     const updatePrefsStore = ctx.stores?.updatePrefs;
-    let autoCheckOverride = resolveLocalAutoCheckOption(ctx.options);
+    let autoCheckOverride;
     let updateStatus = "idle";
     let autoUpdateTimer;
     function setUpdateStatus(next) {
@@ -1966,10 +2031,14 @@ var gui_default = import_gui.Plugin.define({
       });
     }
     function isCommandsEnabled() {
-      return guiState.effectiveGui?.commands ?? opts.commands;
+      return guiState.effectiveGui?.commands ?? true;
     }
     function isQuotaPillEnabled() {
-      return guiState.effectiveGui?.quotaPill ?? opts.quotaPill;
+      return guiState.effectiveGui?.quotaPill ?? true;
+    }
+    function currentPortDraft() {
+      const value = guiState.portDraft;
+      return typeof value === "string" ? value : "";
     }
     const lastQuotaFetchByServer = new Map;
     const lastClientByServer = new Map;
@@ -2045,6 +2114,9 @@ var gui_default = import_gui.Plugin.define({
         }
         if (options?.clearTokenDraft) {
           draft.tokenDraft = "";
+        }
+        if (options?.clearPortDraft) {
+          draft.portDraft = "";
         }
       });
     }
@@ -2171,7 +2243,8 @@ var gui_default = import_gui.Plugin.define({
         }
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
-          clearTokenDraft: options?.clearTokenDraft
+          clearTokenDraft: options?.clearTokenDraft,
+          clearPortDraft: options?.clearPortDraft
         });
         if (parsed.requiresRefresh) {
           ctx.toast.show({
@@ -2213,7 +2286,7 @@ var gui_default = import_gui.Plugin.define({
         return false;
       const confirmed = await ctx.dialogs.confirm({
         title: "Reset Antigravity settings?",
-        description: "This clears all saved Antigravity setting overrides and reverts to opencode.jsonc and defaults.",
+        description: "This clears all saved Antigravity setting overrides and reverts to built-in defaults.",
         confirm: "Reset overrides",
         cancel: "Cancel"
       });
@@ -2247,11 +2320,12 @@ var gui_default = import_gui.Plugin.define({
         }
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
-          clearTokenDraft: true
+          clearTokenDraft: true,
+          clearPortDraft: true
         });
         ctx.toast.show({
           title: "Antigravity Settings Reset",
-          description: parsed.requiresRefresh ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes." : "Saved overrides cleared and reverted to opencode.jsonc and defaults.",
+          description: parsed.requiresRefresh ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes." : "Saved overrides cleared and reverted to built-in defaults.",
           variant: "success"
         });
         return true;
@@ -2289,6 +2363,20 @@ var gui_default = import_gui.Plugin.define({
     }
     async function clearQuotaBridgeToken() {
       await mutateSettings({ quotaBridge: { token: null } }, { clearTokenDraft: true, successMessage: "Quota bridge token override cleared." });
+    }
+    async function saveQuotaBridgePort() {
+      const validation = validateQuotaBridgePortInput(currentPortDraft());
+      if ("message" in validation) {
+        const message = validation.message;
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        return;
+      }
+      await mutateSettings({ quotaBridge: { port: validation.port } }, {
+        clearPortDraft: true,
+        successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port pinned."
+      });
     }
     async function copyToClipboard(text, title) {
       if (typeof ctx.system?.copy !== "function")
@@ -2883,7 +2971,7 @@ var gui_default = import_gui.Plugin.define({
         }
         return import_solid_js.createComponent(ui.SettingsLayout, {
           title: "Antigravity",
-          description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over opencode.jsonc.",
+          description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over built-in defaults.",
           actions: [
             import_solid_js.createComponent(ui.Button, {
               variant: "neutral",
@@ -2953,15 +3041,22 @@ var gui_default = import_gui.Plugin.define({
             const effective = snapshot.effective;
             const overrides = snapshot.overrides;
             const tokenInfo = snapshot.quotaBridgeToken;
+            const portInfo = snapshot.quotaBridgePort;
             const overrideCount = countSettingsOverrides(overrides);
             const codeModeRows = buildMcpServerRows(snapshot.availableMcpServers, effective.codeMode.mcpAllow, effective.codeMode.mcpDeny, "codeMode");
             const mcpForwardRows = buildMcpServerRows(snapshot.availableMcpServers, effective.mcpForward.allow, effective.mcpForward.deny, "mcpForward");
             const sections = [];
-            if (guiState.settingsError || guiState.settingsNeedsRefresh) {
+            if (guiState.settingsError || guiState.settingsNeedsRefresh || snapshot.legacyOptionsNotice) {
               sections.push(import_solid_js.createComponent(ui.SettingsSection, {
                 title: "Notice",
                 get children() {
                   const noticeRows = [];
+                  if (snapshot.legacyOptionsNotice) {
+                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                      title: "Legacy plugin options",
+                      description: snapshot.legacyOptionsNotice
+                    }));
+                  }
                   if (guiState.settingsError) {
                     noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
                       title: "Settings error",
@@ -3291,6 +3386,57 @@ var gui_default = import_gui.Plugin.define({
                     }
                   }),
                   import_solid_js.createComponent(ui.SettingsRow, {
+                    id: "agy-quota-bridge-port",
+                    title: "Quota bridge port",
+                    description: formatQuotaBridgePortDescription(portInfo),
+                    get children() {
+                      if (portInfo.readOnly) {
+                        return import_solid_js.createComponent(ui.TextInput, {
+                          label: "Quota bridge port",
+                          value: "",
+                          placeholder: portInfo.port > 0 ? String(portInfo.port) : "Managed by environment",
+                          disabled: true,
+                          onInput: () => {}
+                        });
+                      }
+                      return [
+                        import_solid_js.createComponent(ui.TextInput, {
+                          label: "Quota bridge port",
+                          get value() {
+                            return currentPortDraft();
+                          },
+                          placeholder: portInfo.port > 0 ? `${portInfo.port} (override)` : "0 = Auto (ephemeral)",
+                          get disabled() {
+                            return guiState.settingsSaving;
+                          },
+                          get invalid() {
+                            const trimmed = currentPortDraft().trim();
+                            return trimmed.length > 0 && !validateQuotaBridgePortInput(trimmed).ok;
+                          },
+                          onInput: (nextValue) => {
+                            updateGuiState((draft) => {
+                              draft.portDraft = nextValue;
+                            });
+                          },
+                          onSubmit: () => {
+                            saveQuotaBridgePort();
+                          }
+                        }),
+                        import_solid_js.createComponent(ui.Button, {
+                          variant: "contrast",
+                          size: "small",
+                          get disabled() {
+                            return guiState.settingsSaving || !validateQuotaBridgePortInput(currentPortDraft()).ok;
+                          },
+                          onClick: () => {
+                            saveQuotaBridgePort();
+                          },
+                          children: "Save"
+                        })
+                      ];
+                    }
+                  }),
+                  import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-quota-bridge-token",
                     title: "Quota bridge Bearer token",
                     description: formatQuotaBridgeTokenDescription(tokenInfo),
@@ -3366,7 +3512,7 @@ var gui_default = import_gui.Plugin.define({
                 return import_solid_js.createComponent(ui.SettingsRow, {
                   id: "agy-settings-reset",
                   title: "Reset Antigravity settings",
-                  description: overrideCount > 0 ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to opencode.jsonc and defaults.` : "No saved overrides; currently using opencode.jsonc and defaults.",
+                  description: overrideCount > 0 ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved overrides; currently using built-in defaults.",
                   get children() {
                     return import_solid_js.createComponent(ui.Button, {
                       variant: "danger",
@@ -3401,6 +3547,7 @@ var gui_default = import_gui.Plugin.define({
       }
       updateGuiState((draft) => {
         draft.tokenDraft = "";
+        draft.portDraft = "";
       });
       stopSettingsSubscription();
       stopSubscription();

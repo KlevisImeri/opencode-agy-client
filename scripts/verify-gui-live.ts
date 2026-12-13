@@ -694,20 +694,9 @@ try {
   summary.runRoot = paths.runRoot;
   summary.workspaceDir = paths.wsDir;
   const password = crypto.randomUUID().replaceAll("-", "");
-  const pluginOptions = {
-    authMethod: "oauth-personal",
-    skills: false,
-    worktrees: false,
-    codeMode: false,
-    mcpForward: { enabled: false },
-    quotaBridge: { enabled: false },
-    tui: false,
-    updates: { autoCheck: false },
-    gui: { enabled: true, commands: true, quotaPill: true },
-  };
-  const config = { plugins: [{ package: repoRoot, options: pluginOptions }] };
+  const config = { plugins: [{ package: repoRoot }] };
   writeFileSync(paths.configFile, JSON.stringify(config, null, 2), "utf8");
-  summary.config = { configFile: paths.configFile, pluginOptions };
+  summary.config = { configFile: paths.configFile };
 
   const executable = resolveOpencodeExecutable();
   check("opencodeResolved", Boolean(executable), executable);
@@ -813,13 +802,6 @@ try {
     typeof guiBundle.revision === "string" && guiBundle.revision.trim().length > 0,
     guiBundle.revision,
   );
-  const servedOptions = guiBundle.options;
-  check(
-    "bundleOptions",
-    servedOptions && typeof servedOptions === "object" && servedOptions.gui?.enabled === true,
-    servedOptions,
-  );
-
   const localBundleCode = readFileSync(bundlePath, "utf8");
   const servedBundleMatches = guiBundle.code === localBundleCode;
   check("servedBundleMatches", servedBundleMatches, {
@@ -933,7 +915,7 @@ try {
   };
   const ctx = {
     id: PLUGIN_ID,
-    options: servedOptions,
+    options: {},
     signal: pluginAbort.signal,
     client: liveClient,
     stores: {
@@ -1067,12 +1049,16 @@ try {
     typeof settingsSnapshotRaw.overrides === "object" &&
     settingsSnapshotRaw.quotaBridgeToken &&
     typeof settingsSnapshotRaw.quotaBridgeToken === "object" &&
+    settingsSnapshotRaw.quotaBridgePort &&
+    typeof settingsSnapshotRaw.quotaBridgePort === "object" &&
     Array.isArray(settingsSnapshotRaw.availableMcpServers) &&
     typeof settingsSnapshotRaw.updatedAt === "number";
   check("settingsRpcOk", Boolean(snapshotValid), snapshotValid ? {
     effectiveGui: settingsSnapshotRaw.effective.gui,
     overrides: settingsSnapshotRaw.overrides,
     quotaBridgeToken: settingsSnapshotRaw.quotaBridgeToken,
+    quotaBridgePort: settingsSnapshotRaw.quotaBridgePort,
+    legacyOptionsNotice: settingsSnapshotRaw.legacyOptionsNotice,
     availableMcpServers: settingsSnapshotRaw.availableMcpServers.length,
     updatedAt: settingsSnapshotRaw.updatedAt,
   } : settingsSnapshotRaw);
@@ -1117,28 +1103,39 @@ try {
   const authRow = rowByTitle(initialLayout, "Bridges & Authentication", "Fallback authentication method");
   const autoCheckRow = rowByTitle(initialLayout, "Updates", "Automatic update checks");
   const quotaBridgeRow = rowByTitle(initialLayout, "Quota Bridge", "Enable local quota bridge");
+  const quotaPortRow = rowByTitle(initialLayout, "Quota Bridge", "Quota bridge port");
   const quotaTokenRow = rowByTitle(initialLayout, "Quota Bridge", "Quota bridge Bearer token");
   const resetRow = rowByTitle(initialLayout, "Reset", "Reset Antigravity settings");
   const noMcpRow = rowByTitle(initialLayout, "Code Mode MCP Access", "No OpenCode MCP servers detected");
+  const defaults = settingsSnapshotRaw.effective;
   const syncOk =
     quotaPillRow?.children?.checked === true &&
-    skillsRow?.children?.checked === false &&
-    codeModeRow?.children?.checked === false &&
-    authRow?.children?.value === "oauth-personal" &&
-    autoCheckRow?.children?.checked === false &&
-    quotaBridgeRow?.children?.checked === false &&
+    skillsRow?.children?.checked === true &&
+    codeModeRow?.children?.checked === true &&
+    authRow?.children?.value === "" &&
+    autoCheckRow?.children?.checked === true &&
+    quotaBridgeRow?.children?.checked === true &&
+    typeof quotaPortRow?.description === "string" &&
+    quotaPortRow.description.includes("Automatic ephemeral loopback port") &&
     typeof quotaTokenRow?.description === "string" &&
     quotaTokenRow.description.includes("No static token configured") &&
     typeof resetRow?.description === "string" &&
     resetRow.description.includes("No saved overrides") &&
     Boolean(noMcpRow) &&
-    settingsSnapshotRaw.effective.gui.quotaPill === true &&
-    settingsSnapshotRaw.effective.skills === false &&
-    settingsSnapshotRaw.effective.worktrees === false &&
-    settingsSnapshotRaw.effective.codeMode.enabled === false &&
-    settingsSnapshotRaw.effective.mcpForward.enabled === false &&
-    settingsSnapshotRaw.effective.quotaBridge.enabled === false &&
-    settingsSnapshotRaw.effective.tui.commands === false;
+    defaults.gui.quotaPill === true &&
+    defaults.skills === true &&
+    defaults.worktrees === true &&
+    defaults.codeMode.enabled === true &&
+    defaults.mcpForward.enabled === true &&
+    defaults.quotaBridge.enabled === true &&
+    defaults.quotaBridge.port === 0 &&
+    defaults.tui.commands === true &&
+    defaults.updates.autoCheck === true &&
+    settingsSnapshotRaw.quotaBridgePort.port === 0 &&
+    settingsSnapshotRaw.quotaBridgePort.source === "default" &&
+    settingsSnapshotRaw.quotaBridgePort.readOnly === false &&
+    settingsSnapshotRaw.legacyOptionsNotice === undefined &&
+    Object.keys(settingsSnapshotRaw.overrides).length === 0;
   check("settingsSyncMatches", Boolean(syncOk), {
     quotaPill: quotaPillRow?.children?.checked,
     skills: skillsRow?.children?.checked,
@@ -1146,9 +1143,13 @@ try {
     authMethod: authRow?.children?.value,
     autoCheck: autoCheckRow?.children?.checked,
     quotaBridge: quotaBridgeRow?.children?.checked,
+    quotaPortDescription: quotaPortRow?.description,
     quotaTokenDescription: quotaTokenRow?.description,
     resetDescription: resetRow?.description,
     noMcpRow: Boolean(noMcpRow),
+    quotaBridgePort: settingsSnapshotRaw.quotaBridgePort,
+    legacyOptionsNotice: settingsSnapshotRaw.legacyOptionsNotice,
+    overrides: settingsSnapshotRaw.overrides,
   });
 
   const pill = pills[0];
@@ -1261,15 +1262,42 @@ try {
   const resetResponse = await invokeLiveRpc("resetSettings", {});
   const resetEvent = await resetWait;
   const afterReset = await invokeLiveRpc("getSettings", {});
-  const overridesCleared =
+  const resetDefaults =
     afterReset?.overrides &&
     typeof afterReset.overrides === "object" &&
-    Object.keys(afterReset.overrides).length === 0;
-  check("settingsResetOk", Boolean(overridesCleared), {
+    Object.keys(afterReset.overrides).length === 0 &&
+    afterReset.effective.gui.quotaPill === true &&
+    afterReset.effective.gui.commands === true &&
+    afterReset.effective.tui.commands === true &&
+    afterReset.effective.updates.autoCheck === true &&
+    afterReset.effective.codeMode.enabled === true &&
+    afterReset.effective.mcpForward.enabled === true &&
+    afterReset.effective.skills === true &&
+    afterReset.effective.worktrees === true &&
+    afterReset.effective.quotaBridge.enabled === true &&
+    afterReset.effective.quotaBridge.port === 0 &&
+    afterReset.quotaBridgePort.port === 0 &&
+    afterReset.quotaBridgePort.source === "default" &&
+    afterReset.quotaBridgePort.readOnly === false &&
+    afterReset.legacyOptionsNotice === undefined;
+  check("settingsResetOk", Boolean(resetDefaults), {
     overrides: afterReset?.overrides,
+    effective: afterReset?.effective,
+    quotaBridgePort: afterReset?.quotaBridgePort,
+    legacyOptionsNotice: afterReset?.legacyOptionsNotice,
     changedKeys: resetResponse?.changedKeys,
     requiresRefresh: resetResponse?.requiresRefresh,
     eventReceived: Boolean(resetEvent),
+  });
+
+  const resetRenderOk = await flushUntil(() => {
+    const layout = renderSettings();
+    const portRow = rowByTitle(layout, "Quota Bridge", "Quota bridge port");
+    const pillRow = rowByTitle(layout, "Desktop & TUI", "Desktop quota pill");
+    return Boolean(portRow?.description?.includes("Automatic ephemeral loopback port")) && pillRow?.children?.checked === true;
+  }, 20_000);
+  check("settingsResetRenderOk", resetRenderOk, {
+    sectionTitles: sectionTitles(renderSettings()),
   });
 
   let statusRpc: any;

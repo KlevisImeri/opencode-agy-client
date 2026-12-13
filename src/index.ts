@@ -5,6 +5,8 @@ import { SubagentBroker } from "./subagent-broker.js";
 import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
 import {
   isValidQuotaBridgeToken,
+  parseEnvQuotaBridgePort,
+  QUOTA_BRIDGE_PORT_ENV,
   QUOTA_BRIDGE_TOKEN_ENV,
   startAgyQuotaBridge,
   toQuotaV1Payload,
@@ -45,12 +47,16 @@ import {
   buildAvailableMcpServers,
   createSettingsMutationQueue,
   diffEffectiveSettings,
+  hasLegacyPluginOptions,
+  importLegacyPluginOptions,
   mergeEffectiveSettings,
-  parseBasePluginSettings,
+  mergeImportedOverrides,
   pruneEmptyOverrides,
   REFRESH_REQUIRED_SETTING_KEYS,
+  resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
   sanitizeStoredOverrides,
+  SETTINGS_MIGRATED_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
   toBridgeCodeModeOptions,
   toBridgeMcpForwardOptions,
@@ -172,18 +178,45 @@ export default Plugin.define({
   async setup(ctx: OpenCodePluginContext) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts: Record<string, any> = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
-    const baseSettings = parseBasePluginSettings(rawOpts);
+    const readStorage = async (key: string): Promise<unknown> =>
+      typeof ctx.storage?.get === "function" ? await ctx.storage.get(key).catch(() => undefined) : undefined;
+    const writeStorage = async (key: string, value: unknown): Promise<void> => {
+      if (typeof ctx.storage?.set === "function") {
+        await ctx.storage.set(key, value as any);
+      }
+    };
+    const readExternalEnvQuotaPort = (): number | undefined =>
+      parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]);
+
     let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(
-      typeof ctx.storage?.get === "function" ? await ctx.storage.get(SETTINGS_STORAGE_KEY).catch(() => undefined) : undefined,
+      await readStorage(SETTINGS_STORAGE_KEY),
     );
-    let effectiveSettings: AgyEffectiveSettings = mergeEffectiveSettings(baseSettings, storedOverrides);
+    const legacyPresent = hasLegacyPluginOptions(rawOpts);
+    const migratedMarker = await readStorage(SETTINGS_MIGRATED_STORAGE_KEY);
+    let legacyOptionsNotice: string | undefined;
+    const legacyWarnings: string[] = [];
+    if (!migratedMarker && legacyPresent) {
+      const { imported, warnings } = importLegacyPluginOptions(rawOpts);
+      const merged = mergeImportedOverrides(storedOverrides, imported);
+      if (Object.keys(merged).length > 0) {
+        storedOverrides = merged;
+        await writeStorage(SETTINGS_STORAGE_KEY, merged);
+      }
+      await writeStorage(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 });
+      legacyOptionsNotice =
+        "Plugin options from opencode.json(c) were imported into Antigravity Settings. You can remove the options block from opencode.json(c); it is no longer read.";
+      legacyWarnings.push(...warnings);
+    } else if (legacyPresent) {
+      legacyOptionsNotice =
+        "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings and remove the options block from opencode.json(c).";
+    }
+    let effectiveSettings: AgyEffectiveSettings = mergeEffectiveSettings(
+      storedOverrides,
+      readExternalEnvQuotaPort(),
+    );
     let settingsUpdatedAt = Date.now();
     const getEffectiveTuiOptions = () => ({
-      enabled:
-        baseSettings.tuiBaseEnabled ||
-        effectiveSettings.tui.commands ||
-        effectiveSettings.tui.sidebar ||
-        effectiveSettings.tui.quotaIndicator !== false,
+      enabled: true,
       commands: effectiveSettings.tui.commands,
       quotaIndicator: effectiveSettings.tui.quotaIndicator,
       sidebar: effectiveSettings.tui.sidebar,
@@ -350,35 +383,20 @@ export default Plugin.define({
       worktrees: effectiveSettings.worktrees,
     });
     bridgeRef = bridge;
+    if (legacyOptionsNotice) {
+      bridge.addStartupWarning("config", legacyOptionsNotice);
+    }
+    for (const warning of legacyWarnings) {
+      bridge.addStartupWarning("quota bridge", warning);
+    }
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
     });
     await bridge.refreshCodeModeWebsearchState().catch(() => {});
 
-    const quotaBridgeRaw =
-      rawOpts.quotaBridge && typeof rawOpts.quotaBridge === "object" ? (rawOpts.quotaBridge as Record<string, unknown>) : undefined;
-    let quotaBridgePort: number | undefined;
-    if (quotaBridgeRaw && quotaBridgeRaw.port !== undefined) {
-      const p = quotaBridgeRaw.port;
-      if (typeof p === "number" && Number.isInteger(p) && p >= 0 && p <= 65535) {
-        quotaBridgePort = p;
-      } else {
-        const shown = typeof p === "string" || typeof p === "number" ? ` "${scrubSecrets(String(p))}"` : "";
-        bridge.addStartupWarning(
-          "quota bridge",
-          `Invalid quotaBridge.port${shown}; ignoring it and using the default port resolution.`,
-        );
-      }
-    }
-    if (quotaBridgeRaw && quotaBridgeRaw.token !== undefined) {
-      const t = quotaBridgeRaw.token;
-      if (!isValidQuotaBridgeToken(t)) {
-        bridge.addStartupWarning("quota bridge", "Invalid quotaBridge.token; ignoring it and using the default token resolution.");
-      }
-    }
-
     let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined;
     let appliedQuotaBridgeExplicitToken: string | undefined;
+    let appliedQuotaBridgeExplicitPort: number | undefined;
     const getExternalEnvQuotaToken = (): string | undefined => {
       const raw = process.env[QUOTA_BRIDGE_TOKEN_ENV];
       if (!isValidQuotaBridgeToken(raw)) return undefined;
@@ -388,14 +406,19 @@ export default Plugin.define({
     const reconcileQuotaBridge = async (options?: { readonly recordStartupWarning?: boolean }): Promise<void> => {
       const enabled = effectiveSettings.quotaBridge.enabled;
       const externalEnvToken = getExternalEnvQuotaToken();
-      const tokenState = resolveQuotaBridgeTokenState(baseSettings, storedOverrides, externalEnvToken);
+      const tokenState = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken);
       const desiredExplicitToken = externalEnvToken ? undefined : tokenState.effectiveToken;
+      const externalEnvPort = readExternalEnvQuotaPort();
+      const portState = resolveQuotaBridgePortState(storedOverrides, externalEnvPort);
+      const desiredExplicitPort =
+        externalEnvPort !== undefined ? undefined : portState.effectivePort > 0 ? portState.effectivePort : undefined;
 
       if (!enabled) {
         if (quotaBridgeHandle) {
           const prev = quotaBridgeHandle;
           quotaBridgeHandle = undefined;
           appliedQuotaBridgeExplicitToken = undefined;
+          appliedQuotaBridgeExplicitPort = undefined;
           await prev.close().catch(() => {});
         }
         bridge.setQuotaBridgeInfo({ enabled: false, active: false });
@@ -405,13 +428,15 @@ export default Plugin.define({
       const needsRestart =
         !quotaBridgeHandle ||
         !quotaBridgeHandle.active ||
-        appliedQuotaBridgeExplicitToken !== desiredExplicitToken;
+        appliedQuotaBridgeExplicitToken !== desiredExplicitToken ||
+        appliedQuotaBridgeExplicitPort !== desiredExplicitPort;
       if (!needsRestart) return;
 
       if (quotaBridgeHandle) {
         const prev = quotaBridgeHandle;
         quotaBridgeHandle = undefined;
         appliedQuotaBridgeExplicitToken = undefined;
+        appliedQuotaBridgeExplicitPort = undefined;
         await prev.close().catch(() => {});
       }
       if (stopped) return;
@@ -434,7 +459,7 @@ export default Plugin.define({
               apiKey: auth?.apiKey,
             });
           },
-          port: quotaBridgePort,
+          port: desiredExplicitPort,
           token: desiredExplicitToken,
         });
         if (stopped) {
@@ -443,6 +468,7 @@ export default Plugin.define({
         }
         quotaBridgeHandle = handle;
         appliedQuotaBridgeExplicitToken = desiredExplicitToken;
+        appliedQuotaBridgeExplicitPort = desiredExplicitPort;
         bridge.setQuotaBridgeInfo({
           enabled: true,
           active: handle.active,
@@ -831,12 +857,16 @@ export default Plugin.define({
 
     const buildCurrentSettingsSnapshot = async (): Promise<AgySettingsSnapshot> => {
       const externalEnvToken = getExternalEnvQuotaToken();
-      const tokenState = resolveQuotaBridgeTokenState(baseSettings, storedOverrides, externalEnvToken);
+      const externalEnvPort = readExternalEnvQuotaPort();
+      const tokenState = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken);
+      const portState = resolveQuotaBridgePortState(storedOverrides, externalEnvPort);
       const availableMcpServers = await loadAvailableMcpServers();
       return {
-        effective: mergeEffectiveSettings(baseSettings, storedOverrides),
+        effective: mergeEffectiveSettings(storedOverrides, externalEnvPort),
         overrides: toPublicOverrides(storedOverrides),
         quotaBridgeToken: tokenState.info,
+        quotaBridgePort: portState.info,
+        ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
         availableMcpServers,
         updatedAt: settingsUpdatedAt,
       };
@@ -861,11 +891,12 @@ export default Plugin.define({
       nextOverridesRaw: StoredSettingsOverrides,
     ): Promise<{ readonly snapshot: AgySettingsSnapshot; readonly requiresRefresh: boolean; readonly changedKeys: string[] }> => {
       const externalEnvToken = getExternalEnvQuotaToken();
+      const externalEnvPort = readExternalEnvQuotaPort();
       const prevEffective = effectiveSettings;
-      const prevToken = resolveQuotaBridgeTokenState(baseSettings, storedOverrides, externalEnvToken).effectiveToken;
+      const prevToken = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken).effectiveToken;
       const nextOverrides = pruneEmptyOverrides(nextOverridesRaw);
-      const nextEffective = mergeEffectiveSettings(baseSettings, nextOverrides);
-      const nextToken = resolveQuotaBridgeTokenState(baseSettings, nextOverrides, externalEnvToken).effectiveToken;
+      const nextEffective = mergeEffectiveSettings(nextOverrides, externalEnvPort);
+      const nextToken = resolveQuotaBridgeTokenState(nextOverrides, externalEnvToken).effectiveToken;
       const changedKeys = diffEffectiveSettings(prevEffective, nextEffective, prevToken, nextToken);
       const overridesChanged = !areStoredOverridesEqual(storedOverrides, nextOverrides);
       const snapshotChanged = changedKeys.length > 0 || overridesChanged;
@@ -887,7 +918,11 @@ export default Plugin.define({
           worktrees: effectiveSettings.worktrees,
         });
       }
-      if (changedKeys.includes("quotaBridge.enabled") || changedKeys.includes("quotaBridge.token")) {
+      if (
+        changedKeys.includes("quotaBridge.enabled") ||
+        changedKeys.includes("quotaBridge.token") ||
+        changedKeys.includes("quotaBridge.port")
+      ) {
         await reconcileQuotaBridge();
       }
 
@@ -985,7 +1020,12 @@ export default Plugin.define({
           },
           updateSettings: async (input: any, rpcContext: any) =>
             runSettingsMutation(rpcContext, (current) =>
-              applyPatchToOverrides(current, input as AgyUpdateSettingsInput, getExternalEnvQuotaToken),
+              applyPatchToOverrides(
+                current,
+                input as AgyUpdateSettingsInput,
+                getExternalEnvQuotaToken,
+                readExternalEnvQuotaPort,
+              ),
             ),
           resetSettings: async (input: any, rpcContext: any) =>
             runSettingsMutation(rpcContext, (current) =>

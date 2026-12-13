@@ -57,6 +57,7 @@ import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
 import { startAgyQuotaBridge } from "../src/quota-bridge.js";
 import { AgyRpc } from "../src/rpc.js";
+import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 import {
   formatQuotaSidebar,
   formatRpcError,
@@ -1771,9 +1772,16 @@ describe("synchronous session fork hook", () => {
     readonly onForkHookRegister?: () => void | Promise<void>;
   }) {
     const sessionHooks = new Map<string, Array<(input: any) => any>>();
+    options.storage.data.set(SETTINGS_STORAGE_KEY, {
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      quotaBridge: { enabled: false },
+    });
+    options.storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
     const ctx: any = {
       location: { directory: options.root, project: { id: "proj_fork_test" } },
-      options: { codeMode: false, skills: false, worktrees: false, quotaBridge: { enabled: false } },
+      options: {},
       storage: options.storage,
       provider: {
         transform: async (fn: any) => {
@@ -1970,7 +1978,9 @@ describe("synchronous session fork hook", () => {
 
         expect(liveParent.forkCalls).toHaveLength(0);
         expect(closedParent.forkCalls).toHaveLength(0);
-        expect(storage.data.size).toBe(0);
+        expect([...storage.data.keys()].sort()).toEqual(
+          [SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY].sort(),
+        );
 
         // Plugin setup stays resilient if ctx.session.hook("fork", ...) rejects.
         const throwingFixture = createPluginSetupFixture({

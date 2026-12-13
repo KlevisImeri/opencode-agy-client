@@ -18,6 +18,7 @@ import {
   combineAbortSignals,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
+  formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
   isSameGuiServerConnection,
   parseQuotaRequestKey,
@@ -40,6 +41,7 @@ import {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   subscribeAgyRpcEvents,
+  validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
   type QuotaEntryLike,
 } from "../src/tui-helpers.js";
@@ -707,20 +709,27 @@ describe("GUI pure helpers", () => {
 
     expect(
       formatQuotaBridgeTokenDescription({
-        configured: true,
-        source: "config",
-        readOnly: false,
-        masked: "cfg1…8888",
-      }),
-    ).toContain("Configured via opencode.jsonc (cfg1…8888)");
-
-    expect(
-      formatQuotaBridgeTokenDescription({
         configured: false,
         source: "none",
         readOnly: false,
       }),
     ).toContain("auto-generated ephemeral token");
+
+    expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toContain(
+      "Automatic ephemeral loopback port",
+    );
+    expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toContain(
+      "Pinned to loopback port 47921",
+    );
+    expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toContain(
+      "Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
+    );
+
+    expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
+    expect(validateQuotaBridgePortInput("0")).toEqual({ ok: true, port: null });
+    expect(validateQuotaBridgePortInput("47921")).toEqual({ ok: true, port: 47921 });
+    expect(validateQuotaBridgePortInput("65536").ok).toBe(false);
+    expect(validateQuotaBridgePortInput("nope").ok).toBe(false);
 
     const shortCheck = validateQuotaBridgeTokenInput("too-short");
     expect(shortCheck.ok).toBe(false);
@@ -754,12 +763,14 @@ describe("GUI pure helpers", () => {
         codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
         skills: true,
         worktrees: false,
-        quotaBridge: { enabled: true },
+        quotaBridge: { enabled: true, port: 0 },
         authMethod: "oauth-personal",
         mcpForward: { enabled: true, allow: ["remote-api"], deny: [] },
       },
       overrides: { gui: { commands: false } },
       quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd…1234" },
+      quotaBridgePort: { port: 47921, source: "storage", readOnly: false },
+      legacyOptionsNotice: "Plugin options in opencode.json(c) are no longer read.",
       availableMcpServers: [
         { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
       ],
@@ -768,7 +779,10 @@ describe("GUI pure helpers", () => {
 
     const parsed = parseSettingsSnapshot(rawSnapshot);
     expect(parsed?.effective.gui.commands).toBe(false);
+    expect(parsed?.effective.quotaBridge.port).toBe(0);
     expect(parsed?.quotaBridgeToken.masked).toBe("abcd…1234");
+    expect(parsed?.quotaBridgePort).toEqual({ port: 47921, source: "storage", readOnly: false });
+    expect(parsed?.legacyOptionsNotice).toContain("no longer read");
     expect(parseSettingsSnapshot({})).toBeUndefined();
 
     const parsedEvent = parseSettingsChangedEvent({
@@ -1681,14 +1695,14 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     seqAbort.abort();
     if (typeof seqCleanup === "function") seqCleanup();
 
-    // 7. opencode.jsonc updates.autoCheck: false wins over a stored autoCheck: true on cold start
+    // 7. Saved update prefs (not legacy opencode.jsonc options) gate the cold-start auto-check
     const localAutoAbort = new AbortController();
     const localAutoCalls: string[] = [];
     const localAutoToasts: any[] = [];
-    const localAutoPrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const localAutoPrefs = { autoCheck: false, lastCheckedAt: 0 };
     const localAutoCleanup = pluginDef.setup({
       ...ctx,
-      options: { updates: { autoCheck: false } },
+      options: { updates: { autoCheck: true } },
       signal: localAutoAbort.signal,
       stores: {
         updatePrefs: {
@@ -1736,7 +1750,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     localAutoAbort.abort();
     if (typeof localAutoCleanup === "function") localAutoCleanup();
 
-    // gui: false disables command and pill registration
+    // Legacy `gui: false` options no longer disable command and pill registration; saved settings do.
     const disabledCommands: any[] = [];
     const disabledPills: any[] = [];
     pluginDef.setup({
@@ -1748,8 +1762,8 @@ describe("GUI entrypoint bundle and runtime contract", () => {
         return () => {};
       },
     });
-    expect(disabledCommands).toEqual([]);
-    expect(disabledPills).toEqual([]);
+    expect(disabledCommands).toHaveLength(6);
+    expect(disabledPills).toHaveLength(1);
   });
 
   test("evaluated CJS bundle registers Antigravity SettingsPage, handles live settings_changed, MCP allowlists, token hygiene, and resetSettings", async () => {
@@ -1832,21 +1846,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     new Function("require", "exports", "module", code)(fakeRequire, fakeModule.exports, fakeModule);
     const pluginDef = fakeModule.exports.default;
 
-    // 1. gui: false skips SettingsPage registration too
-    const disabledPages: any[] = [];
-    pluginDef.setup({
-      id: "opencode-agy-client",
-      options: { gui: false },
-      signal: new AbortController().signal,
-      client: { rpc: () => ({}) },
-      add: (registry: any, item: any) => {
-        if (registry === SettingsPageToken) disabledPages.push(item);
-        return () => {};
-      },
-    });
-    expect(disabledPages).toEqual([]);
-
-    // 2. SettingsPage remains reachable when gui.quotaPill and gui.commands are initially false
+    // SettingsPage registers even when gui.quotaPill and gui.commands are initially false
     const listeners = new Map<string, Set<(event: any) => void>>();
     const dataStream = {
       on(type: string, handler: (event: any) => void) {
@@ -1873,7 +1873,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
         codeMode: { enabled: true, mcpAllow: ["docs", "stale-mcp"], mcpDeny: [] },
         skills: true,
         worktrees: true,
-        quotaBridge: { enabled: true },
+        quotaBridge: { enabled: true, port: 0 },
         authMethod: "",
         mcpForward: { enabled: false, allow: [], deny: [] },
       },
@@ -1884,6 +1884,11 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       quotaBridgeToken: {
         configured: false,
         source: "none",
+        readOnly: false,
+      },
+      quotaBridgePort: {
+        port: 0,
+        source: "default",
         readOnly: false,
       },
       availableMcpServers: [
@@ -1935,6 +1940,26 @@ describe("GUI entrypoint bundle and runtime contract", () => {
             changedKeys.push("codeMode.mcpAllow");
             requiresRefresh = true;
           }
+          if (input.quotaBridge?.port !== undefined) {
+            if (input.quotaBridge.port === null || input.quotaBridge.port === 0) {
+              serverSnapshot.effective.quotaBridge.port = 0;
+              serverSnapshot.quotaBridgePort = { port: 0, source: "default", readOnly: false };
+              if (serverSnapshot.overrides.quotaBridge) {
+                delete serverSnapshot.overrides.quotaBridge.port;
+                if (Object.keys(serverSnapshot.overrides.quotaBridge).length === 0) {
+                  delete serverSnapshot.overrides.quotaBridge;
+                }
+              }
+            } else {
+              serverSnapshot.effective.quotaBridge.port = input.quotaBridge.port;
+              serverSnapshot.quotaBridgePort = { port: input.quotaBridge.port, source: "storage", readOnly: false };
+              serverSnapshot.overrides.quotaBridge = {
+                ...(serverSnapshot.overrides.quotaBridge ?? {}),
+                port: input.quotaBridge.port,
+              };
+            }
+            changedKeys.push("quotaBridge.port");
+          }
           if (input.quotaBridge?.token !== undefined) {
             if (input.quotaBridge.token === null || input.quotaBridge.token === "") {
               serverSnapshot.quotaBridgeToken = { configured: false, source: "none", readOnly: false };
@@ -1962,12 +1987,15 @@ describe("GUI entrypoint bundle and runtime contract", () => {
           serverSnapshot.overrides = {};
           serverSnapshot.effective.gui = { quotaPill: true, commands: true };
           serverSnapshot.effective.codeMode.mcpAllow = [];
+          serverSnapshot.effective.quotaBridge = { enabled: true, port: 0 };
+          serverSnapshot.quotaBridgePort = { port: 0, source: "default", readOnly: false };
           serverSnapshot.quotaBridgeToken = { configured: false, source: "none", readOnly: false };
+          delete serverSnapshot.legacyOptionsNotice;
           serverSnapshot.updatedAt += 1;
           return {
             ...structuredClone(serverSnapshot),
             requiresRefresh: true,
-            changedKeys: ["gui.quotaPill", "gui.commands", "codeMode.mcpAllow"],
+            changedKeys: ["gui.quotaPill", "gui.commands", "codeMode.mcpAllow", "quotaBridge.port"],
           };
         },
       }),
@@ -2009,7 +2037,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     const cleanup = pluginDef.setup({
       id: "opencode-agy-client",
-      options: { gui: { quotaPill: false, commands: false } },
+      options: {},
       signal: abortController.signal,
       client: mockClient,
       icons: { antigravity: BRAND_ICON },
@@ -2063,16 +2091,16 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(settingsPages[0].icon).toBe(BRAND_ICON);
     expect(settingsPages[0].entries).toEqual(AGY_SETTINGS_SEARCH_ENTRIES);
 
-    // Initially commands are disabled and pill is hidden
-    expect(commands[0].enabled).toBe(false);
-    expect(pills[0].show({ session, screen })).toBeUndefined();
-
     // Flush keyed subscription so settings_changed listener attaches and initial getSettings runs
     flushKeyed();
     await Promise.resolve();
     await Promise.resolve();
     expect(listeners.has(AGY_RPC_EVENT_TYPES.settingsChanged)).toBe(true);
     expect(rpcLog.some((c) => c.method === "getSettings")).toBe(true);
+
+    // Saved settings (not plugin options) disable commands and hide the pill
+    expect(commands[0].enabled).toBe(false);
+    expect(pills[0].show({ session, screen })).toBeUndefined();
 
     // Live settings_changed immediately enables commands, shows ComposerPill, and syncs updates.autoCheck
     dataStream.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
@@ -2156,6 +2184,53 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     await Promise.resolve();
     expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { token: null } });
 
+    // Quota bridge port renders, validates, saves, and clears cleanly
+    const portRow = findRow("Quota Bridge", "Quota bridge port");
+    expect(portRow.description).toContain("Automatic ephemeral loopback port");
+    const [portInput, portSave] = portRow.children;
+    expect(portInput.kind).toBe("TextInput");
+    expect(portInput.invalid).toBe(false);
+    expect(portSave.disabled).toBe(false);
+    portInput.onInput("65536");
+    expect(portInput.invalid).toBe(true);
+    expect(portSave.disabled).toBe(true);
+    portInput.onInput("47921");
+    expect(portInput.invalid).toBe(false);
+    expect(portSave.disabled).toBe(false);
+    portSave.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { port: 47921 } });
+    expect(memoryStores.get("agy-quota-state-v2").portDraft).toBe("");
+    const pinnedPortRow = findRow("Quota Bridge", "Quota bridge port");
+    expect(pinnedPortRow.description).toContain("Pinned to loopback port 47921");
+    expect(pinnedPortRow.children[0].placeholder).toBe("47921 (override)");
+
+    const pinnedPortInput = pinnedPortRow.children[0];
+    pinnedPortInput.onInput("0");
+    pinnedPortRow.children[1].onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { port: null } });
+    expect(findRow("Quota Bridge", "Quota bridge port").description).toContain(
+      "Automatic ephemeral loopback port",
+    );
+
+    // Legacy opencode.json(c) options notice renders in the SettingsPage Notice section
+    serverSnapshot.legacyOptionsNotice =
+      "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings.";
+    dataStream.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: { ...structuredClone(serverSnapshot), requiresRefresh: false, changedKeys: [] },
+    });
+    expect(
+      findSection("Notice")?.children?.some(
+        (r: any) =>
+          r.title === "Legacy plugin options" &&
+          r.description === "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings.",
+      ),
+    ).toBe(true);
+
     // Read-only env-locked token renders disabled TextInput with no Save/Clear buttons
     dataStream.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
       type: AGY_RPC_EVENT_TYPES.settingsChanged,
@@ -2205,6 +2280,10 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(rpcLog.some((c) => c.method === "resetSettings")).toBe(true);
+    expect(findRow("Quota Bridge", "Quota bridge port").description).toContain("Automatic ephemeral loopback port");
+    expect(
+      findSection("Notice")?.children?.some((r: any) => r.title === "Legacy plugin options"),
+    ).not.toBe(true);
 
     abortController.abort();
     if (typeof cleanup === "function") cleanup();

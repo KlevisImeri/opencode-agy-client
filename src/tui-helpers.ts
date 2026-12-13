@@ -14,6 +14,8 @@ import {
   type AgyBlockKind,
   type AgyBlockState,
   type AgyEffectiveSettings,
+  type AgyQuotaBridgePortInfo,
+  type AgyQuotaBridgePortSource,
   type AgyQuotaBridgeTokenInfo,
   type AgyQuotaBridgeTokenSource,
   type AgyQuotaIndicatorSetting,
@@ -772,8 +774,8 @@ export function findAgyPluginInstall(plugins: unknown): AgyPluginInstallInfo {
 }
 
 /**
- * Reads `updates.autoCheck` from the raw plugin options so cold starts honor
- * `opencode.jsonc` before (or without) a successful `getSettings` reply.
+ * Reads `updates.autoCheck` from a legacy plugin options object. Startup no longer reads
+ * plugin options; `AgyRpc` settings values drive automatic update checks.
  */
 export function resolveLocalAutoCheckOption(rawOptions: unknown): boolean | undefined {
   if (!isRecord(rawOptions)) return undefined;
@@ -947,6 +949,7 @@ export type SettingsRowId =
   | "skills"
   | "worktrees"
   | "quotaBridge.enabled"
+  | "quotaBridge.port"
   | "authMethod"
   | "quotaBridge.token"
   | "quotaBridge.token.clear"
@@ -993,16 +996,25 @@ interface QuotaBridgeTokenView {
   readonly canClear: boolean;
 }
 
+interface QuotaBridgePortView {
+  readonly valueText: string;
+  readonly description: string;
+  readonly canEdit: boolean;
+}
+
 const VALID_SETTINGS_ERROR_CODES = new Set<AgySettingsErrorCode>([
   "token_env_locked",
   "invalid_token",
+  "port_env_locked",
+  "invalid_port",
   "invalid_auth_method",
   "invalid_input",
   "storage_failed",
 ]);
 
 const VALID_AUTH_METHODS = new Set<AgyAuthMethodSetting>(AUTH_METHOD_OPTIONS);
-const VALID_TOKEN_SOURCES = new Set<AgyQuotaBridgeTokenSource>(["env", "storage", "config", "none"]);
+const VALID_TOKEN_SOURCES = new Set<AgyQuotaBridgeTokenSource>(["env", "storage", "none"]);
+const VALID_PORT_SOURCES = new Set<AgyQuotaBridgePortSource>(["env", "storage", "default"]);
 const VALID_MCP_TYPES = new Set<AgyAvailableMcpServerType>(["local", "remote", "unknown"]);
 const VALID_MCP_STATUSES = new Set<AgyAvailableMcpServerStatus>([
   "connected",
@@ -1016,6 +1028,10 @@ const VALID_MCP_STATUSES = new Set<AgyAvailableMcpServerStatus>([
 function parseQuotaIndicator(raw: unknown): AgyQuotaIndicatorSetting {
   if (raw === true || raw === false || raw === "auto") return raw;
   return "auto";
+}
+
+function parseQuotaBridgePortNumber(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : undefined;
 }
 
 function parseAuthMethod(raw: unknown): AgyAuthMethodSetting {
@@ -1070,6 +1086,7 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
     worktrees: raw.worktrees !== false,
     quotaBridge: {
       enabled: quotaBridge.enabled !== false,
+      port: parseQuotaBridgePortNumber(quotaBridge.port) ?? 0,
     },
     authMethod: parseAuthMethod(raw.authMethod),
     mcpForward: {
@@ -1111,6 +1128,8 @@ function parseSettingsOverrides(raw: unknown): AgySettingsOverrides {
   if (isRecord(raw.quotaBridge)) {
     const quotaBridge: Record<string, unknown> = {};
     if (typeof raw.quotaBridge.enabled === "boolean") quotaBridge.enabled = raw.quotaBridge.enabled;
+    const port = parseQuotaBridgePortNumber(raw.quotaBridge.port);
+    if (port !== undefined && port >= 1) quotaBridge.port = port;
     if (typeof raw.quotaBridge.hasTokenOverride === "boolean") {
       quotaBridge.hasTokenOverride = raw.quotaBridge.hasTokenOverride;
     }
@@ -1170,6 +1189,19 @@ function parseQuotaBridgeTokenInfo(raw: unknown): AgyQuotaBridgeTokenInfo {
   };
 }
 
+function parseQuotaBridgePortInfo(raw: unknown): AgyQuotaBridgePortInfo {
+  const record = isRecord(raw) ? raw : {};
+  const source: AgyQuotaBridgePortSource =
+    typeof record.source === "string" && VALID_PORT_SOURCES.has(record.source as AgyQuotaBridgePortSource)
+      ? (record.source as AgyQuotaBridgePortSource)
+      : "default";
+  return {
+    port: parseQuotaBridgePortNumber(record.port) ?? 0,
+    source,
+    readOnly: record.readOnly === true,
+  };
+}
+
 /** Parses an `AgyRpc.getSettings` response payload into a sanitized `AgySettingsSnapshot`. */
 export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undefined {
   if (!isRecord(raw)) return undefined;
@@ -1178,10 +1210,16 @@ export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undef
   if (!effective) return undefined;
   const updatedAt =
     typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now();
+  const legacyOptionsNotice =
+    typeof payload.legacyOptionsNotice === "string" && payload.legacyOptionsNotice.trim()
+      ? payload.legacyOptionsNotice.trim()
+      : undefined;
   return {
     effective,
     overrides: parseSettingsOverrides(payload.overrides),
     quotaBridgeToken: parseQuotaBridgeTokenInfo(payload.quotaBridgeToken),
+    quotaBridgePort: parseQuotaBridgePortInfo(payload.quotaBridgePort),
+    ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
     availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt,
   };
@@ -1347,20 +1385,48 @@ export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo): Quo
       canClear: true,
     };
   }
-  if (info.source === "config") {
-    return {
-      valueText: `${masked} (config)`,
-      description: "Configured in opencode.jsonc. Press Enter to set a runtime override (min 32 chars).",
-      canEdit: true,
-      canClear: false,
-    };
-  }
   return {
     valueText: "Not configured (ephemeral)",
     description: "Using an auto-generated per-session token. Press Enter to set a persistent token (min 32 chars).",
     canEdit: true,
     canClear: false,
   };
+}
+
+/** Formats Quota Bridge port metadata for TUI display. `0` means an automatic ephemeral port. */
+export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo): QuotaBridgePortView {
+  if (info.readOnly) {
+    return {
+      valueText: `${info.port} (env, read-only)`,
+      description: "Read-only: controlled by OPENCODE_AGY_QUOTA_BRIDGE_PORT environment variable.",
+      canEdit: false,
+    };
+  }
+  if (info.source === "storage") {
+    return {
+      valueText: `${info.port} (override)`,
+      description: "Stored port override. Press Enter to change it (1-65535) or clear it to Auto.",
+      canEdit: true,
+    };
+  }
+  return {
+    valueText: "Auto (ephemeral)",
+    description: "Using an automatic ephemeral loopback port. Press Enter to pin a port from 1 to 65535.",
+    canEdit: true,
+  };
+}
+
+/** Validates a user-entered Quota Bridge port, where empty or `0` clears the override back to Auto. */
+export function validateQuotaBridgePortInput(
+  raw: string,
+): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return { ok: false, message: "Quota Bridge port must be an integer from 1 to 65535 (or empty / 0 for Auto)." };
+  }
+  return { ok: true, port: parsed };
 }
 
 /** Validates a user-entered Quota Bridge token before sending it to `rpc.updateSettings`. */
@@ -1410,6 +1476,12 @@ export function formatSettingsError(err: unknown): string {
     if (code === "invalid_token") {
       return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
     }
+    if (code === "port_env_locked") {
+      return "Quota bridge port is locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT.";
+    }
+    if (code === "invalid_port") {
+      return "Quota bridge port must be an integer from 1 to 65535 (or 0 / empty for Auto).";
+    }
     if (code === "invalid_auth_method") {
       return "Invalid authentication method.";
     }
@@ -1417,6 +1489,9 @@ export function formatSettingsError(err: unknown): string {
   const message = rawDataMsg || formatRpcError(err);
   if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) {
     return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
+  }
+  if (code === "port_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_PORT/i.test(message)) {
+    return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_PORT)`;
   }
   return message;
 }
@@ -1444,6 +1519,7 @@ export function countSettingsOverrides(overrides: AgySettingsOverrides | undefin
   if (overrides.worktrees !== undefined) count += 1;
   if (overrides.quotaBridge) {
     if (overrides.quotaBridge.enabled !== undefined) count += 1;
+    if (overrides.quotaBridge.port !== undefined) count += 1;
     if (overrides.quotaBridge.hasTokenOverride === true) count += 1;
   }
   if (overrides.authMethod !== undefined) count += 1;
@@ -1464,6 +1540,7 @@ export function hasAnySettingsOverride(overrides: AgySettingsOverrides | undefin
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
   const { effective, overrides, quotaBridgeToken } = snapshot;
   const tokenView = formatQuotaBridgeTokenStatus(quotaBridgeToken);
+  const portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
   const hasOverrides = hasAnySettingsOverride(overrides);
 
   const items: SettingsMenuItem[] = [
@@ -1573,6 +1650,15 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     },
     {
       kind: "row",
+      id: "quotaBridge.port",
+      label: "Quota Bridge port",
+      value: portView.valueText,
+      description: portView.description,
+      overridden: overrides.quotaBridge?.port !== undefined,
+      disabled: !portView.canEdit,
+    },
+    {
+      kind: "row",
       id: "quotaBridge.token",
       label: "Quota Bridge token",
       value: tokenView.valueText,
@@ -1588,7 +1674,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
       id: "quotaBridge.token.clear",
       label: "Clear Quota Bridge token override",
       value: "Clear",
-      description: "Remove the stored token override and fall back to opencode.jsonc or an ephemeral token.",
+      description: "Remove the stored token override and fall back to an ephemeral token.",
       danger: true,
     });
   }
@@ -1646,7 +1732,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
       id: "reset.all",
       label: "Reset all overrides",
       value: hasOverrides ? "Reset" : "No overrides",
-      description: "Revert all runtime settings overrides back to opencode.jsonc and defaults.",
+      description: "Revert all runtime settings overrides back to defaults.",
       danger: hasOverrides,
     },
   );

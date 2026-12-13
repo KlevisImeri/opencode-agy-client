@@ -30,13 +30,13 @@ import {
   buildMcpServerRows,
   buildQuotaRequestKey,
   combineAbortSignals,
+  formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
   isSameGuiServerConnection,
   parseQuotaRequestKey,
   parseQuotaResponse,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
-  resolveGuiOptions,
   resolveGuiRpcTarget,
   resolveGuiServerConnection,
   resolveGuiSessionDirectory,
@@ -61,11 +61,11 @@ import {
   parseBlockState,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
-  resolveLocalAutoCheckOption,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
+  validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
   type PluginUpdatePrefs,
   type PluginUpdateStatus,
@@ -105,6 +105,7 @@ interface GuiQuotaMemoryState {
   settingsError?: string;
   settingsNeedsRefresh: boolean;
   tokenDraft: string;
+  portDraft: string;
 }
 
 export default Plugin.define({
@@ -118,9 +119,6 @@ export default Plugin.define({
     }),
   },
   setup(ctx) {
-    const opts = resolveGuiOptions(ctx.options);
-    if (!opts.enabled) return;
-
     const agyIcon = ctx.icons.antigravity;
 
     const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state-v2", {
@@ -133,8 +131,8 @@ export default Plugin.define({
         updateAvailable: false,
         updateStatus: "idle",
         effectiveGui: {
-          quotaPill: opts.quotaPill,
-          commands: opts.commands,
+          quotaPill: true,
+          commands: true,
         },
         settingsSnapshot: undefined,
         settingsLoading: false,
@@ -142,12 +140,13 @@ export default Plugin.define({
         settingsError: undefined,
         settingsNeedsRefresh: false,
         tokenDraft: "",
+        portDraft: "",
       },
     });
 
-    const fallbackUpdatePrefs = { autoCheck: resolveLocalAutoCheckOption(ctx.options) ?? true, lastCheckedAt: 0 };
+    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
     const updatePrefsStore = ctx.stores?.updatePrefs;
-    let autoCheckOverride: boolean | undefined = resolveLocalAutoCheckOption(ctx.options);
+    let autoCheckOverride: boolean | undefined;
     let updateStatus: PluginUpdateStatus = "idle";
     let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -190,11 +189,16 @@ export default Plugin.define({
     }
 
     function isCommandsEnabled(): boolean {
-      return guiState.effectiveGui?.commands ?? opts.commands;
+      return guiState.effectiveGui?.commands ?? true;
     }
 
     function isQuotaPillEnabled(): boolean {
-      return guiState.effectiveGui?.quotaPill ?? opts.quotaPill;
+      return guiState.effectiveGui?.quotaPill ?? true;
+    }
+
+    function currentPortDraft(): string {
+      const value = guiState.portDraft;
+      return typeof value === "string" ? value : "";
     }
 
     const lastQuotaFetchByServer = new Map<string, number>();
@@ -269,7 +273,7 @@ export default Plugin.define({
 
     function applySettingsSnapshot(
       snapshot: AgySettingsSnapshot,
-      options?: { readonly requiresRefresh?: boolean; readonly clearTokenDraft?: boolean },
+      options?: { readonly requiresRefresh?: boolean; readonly clearTokenDraft?: boolean; readonly clearPortDraft?: boolean },
     ): void {
       setUpdatePrefs({ autoCheck: snapshot.effective.updates.autoCheck });
       updateGuiState((draft) => {
@@ -284,6 +288,9 @@ export default Plugin.define({
         }
         if (options?.clearTokenDraft) {
           draft.tokenDraft = "";
+        }
+        if (options?.clearPortDraft) {
+          draft.portDraft = "";
         }
       });
     }
@@ -396,7 +403,7 @@ export default Plugin.define({
 
     async function mutateSettings(
       patch: AgyUpdateSettingsInput,
-      options?: { readonly clearTokenDraft?: boolean; readonly successMessage?: string },
+      options?: { readonly clearTokenDraft?: boolean; readonly clearPortDraft?: boolean; readonly successMessage?: string },
     ): Promise<boolean> {
       if (ctx.signal.aborted || guiState.settingsSaving) return false;
       const target = resolveSettingsTarget(undefined, ctx.signal);
@@ -430,6 +437,7 @@ export default Plugin.define({
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
           clearTokenDraft: options?.clearTokenDraft,
+          clearPortDraft: options?.clearPortDraft,
         });
         if (parsed.requiresRefresh) {
           ctx.toast.show({
@@ -471,7 +479,7 @@ export default Plugin.define({
       const confirmed = await ctx.dialogs.confirm({
         title: "Reset Antigravity settings?",
         description:
-          "This clears all saved Antigravity setting overrides and reverts to opencode.jsonc and defaults.",
+          "This clears all saved Antigravity setting overrides and reverts to built-in defaults.",
         confirm: "Reset overrides",
         cancel: "Cancel",
       });
@@ -508,12 +516,13 @@ export default Plugin.define({
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
           clearTokenDraft: true,
+          clearPortDraft: true,
         });
         ctx.toast.show({
           title: "Antigravity Settings Reset",
           description: parsed.requiresRefresh
             ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes."
-            : "Saved overrides cleared and reverted to opencode.jsonc and defaults.",
+            : "Saved overrides cleared and reverted to built-in defaults.",
           variant: "success",
         });
         return true;
@@ -557,6 +566,24 @@ export default Plugin.define({
       await mutateSettings(
         { quotaBridge: { token: null } },
         { clearTokenDraft: true, successMessage: "Quota bridge token override cleared." },
+      );
+    }
+
+    async function saveQuotaBridgePort(): Promise<void> {
+      const validation = validateQuotaBridgePortInput(currentPortDraft());
+      if ("message" in validation) {
+        const message = validation.message;
+        updateGuiState((draft) => {
+          draft.settingsError = message;
+        });
+        return;
+      }
+      await mutateSettings(
+        { quotaBridge: { port: validation.port } },
+        {
+          clearPortDraft: true,
+          successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port pinned.",
+        },
       );
     }
 
@@ -1209,7 +1236,7 @@ export default Plugin.define({
       });
     }
 
-    // Native Desktop SettingsPage ("Antigravity"), always reachable while `gui.enabled !== false`.
+    // Native Desktop SettingsPage ("Antigravity"), always reachable.
     ctx.add(SettingsPage, {
       id: AGY_SETTINGS_PAGE_ID,
       title: "Antigravity",
@@ -1227,7 +1254,7 @@ export default Plugin.define({
         return createComponent(ui.SettingsLayout, {
           title: "Antigravity",
           description:
-            "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over opencode.jsonc.",
+            "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over built-in defaults.",
           actions: [
             createComponent(ui.Button, {
               variant: "neutral",
@@ -1298,6 +1325,7 @@ export default Plugin.define({
             const effective = snapshot.effective;
             const overrides = snapshot.overrides;
             const tokenInfo = snapshot.quotaBridgeToken;
+            const portInfo = snapshot.quotaBridgePort;
             const overrideCount = countSettingsOverrides(overrides);
             const codeModeRows = buildMcpServerRows(
               snapshot.availableMcpServers,
@@ -1313,12 +1341,20 @@ export default Plugin.define({
             );
             const sections: unknown[] = [];
 
-            if (guiState.settingsError || guiState.settingsNeedsRefresh) {
+            if (guiState.settingsError || guiState.settingsNeedsRefresh || snapshot.legacyOptionsNotice) {
               sections.push(
                 createComponent(ui.SettingsSection, {
                   title: "Notice",
                   get children() {
                     const noticeRows: unknown[] = [];
+                    if (snapshot.legacyOptionsNotice) {
+                      noticeRows.push(
+                        createComponent(ui.SettingsRow, {
+                          title: "Legacy plugin options",
+                          description: snapshot.legacyOptionsNotice,
+                        }),
+                      );
+                    }
                     if (guiState.settingsError) {
                       noticeRows.push(
                         createComponent(ui.SettingsRow, {
@@ -1710,6 +1746,57 @@ export default Plugin.define({
                       },
                     }),
                     createComponent(ui.SettingsRow, {
+                      id: "agy-quota-bridge-port",
+                      title: "Quota bridge port",
+                      description: formatQuotaBridgePortDescription(portInfo),
+                      get children() {
+                        if (portInfo.readOnly) {
+                          return createComponent(ui.TextInput, {
+                            label: "Quota bridge port",
+                            value: "",
+                            placeholder: portInfo.port > 0 ? String(portInfo.port) : "Managed by environment",
+                            disabled: true,
+                            onInput: () => {},
+                          });
+                        }
+                        return [
+                          createComponent(ui.TextInput, {
+                            label: "Quota bridge port",
+                            get value() {
+                              return currentPortDraft();
+                            },
+                            placeholder: portInfo.port > 0 ? `${portInfo.port} (override)` : "0 = Auto (ephemeral)",
+                            get disabled() {
+                              return guiState.settingsSaving;
+                            },
+                            get invalid() {
+                              const trimmed = currentPortDraft().trim();
+                              return trimmed.length > 0 && !validateQuotaBridgePortInput(trimmed).ok;
+                            },
+                            onInput: (nextValue) => {
+                              updateGuiState((draft) => {
+                                draft.portDraft = nextValue;
+                              });
+                            },
+                            onSubmit: () => {
+                              void saveQuotaBridgePort();
+                            },
+                          }),
+                          createComponent(ui.Button, {
+                            variant: "contrast",
+                            size: "small",
+                            get disabled() {
+                              return guiState.settingsSaving || !validateQuotaBridgePortInput(currentPortDraft()).ok;
+                            },
+                            onClick: () => {
+                              void saveQuotaBridgePort();
+                            },
+                            children: "Save",
+                          }),
+                        ];
+                      },
+                    }),
+                    createComponent(ui.SettingsRow, {
                       id: "agy-quota-bridge-token",
                       title: "Quota bridge Bearer token",
                       description: formatQuotaBridgeTokenDescription(tokenInfo),
@@ -1793,8 +1880,8 @@ export default Plugin.define({
                     title: "Reset Antigravity settings",
                     description:
                       overrideCount > 0
-                        ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to opencode.jsonc and defaults.`
-                        : "No saved overrides; currently using opencode.jsonc and defaults.",
+                        ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.`
+                        : "No saved overrides; currently using built-in defaults.",
                     get children() {
                       return createComponent(ui.Button, {
                         variant: "danger",
@@ -1833,6 +1920,7 @@ export default Plugin.define({
       }
       updateGuiState((draft) => {
         draft.tokenDraft = "";
+        draft.portDraft = "";
       });
       stopSettingsSubscription();
       stopSubscription();

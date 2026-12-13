@@ -19,7 +19,8 @@ export const AGY_RPC_EVENT_TYPES = {
 
 export type AgyAuthMethodSetting = "" | "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
 export type AgyQuotaIndicatorSetting = "auto" | boolean;
-export type AgyQuotaBridgeTokenSource = "env" | "storage" | "config" | "none";
+export type AgyQuotaBridgeTokenSource = "env" | "storage" | "none";
+export type AgyQuotaBridgePortSource = "env" | "storage" | "default";
 export type AgySettingsSection =
   | "tui"
   | "gui"
@@ -35,6 +36,8 @@ export type AgyAvailableMcpServerStatus = "connected" | "pending" | "disabled" |
 export type AgySettingsErrorCode =
   | "token_env_locked"
   | "invalid_token"
+  | "port_env_locked"
+  | "invalid_port"
   | "invalid_auth_method"
   | "invalid_input"
   | "storage_failed";
@@ -68,6 +71,7 @@ export interface AgyMcpForwardSettings {
 
 export interface AgyQuotaBridgeSettings {
   readonly enabled: boolean;
+  readonly port: number;
 }
 
 export interface AgyQuotaBridgeTokenInfo {
@@ -75,6 +79,12 @@ export interface AgyQuotaBridgeTokenInfo {
   readonly source: AgyQuotaBridgeTokenSource;
   readonly readOnly: boolean;
   readonly masked?: string;
+}
+
+export interface AgyQuotaBridgePortInfo {
+  readonly port: number;
+  readonly source: AgyQuotaBridgePortSource;
+  readonly readOnly: boolean;
 }
 
 export interface AgyEffectiveSettings {
@@ -111,6 +121,7 @@ export interface AgySettingsOverrides {
   readonly worktrees?: boolean;
   readonly quotaBridge?: {
     readonly enabled?: boolean;
+    readonly port?: number;
     readonly hasTokenOverride?: boolean;
   };
   readonly authMethod?: AgyAuthMethodSetting;
@@ -135,6 +146,8 @@ export interface AgySettingsSnapshot {
   readonly effective: AgyEffectiveSettings;
   readonly overrides: AgySettingsOverrides;
   readonly quotaBridgeToken: AgyQuotaBridgeTokenInfo;
+  readonly quotaBridgePort: AgyQuotaBridgePortInfo;
+  readonly legacyOptionsNotice?: string;
   readonly availableMcpServers: readonly AgyAvailableMcpServer[];
   readonly updatedAt: number;
 }
@@ -161,6 +174,7 @@ export interface AgyUpdateSettingsInput {
   readonly worktrees?: boolean;
   readonly quotaBridge?: {
     readonly enabled?: boolean;
+    readonly port?: number | null;
     readonly token?: string | null;
   };
   readonly authMethod?: AgyAuthMethodSetting;
@@ -214,6 +228,12 @@ const BLOCK_STATE_SCHEMA = {
 
 const QUOTA_INDICATOR_SCHEMA = {
   anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }],
+} as const;
+
+const QUOTA_BRIDGE_PORT_SCHEMA = {
+  type: "number",
+  minimum: 0,
+  maximum: 65535,
 } as const;
 
 const AUTH_METHOD_SCHEMA = {
@@ -277,8 +297,9 @@ const EFFECTIVE_SETTINGS_SCHEMA = {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
+        port: QUOTA_BRIDGE_PORT_SCHEMA,
       },
-      required: ["enabled"],
+      required: ["enabled", "port"],
       additionalProperties: false,
     },
     authMethod: AUTH_METHOD_SCHEMA,
@@ -339,6 +360,7 @@ const SETTINGS_OVERRIDES_SCHEMA = {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
+        port: QUOTA_BRIDGE_PORT_SCHEMA,
         hasTokenOverride: { type: "boolean" },
       },
       additionalProperties: false,
@@ -361,11 +383,22 @@ const QUOTA_BRIDGE_TOKEN_INFO_SCHEMA = {
   type: "object",
   properties: {
     configured: { type: "boolean" },
-    source: { type: "string", enum: ["env", "storage", "config", "none"] },
+    source: { type: "string", enum: ["env", "storage", "none"] },
     readOnly: { type: "boolean" },
     masked: { type: "string" },
   },
   required: ["configured", "source", "readOnly"],
+  additionalProperties: false,
+} as const;
+
+const QUOTA_BRIDGE_PORT_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    port: QUOTA_BRIDGE_PORT_SCHEMA,
+    source: { type: "string", enum: ["env", "storage", "default"] },
+    readOnly: { type: "boolean" },
+  },
+  required: ["port", "source", "readOnly"],
   additionalProperties: false,
 } as const;
 
@@ -388,6 +421,8 @@ const SETTINGS_SNAPSHOT_PROPERTIES = {
   effective: EFFECTIVE_SETTINGS_SCHEMA,
   overrides: SETTINGS_OVERRIDES_SCHEMA,
   quotaBridgeToken: QUOTA_BRIDGE_TOKEN_INFO_SCHEMA,
+  quotaBridgePort: QUOTA_BRIDGE_PORT_INFO_SCHEMA,
+  legacyOptionsNotice: { type: "string" },
   availableMcpServers: {
     type: "array",
     items: AVAILABLE_MCP_SERVER_SCHEMA,
@@ -398,7 +433,7 @@ const SETTINGS_SNAPSHOT_PROPERTIES = {
 const SETTINGS_SNAPSHOT_SCHEMA = {
   type: "object",
   properties: SETTINGS_SNAPSHOT_PROPERTIES,
-  required: ["effective", "overrides", "quotaBridgeToken", "availableMcpServers", "updatedAt"],
+  required: ["effective", "overrides", "quotaBridgeToken", "quotaBridgePort", "availableMcpServers", "updatedAt"],
   additionalProperties: false,
 } as const;
 
@@ -413,6 +448,7 @@ const SETTINGS_MUTATION_RESULT_SCHEMA = {
     "effective",
     "overrides",
     "quotaBridgeToken",
+    "quotaBridgePort",
     "availableMcpServers",
     "updatedAt",
     "requiresRefresh",
@@ -427,7 +463,15 @@ const SETTINGS_ERROR_SCHEMA = {
     message: { type: "string" },
     code: {
       type: "string",
-      enum: ["token_env_locked", "invalid_token", "invalid_auth_method", "invalid_input", "storage_failed"],
+      enum: [
+        "token_env_locked",
+        "invalid_token",
+        "port_env_locked",
+        "invalid_port",
+        "invalid_auth_method",
+        "invalid_input",
+        "storage_failed",
+      ],
     },
   },
   required: ["message"],
@@ -476,6 +520,7 @@ const UPDATE_SETTINGS_INPUT_SCHEMA = {
       type: "object",
       properties: {
         enabled: { type: "boolean" },
+        port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
         token: { anyOf: [{ type: "string" }, { type: "null" }] },
       },
       additionalProperties: false,

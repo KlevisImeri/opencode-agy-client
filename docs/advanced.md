@@ -9,7 +9,7 @@ The `./rpc` export publishes the `AgyRpc` contract under RPC ID `agy-client` for
 - `status`: Accepts optional `sessionID` and `verbose` (`boolean`) and returns a status summary (`summary` plus formatted `markdown`), structured `block` state (`{ kind: "cooldown" | "tos_disabled" | "none", untilMs?, message? }`), `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`, `sidebar`).
 - `quota`: Accepts `{}` and returns formatted quota text plus structured `entries`. Failures return a `quota_failed` error with `{ message, kind, untilMs? }`.
 - `reset`: Accepts `{ sessionID }` and resets that session's ACP process.
-- `getSettings`: Accepts `{}` and returns the current settings snapshot (effective values, saved override status, available MCP servers, and masked `quotaBridgeToken` metadata).
+- `getSettings`: Accepts `{}` and returns the current settings snapshot (effective values, saved override status, available MCP servers, masked `quotaBridgeToken` metadata, `quotaBridgePort` metadata with `source` `env` | `storage` | `default`, and an optional `legacyOptionsNotice` when `opencode.json(c)` plugin options remain).
 - `updateSettings`: Accepts partial settings updates, persists runtime overrides, reconciles live services, and returns the updated settings mutation result (`requiresRefresh` indicates when active ACP sessions need `/agy-refresh`). Validation or persistence failures return a structured `settings_error`.
 - `resetSettings`: Accepts `{ sections?, keys? }` to clear saved runtime overrides (all overrides when omitted) and returns the updated settings mutation result. Validation or persistence failures return a structured `settings_error`.
 
@@ -21,7 +21,7 @@ The optional `./tui` entrypoint (`opencode-agy-client.tui`) connects to `AgyRpc`
 
 Commands, settings dialog, and updates:
 
-- Registers `Antigravity: Settings` in the command palette whenever `tui.enabled !== false` (even when `tui.commands`, `tui.sidebar`, or `tui.quotaIndicator` is `false`), opening an interactive settings dialog with live `AgyRpc` sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, reset confirmation, and `/agy-refresh` notices.
+- Registers `Antigravity: Settings` in the command palette unconditionally, opening an interactive settings dialog with live `AgyRpc` sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, an editable/read-only `quotaBridge.port` row, a legacy `opencode.json(c)` options notice, reset confirmation, and `/agy-refresh` notices.
 - Registers utility commands reactive to `tui.commands`: `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, `Antigravity: Refresh ACP session`, `Antigravity: Check for updates`, and `Antigravity: Automatic update checks (On/Off)`.
 - Schedules automatic 24-hour background update checks for npm package installs (controlled by `updates.autoCheck` and persisted via `storage.store`) using `client.plugin.*`.
 
@@ -41,23 +41,23 @@ Sidebar quota and alert panel behavior:
 - Appends an `Antigravity Quota` section to `sidebar.content` while an `agy-client/*` model is active and quota rows or a pause/error alert exist.
 - Displays every quota bucket with a 24-cell bar, percentage, and compact reset countdown (`in ...`), plus any active cooldown, ToS, or RPC alert.
 - Clicking the panel opens the quota dialog.
-- Remains active when `tui.quotaIndicator` yields to `opencode-quota`; disable it with `"tui": { "sidebar": false }`.
+- Remains active when `tui.quotaIndicator` yields to `opencode-quota`; disable it with the **TUI sidebar panel** toggle in Antigravity Settings.
 
 ## Experimental GUI entrypoint (`./gui-experimental`)
 
 The `./gui-experimental` export (`src/gui-experimental.cjs`, inheriting plugin ID `opencode-agy-client` from the server plugin with no `id` declared in `Plugin.define`) targets OpenCode Desktop (Electron) over `AgyRpc` (OpenCode's standalone Web browser UI lists installed plugins by name without loading third-party `./gui-experimental` bundles):
 
-- Registers the native `Antigravity` `SettingsPage` whenever `gui.enabled !== false` (even when `gui.commands` or `gui.quotaPill` is `false`) with live `AgyRpc` settings sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, reset confirmation, and `/agy-refresh` notices.
+- Registers the native `Antigravity` `SettingsPage` unconditionally with live `AgyRpc` settings sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, an editable/read-only `quotaBridge.port` field, a legacy `opencode.json(c)` options notice, reset confirmation, and `/agy-refresh` notices.
 - Registers six command-palette actions (reactive to `gui.commands`): `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, `Antigravity: Refresh ACP session`, `Antigravity: Check for updates`, and `Antigravity: Automatic update checks (On/Off)`, displaying status and quota output in scrollable `ctx.ui.Dialog` modals with `Markdown` / `Code` views and a `Copy` button.
 - Schedules automatic 24-hour background update checks for npm installs (controlled by `updates.autoCheck`) via `client.plugin.*`.
 - Registers a `ComposerPill` showing the active model's lowest remaining quota bucket and reset countdown (or an active cooldown/ToS alert overriding stale cached quota), with read-only alert and per-bucket rows plus quick actions for status, verbose status, quota, session refresh, and update checks.
 - Subscribes to pushed `rpc.agy-client.quota_updated`, `rpc.agy-client.state_changed`, and `rpc.agy-client.settings_changed` events over reconnect-aware `createKeyed` listeners and pauses 5-minute refresh timers and reactive fetches while a cooldown or ToS latch is active.
-- Configured through plugin option `gui` (`false` or `{ enabled, commands, quotaPill }`; all default to `true`).
+- Commands and the composer pill are controlled by the saved `gui.commands` and `gui.quotaPill` settings (both default to `true`); the entrypoint is always active.
 - Maintained in `src/gui.ts`, `src/gui-helpers.ts`, and `src/solid-js.d.ts`, typechecked with `npm run typecheck:gui`, and bundled to `src/gui-experimental.cjs` with `npm run build:gui` (keeping `@opencode/plugin/gui`, `@opencode/plugin/rpc`, `effect`, and `solid-js` external).
 
 ## Authentication and environment filtering
 
-When no OpenCode connection is configured, `authMethod` in plugin options and `ANTIGRAVITY_ACP_AUTH_METHOD` remain supported as fallback overrides (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`). With no connection and no override, the plugin reuses the cached login from interactive `agy` sign-in. Pre-0.3.0 installations with cached plugin state or an explicit external `authMethod` migrate automatically to an OpenCode external connection on first startup, and disconnecting in OpenCode stays disconnected.
+When no OpenCode connection is configured, the saved **Fallback authentication method** setting and `ANTIGRAVITY_ACP_AUTH_METHOD` remain supported as fallback overrides (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`). With no connection and no override, the plugin reuses the cached login from interactive `agy` sign-in. Pre-0.3.0 installations with cached plugin state or an explicit external `authMethod` migrate automatically to an OpenCode external connection on first startup, and disconnecting in OpenCode stays disconnected.
 
 Environment variables passed to the spawned `agy` child process depend on the active auth method:
 
@@ -128,11 +128,12 @@ Additional auth and catalog behavior:
 ## Quota bridge security and runtime notes
 
 - Loopback server binds `127.0.0.1` and serves `GET /quota` in `quota-v1` JSON format with `Authorization: Bearer <token>` (powered by `agy usage --json`; `agy` `1.5.22+` recommended).
-- Port precedence: `quotaBridge.port` (`0` to `65535`), then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (`1` to `65535`), then ephemeral `0`. Invalid values produce a startup warning in `/agy-status`.
+- Port precedence: `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (`1` to `65535`, locks the Settings port field read-only), then the saved `quotaBridge.port` override (`1` to `65535`), then ephemeral `0` (`source: "default"`). Invalid patch values return `invalid_port`; a port patch while the environment variable is set returns `port_env_locked`.
 - If a configured nonzero port fails with `EADDRINUSE`, startup retries once on an ephemeral port and `/agy-status verbose` marks the bridge `(fallback port)`.
 - While a global cooldown or per-identity ToS account-disabled latch is active, `GET /quota` returns HTTP `503` without spawning `agy usage`, and `/agy-quota` and `AgyRpc.quota` pause with the same block message.
-- Token precedence: `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` from the environment (locks the UI token input read-only), then a saved UI override, then `quotaBridge.token` in `opencode.jsonc` (minimum 32 characters), then an auto-generated ephemeral token. Invalid values produce a startup warning in `/agy-status`.
-- When the plugin auto-generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it writes the token to `process.env` so in-process `@slkiser/opencode-quota` can read it, and clears the variable on shutdown. Because OpenCode shell tools inherit `process.env`, configure `quotaBridge.token` explicitly if you want to avoid placing the token in `process.env`.
+- Token precedence: `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` from the environment (locks the UI token input read-only), then the saved `quotaBridge.token` override (minimum 32 characters), then an auto-generated ephemeral token. The reported source is `env`, `storage`, or `none`. Invalid values produce a startup warning in `/agy-status`.
+- Settings persistence: saved overrides in `ctx.storage` take precedence over built-in defaults. On first startup after upgrading, an existing `opencode.json(c)` plugin `options` block is imported once into storage, and the import is marked so later startups ignore the block.
+- When the plugin auto-generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it writes the token to `process.env` so in-process `@slkiser/opencode-quota` can read it, and clears the variable on shutdown. Because OpenCode shell tools inherit `process.env`, save a `quotaBridge.token` in Antigravity Settings if you want to avoid placing the token in `process.env`.
 - Standalone `opencode-quota` CLI commands running outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in that shell.
 - Unpatched `@slkiser/opencode-quota` displays custom providers under `Custom providers (<label>)` by default.
 

@@ -22,6 +22,7 @@ import {
   formatLocalInstallMessage,
   formatMcpListSummary,
   formatQuotaBadge,
+  formatQuotaBridgePortStatus,
   formatQuotaBridgeTokenStatus,
   formatQuotaDialogMessage,
   formatQuotaIndicatorLabel,
@@ -45,6 +46,7 @@ import {
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   toggleMcpServerInList,
+  validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
   type AgyBlockState,
   type PluginUpdateStatus,
@@ -462,7 +464,7 @@ describe("structured RPC events and block state helpers", () => {
 });
 
 describe("plugin update helpers", () => {
-  test("resolveLocalAutoCheckOption honors opencode.jsonc updates.autoCheck before getSettings returns", () => {
+  test("resolveLocalAutoCheckOption parses legacy options updates.autoCheck (startup no longer reads it)", () => {
     expect(resolveLocalAutoCheckOption({ updates: { autoCheck: false } })).toBe(false);
     expect(resolveLocalAutoCheckOption({ updates: { autoCheck: true }, tui: { sidebar: false } })).toBe(true);
     expect(resolveLocalAutoCheckOption({ updates: {} })).toBeUndefined();
@@ -471,7 +473,7 @@ describe("plugin update helpers", () => {
     expect(resolveLocalAutoCheckOption(undefined)).toBeUndefined();
     expect(resolveLocalAutoCheckOption(false)).toBeUndefined();
 
-    // The local option decides the cold-start auto-check gate on its own.
+    // The parsed value still feeds the shared auto-check gate helper.
     expect(shouldRunAutoUpdateCheck({ autoCheck: resolveLocalAutoCheckOption({ updates: { autoCheck: false } }) }, 1_000)).toBe(
       false,
     );
@@ -590,7 +592,7 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
       codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
       skills: true,
       worktrees: true,
-      quotaBridge: { enabled: true },
+      quotaBridge: { enabled: true, port: 0 },
       authMethod: "",
       mcpForward: { enabled: false, allow: [], deny: [] },
     },
@@ -598,6 +600,11 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
     quotaBridgeToken: {
       configured: false,
       source: "none",
+      readOnly: false,
+    },
+    quotaBridgePort: {
+      port: 0,
+      source: "default",
       readOnly: false,
     },
     availableMcpServers: [
@@ -758,16 +765,6 @@ describe("TUI settings helpers", () => {
     expect(stored.canClear).toBe(true);
     expect(stored.valueText).toBe("••••••••abcd (override)");
 
-    const fromConfig = formatQuotaBridgeTokenStatus({
-      configured: true,
-      source: "config",
-      readOnly: false,
-      masked: "••••••••1234",
-    });
-    expect(fromConfig.canEdit).toBe(true);
-    expect(fromConfig.canClear).toBe(false);
-    expect(fromConfig.valueText).toBe("••••••••1234 (config)");
-
     const none = formatQuotaBridgeTokenStatus({
       configured: false,
       source: "none",
@@ -776,6 +773,29 @@ describe("TUI settings helpers", () => {
     expect(none.canEdit).toBe(true);
     expect(none.canClear).toBe(false);
     expect(none.valueText).toBe("Not configured (ephemeral)");
+
+    const autoPort = formatQuotaBridgePortStatus({ port: 0, source: "default", readOnly: false });
+    expect(autoPort.canEdit).toBe(true);
+    expect(autoPort.valueText).toBe("Auto (ephemeral)");
+    expect(autoPort.description).toContain("automatic ephemeral loopback port");
+
+    const storedPort = formatQuotaBridgePortStatus({ port: 47921, source: "storage", readOnly: false });
+    expect(storedPort.canEdit).toBe(true);
+    expect(storedPort.valueText).toBe("47921 (override)");
+    expect(storedPort.description).toContain("Stored port override");
+
+    const envPort = formatQuotaBridgePortStatus({ port: 47922, source: "env", readOnly: true });
+    expect(envPort.canEdit).toBe(false);
+    expect(envPort.valueText).toBe("47922 (env, read-only)");
+    expect(envPort.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_PORT");
+
+    expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
+    expect(validateQuotaBridgePortInput("0")).toEqual({ ok: true, port: null });
+    expect(validateQuotaBridgePortInput(" 47921 ")).toEqual({ ok: true, port: 47921 });
+    expect(validateQuotaBridgePortInput("65535")).toEqual({ ok: true, port: 65535 });
+    for (const invalidPort of ["65536", "-1", "1.5", "not-a-port"]) {
+      expect(validateQuotaBridgePortInput(invalidPort).ok).toBe(false);
+    }
 
     expect(validateQuotaBridgeTokenInput("short")).toEqual({
       ok: false,
@@ -833,6 +853,16 @@ describe("TUI settings helpers", () => {
       data: payload,
     });
     expect(parsed).toEqual(payload);
+    expect(parsed?.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+    expect(parsed?.legacyOptionsNotice).toBeUndefined();
+
+    const parsedWithNotice = parseSettingsSnapshot({
+      ...baseSnap,
+      quotaBridgePort: { port: 47921, source: "storage", readOnly: false },
+      legacyOptionsNotice: "  Plugin options in opencode.json(c) are no longer read.  ",
+    });
+    expect(parsedWithNotice?.quotaBridgePort).toEqual({ port: 47921, source: "storage", readOnly: false });
+    expect(parsedWithNotice?.legacyOptionsNotice).toBe("Plugin options in opencode.json(c) are no longer read.");
 
     // Lenient quotaBridgeToken default when omitted from older server payloads
     const withoutToken = parseSettingsSnapshot({
@@ -846,6 +876,8 @@ describe("TUI settings helpers", () => {
       source: "none",
       readOnly: false,
     });
+    expect(withoutToken?.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+    expect(withoutToken?.legacyOptionsNotice).toBeUndefined();
 
     // Subscribe via data.on
     const handlersByType = new Map<string, Set<(event: any) => void>>();
@@ -914,9 +946,11 @@ describe("TUI settings helpers", () => {
     expect(rowIds).toContain("skills");
     expect(rowIds).toContain("worktrees");
     expect(rowIds).toContain("quotaBridge.enabled");
+    expect(rowIds).toContain("quotaBridge.port");
     expect(rowIds).toContain("authMethod");
     expect(rowIds).toContain("quotaBridge.token");
     expect(rowIds).not.toContain("quotaBridge.token.clear");
+    expect(rowIds.indexOf("quotaBridge.port")).toBeLessThan(rowIds.indexOf("quotaBridge.token"));
     expect(rowIds).toContain("codeMode.mcpAllow");
     expect(rowIds).toContain("codeMode.mcpDeny");
     expect(rowIds).toContain("mcpForward.enabled");
@@ -946,6 +980,25 @@ describe("TUI settings helpers", () => {
     expect(hasAnySettingsOverride(snapWithTokenOverride.overrides)).toBe(true);
     const overrideRows = buildSettingsMenuRows(snapWithTokenOverride);
     expect(overrideRows.some((item) => item.kind === "row" && item.id === "quotaBridge.token.clear")).toBe(true);
+
+    // A stored port override renders editable and counts as an override
+    const snapWithPortOverride = makeSettingsSnapshot({
+      overrides: { quotaBridge: { port: 47921 } },
+      quotaBridgePort: { port: 47921, source: "storage", readOnly: false },
+    });
+    expect(hasAnySettingsOverride(snapWithPortOverride.overrides)).toBe(true);
+    const portRow = buildSettingsMenuRows(snapWithPortOverride).find(
+      (item) => item.kind === "row" && item.id === "quotaBridge.port",
+    );
+    expect(portRow).toMatchObject({ value: "47921 (override)", overridden: true, disabled: false });
+
+    // An env-locked port renders read-only
+    const envPortRow = buildSettingsMenuRows(
+      makeSettingsSnapshot({
+        quotaBridgePort: { port: 47922, source: "env", readOnly: true },
+      }),
+    ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
+    expect(envPortRow).toMatchObject({ value: "47922 (env, read-only)", disabled: true });
   });
 
   test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {
