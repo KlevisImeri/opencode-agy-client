@@ -511,6 +511,7 @@ export default Plugin.define({
         }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });
+      bridge.markCatalogApplied();
     });
 
     await bridge.syncConnectionHealth().catch(() => {});
@@ -1100,14 +1101,15 @@ export default Plugin.define({
               if (evt.type === "credential.switched" || evt.type === "credential.updated") {
                 received = true;
                 const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
+                const activeConn = providerFallbackEnabled
+                  ? await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined)
+                  : undefined;
+                // The activation flip from `enabled` to `auto` changes the transform output, so reconcile it
+                // before the bridge reload and reuse that reload instead of issuing a second one.
+                const activationChanged = providerFallbackEnabled && Boolean(activeConn);
+                if (activationChanged) providerFallbackEnabled = false;
                 const reloadedByCredentialChange = await bridge.handleCredentialChanged(integrationID).catch(() => false);
-                if (providerFallbackEnabled) {
-                  const activeConn = await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
-                  if (activeConn) {
-                    providerFallbackEnabled = false;
-                    if (!reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
-                  }
-                }
+                if (activationChanged && !reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
                 continue;
               }
               const sid = evt?.data?.sessionID;

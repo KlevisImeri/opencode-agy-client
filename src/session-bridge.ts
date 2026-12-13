@@ -56,6 +56,7 @@ import {
   buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
+  canonicalJson,
   capSubagentBackgroundResults,
   classifyQuotaError,
   defaultContextLimitForModel,
@@ -493,6 +494,7 @@ const INSTRUCTIONS_STORAGE_KEY_PREFIX = "opencode-agy-client:instructions:";
 const DATE_STORAGE_KEY_PREFIX = "opencode-agy-client:date:";
 const HISTORY_STORAGE_KEY_PREFIX = "opencode-agy-client:history:";
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";
+const CATALOG_CONNECTION_STORAGE_KEY_PREFIX = "opencode-agy-client:catalog-connection:v1:";
 const INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
 const INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
@@ -1425,9 +1427,20 @@ function hasLiveModelSource(source: { readonly models?: unknown; readonly config
 
 function connectionKey(conn: unknown): string {
   if (!conn || typeof conn !== "object") return "";
-  const info = conn as { readonly type?: unknown; readonly id?: unknown; readonly name?: unknown; readonly method?: unknown };
-  const parts = [info.type, info.id, info.name, info.method].map((v) => (typeof v === "string" ? v : ""));
+  const info = conn as {
+    readonly type?: unknown;
+    readonly id?: unknown;
+    readonly name?: unknown;
+    readonly label?: unknown;
+    readonly method?: unknown;
+  };
+  const parts = [info.type, info.id, info.name, info.label, info.method].map((v) => (typeof v === "string" ? v : ""));
   return parts.some((p) => p !== "") ? parts.join("|") : "";
+}
+
+/** Maps a non-empty connection key to the storage key holding that connection's last applied catalog. */
+function catalogConnectionStorageKey(key: string): string {
+  return `${CATALOG_CONNECTION_STORAGE_KEY_PREFIX}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 }
 
 export class AgySessionBridge {
@@ -1473,7 +1486,11 @@ export class AgySessionBridge {
   private catalogProbePromise?: Promise<AgyProbeOutcome>;
   private catalogProbeAbort?: AbortController;
   private catalogProbeAuthIdentity?: string;
-  private pendingReprobeAfterAbort = false;
+  private catalogProbeConnectionKey?: string;
+  private pendingCatalogReprobe = false;
+  private catalogAppliedSnapshot?: string;
+  private catalogReloadChain: Promise<void> = Promise.resolve();
+  private readonly connectionCatalogCache = new Map<string, readonly AcpDiscoveredModel[]>();
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
   private readonly pendingForks = new Map<string, Promise<void>>();
@@ -1820,8 +1837,8 @@ export class AgySessionBridge {
   }
 
   /**
-   * Re-resolves auth after a credential change, restarts mismatched idle ACP processes, and reloads the
-   * provider catalog when the active integration connection changed.
+   * Re-resolves auth after a credential change, restarts mismatched idle ACP processes, applies the
+   * target connection's cached catalog, and reloads the provider only when its effective surface changed.
    *
    * @param integrationID Integration that changed; changes for other integrations are ignored.
    * @returns `true` when the provider catalog was reloaded.
@@ -1829,8 +1846,7 @@ export class AgySessionBridge {
   async handleCredentialChanged(integrationID?: string): Promise<boolean> {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
     const prevIdentity = this.lastAuthIdentity;
-    const prevKey = connectionKey(this.activeSourceConnection);
-    const prevPricingProvider = this.getPricingProviderId();
+    const prevKey = this.activeConnectionKey();
     const hadBlock = this.getGlobalBlockState(prevIdentity).kind !== "none";
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
@@ -1840,6 +1856,14 @@ export class AgySessionBridge {
       this.clearGlobalBreaker();
     }
     this.notifyBlockStateChanged({ force: hadBlock, identity: auth.identity });
+    const activeKey = this.activeConnectionKey();
+    if (activeKey !== prevKey) {
+      const cached = await this.loadConnectionCatalog(activeKey);
+      if (cached && this.activeConnectionKey() === activeKey) {
+        this.catalog = cached;
+        this.catalogHydratedFromSource = true;
+      }
+    }
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
@@ -1849,30 +1873,122 @@ export class AgySessionBridge {
         }).catch(() => {});
       }
     }
-    const reloaded = connectionKey(auth.connection) !== prevKey || this.getPricingProviderId() !== prevPricingProvider;
-    if (reloaded) {
-      await this.ctx.provider.reload().catch(() => {});
-    }
+    const reloaded = await this.reloadIfChanged();
     const shouldProbe =
       !this.disposed &&
       (integrationID === ACP_PROVIDER_ID || reloaded || auth.identity !== prevIdentity) &&
       (Boolean(auth.connection) || typeof this.ctx.integration?.connection?.active !== "function");
     if (shouldProbe) {
-      if (this.catalogProbePromise && this.catalogProbeAuthIdentity && this.catalogProbeAuthIdentity !== auth.identity) {
-        this.catalogProbeAbort?.abort(new Error("Credential changed during catalog probe"));
-        if (!this.pendingReprobeAfterAbort) {
-          this.pendingReprobeAfterAbort = true;
-          const stale = this.catalogProbePromise;
-          void stale.catch(() => {}).then(() => {
-            this.pendingReprobeAfterAbort = false;
-            if (!this.disposed) void this.probeCatalogAndHealth({ force: true });
-          });
-        }
+      const probeBelongsToPreviousState =
+        this.catalogProbePromise !== undefined &&
+        (this.catalogProbeAuthIdentity !== undefined
+          ? this.catalogProbeAuthIdentity !== auth.identity
+          : this.catalogProbeConnectionKey !== undefined && this.catalogProbeConnectionKey !== activeKey);
+      if (probeBelongsToPreviousState) {
+        this.abortCatalogProbe("Credential changed during catalog probe");
       } else {
         void this.probeCatalogAndHealth({ force: true });
       }
     }
     return reloaded;
+  }
+
+  /**
+   * Records the catalog surface currently applied by the host provider transform.
+   * The setup hook calls this from inside `ctx.provider.transform` so an identical probe
+   * result later does not trigger a redundant reload.
+   */
+  markCatalogApplied(): void {
+    this.catalogAppliedSnapshot = this.effectiveCatalogSnapshot();
+  }
+
+  /**
+   * Reloads the host provider catalog only when the effective catalog surface changed.
+   *
+   * @returns `true` when `ctx.provider.reload()` ran.
+   */
+  async reloadIfChanged(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.effectiveCatalogSnapshot() === this.catalogAppliedSnapshot) return false;
+    const run = this.catalogReloadChain.then(async () => {
+      if (this.disposed) return false;
+      const pending = this.effectiveCatalogSnapshot();
+      if (pending === this.catalogAppliedSnapshot) return false;
+      await this.ctx.provider.reload();
+      this.catalogAppliedSnapshot = pending;
+      return true;
+    });
+    this.catalogReloadChain = run.then(() => undefined, () => undefined);
+    return run.catch(() => false);
+  }
+
+  /** Returns the active integration connection key, or an empty string when auth comes from config. */
+  private activeConnectionKey(): string {
+    return connectionKey(this.activeSourceConnection);
+  }
+
+  /** Serializes the effective provider catalog and connection surface for change detection. */
+  private effectiveCatalogSnapshot(): string {
+    const models = [...this.catalog].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return canonicalJson({
+      connection: this.activeConnectionKey(),
+      pricing: this.getPricingProviderId() ?? "",
+      models,
+    });
+  }
+
+  /** Returns the last applied catalog for a connection, reading its persisted copy on first use. */
+  private async loadConnectionCatalog(key: string): Promise<readonly AcpDiscoveredModel[] | undefined> {
+    if (!key) return undefined;
+    const cached = this.connectionCatalogCache.get(key);
+    if (cached) return cached;
+    try {
+      const parsed = parseStoredCatalog(await this.ctx.storage.get(catalogConnectionStorageKey(key)));
+      if (parsed.models.length === 0) return undefined;
+      this.connectionCatalogCache.set(key, parsed.models);
+      return parsed.models;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Remembers a connection's applied catalog in memory and queues its persisted copy when it changed. */
+  private rememberConnectionCatalog(key: string, models: readonly AcpDiscoveredModel[]): void {
+    if (!key || models.length === 0) return;
+    const previous = this.connectionCatalogCache.get(key);
+    this.connectionCatalogCache.set(key, models);
+    if (previous && canonicalJson(previous) === canonicalJson(models)) return;
+    this.queueCatalogSync(async () => {
+      await this.ctx.storage.set(catalogConnectionStorageKey(key), { version: 1, models });
+    });
+  }
+
+  /** Aborts the in-flight catalog probe and queues exactly one replacement for the current connection. */
+  private abortCatalogProbe(reason: string): void {
+    const stale = this.catalogProbePromise;
+    this.catalogProbeAbort?.abort(new Error(reason));
+    if (stale) this.scheduleCatalogReprobe(stale);
+  }
+
+  /** Queues at most one replacement catalog probe after `stale` settles; never polls. */
+  private scheduleCatalogReprobe(stale?: Promise<AgyProbeOutcome>): void {
+    if (this.disposed || this.pendingCatalogReprobe) return;
+    this.pendingCatalogReprobe = true;
+    const previous = stale ?? this.catalogProbePromise;
+    void Promise.resolve(previous)
+      .catch(() => {})
+      .then(() => {
+        this.pendingCatalogReprobe = false;
+        if (this.disposed) return;
+        void this.probeCatalogAndHealth({ force: true });
+      });
+  }
+
+  /** Returns why a completed probe no longer matches the active auth or connection, if either changed mid-flight. */
+  private catalogProbeStaleReason(auth: ResolvedBridgeAuth, probeConnectionKey: string): string | undefined {
+    if (this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity) return "auth-changed";
+    if (this.activeConnectionKey() !== probeConnectionKey) return "connection-changed";
+    return undefined;
   }
 
   /** Reports whether a real model catalog has already been hydrated from storage or ACP. */
@@ -1928,6 +2044,7 @@ export class AgySessionBridge {
       if (this.catalogProbePromise === run) {
         this.catalogProbePromise = undefined;
         this.catalogProbeAuthIdentity = undefined;
+        this.catalogProbeConnectionKey = undefined;
       }
       if (this.catalogProbeAbort === abortController) this.catalogProbeAbort = undefined;
     });
@@ -1935,9 +2052,9 @@ export class AgySessionBridge {
     return run;
   }
 
-  /** Awaits any in-flight catalog probe and queued catalog storage writes. */
+  /** Awaits any in-flight catalog probe, queued replacement probe, and catalog storage writes. */
   async waitForCatalogProbe(): Promise<void> {
-    while (this.catalogProbePromise || this.pendingReprobeAfterAbort) {
+    while (this.catalogProbePromise || this.pendingCatalogReprobe) {
       if (this.catalogProbePromise) {
         await this.catalogProbePromise.catch(() => {});
       } else {
@@ -1966,6 +2083,8 @@ export class AgySessionBridge {
       return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
     }
     this.catalogProbeAuthIdentity = auth.identity;
+    const probeConnectionKey = this.activeConnectionKey();
+    this.catalogProbeConnectionKey = probeConnectionKey;
     const blocked = await this.checkGlobalBlockReason(auth.identity).catch(() => undefined);
     if (blocked) {
       return { status: "skipped", reason: blocked };
@@ -1992,14 +2111,16 @@ export class AgySessionBridge {
       if (this.disposed || signal.aborted) {
         return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
       }
-      if (this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity) {
-        return { status: "skipped", reason: "auth-changed" };
+      const staleReason = this.catalogProbeStaleReason(auth, probeConnectionKey);
+      if (staleReason) {
+        this.scheduleCatalogReprobe();
+        return { status: "skipped", reason: staleReason };
       }
       if (typeof probeResult?.agentVersion === "string" && probeResult.agentVersion.trim()) {
         this.lastKnownAgyVersion = probeResult.agentVersion.trim();
       }
       if (probeResult && hasLiveModelSource(probeResult)) {
-        this.updateCatalogFromSessionData(probeResult);
+        this.updateCatalogFromSessionData(probeResult, undefined, probeConnectionKey);
         await this.catalogWriteChain;
       }
       if (!this.disposed && !signal.aborted && (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity)) {
@@ -2010,8 +2131,10 @@ export class AgySessionBridge {
       if (this.disposed || signal.aborted) {
         return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
       }
-      if (this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity) {
-        return { status: "skipped", reason: "auth-changed" };
+      const staleReason = this.catalogProbeStaleReason(auth, probeConnectionKey);
+      if (staleReason) {
+        this.scheduleCatalogReprobe();
+        return { status: "skipped", reason: staleReason };
       }
       const secrets = auth.apiKey ? [auth.apiKey] : undefined;
       const rawMessage = err instanceof Error ? err.message : String(err);
@@ -2135,12 +2258,16 @@ export class AgySessionBridge {
         await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed, contextLimits });
       }
       if (next.reload) {
-        await this.ctx.provider.reload().catch(() => {});
+        await this.reloadIfChanged();
       }
     });
   }
 
-  private updateCatalogFromSessionData(sessionResult?: { readonly models?: unknown; readonly configOptions?: unknown }, explicitModelId?: string): void {
+  private updateCatalogFromSessionData(
+    sessionResult?: { readonly models?: unknown; readonly configOptions?: unknown },
+    explicitModelId?: string,
+    expectedConnectionKey?: string,
+  ): void {
     if (sessionResult?.models) {
       this.lastSessionCatalogSource = {
         models: sessionResult.models,
@@ -2170,7 +2297,9 @@ export class AgySessionBridge {
     const source = this.lastSessionCatalogSource;
     if (!source) return;
     if (!hasLiveModelSource(source)) return;
+    const connectionCacheKey = this.activeConnectionKey();
     this.syncCatalogToStorage((stored) => {
+      if (expectedConnectionKey !== undefined && this.activeConnectionKey() !== expectedConnectionKey) return undefined;
       const live = buildModelCatalog(
         source,
         this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined,
@@ -2182,6 +2311,8 @@ export class AgySessionBridge {
       this.catalogHydratedFromSource = true;
       const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
       this.catalog = merged;
+      const priorForConnection = this.connectionCatalogCache.get(connectionCacheKey) ?? [];
+      this.rememberConnectionCatalog(connectionCacheKey, mergeDiscoveredCatalog(live, priorForConnection, this.contextLimitsByModel));
       const shouldWrite =
         probedUpdated ||
         catalogChanged ||
@@ -2223,7 +2354,7 @@ export class AgySessionBridge {
       return { models: withLimit, shouldWrite: true };
     });
     if (match && limit !== prevEffective) {
-      void this.ctx.provider.reload().catch(() => {});
+      void this.reloadIfChanged();
     }
   }
 
@@ -4293,7 +4424,7 @@ export class AgySessionBridge {
       return this.disposePromise;
     }
     this.disposed = true;
-    this.pendingReprobeAfterAbort = false;
+    this.pendingCatalogReprobe = false;
     this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed"));
     this.disposeAbort.abort();
     this.pendingForks.clear();
