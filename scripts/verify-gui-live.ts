@@ -913,6 +913,11 @@ try {
     },
   };
   pluginAbort = new AbortController();
+  const declaredIcons =
+    pluginDef?.icons && typeof pluginDef.icons === "object" ? (pluginDef.icons as Record<string, string>) : {};
+  const iconNames = Object.fromEntries(
+    Object.keys(declaredIcons).map((name) => [name, `${PLUGIN_ID}.${name}`]),
+  );
   const ui = {
     SettingsLayout: mockComponent("SettingsLayout"),
     SettingsSection: mockComponent("SettingsSection"),
@@ -987,6 +992,7 @@ try {
       },
     },
     ui,
+    icons: iconNames,
     add: (registry: any, item: any) => {
       if (registry === CommandToken) commands.push(item);
       if (registry === ComposerPillToken) pills.push(item);
