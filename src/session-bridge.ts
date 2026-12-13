@@ -57,6 +57,7 @@ import {
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
   canonicalJson,
+  capHistoryWindowAtToolBoundary,
   capSubagentBackgroundResults,
   classifyQuotaError,
   defaultContextLimitForModel,
@@ -5549,8 +5550,10 @@ export class AgySessionBridge {
             prefixMessages: savedHistory.prefixMessages,
           });
         }
+        let historyRebuilt = false;
         if (s.revertStaged || historyDecision.kind === "changed") {
           const hadStagedRevert = Boolean(s.revertStaged);
+          historyRebuilt = true;
           s.revertStaged = false;
           if (hadStagedRevert) s.pendingRevertCommitAck = true;
           await bridge.resetSession(sessionID, {
@@ -5774,11 +5777,16 @@ export class AgySessionBridge {
         const { proc, acpSessionId } = ensured;
         let liveProc = proc;
         let liveAcpSessionId = acpSessionId;
+        const historySavedPrefix = savedHistory.prefixCount ? [] : savedHistory.checkpoints;
+        const rebuiltWindow = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: historySavedPrefix });
         const submittedHistory = flushBufferedOnly
           ? undefined
-          : buildHistoryCheckpointWindow(effectivePrompt, {
-              savedPrefix: savedHistory.prefixCount ? [] : savedHistory.checkpoints,
-            });
+          : historyRebuilt || ensured.sessionState === "fresh"
+            ? // A reverted, branched, or changed history rebuild starts from a new ACP session whose
+              // prompt can still end between a tool-call and its tool-result; persist only the groups
+              // up to the last closed pair so the next turn matches a clean checkpoint prefix.
+              capHistoryWindowAtToolBoundary(effectivePrompt, rebuiltWindow, { savedPrefix: historySavedPrefix })
+            : rebuiltWindow;
         const queueAbortController = new AbortController();
         const turn: ActiveTurn = {
           modelID,

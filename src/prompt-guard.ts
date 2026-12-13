@@ -779,9 +779,8 @@ export function buildHistoryCheckpointWindow(
   };
 }
 
-/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
-function hasUnmatchedToolCall(messages: readonly any[]): boolean {
-  const pending = new Set<string>();
+/** Adds each `tool-call` to `pending` and removes each matching `tool-result` from the same message slice. */
+function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): void {
   for (const msg of messages) {
     if (!Array.isArray(msg?.content)) continue;
     for (const part of msg.content) {
@@ -789,6 +788,12 @@ function hasUnmatchedToolCall(messages: readonly any[]): boolean {
       else if (part?.type === "tool-result" && typeof part.toolCallId === "string") pending.delete(part.toolCallId);
     }
   }
+}
+
+/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
+function hasUnmatchedToolCall(messages: readonly any[]): boolean {
+  const pending = new Set<string>();
+  applyToolCallBalance(pending, messages);
   return pending.size > 0;
 }
 
@@ -850,7 +855,82 @@ export function decideHistorySync(
   if (idx >= priorGroups.length) {
     return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
   }
-  return { kind: "catch-up", deltaStart: groupOffset + priorGroups[idx].start };
+  const deltaStart = groupOffset + priorGroups[idx].start;
+  // A catch-up delta may not begin at a tool-result whose tool-call stays in the matched prefix:
+  // the pair would be split across the checkpoint boundary.
+  if (deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart))) return { kind: "changed" };
+  return { kind: "catch-up", deltaStart };
+}
+
+/** A matched checkpoint boundary whose prefix closes every tool-call with its tool-result. */
+export interface SafeSyncBoundary {
+  /** Prompt index just past the last group covered by the boundary. */
+  readonly start: number;
+  /** Number of leading checkpoint groups the boundary covers. */
+  readonly matchedGroups: number;
+  /** Matched checkpoint prefix up to and including `matchedGroups`. */
+  readonly history: readonly HistoryCheckpoint[];
+}
+
+/**
+ * Finds the latest checkpoint boundary whose matched prefix closes every tool pair.
+ *
+ * @param prompt Messages in the order sent upstream.
+ * @param saved Checkpoint prefix that `prompt` is matched against.
+ * @param options `includeFinalUserGroup` keeps the final user group inside the boundary; window
+ *   validation uses it because the stored group is the turn that was actually sent.
+ * @returns The latest safe boundary, or `undefined` when no group matches or no prefix is closed.
+ */
+export function findSafeSyncBoundary(
+  prompt: readonly any[],
+  saved: readonly HistoryCheckpoint[],
+  options?: { readonly includeFinalUserGroup?: boolean },
+): SafeSyncBoundary | undefined {
+  if (!Array.isArray(saved) || saved.length === 0) return undefined;
+  const groups = fingerprintPromptGroups(prompt, saved);
+  const pending = new Set<string>();
+  let found: SafeSyncBoundary | undefined;
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    // Undo can resubmit identical input; keep the current user group for the new turn.
+    if (options?.includeFinalUserGroup !== true && i === groups.length - 1 && group.role === "user") break;
+    const checkpoint = saved[i];
+    if (!checkpoint || checkpoint.hash !== group.hash || checkpoint.role !== group.role) break;
+    applyToolCallBalance(pending, prompt.slice(group.start, group.end));
+    if (pending.size === 0) {
+      found = { start: group.end, matchedGroups: i + 1, history: saved.slice(0, i + 1) };
+    }
+  }
+  return found;
+}
+
+/**
+ * Caps a rebuilt checkpoint window at its last closed tool boundary.
+ *
+ * A revert, branch, or changed history can leave a prompt that ends between a `tool-call` and its
+ * `tool-result`; persisting that prefix reports a split pair on every later turn.
+ *
+ * @param prompt Messages of the rebuilt turn.
+ * @param window Window built from the same prompt; returned unchanged when every tool pair closes.
+ * @param options `savedPrefix` preserves user group boundaries from the previous checkpoint set.
+ * @returns A window covering only the groups up to the last closed tool pair.
+ */
+export function capHistoryWindowAtToolBoundary(
+  prompt: readonly any[],
+  window: PersistedHistoryWindow,
+  options?: { readonly savedPrefix?: readonly HistoryCheckpoint[] },
+): PersistedHistoryWindow {
+  const savedPrefix = options?.savedPrefix ?? [];
+  const groups = fingerprintPromptGroups(prompt, savedPrefix);
+  if (groups.length === 0) return window;
+  const safe = findSafeSyncBoundary(
+    prompt,
+    groups.map(({ hash, role }) => ({ hash, role })),
+    { includeFinalUserGroup: true },
+  );
+  if (!safe || safe.matchedGroups >= groups.length) return window;
+  if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
+  return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix });
 }
 
 function formatHandoffToolResult(part: any): string {

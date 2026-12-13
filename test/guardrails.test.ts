@@ -3248,6 +3248,55 @@ describe("history checkpoint interrupted state", () => {
     });
   });
 
+  test("revert rebuild persists checkpoints only up to the last closed tool pair", async () => {
+    await withTempDir("agy-revert-boundary-", async (directory) => {
+      const sid = "ses_revert_boundary";
+      const historyKey = `opencode-agy-client:history:${sid}`;
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "completed" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const headers = {
+          "x-opencode-session-id": sid,
+          "x-opencode-request-kind": "primary",
+          "x-opencode-agent": "build",
+        };
+        const user1 = { role: "user", content: [{ type: "text", text: "Start the task" }] };
+        const turn1 = await model.doStream({ prompt: [user1], headers } as any);
+        await harness.drainStream(turn1.stream);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+
+        harness.bridge.markRevertStaged(sid, true);
+        const danglingCall = {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc_revert", toolName: "read", input: { path: "a.ts" } }],
+        };
+        const user2 = { role: "user", content: [{ type: "text", text: "After the revert" }] };
+        const turn2 = await model.doStream({ prompt: [user1, danglingCall, user2], headers } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(2);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("upgrades legacy array history checkpoints seamlessly on read and completion", async () => {
     await withTempDir("agy-legacy-history-", async (directory) => {
       const sid = "ses_legacy_hist";

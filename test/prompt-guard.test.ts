@@ -7,10 +7,12 @@ import {
   buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   canonicalJson,
+  capHistoryWindowAtToolBoundary,
   capSubagentBackgroundResults,
   classifyQuotaError,
   decideHistorySync,
   extractPriorPromptMessages,
+  findSafeSyncBoundary,
   fingerprintPromptGroups,
   formatCooldownDuration,
   isGlobalBreakerError,
@@ -286,6 +288,151 @@ describe("decideHistorySync interrupted turn handling", () => {
     expect(
       decideHistorySync([...prefixWithUnmatchedTool, partialAssistantNoMarker], savedWithUnmatched, { interrupted: true }),
     ).toEqual({ kind: "changed" });
+  });
+});
+
+const acpAssistant = (content: any[]) => ({
+  role: "assistant",
+  providerMetadata: { "agy-client": { acp: true } },
+  content,
+});
+const userMessage = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+const toolCallPart = (toolCallId: string) => ({
+  type: "tool-call",
+  toolCallId,
+  toolName: "read",
+  input: { path: `${toolCallId}.ts` },
+  providerExecuted: true,
+});
+const toolResultMessage = (toolCallId: string) => ({
+  role: "tool",
+  content: [{ type: "tool-result", toolCallId, toolName: "read", output: { status: "ok" } }],
+});
+const savedCheckpoints = (prompt: readonly any[]) =>
+  fingerprintPromptGroups(prompt).map(({ hash, role }) => ({ hash, role }));
+
+describe("findSafeSyncBoundary", () => {
+  const user1 = userMessage("read both files");
+  const assistantCalls = acpAssistant([toolCallPart("tc_a"), toolCallPart("tc_b")]);
+  const toolA = toolResultMessage("tc_a");
+  const toolB = toolResultMessage("tc_b");
+  const assistantReply = acpAssistant([{ type: "text", text: "read both" }]);
+  const history = [user1, assistantCalls, toolA, toolB, assistantReply];
+  const saved = savedCheckpoints(history);
+
+  test("advances only once a tool-result closes every pending tool-call", () => {
+    expect(findSafeSyncBoundary([user1], saved)).toBeUndefined();
+    expect(findSafeSyncBoundary([user1, assistantCalls], saved)).toEqual({
+      start: 1,
+      matchedGroups: 1,
+      history: saved.slice(0, 1),
+    });
+    expect(findSafeSyncBoundary([user1, assistantCalls, toolA], saved)?.matchedGroups).toBe(1);
+    expect(findSafeSyncBoundary([user1, assistantCalls, toolA, toolB], saved)).toEqual({
+      start: 4,
+      matchedGroups: 4,
+      history: saved.slice(0, 4),
+    });
+    expect(findSafeSyncBoundary(history, saved)?.matchedGroups).toBe(5);
+  });
+
+  test("keeps a trailing resubmitted identical user group outside the boundary", () => {
+    const prior = [user1, assistantReply];
+    const priorSaved = savedCheckpoints(prior);
+    const resent = [user1, assistantReply, user1];
+    expect(findSafeSyncBoundary(resent, priorSaved)).toEqual({
+      start: 2,
+      matchedGroups: 2,
+      history: priorSaved,
+    });
+    expect(findSafeSyncBoundary([user1], savedCheckpoints([user1]))).toBeUndefined();
+    expect(
+      findSafeSyncBoundary(resent, savedCheckpoints(resent), { includeFinalUserGroup: true })?.matchedGroups,
+    ).toBe(3);
+  });
+
+  test("stops at the first checkpoint that no longer matches, including role changes", () => {
+    const edited = [userMessage("read one file"), ...history.slice(1)];
+    expect(findSafeSyncBoundary(edited, saved)).toBeUndefined();
+    expect(findSafeSyncBoundary(history, saved.slice(1))).toBeUndefined();
+    expect(findSafeSyncBoundary(history, [])).toBeUndefined();
+  });
+});
+
+const balancedHistoryCase = gen
+  .tuple(gen.array(gen.bool(), { minLength: 1, maxLength: 5 }), gen.bool())
+  .map(([toolFlags, resubmittedUser]) => {
+    const prompt: any[] = [];
+    for (const [index, hasTool] of toolFlags.entries()) {
+      prompt.push(userMessage(`turn ${index}`));
+      if (hasTool) {
+        prompt.push(acpAssistant([toolCallPart(`tc_${index}`)]));
+        prompt.push(toolResultMessage(`tc_${index}`));
+      } else {
+        prompt.push(acpAssistant([{ type: "text", text: `reply ${index}` }]));
+      }
+    }
+    if (resubmittedUser) prompt.push(userMessage(`turn ${toolFlags.length}`));
+    return { prompt, saved: savedCheckpoints(prompt) };
+  });
+
+propTest(
+  "findSafeSyncBoundary returns a structural checkpoint prefix and keeps a final user group outside it",
+  property(balancedHistoryCase, ({ prompt, saved }) => {
+    const groups = fingerprintPromptGroups(prompt);
+    const boundary = findSafeSyncBoundary(prompt, saved);
+    if (groups[groups.length - 1].role === "user") {
+      expect(boundary?.matchedGroups).toBe(groups.length - 1);
+    } else {
+      expect(boundary?.matchedGroups).toBe(groups.length);
+    }
+    if (boundary) {
+      expect(boundary.history).toEqual(saved.slice(0, boundary.matchedGroups));
+      expect(boundary.start).toBe(groups[boundary.matchedGroups - 1].end);
+    }
+  }),
+);
+
+describe("tool-boundary history safety", () => {
+  test("decideHistorySync returns changed when catch-up would start after an unmatched tool-call", () => {
+    const user1 = userMessage("run the tool");
+    const saved = savedCheckpoints([user1]);
+    const assistantCall = acpAssistant([toolCallPart("tc_1")]);
+    expect(decideHistorySync([user1, assistantCall, toolResultMessage("tc_1")], saved)).toEqual({ kind: "changed" });
+
+    const paired = acpAssistant([toolCallPart("tc_2"), { type: "tool-result", toolCallId: "tc_2", toolName: "read", output: "ok" }]);
+    const externalReply = { role: "assistant", content: [{ type: "text", text: "external answer" }] };
+    expect(decideHistorySync([user1, paired, externalReply], saved)).toEqual({ kind: "catch-up", deltaStart: 2 });
+  });
+
+  test("capHistoryWindowAtToolBoundary drops groups past the last closed tool pair", () => {
+    const user1 = userMessage("reverted turn");
+    const assistantCalls = acpAssistant([toolCallPart("tc_a"), toolCallPart("tc_b")]);
+    const toolA = toolResultMessage("tc_a");
+    const user2 = userMessage("next turn");
+    const dangling = [user1, assistantCalls, toolA, user2];
+    expect(capHistoryWindowAtToolBoundary(dangling, buildHistoryCheckpointWindow(dangling))).toEqual({
+      checkpoints: savedCheckpoints([user1]),
+      prefixCount: 0,
+      prefixDigest: "",
+      prefixMessages: 0,
+    });
+
+    const closed = [user1, assistantCalls, toolA, toolResultMessage("tc_b"), user2];
+    expect(capHistoryWindowAtToolBoundary(closed, buildHistoryCheckpointWindow(closed))).toEqual(
+      buildHistoryCheckpointWindow(closed),
+    );
+  });
+
+  test("capHistoryWindowAtToolBoundary keeps bounded windows and saved user boundaries intact", () => {
+    const prompt: any[] = [];
+    for (let i = 0; i < 700; i++) {
+      prompt.push(userMessage(`turn-${i}`));
+      prompt.push(acpAssistant([{ type: "text", text: `reply-${i}` }]));
+    }
+    const window = buildHistoryCheckpointWindow(prompt);
+    expect(window.prefixCount).toBeGreaterThan(0);
+    expect(capHistoryWindowAtToolBoundary(prompt, window)).toEqual(window);
   });
 });
 
