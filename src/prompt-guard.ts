@@ -52,6 +52,13 @@ export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PAT
 export const isGlobalBreakerError = (message: string): boolean =>
   /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 
+const QUOTA_FAILURE_PATTERN =
+  /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i;
+
+/** Returns true for upstream 429/quota/rate-limit failures that should trip a cooldown breaker. */
+export const isQuotaFailureError = (message: string): boolean =>
+  typeof message === "string" && QUOTA_FAILURE_PATTERN.test(message);
+
 /** Returns true when the given Antigravity model ID represents an Orchestrator model. */
 export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
 
@@ -154,6 +161,7 @@ function parseDurationFragment(raw: string): number | undefined {
  *
  * Supports structured fields (`retryDelay`, `Retry-After`), natural-language compound durations
  * (`retry in 5h18m24s`, `resets in 2h 15m`, `try again in 120s`, `in 45m`), and future ISO-8601 timestamps.
+ * A contextual `Resets at <ISO-8601>` timestamp takes precedence over relative duration prose.
  */
 export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
   if (typeof text !== "string" || !text.trim()) return undefined;
@@ -164,6 +172,15 @@ export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number
     if (!raw) continue;
     const parsed = /[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw));
     if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+
+  // Contextual absolute reset timestamps win over relative "in <duration>" prose, which can be stale or rounded.
+  CONTEXTUAL_ISO_TIMESTAMP_RE.lastIndex = 0;
+  for (const match of text.matchAll(CONTEXTUAL_ISO_TIMESTAMP_RE)) {
+    const ts = Date.parse(match[1] ?? "");
+    if (!Number.isFinite(ts) || ts <= nowMs) continue;
+    const deltaSec = Math.ceil((ts - nowMs) / 1000);
+    if (deltaSec > 0) return deltaSec;
   }
 
   EXPLICIT_RETRY_PHRASE_RE.lastIndex = 0;
@@ -178,14 +195,12 @@ export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number
     if (parsed !== undefined) return parsed;
   }
 
-  for (const re of [CONTEXTUAL_ISO_TIMESTAMP_RE, ANY_ISO_TIMESTAMP_RE]) {
-    re.lastIndex = 0;
-    for (const match of text.matchAll(re)) {
-      const ts = Date.parse(match[1] ?? "");
-      if (!Number.isFinite(ts) || ts <= nowMs) continue;
-      const deltaSec = Math.ceil((ts - nowMs) / 1000);
-      if (deltaSec > 0) return deltaSec;
-    }
+  ANY_ISO_TIMESTAMP_RE.lastIndex = 0;
+  for (const match of text.matchAll(ANY_ISO_TIMESTAMP_RE)) {
+    const ts = Date.parse(match[1] ?? "");
+    if (!Number.isFinite(ts) || ts <= nowMs) continue;
+    const deltaSec = Math.ceil((ts - nowMs) / 1000);
+    if (deltaSec > 0) return deltaSec;
   }
 
   return undefined;
@@ -648,6 +663,65 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
+export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
+
+/** Bounded history sync state: recent checkpoint entries plus a summary of the dropped prefix groups. */
+export interface PersistedHistoryWindow {
+  readonly checkpoints: readonly HistoryCheckpoint[];
+  readonly prefixCount: number;
+  readonly prefixDigest: string;
+  readonly prefixMessages: number;
+}
+
+interface EligiblePromptMessage {
+  readonly index: number;
+  readonly hash: string;
+}
+
+function collectEligiblePromptMessages(prompt: readonly any[], end?: number): EligiblePromptMessage[] {
+  const limit = Math.min(
+    prompt.length,
+    typeof end === "number" && Number.isFinite(end) ? Math.max(0, Math.trunc(end)) : prompt.length,
+  );
+  const out: EligiblePromptMessage[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    const msg = prompt[i] as any;
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") continue;
+    if (isLocalStatusMessage(msg)) continue;
+    const parts = visibleMessageParts(msg);
+    if (parts.length === 0) continue;
+    out.push({ index: i, hash: groupHash(msg.role, [parts]) });
+  }
+  return out;
+}
+
+/**
+ * Builds the bounded checkpoint window stored for a prompt: the most recent `maxEntries`
+ * groups plus the dropped prefix count, an eligible-message digest, and message count.
+ * The digest covers messages rather than groups so it stays verifiable after a reload.
+ */
+export function buildHistoryCheckpointWindow(
+  prompt: readonly any[],
+  options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number },
+): PersistedHistoryWindow {
+  const groups = fingerprintPromptGroups(prompt, options?.savedPrefix ?? []);
+  const checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
+  const maxEntries = Math.max(1, Math.trunc(options?.maxEntries ?? HISTORY_CHECKPOINT_MAX_PERSISTED));
+  if (checkpoints.length <= maxEntries) {
+    return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
+  }
+  const prefixCount = checkpoints.length - maxEntries;
+  const prefixEnd = groups[prefixCount - 1].end;
+  const prefixMessages = collectEligiblePromptMessages(prompt, prefixEnd);
+  return {
+    checkpoints: checkpoints.slice(prefixCount),
+    prefixCount,
+    prefixDigest: sha256Hex({ messages: prefixMessages.map((entry) => entry.hash) }),
+    prefixMessages: prefixMessages.length,
+  };
+}
+
 /** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
 function hasUnmatchedToolCall(messages: readonly any[]): boolean {
   const pending = new Set<string>();
@@ -668,20 +742,45 @@ const hasToolCallPart = (msg: any): boolean =>
 export function decideHistorySync(
   priorPrompt: readonly any[],
   saved: readonly HistoryCheckpoint[],
-  options?: { readonly interrupted?: boolean },
+  options?: {
+    readonly interrupted?: boolean;
+    readonly prefixCount?: number;
+    readonly prefixDigest?: string;
+    readonly prefixMessages?: number;
+  },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
-  const priorGroups = fingerprintPromptGroups(priorPrompt, saved);
+  const prefixCount =
+    typeof options?.prefixCount === "number" && Number.isFinite(options.prefixCount) && options.prefixCount > 0
+      ? Math.trunc(options.prefixCount)
+      : 0;
+  const prefixMessages =
+    typeof options?.prefixMessages === "number" && Number.isFinite(options.prefixMessages) && options.prefixMessages > 0
+      ? Math.trunc(options.prefixMessages)
+      : 0;
+  const summarizedPrefix = prefixCount > 0;
+  let groupOffset = 0;
+  if (summarizedPrefix) {
+    const digest = typeof options?.prefixDigest === "string" ? options.prefixDigest.trim() : "";
+    if (!digest || prefixMessages <= 0) return { kind: "changed" };
+    const eligible = collectEligiblePromptMessages(priorPrompt);
+    if (eligible.length < prefixMessages) return { kind: "changed" };
+    const prefixHashes = eligible.slice(0, prefixMessages).map((entry) => entry.hash);
+    if (sha256Hex({ messages: prefixHashes }) !== digest) return { kind: "changed" };
+    groupOffset = eligible[prefixMessages]?.index ?? priorPrompt.length;
+  }
+  const scopedPrompt = summarizedPrefix ? priorPrompt.slice(groupOffset) : priorPrompt;
+  const priorGroups = fingerprintPromptGroups(scopedPrompt, summarizedPrefix ? [] : saved);
   if (priorGroups.length < saved.length) return { kind: "changed" };
   for (let idx = 0; idx < saved.length; idx++) {
     if (priorGroups[idx].hash !== saved[idx].hash || priorGroups[idx].role !== saved[idx].role) return { kind: "changed" };
   }
-  const matchedEnd = priorGroups[saved.length - 1]?.end ?? 0;
+  const matchedEnd = groupOffset + (priorGroups[saved.length - 1]?.end ?? 0);
   if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
   const interrupted = options?.interrupted === true;
   let idx = saved.length;
   while (idx < priorGroups.length && priorGroups[idx].role === "assistant") {
-    const slice = priorPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);
+    const slice = scopedPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);
     const nonLocal = slice.filter((msg: any) => !isLocalStatusMessage(msg));
     if (interrupted) {
       if (nonLocal.some(hasToolCallPart)) return { kind: "changed" };
@@ -694,7 +793,7 @@ export function decideHistorySync(
   if (idx >= priorGroups.length) {
     return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
   }
-  return { kind: "catch-up", deltaStart: priorGroups[idx].start };
+  return { kind: "catch-up", deltaStart: groupOffset + priorGroups[idx].start };
 }
 
 function extractPlainTextFromHandoffMessage(msg: any): string {

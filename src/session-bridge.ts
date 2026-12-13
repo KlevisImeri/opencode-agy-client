@@ -53,6 +53,7 @@ import {
   ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
   ACP_UNKNOWN_MODEL_KEY_HINT,
   API_ERROR_ABORT_PATTERN,
+  buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
   capSubagentBackgroundResults,
@@ -61,17 +62,18 @@ import {
   decideHistorySync,
   extractPriorPromptMessages,
   extractTrailingUserMessages,
-  fingerprintPromptGroups,
   formatCooldownDuration,
   hasNonAcpAssistantHistory,
   isGlobalBreakerError,
   isOrchestratorModel,
+  isQuotaFailureError,
   isTosDisabledError,
   parseQuotaRetrySeconds,
   PLUGIN_VERSION,
   quotaBucketForModel,
   sliceDeltaMessages,
   type HistoryCheckpoint,
+  type PersistedHistoryWindow,
   type QuotaBucket,
   type QuotaErrorClassification,
   type QuotaErrorKind,
@@ -349,6 +351,7 @@ interface ActiveTurn {
   cancelReason?: string;
   abortedOnApiError?: boolean;
   submittedCheckpoints?: readonly HistoryCheckpoint[];
+  submittedHistory?: PersistedHistoryWindow;
   historySaved?: boolean;
   skipHistorySave?: boolean;
   promptResult?: AcpPromptResult;
@@ -399,6 +402,7 @@ interface BridgeSession {
   pendingRevertCommitAck?: boolean;
   historyCheckpoints?: readonly HistoryCheckpoint[];
   historyInterrupted?: boolean;
+  historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
   compactCapture?: string[];
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
@@ -510,6 +514,7 @@ const ANTIGRAVITY_TERMS_URL = "https://antigravity.google/terms";
 const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 
 const RELOAD_HANDOVER_MS = 10_000;
+const MAX_DELETED_SESSION_TOMBSTONES = 512;
 
 interface ParkedProcessEntry {
   readonly sessionID: string;
@@ -593,21 +598,30 @@ export async function clearReloadHandoverRegistry(): Promise<void> {
 interface PersistedHistoryCheckpoints {
   readonly checkpoints: readonly HistoryCheckpoint[];
   readonly interrupted: boolean;
+  readonly prefixCount?: number;
+  readonly prefixDigest?: string;
+  readonly prefixMessages?: number;
 }
+
+const HISTORY_CHECKPOINT_READ_MAX = 512;
 
 function parseHistoryCheckpointEntries(raw: unknown): HistoryCheckpoint[] {
   if (!Array.isArray(raw)) return [];
+  const entries = raw.length > HISTORY_CHECKPOINT_READ_MAX ? raw.slice(raw.length - HISTORY_CHECKPOINT_READ_MAX) : raw;
   const out: HistoryCheckpoint[] = [];
-  for (const entry of raw) {
+  for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const hash = (entry as { readonly hash?: unknown }).hash;
     const role = (entry as { readonly role?: unknown }).role;
     if (typeof hash !== "string" || !hash) continue;
     if (role !== "user" && role !== "assistant" && role !== "tool") continue;
     out.push({ hash, role });
-    if (out.length >= 512) break;
   }
   return out;
+}
+
+function parsePositiveInteger(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
 }
 
 export function parseHistoryCheckpoints(raw: unknown): PersistedHistoryCheckpoints {
@@ -615,9 +629,23 @@ export function parseHistoryCheckpoints(raw: unknown): PersistedHistoryCheckpoin
     return { checkpoints: parseHistoryCheckpointEntries(raw), interrupted: false };
   }
   if (raw && typeof raw === "object") {
-    const obj = raw as { readonly checkpoints?: unknown; readonly interrupted?: unknown };
+    const obj = raw as {
+      readonly checkpoints?: unknown;
+      readonly interrupted?: unknown;
+      readonly prefixCount?: unknown;
+      readonly prefixDigest?: unknown;
+      readonly prefixMessages?: unknown;
+    };
     const checkpoints = parseHistoryCheckpointEntries(obj.checkpoints);
-    return { checkpoints, interrupted: checkpoints.length > 0 && obj.interrupted === true };
+    const interrupted = checkpoints.length > 0 && obj.interrupted === true;
+    const prefixCount = parsePositiveInteger(obj.prefixCount);
+    const prefixMessages = parsePositiveInteger(obj.prefixMessages);
+    const prefixDigest = typeof obj.prefixDigest === "string" ? obj.prefixDigest.trim() : "";
+    return {
+      checkpoints,
+      interrupted,
+      ...(prefixCount > 0 && prefixMessages > 0 && prefixDigest ? { prefixCount, prefixDigest, prefixMessages } : {}),
+    };
   }
   return { checkpoints: [], interrupted: false };
 }
@@ -1304,6 +1332,7 @@ export class AgySessionBridge {
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
   private readonly pendingForks = new Map<string, Promise<void>>();
+  private readonly deletedSessionIds = new Set<string>();
   private activeTurnSlots = 0;
   private turnSlotWaiters: Array<{
     readonly resolve: (release: () => void) => void;
@@ -1669,7 +1698,10 @@ export class AgySessionBridge {
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
-        await this.disposeSessionProcess(sid).catch(() => {});
+        await this.disposeSessionProcessLocked(sid, () => {
+          const current = this.sessions.get(sid);
+          return Boolean(current?.proc) && !current?.activeTurn && current?.authIdentity !== auth.identity;
+        }).catch(() => {});
       }
     }
     const reloaded = connectionKey(auth.connection) !== prevKey || this.getPricingProviderId() !== prevPricingProvider;
@@ -2701,6 +2733,43 @@ export class AgySessionBridge {
     return state.message;
   }
 
+  /**
+   * Classifies a 403/ToS-disabled or 429/quota failure reported outside a prompt turn
+   * (for example from `agy usage`), trips the matching blocker, and returns the block state.
+   *
+   * @param err Failure text or `Error` to classify.
+   * @param auth Optional auth context; the API key is scrubbed from the stored reason.
+   * @returns The bridge block state after the failure was recorded.
+   */
+  recordUsageFailure(err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string }): AgyBlockState {
+    const text = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+    return this.recordUpstreamFailure(text, {
+      quotaBucket: "global",
+      secrets: auth?.apiKey ? [auth.apiKey] : undefined,
+    });
+  }
+
+  private recordUpstreamFailure(
+    errorText: string,
+    options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[] },
+  ): AgyBlockState {
+    const text = scrubSecrets(errorText ?? "", options?.secrets).trim();
+    if (this.disposed || !text) return this.getGlobalBlockState();
+    if (isTosDisabledError(text)) {
+      this.latchTosDisabled(this.lastAuthIdentity, text);
+      this.tripCircuitBreaker(text, "global");
+    } else if (isGlobalBreakerError(text)) {
+      this.tripCircuitBreaker(text, "global");
+    } else if (isQuotaFailureError(text)) {
+      const bucket = options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? "");
+      this.tripCircuitBreaker(text, bucket, classifyQuotaError(text));
+    } else {
+      return this.getGlobalBlockState();
+    }
+    this.notifyBlockStateChanged();
+    return this.getGlobalBlockState();
+  }
+
   private cooldownForModel(modelID: string): (CooldownEntry & { readonly bucket: CooldownBucket }) | undefined {
     const now = Date.now();
     const g = this.cooldownsByBucket.get("global");
@@ -2708,6 +2777,17 @@ export class AgySessionBridge {
     const bucket = quotaBucketForModel(modelID);
     const b = this.cooldownsByBucket.get(bucket);
     return b && b.until > now ? { ...b, bucket } : undefined;
+  }
+
+  /** Reports whether a prepared prompt target was closed, replaced, or deleted during async preparation. */
+  private isPromptTargetStale(s: BridgeSession, proc: AcpProcess, acpSessionId: string): boolean {
+    return (
+      this.disposed ||
+      s.deleted === true ||
+      proc.isClosed ||
+      s.proc !== proc ||
+      s.acpSessionId !== acpSessionId
+    );
   }
 
   private async ensureAcpSession(
@@ -2878,6 +2958,7 @@ export class AgySessionBridge {
           s.authIdentity = auth.identity;
           void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId);
+          this.deletedSessionIds.delete(s.sessionID);
           s.hasConfigModelOption = Array.isArray(res?.configOptions) && res.configOptions.some((c: any) => c?.id === "model");
           if (sessionState === "resumed") {
             const stringFields = [
@@ -2913,13 +2994,24 @@ export class AgySessionBridge {
           }
         } catch (err) {
           disposedByBridge = true;
-          if (err instanceof AgyNotFoundError || (err as any)?.acpCode === -32000 || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(err instanceof Error ? err.message : String(err))) {
-            const errorMessage = err instanceof Error ? err.message : String(err);
-            if (isTosDisabledError(errorMessage)) {
-              this.latchTosDisabled(auth.identity, errorMessage);
-              this.tripCircuitBreaker(errorMessage, "global");
-            }
-            const statusUrl = /terms of service/i.test(errorMessage) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(errorMessage) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
+          const errorMessage = err instanceof Error ? err.message : String(err);
+          if (
+            err instanceof AgyNotFoundError ||
+            (err as any)?.acpCode === -32000 ||
+            isTosDisabledError(errorMessage) ||
+            isGlobalBreakerError(errorMessage) ||
+            isQuotaFailureError(errorMessage) ||
+            /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(errorMessage)
+          ) {
+            this.recordUpstreamFailure(errorMessage, {
+              modelID: knownModelId ?? sessionInfoModelId ?? s.lastModelId,
+              secrets: auth.apiKey ? [auth.apiKey] : undefined,
+            });
+            const statusUrl = /terms of service/i.test(errorMessage)
+              ? ANTIGRAVITY_TERMS_URL
+              : /gemini_api_key|api key/i.test(errorMessage)
+                ? GEMINI_API_KEY_URL
+                : ANTIGRAVITY_DOCS_URL;
             void this.publishConnectionStatus({ message: errorMessage, url: statusUrl }, auth.apiKey ? [auth.apiKey] : undefined);
           }
           await this.revokeSessionCapabilities(s.sessionID);
@@ -3397,6 +3489,8 @@ export class AgySessionBridge {
     if (s.activeTurn) return { compacted: false, summary: "" };
     if (s.cancelWaitLock) await s.cancelWaitLock;
     const prevContextUsed = s.lastContextUsed;
+    const compactModelId = s.lastModelId;
+    if (compactModelId && this.cooldownForModel(compactModelId)) return { compacted: false, summary: "" };
     try {
       const { proc, acpSessionId } = await this.ensureAcpSession(s);
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
@@ -3410,14 +3504,19 @@ export class AgySessionBridge {
       }
       const summary = capture.join("").trim();
       if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
+        this.recordUpstreamFailure(summary, { modelID: compactModelId ?? s.lastModelId });
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
         return { compacted: false, summary: "" };
       }
       s.historyCheckpoints = undefined;
       s.historyInterrupted = undefined;
+      s.historyPrefix = undefined;
       await this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session." };
-    } catch {
+    } catch (err) {
+      this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), {
+        modelID: compactModelId ?? s.lastModelId,
+      });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
       return { compacted: false, summary: "" };
     }
@@ -3450,25 +3549,48 @@ export class AgySessionBridge {
 
   private async loadHistoryCheckpoints(s: BridgeSession): Promise<PersistedHistoryCheckpoints> {
     if (s.historyCheckpoints !== undefined) {
-      return { checkpoints: s.historyCheckpoints, interrupted: s.historyInterrupted === true };
+      const prefix = s.historyPrefix;
+      return {
+        checkpoints: s.historyCheckpoints,
+        interrupted: s.historyInterrupted === true,
+        ...(prefix ? { prefixCount: prefix.count, prefixDigest: prefix.digest, prefixMessages: prefix.messages } : {}),
+      };
     }
     const raw = await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
     const parsed = parseHistoryCheckpoints(raw);
     s.historyCheckpoints = parsed.checkpoints;
     s.historyInterrupted = parsed.interrupted;
+    s.historyPrefix =
+      parsed.prefixCount && parsed.prefixDigest && parsed.prefixMessages
+        ? { count: parsed.prefixCount, digest: parsed.prefixDigest, messages: parsed.prefixMessages }
+        : undefined;
     return parsed;
   }
 
   private saveHistoryCheckpoints(
     s: BridgeSession,
-    checkpoints: readonly HistoryCheckpoint[],
+    window: PersistedHistoryWindow,
     options?: { readonly interrupted?: boolean },
   ): Promise<void> {
     const interrupted = options?.interrupted === true;
-    s.historyCheckpoints = checkpoints;
+    s.historyCheckpoints = window.checkpoints;
     s.historyInterrupted = interrupted;
+    s.historyPrefix =
+      window.prefixCount > 0 && window.prefixDigest && window.prefixMessages > 0
+        ? { count: window.prefixCount, digest: window.prefixDigest, messages: window.prefixMessages }
+        : undefined;
     return this.ctx.storage
-      .set(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`, { checkpoints, interrupted })
+      .set(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`, {
+        checkpoints: window.checkpoints,
+        interrupted,
+        ...(s.historyPrefix
+          ? {
+              prefixCount: s.historyPrefix.count,
+              prefixDigest: s.historyPrefix.digest,
+              prefixMessages: s.historyPrefix.messages,
+            }
+          : {}),
+      })
       .catch(() => {});
   }
 
@@ -3478,13 +3600,13 @@ export class AgySessionBridge {
       turn.skipHistorySave ||
       turn.abortedOnApiError ||
       this.disposed ||
-      !turn.submittedCheckpoints ||
-      turn.submittedCheckpoints.length === 0
+      !turn.submittedHistory ||
+      turn.submittedHistory.checkpoints.length === 0
     ) {
       return Promise.resolve();
     }
     turn.historySaved = true;
-    return this.saveHistoryCheckpoints(s, turn.submittedCheckpoints, { interrupted });
+    return this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted });
   }
 
   async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean }): Promise<void> {
@@ -3518,6 +3640,7 @@ export class AgySessionBridge {
         revertStaged: false,
         historyCheckpoints: undefined,
         historyInterrupted: undefined,
+        historyPrefix: undefined,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         lastContextUsed: undefined,
         lastContextSize: undefined,
@@ -3536,11 +3659,43 @@ export class AgySessionBridge {
     ]);
   }
 
-  async disposeSessionProcess(sessionID: string): Promise<void> {
+  async disposeSessionProcess(sessionID: string, options?: { readonly guard?: () => boolean }): Promise<void> {
     await this.handleInterrupt(sessionID, "Session paused");
+    if (options?.guard && !options.guard()) return;
     await this.revokeSessionCapabilities(sessionID);
+    if (options?.guard && !options.guard()) return;
     const s = this.sessions.get(sessionID);
     if (s?.proc) await this.clearSessionProc(s, s.proc);
+  }
+
+  /**
+   * Disposes a session's ACP process while holding the session start lock and re-checking
+   * `shouldDispose` inside that lock and again before the process is torn down, so a turn
+   * that starts or stays in flight during cleanup is never killed.
+   */
+  private async disposeSessionProcessLocked(sessionID: string, shouldDispose: () => boolean): Promise<boolean> {
+    const s = this.sessions.get(sessionID);
+    if (!s || s.deleted || s.startLock || !shouldDispose()) return false;
+    let disposed = false;
+    const task = (async () => {
+      if (this.disposed || s.deleted || this.sessions.get(sessionID) !== s) return;
+      if (s.activeTurn || !s.proc || !shouldDispose()) return;
+      disposed = true;
+      await this.disposeSessionProcess(sessionID, { guard: shouldDispose });
+    })();
+    const lock: Promise<void> = task.finally(() => {
+      if (s.startLock === lock) s.startLock = undefined;
+    });
+    s.startLock = lock;
+    await lock;
+    return disposed;
+  }
+
+  private isSessionIdle(sessionID: string): boolean {
+    const s = this.sessions.get(sessionID);
+    if (!s || s.activeTurn || !s.proc) return false;
+    if (this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)) return false;
+    return Date.now() - s.lastActivityAt >= SESSION_IDLE_TIMEOUT_MS;
   }
 
   /** Retires an idle child or temp-workspace session's ACP process immediately while keeping its stored session resumable. */
@@ -3582,16 +3737,11 @@ export class AgySessionBridge {
   private async reapIdleSessions(): Promise<void> {
     if (this.disposed) return;
     const now = Date.now();
-    for (const s of this.sessions.values()) {
-      if (
-        !s.activeTurn &&
-        !s.startLock &&
-        s.proc &&
-        !this.bridgeOptions.subagentBroker?.hasActiveRuns(s.sessionID) &&
-        now - s.lastActivityAt >= SESSION_IDLE_TIMEOUT_MS
-      ) {
-        await this.disposeSessionProcess(s.sessionID).catch(() => {});
-      }
+    for (const s of [...this.sessions.values()]) {
+      if (s.activeTurn || s.startLock || !s.proc) continue;
+      if (this.bridgeOptions.subagentBroker?.hasActiveRuns(s.sessionID)) continue;
+      if (now - s.lastActivityAt < SESSION_IDLE_TIMEOUT_MS) continue;
+      await this.disposeSessionProcessLocked(s.sessionID, () => this.isSessionIdle(s.sessionID)).catch(() => {});
     }
   }
 
@@ -3785,6 +3935,7 @@ export class AgySessionBridge {
     },
   ): Promise<void> {
     if (!sessionID || this.disposed || data?.boundary?.type !== "through") return;
+    if (this.deletedSessionIds.has(sessionID)) return;
     const existingPending = this.pendingForks.get(sessionID);
     if (existingPending) {
       await existingPending.catch(() => {});
@@ -3804,6 +3955,7 @@ export class AgySessionBridge {
       if (parent?.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
       if (
         this.disposed ||
+        this.deletedSessionIds.has(sessionID) ||
         !parent?.proc ||
         parent.proc.isClosed ||
         !parent.acpSessionId ||
@@ -3825,6 +3977,7 @@ export class AgySessionBridge {
       }
       try {
         const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
+        if (this.deletedSessionIds.has(sessionID)) return;
         if (typeof forked?.sessionId === "string" && forked.sessionId) {
           if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId && !this.sessions.get(sessionID)?.deleted) {
             await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
@@ -3844,6 +3997,7 @@ export class AgySessionBridge {
   /** Forks a not-yet-started session from its OpenCode fork parent before the ACP session exists. */
   async ensureLazyForkFromParent(sessionID: string, forkParentID: string): Promise<void> {
     if (!sessionID || !forkParentID || forkParentID === sessionID || this.disposed) return;
+    if (this.deletedSessionIds.has(sessionID)) return;
     if (this.pendingForks.has(sessionID)) await this.pendingForks.get(sessionID)?.catch(() => {});
     if (this.sessions.get(sessionID)?.acpSessionId) return;
     const storedId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => undefined);
@@ -3866,6 +4020,7 @@ export class AgySessionBridge {
     parentID: string,
     targetSession?: BridgeSession,
   ): Promise<void> {
+    if (this.deletedSessionIds.has(childSessionID)) return;
     const parent = this.sessions.get(parentID);
     const stringFields = [
       ["injectedAgentInstructions", AGENT_STORAGE_KEY_PREFIX],
@@ -3885,7 +4040,17 @@ export class AgySessionBridge {
     }
     const inheritedHistory =
       parent?.historyCheckpoints && parent.historyCheckpoints.length > 0
-        ? { checkpoints: parent.historyCheckpoints, interrupted: parent.historyInterrupted === true }
+        ? {
+            checkpoints: parent.historyCheckpoints,
+            interrupted: parent.historyInterrupted === true,
+            ...(parent.historyPrefix
+              ? {
+                  prefixCount: parent.historyPrefix.count,
+                  prefixDigest: parent.historyPrefix.digest,
+                  prefixMessages: parent.historyPrefix.messages,
+                }
+              : {}),
+          }
         : parseHistoryCheckpoints(
             await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined),
           );
@@ -3893,11 +4058,26 @@ export class AgySessionBridge {
       if (targetSession) {
         targetSession.historyCheckpoints = inheritedHistory.checkpoints;
         targetSession.historyInterrupted = inheritedHistory.interrupted;
+        targetSession.historyPrefix =
+          inheritedHistory.prefixCount && inheritedHistory.prefixDigest && inheritedHistory.prefixMessages
+            ? {
+                count: inheritedHistory.prefixCount,
+                digest: inheritedHistory.prefixDigest,
+                messages: inheritedHistory.prefixMessages,
+              }
+            : undefined;
       }
       await this.ctx.storage
         .set(`${HISTORY_STORAGE_KEY_PREFIX}${childSessionID}`, {
           checkpoints: inheritedHistory.checkpoints,
           interrupted: inheritedHistory.interrupted,
+          ...(inheritedHistory.prefixCount && inheritedHistory.prefixDigest && inheritedHistory.prefixMessages
+            ? {
+                prefixCount: inheritedHistory.prefixCount,
+                prefixDigest: inheritedHistory.prefixDigest,
+                prefixMessages: inheritedHistory.prefixMessages,
+              }
+            : {}),
         })
         .catch(() => {});
     }
@@ -3951,12 +4131,25 @@ export class AgySessionBridge {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.pendingCommandReplies.delete(sessionID);
+    this.markSessionDeleted(sessionID);
     const s = this.sessions.get(sessionID);
     if (s) s.deleted = true;
+    await this.pendingForks.get(sessionID)?.catch(() => {});
     await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
+    await this.pendingForks.get(sessionID)?.catch(() => {});
     if (s?.startLock) await s.startLock.catch(() => {});
     if (s?.proc) await this.clearSessionProc(s, s.proc);
     if (this.sessions.get(sessionID) === s) this.sessions.delete(sessionID);
+  }
+
+  private markSessionDeleted(sessionID: string): void {
+    this.deletedSessionIds.delete(sessionID);
+    this.deletedSessionIds.add(sessionID);
+    while (this.deletedSessionIds.size > MAX_DELETED_SESSION_TOMBSTONES) {
+      const oldest = this.deletedSessionIds.values().next().value;
+      if (typeof oldest !== "string") break;
+      this.deletedSessionIds.delete(oldest);
+    }
   }
 
   disposeAll(options?: { readonly allowHandover?: boolean }): Promise<void> {
@@ -3972,6 +4165,7 @@ export class AgySessionBridge {
     this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed"));
     this.disposeAbort.abort();
     this.pendingForks.clear();
+    this.deletedSessionIds.clear();
     this.pendingCommandReplies.clear();
     this.recentAutoTitles.clear();
     this.recentUserRenames.clear();
@@ -4008,11 +4202,11 @@ export class AgySessionBridge {
             !activeTurn.historySaved &&
             !activeTurn.skipHistorySave &&
             !activeTurn.abortedOnApiError &&
-            activeTurn.submittedCheckpoints &&
-            activeTurn.submittedCheckpoints.length > 0
+            activeTurn.submittedHistory &&
+            activeTurn.submittedHistory.checkpoints.length > 0
           ) {
             activeTurn.historySaved = true;
-            jobs.push(this.saveHistoryCheckpoints(s, activeTurn.submittedCheckpoints, { interrupted: true }));
+            jobs.push(this.saveHistoryCheckpoints(s, activeTurn.submittedHistory, { interrupted: true }));
           }
           this.emitFinishTurn(
             s,
@@ -5022,7 +5216,12 @@ export class AgySessionBridge {
         const history = await bridge.inspectExternalHistory(sessionID, effectivePrompt);
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
         let savedHistory = await bridge.loadHistoryCheckpoints(s);
-        let historyDecision = decideHistorySync(priorPrompt, savedHistory.checkpoints, { interrupted: savedHistory.interrupted });
+        let historyDecision = decideHistorySync(priorPrompt, savedHistory.checkpoints, {
+          interrupted: savedHistory.interrupted,
+          prefixCount: savedHistory.prefixCount,
+          prefixDigest: savedHistory.prefixDigest,
+          prefixMessages: savedHistory.prefixMessages,
+        });
         await bridge.loadPersistedCooldown();
         const tosDisabled = bridge.getTosDisabledState(s.authIdentity ?? bridge.getLastAuthIdentity());
         if (tosDisabled) {
@@ -5069,7 +5268,12 @@ export class AgySessionBridge {
         if (s.activeTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
           savedHistory = await bridge.loadHistoryCheckpoints(s);
-          historyDecision = decideHistorySync(priorPrompt, savedHistory.checkpoints, { interrupted: savedHistory.interrupted });
+          historyDecision = decideHistorySync(priorPrompt, savedHistory.checkpoints, {
+            interrupted: savedHistory.interrupted,
+            prefixCount: savedHistory.prefixCount,
+            prefixDigest: savedHistory.prefixDigest,
+            prefixMessages: savedHistory.prefixMessages,
+          });
         }
         if (s.revertStaged || historyDecision.kind === "changed") {
           const hadStagedRevert = Boolean(s.revertStaged);
@@ -5111,7 +5315,11 @@ export class AgySessionBridge {
               s.lastError = msg;
               return { stream: bridge.immediateStream("agy_unavailable", msg) };
             }
-            throw err;
+            const message = err instanceof Error ? err.message : String(err);
+            if (/Session was deleted|plugin was disposed/i.test(message)) throw err;
+            // Upstream/ACP session-establishment failures must reach OpenCode as non-retryable
+            // APICallError values so quota/403 responses never start an automatic retry loop.
+            throw toUpstreamApiCallError(err);
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
 
@@ -5285,13 +5493,17 @@ export class AgySessionBridge {
             return { stream: bridge.immediateStream("plugin_disposed", "opencode-agy-client plugin was unloaded. Send a new message to continue.", prevCtx) };
           }
           if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          throw err;
+          throw toUpstreamApiCallError(err);
         }
 
         const { proc, acpSessionId } = ensured;
-        const submittedCheckpoints = flushBufferedOnly
+        let liveProc = proc;
+        let liveAcpSessionId = acpSessionId;
+        const submittedHistory = flushBufferedOnly
           ? undefined
-          : fingerprintPromptGroups(effectivePrompt, savedHistory.checkpoints).map(({ hash, role }) => ({ hash, role }));
+          : buildHistoryCheckpointWindow(effectivePrompt, {
+              savedPrefix: savedHistory.prefixCount ? [] : savedHistory.checkpoints,
+            });
         const queueAbortController = new AbortController();
         const turn: ActiveTurn = {
           modelID,
@@ -5303,7 +5515,8 @@ export class AgySessionBridge {
           resolvedQuestionQueue: [],
           hasStreamedContent: false,
           queueAbortController,
-          submittedCheckpoints,
+          submittedCheckpoints: submittedHistory?.checkpoints,
+          submittedHistory,
         };
         while (s.activeTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
@@ -5344,8 +5557,43 @@ export class AgySessionBridge {
                     bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
                     return;
                   }
+                  if (bridge.isPromptTargetStale(s, liveProc, liveAcpSessionId)) {
+                    // The ACP process can exit or be replaced during prompt preparation. Re-establish
+                    // a live session instead of calling prompt() on a closed process.
+                    const revived = await bridge.ensureAcpSession(s, target.acpModelId).catch(() => undefined);
+                    if (!revived || revived.proc.isClosed) {
+                      const message =
+                        "Antigravity ACP session ended before this turn started. Resend your message to continue.";
+                      s.lastError = message;
+                      bridge.finishControllerWithError(
+                        turn,
+                        createAcpApiCallError({ message, statusCode: 500, errorCode: "session_replaced" }),
+                        { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed },
+                      );
+                      if (s.activeTurn === turn) s.activeTurn = undefined;
+                      return;
+                    }
+                    liveProc = revived.proc;
+                    liveAcpSessionId = revived.acpSessionId;
+                    if (revived.sessionState === "fresh") {
+                      const handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+                      if (handoff) promptBlocks = [handoff, ...promptBlocks];
+                    }
+                    if (s.lastModelId !== target.acpModelId) {
+                      try {
+                        if (s.hasConfigModelOption) {
+                          await liveProc.setConfigOption(liveAcpSessionId, "model", target.baseModelId);
+                        } else {
+                          await liveProc.setModel(liveAcpSessionId, target.acpModelId);
+                        }
+                        s.lastModelId = target.acpModelId;
+                      } catch {
+                        // The revived session keeps its default model; the next turn reapplies the selection.
+                      }
+                    }
+                  }
                   turn.promptInFlight = true;
-                  const res = await proc.prompt(acpSessionId, promptBlocks);
+                  const res = await liveProc.prompt(liveAcpSessionId, promptBlocks);
                   const cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) {
                     if (turn.controller) {
@@ -5372,7 +5620,7 @@ export class AgySessionBridge {
                 }
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-                  return bridge.handleUpstreamApiError(s, turn, error.message, proc, acpSessionId, modelID, false);
+                  return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSessionId, modelID, false);
                 }
                 if (turn.cancelled && turn.promptInFlight) {
                   await bridge.persistTurnHistoryCheckpoints(s, turn, true);
