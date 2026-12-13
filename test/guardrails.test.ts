@@ -5578,6 +5578,141 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
       }
     });
   });
+
+  test('AGENT_DRIFT and AGENT_NOT_ALLOWED errors name the expected and observed agents with a recovery hint', async () => {
+    await withTempDir("agy-subagent-drift-messages-", async (root) => {
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+        [
+          "child-drifted",
+          {
+            id: "child-drifted",
+            parentID: "p1",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+        [
+          "child-renamed",
+          {
+            id: "child-renamed",
+            parentID: "p1",
+            agent: "reviewer",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      let createAgentOverride: string | undefined;
+      let nextChild = 0;
+
+      const ctx: any = {
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          create: async (input: any) => {
+            const child = {
+              id: `child-created-${++nextChild}`,
+              parentID: input.parentID,
+              agent: createAgentOverride ?? input.agent,
+              model: input.model,
+              location: { directory: root },
+              metadata: input.metadata ?? {},
+              permissions: input.permissions ?? [],
+            };
+            sessions.set(child.id, child);
+            return child;
+          },
+          prompt: async () => {},
+          wait: async () => {},
+          context: async () => [],
+          interrupt: async () => {},
+          remove: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        permission: {
+          assert: async () => {},
+          list: async () => [],
+          reply: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        tool: { hook: async () => ({ dispose: () => {} }) },
+        agent: {
+          list: async () => ({
+            data: [
+              { id: "build", mode: "primary", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "reviewer", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+            ],
+          }),
+        },
+        model: {
+          list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }),
+          default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }),
+        },
+      };
+
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+
+        const unknownRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Unknown agent", prompt: "Inspect module", agent: "ghost" },
+        });
+        expect(unknownRes.body.result.isError).toBe(true);
+        const unknownError = JSON.parse(unknownRes.body.result.content[0].text).error;
+        expect(unknownError.code).toBe("AGENT_NOT_ALLOWED");
+        expect(unknownError.message).toContain('Subagent agent "ghost" is not an allowed non-agy-client subagent');
+        expect(unknownError.message).toContain("(available: explore, reviewer)");
+        expect(unknownError.message).toContain('Retry with one of the available agents, or start a fresh subagent session if "ghost" was renamed.');
+
+        const mismatchRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Mismatched agent", prompt: "Inspect module", sessionID: "child-renamed", agent: "explore" },
+        });
+        expect(mismatchRes.body.result.isError).toBe(true);
+        const mismatchError = JSON.parse(mismatchRes.body.result.content[0].text).error;
+        expect(mismatchError.code).toBe("AGENT_NOT_ALLOWED");
+        expect(mismatchError.message).toContain('Requested agent "explore" does not match existing subagent session agent "reviewer"');
+        expect(mismatchError.message).toContain('Retry with agent "reviewer", or start a fresh subagent session after an agent rename.');
+
+        const recordedDriftRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Recorded drift", prompt: "Inspect module", sessionID: "child-drifted" },
+        });
+        expect(recordedDriftRes.body.result.isError).toBe(true);
+        const recordedDriftError = JSON.parse(recordedDriftRes.body.result.content[0].text).error;
+        expect(recordedDriftError.code).toBe("AGENT_DRIFT");
+        expect(recordedDriftError.message).toBe('OpenCode subagent child switched from "reviewer" to "explore"');
+
+        createAgentOverride = "build";
+        const createdDriftRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Created drift", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(createdDriftRes.body.result.isError).toBe(true);
+        const createdDriftError = JSON.parse(createdDriftRes.body.result.content[0].text).error;
+        expect(createdDriftError.code).toBe("AGENT_DRIFT");
+        expect(createdDriftError.message).toBe('OpenCode subagent child switched from "reviewer" to "build"');
+
+        createAgentOverride = "";
+        const clearedAgentRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Cleared agent", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(clearedAgentRes.body.result.isError).toBe(true);
+        const clearedAgentError = JSON.parse(clearedAgentRes.body.result.content[0].text).error;
+        expect(clearedAgentError.code).toBe("AGENT_DRIFT");
+        expect(clearedAgentError.message).toBe('OpenCode subagent child switched from "reviewer" to "none"');
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
 });
 
 describe("scoped permission save patterns", () => {
