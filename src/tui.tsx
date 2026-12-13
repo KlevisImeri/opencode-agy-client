@@ -11,6 +11,8 @@ import {
   cycleAuthMethod,
   cycleQuotaIndicator,
   extractBlockStateFromRpcError,
+  filterSettingsMenuItems,
+  formatBlockTransitionNotice,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatQuotaSidebar,
@@ -24,6 +26,7 @@ import {
   parseBlockState,
   resolveTuiOptions,
   runAgyUpdateFlow,
+  SESSION_RESET_TOAST_MESSAGE,
   shouldRunAutoUpdateCheck,
   shouldShowQuotaIndicator,
   subscribeAgyRpcEvents,
@@ -269,7 +272,7 @@ export default Plugin.define({
       return context.theme.text.muted ?? context.theme.text.base;
     }
 
-    function showStatusDialog(title: string, message: string, size: "large" | "xlarge"): void {
+    function showTextDialog(title: string, message: string, size: "large" | "xlarge"): void {
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
         const scrollRef: { current: any } = { current: undefined };
@@ -322,7 +325,7 @@ export default Plugin.define({
         const maxHeight = Math.max(8, (context.renderer?.height ?? 32) - 8);
         setProp(body, "maxHeight", maxHeight);
         setProp(body, "contentOptions", { minHeight: 0 });
-        setProp(body, "scrollbarOptions", { visible: false });
+        setProp(body, "scrollbarOptions", { visible: true });
 
         const msgEl = createElement("text");
         setProp(msgEl, "wrapMode", "word");
@@ -380,7 +383,11 @@ export default Plugin.define({
         );
         const block = parseBlockState(res?.block);
         if (block) applyBlockState(block);
-        showStatusDialog(title, res.summary, verbose ? "xlarge" : "large");
+        showTextDialog(
+          title,
+          res?.markdown ?? res?.summary ?? "No Antigravity status summary returned.",
+          verbose ? "xlarge" : "large",
+        );
       } catch (err) {
         context.ui.toast.show({
           title,
@@ -411,18 +418,7 @@ export default Plugin.define({
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
       }
-      try {
-        await context.ui.dialog.alert({
-          title: "Antigravity Quota",
-          message: formatQuotaDialogMessage(res.entries, res.text),
-        });
-      } catch (err) {
-        context.ui.toast.show({
-          title: "Antigravity Quota",
-          message: formatRpcError(err),
-          variant: "error",
-        });
-      }
+      showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large");
     }
 
     async function runRefresh(): Promise<void> {
@@ -590,6 +586,8 @@ export default Plugin.define({
       readonly mcpView?: AgyMcpListKind;
       readonly error?: string;
       readonly notice?: string;
+      readonly filter?: string;
+      readonly scrollTop?: number;
     }): Promise<void> {
       if (disposed) return;
       const rpcOpts = currentRpcOptions();
@@ -609,11 +607,12 @@ export default Plugin.define({
 
       const initialSnap = settingsSnapshot();
       if (!initialSnap) return;
-      const initialRows = buildSettingsMenuRows(initialSnap);
+      const initialRows = filterSettingsMenuItems(buildSettingsMenuRows(initialSnap), resume?.filter ?? "");
       const resumeRowIndex = resume?.selectedRowId
         ? initialRows.findIndex((item) => item.kind === "row" && item.id === resume.selectedRowId)
         : -1;
       const startIndex = resumeRowIndex >= 0 ? resumeRowIndex : moveSelectableIndex(initialRows, -1, 1);
+      const initialScrollTop = Math.max(0, resume?.scrollTop ?? 0);
 
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
@@ -624,10 +623,11 @@ export default Plugin.define({
         const [busy, setBusy] = createSignal<boolean>(false);
         const [errorText, setErrorText] = createSignal<string | undefined>(resume?.error);
         const [noticeText, setNoticeText] = createSignal<string | undefined>(resume?.notice);
+        const [filterText, setFilterText] = createSignal<string>(resume?.filter?.trim() ?? "");
 
         const menuItems = createMemo<readonly SettingsMenuItem[]>(() => {
           const snap = settingsSnapshot();
-          return snap ? buildSettingsMenuRows(snap) : [];
+          return snap ? filterSettingsMenuItems(buildSettingsMenuRows(snap), filterText()) : [];
         });
 
         const mcpItems = createMemo<readonly McpServerPickerItem[]>(() => {
@@ -653,6 +653,50 @@ export default Plugin.define({
           if (idx >= 0 && idx < items.length && items[idx]?.kind === "row") return;
           const fallback = moveSelectableIndex(items, Math.min(idx, items.length - 1), 1);
           if (fallback >= 0) setSelectedIndex(fallback);
+        }
+
+        // Keep the selection on a real row whenever the filter changes the visible list.
+        createEffect(() => {
+          filterText();
+          ensureSelectedMainValid();
+        });
+
+        function currentScrollTop(): number {
+          const el = scrollRef.current;
+          return typeof el?.scrollTop === "number" ? el.scrollTop : 0;
+        }
+
+        function resumeContext(): {
+          readonly filter: string;
+          readonly scrollTop: number;
+          readonly selectedRowId?: SettingsRowId;
+          readonly mcpView?: AgyMcpListKind;
+        } {
+          const row = selectedMainRow();
+          const mcpKind = activeMcpView();
+          return {
+            filter: filterText(),
+            scrollTop: currentScrollTop(),
+            ...(row ? { selectedRowId: row.id } : {}),
+            ...(mcpKind ? { mcpView: mcpKind } : {}),
+          };
+        }
+
+        async function promptFilterText(): Promise<void> {
+          const resumeState = resumeContext();
+          const raw = await context.ui.dialog.prompt({
+            title: "Filter Antigravity Settings",
+            description:
+              "Type part of a setting name or value. Leave empty to show every setting. Press Esc to cancel.",
+            placeholder: "For example: quota, MCP, token",
+            value: filterText(),
+          });
+          if (disposed) return;
+          if (raw === undefined) {
+            void openSettingsDialog(resumeState);
+            return;
+          }
+          void openSettingsDialog({ ...resumeState, filter: raw });
         }
 
         function moveSelection(delta: number): void {
@@ -696,6 +740,7 @@ export default Plugin.define({
         }
 
         async function promptAndSaveQuotaToken(): Promise<void> {
+          const resumeState = resumeContext();
           const raw = await context.ui.dialog.prompt({
             title: "Set Quota Bridge Token",
             description:
@@ -704,12 +749,12 @@ export default Plugin.define({
           });
           if (disposed) return;
           if (raw === undefined || raw.trim() === "") {
-            void openSettingsDialog({ selectedRowId: "quotaBridge.token" });
+            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.token" });
             return;
           }
           const validated = validateQuotaBridgeTokenInput(raw);
           if (!validated.ok) {
-            void openSettingsDialog({ selectedRowId: "quotaBridge.token", error: validated.message });
+            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.token", error: validated.message });
             return;
           }
           try {
@@ -717,12 +762,14 @@ export default Plugin.define({
             if (disposed) return;
             applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
             void openSettingsDialog({
+              ...resumeState,
               selectedRowId: "quotaBridge.token",
               notice: "Quota bridge token saved.",
             });
           } catch (err) {
             if (!disposed) {
               void openSettingsDialog({
+                ...resumeState,
                 selectedRowId: "quotaBridge.token",
                 error: formatSettingsError(err),
               });
@@ -731,6 +778,7 @@ export default Plugin.define({
         }
 
         async function promptAndSaveQuotaBridgePort(): Promise<void> {
+          const resumeState = resumeContext();
           const raw = await context.ui.dialog.prompt({
             title: "Set Quota Bridge Port",
             description:
@@ -739,12 +787,12 @@ export default Plugin.define({
           });
           if (disposed) return;
           if (raw === undefined) {
-            void openSettingsDialog({ selectedRowId: "quotaBridge.port" });
+            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.port" });
             return;
           }
           const validated = validateQuotaBridgePortInput(raw);
           if (!validated.ok) {
-            void openSettingsDialog({ selectedRowId: "quotaBridge.port", error: validated.message });
+            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.port", error: validated.message });
             return;
           }
           try {
@@ -752,12 +800,14 @@ export default Plugin.define({
             if (disposed) return;
             applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
             void openSettingsDialog({
+              ...resumeState,
               selectedRowId: "quotaBridge.port",
               notice: validated.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
             });
           } catch (err) {
             if (!disposed) {
               void openSettingsDialog({
+                ...resumeState,
                 selectedRowId: "quotaBridge.port",
                 error: formatSettingsError(err),
               });
@@ -766,6 +816,7 @@ export default Plugin.define({
         }
 
         async function confirmAndResetOverrides(): Promise<void> {
+          const resumeState = resumeContext();
           const confirmed = await context.ui.dialog.confirm({
             title: "Reset Antigravity Settings",
             message: "Reset all saved settings back to built-in defaults?",
@@ -776,7 +827,7 @@ export default Plugin.define({
           });
           if (disposed) return;
           if (confirmed !== true) {
-            void openSettingsDialog({ selectedRowId: "reset.all" });
+            void openSettingsDialog({ ...resumeState, selectedRowId: "reset.all" });
             return;
           }
           try {
@@ -784,6 +835,7 @@ export default Plugin.define({
             if (disposed) return;
             applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
             void openSettingsDialog({
+              ...resumeState,
               selectedRowId: "reset.all",
               notice:
                 res.changedKeys.length > 0
@@ -793,6 +845,7 @@ export default Plugin.define({
           } catch (err) {
             if (!disposed) {
               void openSettingsDialog({
+                ...resumeState,
                 selectedRowId: "reset.all",
                 error: formatSettingsError(err),
               });
@@ -1005,11 +1058,40 @@ export default Plugin.define({
               },
             },
             {
-              bind: "backspace",
-              title: "Back to settings",
+              bind: "/",
+              title: "Filter settings",
               group: "Dialog",
               run: () => {
-                if (activeMcpView()) setActiveMcpView(undefined);
+                if (activeMcpView()) return;
+                void promptFilterText();
+              },
+            },
+            {
+              bind: "backspace",
+              title: "Back to settings / Delete filter text",
+              group: "Dialog",
+              run: () => {
+                if (activeMcpView()) {
+                  setActiveMcpView(undefined);
+                  return;
+                }
+                if (filterText()) {
+                  setFilterText((current) => current.slice(0, -1));
+                  scrollRef.current?.scrollTo?.(0);
+                }
+              },
+            },
+            {
+              bind: "escape",
+              title: "Clear filter / Close",
+              group: "Dialog",
+              run: () => {
+                if (filterText()) {
+                  setFilterText("");
+                  scrollRef.current?.scrollTo?.(0);
+                  return;
+                }
+                close();
               },
             },
             { bind: "return", title: "Toggle / Select", group: "Dialog", run: () => activateCurrent(1) },
@@ -1093,6 +1175,23 @@ export default Plugin.define({
           },
         });
 
+        // Active filter banner
+        const filterBanner = createComponent(Show, {
+          get when() {
+            return filterText();
+          },
+          children: (text: () => string) => {
+            const box = createElement("box");
+            setProp(box, "flexDirection", "row");
+            const txt = createElement("text");
+            setProp(txt, "wrapMode", "word");
+            effect(() => setProp(txt, "fg", mutedColor()));
+            insert(txt, () => `Filter: ${text()} (press / to change, esc to clear)`);
+            insert(box, txt);
+            return box;
+          },
+        });
+
         // Notice banner
         const noticeBanner = createComponent(Show, {
           get when() {
@@ -1115,7 +1214,7 @@ export default Plugin.define({
         const maxHeight = Math.max(10, (context.renderer?.height ?? 34) - 13);
         setProp(body, "maxHeight", maxHeight);
         setProp(body, "contentOptions", { minHeight: 0 });
-        setProp(body, "scrollbarOptions", { visible: false });
+        setProp(body, "scrollbarOptions", { visible: true });
 
         // Main view vs MCP server picker view
         const mainView = createComponent(Show, {
@@ -1214,6 +1313,25 @@ export default Plugin.define({
                   insert(rowBox, leftEl);
                   insert(rowBox, rightEl);
                   return rowBox;
+                },
+              }),
+            );
+
+            insert(
+              listBox,
+              createComponent(Show, {
+                get when() {
+                  return filterText().trim() !== "" && menuItems().length === 0;
+                },
+                children: () => {
+                  const emptyEl = createElement("text");
+                  setProp(emptyEl, "wrapMode", "word");
+                  effect(() => setProp(emptyEl, "fg", mutedColor()));
+                  insert(
+                    emptyEl,
+                    () => `No settings match "${filterText()}". Press / to change the filter or esc to clear it.`,
+                  );
+                  return emptyEl;
                 },
               }),
             );
@@ -1378,6 +1496,9 @@ export default Plugin.define({
             return `Press Enter/Space to ${srv.selected ? "remove" : "add"} "${srv.name}" (${srv.detail}).`;
           }
           const row = selectedMainRow();
+          if (!row && filterText().trim() !== "") {
+            return `No settings match "${filterText()}". Press / to change the filter or esc to clear it.`;
+          }
           return row ? `${row.description}${row.overridden ? " (* saved setting)" : ""}` : "";
         });
 
@@ -1389,11 +1510,15 @@ export default Plugin.define({
 
         const hintEl = createElement("text");
         effect(() => setProp(hintEl, "fg", mutedColor()));
-        insert(hintEl, () =>
-          activeMcpView()
-            ? "↑/↓ navigate · enter/space toggle · backspace/← back · esc close"
-            : "↑/↓ navigate · enter/space toggle · ←/→ cycle · esc close",
-        );
+        insert(hintEl, () => {
+          if (activeMcpView()) {
+            return "↑/↓ navigate · enter/space toggle · backspace/← back · esc close";
+          }
+          if (filterText()) {
+            return "↑/↓ navigate · / change filter · backspace delete · esc clear filter";
+          }
+          return "↑/↓ navigate · enter/space toggle · ←/→ cycle · / filter · esc close";
+        });
 
         const closeBtn = createElement("box");
         setProp(closeBtn, "paddingLeft", 3);
@@ -1416,6 +1541,7 @@ export default Plugin.define({
         insert(footer, closeBtn);
 
         insert(root, header);
+        insert(root, filterBanner);
         insert(root, legacyBanner);
         insert(root, refreshBanner);
         insert(root, errorBanner);
@@ -1423,6 +1549,12 @@ export default Plugin.define({
         insert(root, body);
         insert(root, detailEl);
         insert(root, footer);
+        if (initialScrollTop > 0) {
+          setTimeout(() => {
+            if (disposed) return;
+            scrollRef.current?.scrollTo?.(initialScrollTop);
+          }, 0);
+        }
         return root;
       });
       context.ui.dialog.set({ size: "xlarge", centered: true });
@@ -1716,13 +1848,38 @@ export default Plugin.define({
         },
         onStateChanged: (block) => {
           const wasBlocked = isBlockActive(quotaState.block, Date.now());
+          const transition = formatBlockTransitionNotice(quotaState.block, block, Date.now());
           applyBlockState(block);
+          if (transition) {
+            context.ui.toast.show({
+              title: transition.title,
+              message: transition.message,
+              variant: transition.transition === "blocked" ? "warning" : "success",
+            });
+          }
           if (block.kind === "none" && wasBlocked) {
             lastRefreshedAt = 0;
             if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) {
               void refreshQuota({ force: true });
             }
           }
+        },
+        onSessionReset: (payload) => {
+          const activeSessionID = currentSessionID();
+          if (payload.sessionID && activeSessionID && payload.sessionID !== activeSessionID) return;
+          quotaSeq.invalidate();
+          updateQuotaState((draft) => {
+            // A ToS disable latch is identity-level, so a session reset must not clear it.
+            if (draft.block?.kind === "tos_disabled") return;
+            draft.block = undefined;
+            draft.alert = undefined;
+          });
+          lastRefreshedAt = 0;
+          context.ui.toast.show({
+            title: "Antigravity",
+            message: SESSION_RESET_TOAST_MESSAGE,
+            variant: "info",
+          });
         },
         onSettingsChanged: (event) => {
           applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh });

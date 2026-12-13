@@ -168,6 +168,66 @@ export function isBlockActive(block: AgyBlockState | undefined, nowMs = Date.now
   return true;
 }
 
+export type BlockTransition = "blocked" | "unblocked";
+
+export interface BlockTransitionNotice {
+  readonly transition: BlockTransition;
+  readonly title: string;
+  readonly message: string;
+}
+
+/**
+ * Compares two block states and formats one concise user-facing notice when the
+ * pause state changed. Returns `undefined` when the state stays blocked or unblocked,
+ * so callers can toast exactly once per transition.
+ */
+export function formatBlockTransitionNotice(
+  previous: AgyBlockState | undefined,
+  next: AgyBlockState | undefined,
+  nowMs = Date.now(),
+): BlockTransitionNotice | undefined {
+  const wasBlocked = isBlockActive(previous, nowMs);
+  const isBlocked = isBlockActive(next, nowMs);
+  if (wasBlocked === isBlocked) return undefined;
+  if (isBlocked) {
+    return {
+      transition: "blocked",
+      title: "Antigravity paused",
+      message:
+        next?.kind === "tos_disabled"
+          ? "Antigravity access is disabled on this account for a Terms of Service violation."
+          : "Antigravity quota is paused for a cooldown.",
+    };
+  }
+  return {
+    transition: "unblocked",
+    title: "Antigravity resumed",
+    message: "Antigravity quota requests are running again.",
+  };
+}
+
+export interface SessionResetEventPayload {
+  readonly sessionID?: string;
+  readonly directory?: string;
+}
+
+/** Message shown when the server reports that an ACP session was reset. */
+export const SESSION_RESET_TOAST_MESSAGE = "ACP session reset.";
+
+/** Parses a server-pushed `session_reset` RPC event payload. */
+export function parseSessionResetEvent(raw: unknown): SessionResetEventPayload | undefined {
+  if (!isRecord(raw)) return undefined;
+  const payload = isRecord(raw.data) ? raw.data : raw;
+  const sessionID =
+    typeof payload.sessionID === "string" && payload.sessionID.trim() ? payload.sessionID.trim() : undefined;
+  const directory =
+    typeof payload.directory === "string" && payload.directory.trim() ? payload.directory.trim() : undefined;
+  return {
+    ...(sessionID !== undefined ? { sessionID } : {}),
+    ...(directory !== undefined ? { directory } : {}),
+  };
+}
+
 /**
  * Extracts structured cooldown/ToS block state from an RPC error payload (`quota_failed`
  * data `{ kind, untilMs, message }`), falling back to message classification for older servers.
@@ -612,6 +672,7 @@ export interface RpcEventStreamSource {
 interface AgyRpcEventHandlers {
   readonly onQuotaUpdated?: (payload: QuotaUpdatedEventPayload) => void;
   readonly onStateChanged?: (state: AgyBlockState) => void;
+  readonly onSessionReset?: (payload: SessionResetEventPayload) => void;
   readonly onSettingsChanged?: (payload: AgySettingsChangedEvent) => void;
 }
 
@@ -640,6 +701,12 @@ export function subscribeAgyRpcEvents(
     if (state) handlers.onStateChanged(state);
   };
 
+  const handleSessionResetEvent = (event: unknown) => {
+    if (!active || !handlers.onSessionReset) return;
+    const payload = parseSessionResetEvent(event);
+    if (payload) handlers.onSessionReset(payload);
+  };
+
   const handleSettingsEvent = (event: unknown) => {
     if (!active || !handlers.onSettingsChanged) return;
     const payload = parseSettingsChangedEvent(event);
@@ -655,6 +722,10 @@ export function subscribeAgyRpcEvents(
       const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
       if (typeof dispose === "function") cleanups.push(dispose);
     }
+    if (handlers.onSessionReset) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
+      if (typeof dispose === "function") cleanups.push(dispose);
+    }
     if (handlers.onSettingsChanged) {
       const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
       if (typeof dispose === "function") cleanups.push(dispose);
@@ -668,6 +739,8 @@ export function subscribeAgyRpcEvents(
         handleQuotaEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
         handleStateEvent(details);
+      } else if (type === AGY_RPC_EVENT_TYPES.sessionReset) {
+        handleSessionResetEvent(details);
       } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
         handleSettingsEvent(details);
       }
@@ -1738,6 +1811,37 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   );
 
   return items;
+}
+
+/**
+ * Filters Settings rows by a case-insensitive substring of their id, label, value, or description.
+ * Section headers survive only when at least one row under them matches, so the filtered list keeps
+ * its structure without empty headings. An empty or whitespace-only query returns the full list.
+ */
+export function filterSettingsMenuItems(
+  items: readonly SettingsMenuItem[],
+  query: string,
+): readonly SettingsMenuItem[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return items;
+  const filtered: SettingsMenuItem[] = [];
+  let section: SettingsMenuItem | undefined;
+  let sectionEmitted = false;
+  for (const item of items) {
+    if (item.kind === "section") {
+      section = item;
+      sectionEmitted = false;
+      continue;
+    }
+    const haystack = `${item.id} ${item.label} ${item.value} ${item.description}`.toLowerCase();
+    if (!haystack.includes(needle)) continue;
+    if (section && !sectionEmitted) {
+      filtered.push(section);
+      sectionEmitted = true;
+    }
+    filtered.push(item);
+  }
+  return filtered;
 }
 
 /** Finds the next selectable row index in a list containing section headers, wrapping or clamping cleanly. */

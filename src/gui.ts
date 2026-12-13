@@ -53,6 +53,7 @@ import {
   countSettingsOverrides,
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
+  formatBlockTransitionNotice,
   formatQuotaDialogMessage,
   formatRpcError,
   formatSettingsError,
@@ -62,6 +63,7 @@ import {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   runAgyUpdateFlow,
+  SESSION_RESET_TOAST_MESSAGE,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
@@ -207,6 +209,31 @@ export default Plugin.define({
     let stopActiveSubscription: (() => void) | undefined;
     let stopActiveSettingsSubscription: (() => void) | undefined;
     let activeSettingsConnection: GuiServerConnection | undefined;
+
+    /** Maps a reset session id to the server that owns it, so per-server quota state clears correctly. */
+    function serverIdForSessionID(sessionID: string | undefined): string | undefined {
+      if (!sessionID) return undefined;
+      const match = ctx.sessions.list().find((entry) => entry.id === sessionID);
+      const id = match?.server?.id;
+      return typeof id === "string" && id.trim() !== "" ? id.trim() : undefined;
+    }
+
+    /** Drops cached quota, block, and alert state for one server after its ACP session resets. */
+    function clearServerQuotaState(serverId: string): void {
+      lastQuotaFetchByServer.delete(serverId);
+      updateGuiState((draft) => {
+        draft.blocks ??= {};
+        draft.alerts ??= {};
+        draft.manualQuotas ??= {};
+        draft.pushedQuotas ??= {};
+        delete draft.manualQuotas[serverId];
+        delete draft.pushedQuotas[serverId];
+        // A ToS disable latch is identity-level, so a session reset must not clear it.
+        if (draft.blocks[serverId]?.kind === "tos_disabled") return;
+        delete draft.blocks[serverId];
+        delete draft.alerts[serverId];
+      });
+    }
 
     function bumpRefreshTick(): void {
       updateGuiState((draft) => {
@@ -906,6 +933,17 @@ export default Plugin.define({
               requiresRefresh: event.requiresRefresh,
             });
           },
+          onSessionReset: (payload) => {
+            if (subController.signal.aborted) return;
+            const resetServerId = serverIdForSessionID(payload.sessionID) ?? conn.serverId;
+            clearServerQuotaState(resetServerId);
+            if (resetServerId === conn.serverId) bumpRefreshTick();
+            ctx.toast.show({
+              title: "Antigravity",
+              description: SESSION_RESET_TOAST_MESSAGE,
+              variant: "default",
+            });
+          },
         });
 
         const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
@@ -1113,8 +1151,17 @@ export default Plugin.define({
           },
           onStateChanged: (block) => {
             if (subController.signal.aborted) return;
-            const wasBlocked = isBlockActive(guiState.blocks?.[conn.serverId], Date.now());
+            const previousBlock = guiState.blocks?.[conn.serverId];
+            const wasBlocked = isBlockActive(previousBlock, Date.now());
+            const transition = formatBlockTransitionNotice(previousBlock, block, Date.now());
             applyServerBlock(conn.serverId, block);
+            if (transition) {
+              ctx.toast.show({
+                title: transition.title,
+                description: transition.message,
+                variant: transition.transition === "blocked" ? "default" : "success",
+              });
+            }
             if (block.kind === "none" && wasBlocked) {
               bumpRefreshTick();
             }
@@ -1249,6 +1296,30 @@ export default Plugin.define({
         if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
           void fetchSettings(undefined, { silent: false });
         }
+
+        const portValidationMessage = (): string => {
+          const draft = currentPortDraft();
+          if (!draft.trim()) return "";
+          const validation = validateQuotaBridgePortInput(draft);
+          return "message" in validation ? validation.message : "";
+        };
+
+        const tokenValidationMessage = (): string => {
+          const draft = guiState.tokenDraft;
+          if (!draft.trim()) return "";
+          const validation = validateQuotaBridgeTokenInput(draft);
+          return "message" in validation ? validation.message : "";
+        };
+
+        // Inline validation text under a Quota Bridge input; the SDK ships no plain text primitive.
+        const renderQuotaBridgeValidation = (message: () => string): unknown =>
+          createComponent(
+            (props: { message: () => string }) => {
+              const text = props.message().trim();
+              return text ? createComponent(ui.SettingsRow, { title: text }) : [];
+            },
+            { message },
+          );
 
         return createComponent(ui.SettingsLayout, {
           title: "Antigravity",
@@ -1798,6 +1869,7 @@ export default Plugin.define({
                         ];
                       },
                     }),
+                    renderQuotaBridgeValidation(portValidationMessage),
                     createComponent(ui.SettingsRow, {
                       id: "agy-quota-bridge-token",
                       title: "Quota bridge access token",
@@ -1867,6 +1939,7 @@ export default Plugin.define({
                         return controls;
                       },
                     }),
+                    renderQuotaBridgeValidation(tokenValidationMessage),
                   ];
                 },
               }),

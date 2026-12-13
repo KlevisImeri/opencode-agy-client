@@ -13,9 +13,12 @@ import {
   createQuotaSequenceGuard,
   cycleAuthMethod,
   cycleQuotaIndicator,
+  SESSION_RESET_TOAST_MESSAGE,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
+  filterSettingsMenuItems,
   findAgyPluginInstall,
+  formatBlockTransitionNotice,
   formatAuthMethodLabel,
   formatBooleanLabel,
   formatCompactCooldown,
@@ -36,6 +39,7 @@ import {
   moveSelectableIndex,
   parseBlockState,
   parseQuotaUpdatedEventData,
+  parseSessionResetEvent,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   resolveActiveBlockForBadge,
@@ -380,6 +384,95 @@ describe("structured RPC events and block state helpers", () => {
     });
     expect(sidebarExpired?.alert).toBeUndefined();
     expect(sidebarExpired?.rows).toHaveLength(1);
+  });
+
+  test("formatBlockTransitionNotice reports one notice per block transition and none when nothing changed", () => {
+    const now = 1_700_000_000_000;
+    const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
+    const tos: AgyBlockState = { kind: "tos_disabled", message: "disabled for ToS" };
+
+    expect(formatBlockTransitionNotice(undefined, { kind: "none" }, now)).toBeUndefined();
+    expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual({
+      transition: "blocked",
+      title: "Antigravity paused",
+      message: "Antigravity quota is paused for a cooldown.",
+    });
+    expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual({
+      transition: "blocked",
+      title: "Antigravity paused",
+      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+    });
+    expect(formatBlockTransitionNotice(cooldown, cooldown, now)).toBeUndefined();
+    expect(formatBlockTransitionNotice(tos, { kind: "cooldown", untilMs: now + 5_000 }, now)).toBeUndefined();
+    expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now)).toEqual({
+      transition: "unblocked",
+      title: "Antigravity resumed",
+      message: "Antigravity quota requests are running again.",
+    });
+    expect(formatBlockTransitionNotice(tos, undefined, now)).toEqual({
+      transition: "unblocked",
+      title: "Antigravity resumed",
+      message: "Antigravity quota requests are running again.",
+    });
+    // An expired cooldown already counts as unblocked, so clearing it emits nothing.
+    expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now + 120_000)).toBeUndefined();
+    expect(SESSION_RESET_TOAST_MESSAGE).toBe("ACP session reset.");
+  });
+
+  test("parseSessionResetEvent normalizes payloads and subscribeAgyRpcEvents routes session_reset", () => {
+    expect(parseSessionResetEvent({ data: { sessionID: "ses_1" } })).toEqual({ sessionID: "ses_1" });
+    expect(parseSessionResetEvent({ sessionID: "  ses_2  ", directory: " D:\\repo " })).toEqual({
+      sessionID: "ses_2",
+      directory: "D:\\repo",
+    });
+    expect(parseSessionResetEvent({ data: { sessionID: "   " } })).toEqual({});
+    expect(parseSessionResetEvent(undefined)).toBeUndefined();
+    expect(parseSessionResetEvent("ses_3")).toBeUndefined();
+
+    const handlersByType = new Map<string, Set<(event: any) => void>>();
+    const resets: Array<{ sessionID?: string; directory?: string }> = [];
+    const disposeOn = subscribeAgyRpcEvents(
+      {
+        on(type, handler) {
+          let set = handlersByType.get(type);
+          if (!set) {
+            set = new Set();
+            handlersByType.set(type, set);
+          }
+          set.add(handler);
+          return () => set?.delete(handler);
+        },
+      },
+      { onSessionReset: (payload) => resets.push(payload) },
+    );
+
+    expect(handlersByType.has(AGY_RPC_EVENT_TYPES.sessionReset)).toBe(true);
+    for (const handler of handlersByType.get(AGY_RPC_EVENT_TYPES.sessionReset) ?? []) {
+      handler({ type: AGY_RPC_EVENT_TYPES.sessionReset, data: { sessionID: "ses_on" } });
+    }
+    expect(resets).toEqual([{ sessionID: "ses_on" }]);
+    disposeOn();
+
+    let listenHandler: ((event: { name?: string; details?: any }) => void) | undefined;
+    const listenResets: Array<{ sessionID?: string; directory?: string }> = [];
+    const disposeListen = subscribeAgyRpcEvents(
+      {
+        listen(handler) {
+          listenHandler = handler;
+          return () => {
+            listenHandler = undefined;
+          };
+        },
+      },
+      { onSessionReset: (payload) => listenResets.push(payload) },
+    );
+    listenHandler?.({
+      name: AGY_RPC_EVENT_TYPES.sessionReset,
+      details: { type: AGY_RPC_EVENT_TYPES.sessionReset, sessionID: "ses_listen", directory: "/repo" },
+    });
+    expect(listenResets).toEqual([{ sessionID: "ses_listen", directory: "/repo" }]);
+    disposeListen();
+    expect(listenHandler).toBeUndefined();
   });
 
   test("subscribeAgyRpcEvents routes quota_updated and state_changed over shared data.on and data.listen", () => {
@@ -999,6 +1092,37 @@ describe("TUI settings helpers", () => {
       }),
     ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
     expect(envPortRow).toMatchObject({ value: "47922 (read-only)", disabled: true });
+  });
+
+  test("filterSettingsMenuItems narrows rows by id, label, value, or description and keeps matching sections", () => {
+    const rows = buildSettingsMenuRows(makeSettingsSnapshot());
+
+    expect(filterSettingsMenuItems(rows, "")).toBe(rows);
+    expect(filterSettingsMenuItems(rows, "   ")).toBe(rows);
+
+    const tokenFiltered = filterSettingsMenuItems(rows, "TOKEN");
+    const tokenRows = tokenFiltered.filter((item) => item.kind === "row");
+    expect(tokenRows.map((item) => (item.kind === "row" ? item.id : ""))).toEqual([
+      "quotaBridge.token",
+    ]);
+    expect(tokenFiltered[0]?.kind).toBe("section");
+    expect(tokenFiltered).toHaveLength(2);
+
+    // Descriptions participate, so "opencode-quota" matches the quota bridge rows only.
+    const bridgeFiltered = filterSettingsMenuItems(rows, "opencode-quota");
+    const bridgeRowIds = bridgeFiltered.filter((item) => item.kind === "row").map((item) => (item.kind === "row" ? item.id : ""));
+    expect(bridgeRowIds).toContain("quotaBridge.enabled");
+    expect(bridgeRowIds).not.toContain("skills");
+
+    // A section heading survives only once, directly above its first matching row.
+    const mcpFiltered = filterSettingsMenuItems(rows, "mcpForward");
+    const sectionTitles = mcpFiltered.filter((item) => item.kind === "section").map((item) => item.title);
+    expect(sectionTitles).toEqual(["MCP Servers"]);
+    expect(mcpFiltered.filter((item) => item.kind === "section")).toHaveLength(1);
+    expect(mcpFiltered[0]?.kind).toBe("section");
+
+    expect(filterSettingsMenuItems(rows, "no-such-setting")).toEqual([]);
+    expect(filterSettingsMenuItems([], "token")).toEqual([]);
   });
 
   test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {
