@@ -394,6 +394,10 @@ function isModelSame(expected: SubagentModel, actual?: SessionModelRef): boolean
 
 const formatModel = (m: SubagentModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 
+function agentDriftMessage(expected: string, actual: string): string {
+  return `OpenCode subagent child switched from "${expected}" to "${actual || "none"}"`;
+}
+
 function parseSubagentModel(raw: string): SubagentModel {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 160 || /\s/.test(trimmed)) {
@@ -940,10 +944,10 @@ export class SubagentBroker {
       if (type === "session.agent.selected") {
         const nextAgent = typeof data.agent === "string" ? data.agent.trim() : "";
         if (!nextAgent || nextAgent !== childRun.agent) {
-          await this.cancelRun(childRun, "AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
+          await this.cancelRun(childRun, "AGENT_DRIFT", agentDriftMessage(childRun.agent, nextAgent));
         }
       } else if (typeof data.agent === "string" && data.agent && data.agent !== childRun.agent) {
-        await this.cancelRun(childRun, "AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
+        await this.cancelRun(childRun, "AGENT_DRIFT", agentDriftMessage(childRun.agent, data.agent));
       } else if (type === "session.execution.interrupted" || type === "session.execution.failed" || type === "session.deleted") {
         childRun.childSettled = true;
         this.reloadCancelledChildren.delete(sessionID);
@@ -1435,7 +1439,10 @@ export class SubagentBroker {
     const target = subagents.get(agentName);
     if (!target) {
       const available = [...subagents.keys()].sort().join(", ") || "none";
-      throw new SubagentFailure("AGENT_NOT_ALLOWED", `Subagent agent "${agentName}" is not an allowed non-agy-client subagent (available: ${available})`);
+      throw new SubagentFailure(
+        "AGENT_NOT_ALLOWED",
+        `Subagent agent "${agentName}" is not an allowed non-agy-client subagent (available: ${available}). Retry with one of the available agents, or start a fresh subagent session if "${agentName}" was renamed.`,
+      );
     }
     return target;
   }
@@ -1471,12 +1478,15 @@ export class SubagentBroker {
         : "";
     const liveAgent = typeof child.agent === "string" ? child.agent.trim() : "";
     if (recordedAgent && liveAgent && recordedAgent !== liveAgent) {
-      throw new SubagentFailure("AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
+      throw new SubagentFailure("AGENT_DRIFT", agentDriftMessage(recordedAgent, liveAgent));
     }
     const childAgent = liveAgent || recordedAgent;
     if (!childAgent) throw new SubagentFailure("INVALID_INPUT", "OpenCode subagent child session has no agent");
     if (validated.agent && validated.agent !== childAgent) {
-      throw new SubagentFailure("AGENT_NOT_ALLOWED", `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}"`);
+      throw new SubagentFailure(
+        "AGENT_NOT_ALLOWED",
+        `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}". Retry with agent "${childAgent}", or start a fresh subagent session after an agent rename.`,
+      );
     }
     const target = this.lookupAllowedTarget(childAgent, subagents);
     const recordedModelRaw =
@@ -1660,7 +1670,7 @@ export class SubagentBroker {
     info: SessionInfo,
   ): { readonly code: "AGENT_DRIFT" | "MODEL_DRIFT"; readonly message: string } | undefined {
     if (info.agent !== undefined && info.agent !== expected.agent) {
-      return { code: "AGENT_DRIFT", message: "OpenCode subagent child changed away from the configured agent" };
+      return { code: "AGENT_DRIFT", message: agentDriftMessage(expected.agent, info.agent) };
     }
     if (info.model?.providerID === ACP_PROVIDER_ID || (info.model && !isModelSame(expected.model, info.model))) {
       return {
