@@ -75,6 +75,13 @@ const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const RECONNECT_DEBOUNCE_MS = 2_000;
 const AUTO_UPDATE_DELAY_MS = 1500;
 
+const AGY_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
+  '<ellipse cx="8" cy="8" rx="6.3" ry="3.15" transform="rotate(-30 8 8)"/>' +
+  '<circle cx="8" cy="8" r="2.25"/>' +
+  "</svg>";
+
 const UpdatePrefsSchema = Schema.Struct({
   autoCheck: Schema.Boolean,
   lastCheckedAt: Schema.Number,
@@ -101,6 +108,9 @@ interface GuiQuotaMemoryState {
 }
 
 export default Plugin.define({
+  icons: {
+    antigravity: AGY_ICON_SVG,
+  },
   stores: {
     updatePrefs: Store.global(UpdatePrefsSchema, {
       autoCheck: true,
@@ -110,6 +120,8 @@ export default Plugin.define({
   setup(ctx) {
     const opts = resolveGuiOptions(ctx.options);
     if (!opts.enabled) return;
+
+    const agyIcon = ctx.icons.antigravity;
 
     const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state-v2", {
       initial: {
@@ -1135,6 +1147,7 @@ export default Plugin.define({
           entries,
           loading: isActiveServer && quotaFetch.loading,
           hasError: Boolean(alert) || (isActiveServer && quotaFetch.error !== undefined),
+          idleIcon: agyIcon,
           ...(block ? { block } : {}),
           ...(alert ? { alert } : {}),
           updateAvailable: Boolean(guiState.updateAvailable),
@@ -1200,7 +1213,7 @@ export default Plugin.define({
     ctx.add(SettingsPage, {
       id: AGY_SETTINGS_PAGE_ID,
       title: "Antigravity",
-      icon: "sliders",
+      icon: agyIcon,
       entries: AGY_SETTINGS_SEARCH_ENTRIES,
       render() {
         const ui = ctx.ui;
