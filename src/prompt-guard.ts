@@ -505,6 +505,63 @@ function stripProviderOptions(value: unknown, seen: Set<object> = new Set()): un
   return value;
 }
 
+function readAcpToolFlags(part: any): Record<string, unknown> | undefined {
+  for (const bag of [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native]) {
+    const flags = bag?.[ACP_PROVIDER_ID];
+    if (flags && typeof flags === "object") return flags as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function toolResultPayload(part: any): any {
+  return part?.result ?? part?.output ?? part?.content;
+}
+
+function isErrorToolResult(part: any): boolean {
+  const type = toolResultPayload(part)?.type;
+  return type === "error" || type === "error-text" || type === "error-json";
+}
+
+/** Returns true for OpenCode's structured aborted tool error (`{ error: { type: "aborted" } }`). */
+function isAbortedToolResult(part: any): boolean {
+  const payload = toolResultPayload(part);
+  const value = payload && typeof payload === "object" && "value" in payload ? payload.value : payload;
+  return Boolean(value && typeof value === "object" && value.error?.type === "aborted");
+}
+
+/** Classifies a tool-result part as a normal result, a tool error, or an aborted or rejected call. */
+function toolResultStatus(part: any): "result" | "error" | "aborted" {
+  const flags = readAcpToolFlags(part);
+  if (flags?.toolAborted === true || isAbortedToolResult(part)) return "aborted";
+  if (flags?.toolError === true || isErrorToolResult(part)) return "error";
+  return "result";
+}
+
+/** Marks failed or aborted ACP tool-result parts in `providerMetadata` before upstream output flattening. */
+export function flagAcpToolErrors(messages: any[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || !Array.isArray(msg.content)) continue;
+    let changed = false;
+    const nextContent = msg.content.map((part: any) => {
+      if (!part || part.type !== "tool-result" || !isErrorToolResult(part)) return part;
+      changed = true;
+      return {
+        ...part,
+        providerMetadata: {
+          ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}),
+          [ACP_PROVIDER_ID]: {
+            ...(readAcpToolFlags(part) ?? {}),
+            toolError: true,
+            toolAborted: isAbortedToolResult(part),
+          },
+        },
+      };
+    });
+    if (changed) messages[i] = { ...msg, content: nextContent };
+  }
+}
+
 function normalizeFileData(data: unknown): unknown {
   if (data instanceof URL) return data.href;
   if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
@@ -796,13 +853,21 @@ export function decideHistorySync(
   return { kind: "catch-up", deltaStart: groupOffset + priorGroups[idx].start };
 }
 
+function formatHandoffToolResult(part: any): string {
+  const name = String(part?.toolName ?? part?.name ?? "tool");
+  const detail = summarizeToolResultValue(toolResultPayload(part), 1200).trim();
+  const label = `[${toolResultStatus(part)}] tool \`${name}\``;
+  return detail ? `${label}: ${detail}` : label;
+}
+
 function extractPlainTextFromHandoffMessage(msg: any): string {
-  if (!msg || (msg.role !== "user" && msg.role !== "assistant") || isLocalStatusMessage(msg)) return "";
+  if (!msg || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg)) return "";
   if (typeof msg.content === "string") return scrubSecrets(msg.content).trim();
   if (!Array.isArray(msg.content)) return "";
   const chunks: string[] = [];
   for (const part of msg.content) {
     if (part?.type === "text" && typeof part.text === "string" && part.text) chunks.push(part.text);
+    else if (part?.type === "tool-result") chunks.push(formatHandoffToolResult(part));
     else if (msg.role === "user" && part?.type === "file") chunks.push(`[Attached file: ${String(part.filename ?? "file")}]`);
   }
   return scrubSecrets(chunks.join("\n")).trim();
@@ -844,7 +909,8 @@ export function buildPlainTextHandoffBlock(
   const entries = messages
     .map((m) => {
       const text = extractPlainTextFromHandoffMessage(m);
-      return text ? `[${m.role === "user" ? "Historical user" : "Historical assistant"}]: ${text}` : "";
+      const role = m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant";
+      return text ? `[${role}]: ${text}` : "";
     })
     .filter(Boolean);
   if (entries.length === 0) return undefined;
@@ -902,14 +968,15 @@ function stringifyCompact(value: unknown, maxLen = 2000): string {
   return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
 }
 
-function summarizeToolResultValue(result: any): string {
-  if (!result || typeof result !== "object") return stringifyCompact(result);
+function summarizeToolResultValue(result: any, maxLen = 6000): string {
+  if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);
   if (result.type === "content" && Array.isArray(result.value)) {
-    return result.value
+    const text = result.value
       .map((item: any) => (item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""} ${item?.name ?? ""}]`))
       .join("\n");
+    return text.length <= maxLen ? text : `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`;
   }
-  return stringifyCompact("value" in result ? result.value : result, 6000);
+  return stringifyCompact("value" in result ? result.value : result, maxLen);
 }
 
 /** Rewrites compaction, effort, and provider media ref parts before OpenCode serializes history for ACP. */
@@ -984,7 +1051,9 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         changed = true;
         nextContent.push({
           type: "text",
-          text: scrubSecrets(`[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`),
+          text: scrubSecrets(
+            `[Antigravity tool \`${toolName}\` ${toolResultStatus(part)}: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`,
+          ),
         });
       } else {
         nextContent.push(part);

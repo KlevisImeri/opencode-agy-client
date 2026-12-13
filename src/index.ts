@@ -13,6 +13,7 @@ import {
 import {
   ACP_PROVIDER_ID,
   defaultContextLimitForModel,
+  flagAcpToolErrors,
   PLUGIN_ID,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -539,6 +540,7 @@ export default Plugin.define({
     await ctx.session.hook("context", (input: any) => {
       stripLocalCommandReportMessages(input);
       if (input.model?.providerID === ACP_PROVIDER_ID) {
+        flagAcpToolErrors(input.messages);
         sanitizeForAcpModel(input.messages);
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
         bridge.setSessionInstructions(
