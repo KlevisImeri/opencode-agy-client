@@ -1,14 +1,41 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
-import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
 const DENIED_DESCRIPTION = "deny-this-subagent";
 
+const SHELL_GUARD_CASES: ReadonlyArray<{ readonly command: string; readonly agy: boolean; readonly sensitive: boolean }> = [
+  { command: "FOO=1 agy status", agy: true, sensitive: false },
+  { command: 'PATH="/usr/bin" BAR=x agy --help', agy: true, sensitive: false },
+  { command: "env FOO=1 agy status", agy: true, sensitive: false },
+  { command: "command agy status", agy: true, sensitive: false },
+  { command: "exec agy status", agy: true, sensitive: false },
+  { command: "nohup agy status", agy: true, sensitive: false },
+  { command: "nice -n 10 agy status", agy: true, sensitive: false },
+  { command: "time agy status", agy: true, sensitive: false },
+  { command: "timeout 30 agy status", agy: true, sensitive: false },
+  { command: "timeout -s KILL 30 agy status", agy: true, sensitive: false },
+  { command: "sudo -u root agy status", agy: true, sensitive: false },
+  { command: "echo ok && FOO=1 agy status", agy: true, sensitive: false },
+  { command: "git status", agy: false, sensitive: false },
+  { command: "time git status", agy: false, sensitive: false },
+  { command: "echo agy", agy: false, sensitive: false },
+  { command: "cat .env*", agy: false, sensitive: true },
+  { command: "cat .netrc*", agy: false, sensitive: true },
+  { command: "cat id_rsa*", agy: false, sensitive: true },
+  { command: "cat .e\\nv", agy: false, sensitive: true },
+  { command: "node -e \"require('fs').readFileSync('.env')\"", agy: false, sensitive: true },
+  { command: "python -c \"open('.env').read()\"", agy: false, sensitive: true },
+  { command: "cat src/index.ts", agy: false, sensitive: false },
+  { command: "ls *", agy: false, sensitive: false },
+  { command: "cat .env.example", agy: false, sensitive: false },
+];
+
 interface ChildState {
   readonly id: string;
   readonly parentID: string;
-  readonly agent: string;
+  agent: string;
   model: { readonly providerID: string; readonly id: string };
   readonly location: { readonly directory: string };
   readonly metadata: Record<string, unknown>;
@@ -30,6 +57,9 @@ interface BrokerApp {
   readonly sessions: Map<string, any>;
   readonly knownChildren: string[];
   readonly driftedChildren: Set<string>;
+  readonly agentDriftedChildren: Set<string>;
+  readonly seededResumeChildIDs: Set<string>;
+  readonly promptedSeededChildIDs: Set<string>;
   maxConcurrentPromptsPerChild: number;
   concurrentPromptChildID: string | null;
   unexpectedRunError: string | null;
@@ -38,6 +68,7 @@ interface BrokerApp {
   driftedChildPrompted: boolean;
   agentListFailing: boolean;
   restrictedGotServer: boolean;
+  revokeDuringDiscover: boolean;
 }
 
 interface BrokerSnapshot {
@@ -61,10 +92,16 @@ interface BrokerSnapshot {
 type Action =
   | { readonly op: "runNew" }
   | { readonly op: "runDenied" }
+  | { readonly op: "runDuringRevoke" }
+  | { readonly op: "seedDriftedResumeAgent" }
+  | { readonly op: "seedDriftedResumeModel" }
+  | { readonly op: "restoreInterrupted" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
+  | { readonly op: "driftChildAgent"; readonly childSlot: 0 | 1 }
+  | { readonly op: "probeShellGuards" }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan" }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
@@ -75,15 +112,33 @@ type Reply =
   | { readonly op: "runNew"; readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }
   | { readonly op: "runDenied"; readonly ok: boolean; readonly errorCode: string | null }
   | {
+      readonly op: "runDuringRevoke";
+      readonly ok: boolean;
+      readonly errorCode: string | null;
+      readonly childSessionID: string | null;
+      readonly childCreated: boolean;
+      readonly usedRevoke: boolean;
+    }
+  | { readonly op: "seedDriftedResumeAgent"; readonly childSessionID: string }
+  | { readonly op: "seedDriftedResumeModel"; readonly childSessionID: string }
+  | {
+      readonly op: "restoreInterrupted";
+      readonly prompted: readonly string[];
+      readonly stored: boolean;
+    }
+  | {
       readonly op: "continueChild";
       readonly childSlot: 0 | 1;
       readonly ok: boolean;
       readonly errorCode: string | null;
       readonly wasDriftedBefore: boolean;
+      readonly wasAgentDriftedBefore: boolean;
     }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
+  | { readonly op: "driftChildAgent"; readonly childSlot: 0 | 1 }
+  | { readonly op: "probeShellGuards"; readonly mismatches: readonly string[] }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan"; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
@@ -216,6 +271,7 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
         const child = app.sessions.get(sessionID) as ChildState | undefined;
         if (!child) throw new Error(`session ${sessionID} not found`);
+        if (app.seededResumeChildIDs.has(sessionID)) app.promptedSeededChildIDs.add(sessionID);
         if (child.model.providerID === "agy-client") {
           app.driftedChildPrompted = true;
         }
@@ -284,6 +340,10 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         if (app.agentListFailing) {
           throw new Error("agent registry unavailable");
         }
+        if (app.revokeDuringDiscover) {
+          app.revokeDuringDiscover = false;
+          await app.broker.revokeSession("p1");
+        }
         return {
           data: [
             {
@@ -317,29 +377,38 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
   };
 }
 
+function createBrokerApp(): BrokerApp {
+  const app: BrokerApp = {
+    broker: undefined as unknown as SubagentBroker,
+    cap: undefined as unknown as SubagentCapability,
+    disposed: false,
+    hooksRegistered: 0,
+    nextChildId: 0,
+    nextRpcId: 0,
+    store: new Map(),
+    sessions: new Map(),
+    knownChildren: [],
+    driftedChildren: new Set(),
+    agentDriftedChildren: new Set(),
+    seededResumeChildIDs: new Set(),
+    promptedSeededChildIDs: new Set(),
+    maxConcurrentPromptsPerChild: 0,
+    concurrentPromptChildID: null,
+    unexpectedRunError: null,
+    deniedChildCreated: false,
+    recursiveCapIssued: false,
+    driftedChildPrompted: false,
+    agentListFailing: false,
+    restrictedGotServer: false,
+    revokeDuringDiscover: false,
+  };
+  app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
+  return app;
+}
+
 const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
   async open(): Promise<BrokerApp> {
-    const app: BrokerApp = {
-      broker: undefined as unknown as SubagentBroker,
-      cap: undefined as unknown as SubagentCapability,
-      disposed: false,
-      hooksRegistered: 0,
-      nextChildId: 0,
-      nextRpcId: 0,
-      store: new Map(),
-      sessions: new Map(),
-      knownChildren: [],
-      driftedChildren: new Set(),
-      maxConcurrentPromptsPerChild: 0,
-      concurrentPromptChildID: null,
-      unexpectedRunError: null,
-      deniedChildCreated: false,
-      recursiveCapIssued: false,
-      driftedChildPrompted: false,
-      agentListFailing: false,
-      restrictedGotServer: false,
-    };
-    app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
+    const app = createBrokerApp();
     await app.broker.start();
     app.cap = await app.broker.issueCapability("p1", process.cwd(), "build");
     return app;
@@ -368,6 +437,81 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "runDenied", ok: outcome.ok, errorCode: outcome.errorCode };
     }
 
+    if (action.op === "runDuringRevoke") {
+      const local = createBrokerApp();
+      try {
+        await local.broker.start();
+        local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        const before = local.knownChildren.length;
+        local.revokeDuringDiscover = true;
+        const outcome = await callTool(local, "run", { description: "race task", prompt: "do work", agent: "explore" });
+        return {
+          op: "runDuringRevoke",
+          ok: outcome.ok,
+          errorCode: outcome.errorCode,
+          childSessionID: outcome.childSessionID,
+          childCreated: local.knownChildren.length > before,
+          usedRevoke: !local.revokeDuringDiscover,
+        };
+      } finally {
+        await local.broker.dispose();
+      }
+    }
+
+    if (action.op === "seedDriftedResumeAgent" || action.op === "seedDriftedResumeModel") {
+      const childSessionID = `resume-${action.op}`;
+      const liveAgent = action.op === "seedDriftedResumeAgent" ? "general" : "explore";
+      const liveModel =
+        action.op === "seedDriftedResumeModel" ? { providerID: "agy-client", id: "gemini-4-neon" } : { providerID: "openai", id: "gpt-5.4" };
+      app.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: liveAgent,
+        model: liveModel,
+        location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-run" } },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      app.seededResumeChildIDs.add(childSessionID);
+      const storageKey = (app.broker as any).interruptedRunsStorageKey() as string;
+      const existing = app.store.get(storageKey) as { savedAt?: number; runs?: unknown[] } | undefined;
+      const runs = Array.isArray(existing?.runs) ? existing.runs : [];
+      app.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          ...runs.filter((item: any) => item?.childSessionID !== childSessionID),
+          {
+            runID: "resume-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      return { op: action.op, childSessionID };
+    }
+
+    if (action.op === "restoreInterrupted") {
+      try {
+        await app.broker.restoreInterruptedRuns();
+      } catch (error) {
+        if (!app.disposed) throw error;
+      }
+      const storageKey = (app.broker as any).interruptedRunsStorageKey() as string;
+      return {
+        op: "restoreInterrupted",
+        prompted: [...app.promptedSeededChildIDs],
+        stored: app.store.has(storageKey),
+      };
+    }
+
     if (action.op === "continueChild") {
       const targetChildID = app.knownChildren[action.childSlot];
       if (!targetChildID) {
@@ -380,6 +524,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         };
       }
       const wasDriftedBefore = app.driftedChildren.has(targetChildID);
+      const wasAgentDriftedBefore = app.agentDriftedChildren.has(targetChildID);
       const outcome = await callTool(app, "run", { description: "follow-up", prompt: "more work", sessionID: targetChildID });
       return {
         op: "continueChild",
@@ -387,6 +532,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         ok: outcome.ok,
         errorCode: outcome.errorCode,
         wasDriftedBefore,
+        wasAgentDriftedBefore,
       };
     }
 
@@ -427,6 +573,33 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         }
       }
       return { op: "driftChildModel", childSlot: action.childSlot };
+    }
+
+    if (action.op === "driftChildAgent") {
+      const targetChildID = app.knownChildren[action.childSlot];
+      if (targetChildID) {
+        const child = app.sessions.get(targetChildID) as ChildState | undefined;
+        if (child) {
+          child.agent = "general";
+          app.agentDriftedChildren.add(targetChildID);
+        }
+      }
+      return { op: "driftChildAgent", childSlot: action.childSlot };
+    }
+
+    if (action.op === "probeShellGuards") {
+      const mismatches: string[] = [];
+      for (const testCase of SHELL_GUARD_CASES) {
+        const actualAgy = isAgyCommand(testCase.command);
+        const actualSensitive = hasSensitiveShellToken(testCase.command);
+        if (actualAgy !== testCase.agy) {
+          mismatches.push(`isAgyCommand(${JSON.stringify(testCase.command)}) = ${actualAgy}, expected ${testCase.agy}`);
+        }
+        if (actualSensitive !== testCase.sensitive) {
+          mismatches.push(`hasSensitiveShellToken(${JSON.stringify(testCase.command)}) = ${actualSensitive}, expected ${testCase.sensitive}`);
+        }
+      }
+      return { op: "probeShellGuards", mismatches };
     }
 
     if (action.op === "reissueCap") {
@@ -516,7 +689,13 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       options.push(choice({ op: "cancelChild", childSlot }, 2));
       options.push(choice({ op: "issueChildCap", childSlot }, 1));
       options.push(choice({ op: "driftChildModel", childSlot }, 1));
+      options.push(choice({ op: "driftChildAgent", childSlot }, 1));
     }
+    options.push(choice({ op: "probeShellGuards" }, 2));
+    options.push(choice({ op: "runDuringRevoke" }, 2));
+    options.push(choice({ op: "seedDriftedResumeAgent" }, 2));
+    options.push(choice({ op: "seedDriftedResumeModel" }, 2));
+    options.push(choice({ op: "restoreInterrupted" }, 3));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
@@ -532,6 +711,26 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (sent.action.op === "runDenied" && reply.op === "runDenied") {
       assert(!reply.ok, "denied-run-rejected", "runDenied succeeded despite permission denial");
     }
+    if (sent.action.op === "runDuringRevoke" && reply.op === "runDuringRevoke") {
+      assert(reply.usedRevoke, "revoke-during-discover-race-exercised", "agent catalog stayed cached, so the revoke race never ran");
+      assert(
+        !reply.ok && reply.errorCode === "REVOKED",
+        "revoked-capability-rejects-child-run",
+        `expected REVOKED for a capability revoked during discovery, got ok=${reply.ok} code=${reply.errorCode}`,
+      );
+      assert(
+        reply.childSessionID === null && !reply.childCreated,
+        "revoked-capability-creates-no-child",
+        "a child session was created for a capability revoked during discovery",
+      );
+    }
+    if (sent.action.op === "restoreInterrupted" && reply.op === "restoreInterrupted") {
+      assert(
+        reply.prompted.length === 0,
+        "drifted-restored-child-not-prompted",
+        `reload resume prompted drifted child session(s): ${reply.prompted.join(", ")}`,
+      );
+    }
     if (sent.action.op === "issueChildCap" && reply.op === "issueChildCap" && reply.errorCode !== "NO_CHILD") {
       assert(
         !reply.ok && (reply.errorCode === "DEPTH_LIMIT" || reply.errorCode === "DISPOSED"),
@@ -544,6 +743,20 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
         !reply.ok,
         "drifted-child-cannot-continue",
         `continueChild succeeded on drifted child slot ${reply.childSlot}`,
+      );
+    }
+    if (sent.action.op === "continueChild" && reply.op === "continueChild" && reply.wasAgentDriftedBefore) {
+      assert(
+        !reply.ok && (reply.errorCode === "AGENT_DRIFT" || reply.errorCode === "BUSY" || reply.errorCode === "DISPOSED"),
+        "agent-drifted-child-cannot-continue",
+        `expected AGENT_DRIFT, BUSY, or DISPOSED on agent-drifted child slot ${reply.childSlot}, got ok=${reply.ok} code=${reply.errorCode}`,
+      );
+    }
+    if (sent.action.op === "probeShellGuards" && reply.op === "probeShellGuards") {
+      assert(
+        reply.mismatches.length === 0,
+        "shell-guard-probes-match",
+        `shell guard mismatches: ${reply.mismatches.join("; ")}`,
       );
     }
   },

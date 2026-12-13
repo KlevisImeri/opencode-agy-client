@@ -149,6 +149,28 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
+  test("resolveOpenCodeSkills drops catalog skills marked autoinvoke: false even when advertised", async () => {
+    const resolved = await resolveOpenCodeSkills(
+      [
+        { id: "auto-skill", description: "Auto-advertised skill" },
+        { id: "manual-skill", description: "Advertised but manual" },
+      ],
+      process.cwd(),
+      {
+        skillApi: {
+          list: async () => ({
+            data: [
+              { id: "auto-skill", name: "Auto Skill", description: "Auto description", content: "Auto body" },
+              { id: "manual-skill", name: "Manual Skill", description: "Manual description", autoinvoke: false, content: "Manual body" },
+            ],
+          }),
+        },
+      },
+    );
+    expect(resolved.map((skill) => skill.id)).toEqual(["auto-skill"]);
+    expect(resolved[0]!.content).toBe("Auto body");
+  });
+
   test("RESERVED_MCP_NAMES excludes opencode-skill from forwarding and Code Mode proxying", () => {
     const entries: Array<readonly [string, any]> = [
       ["opencode-skill", { type: "local", command: ["node", "fake-skill.js"] }],
@@ -277,6 +299,48 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         await host.dispose();
       }
     });
+  });
+
+  test("refuses to return skills when the capability is revoked during an in-flight lookup", async () => {
+    let lookups = 0;
+    const releases: Array<() => void> = [];
+    const host = new SkillBridgeHost(async () => {
+      lookups += 1;
+      await new Promise<void>((resolve) => {
+        releases.push(resolve);
+      });
+      return [{ id: "demo", description: "Demo skill", content: "# Demo" }];
+    });
+    const waitForLookup = async (expected: number): Promise<void> => {
+      for (let waited = 0; lookups < expected && waited < 2_000; waited += 5) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(lookups).toBe(expected);
+    };
+    try {
+      const first = await host.buildMcpServer("ses_race", process.cwd());
+      const firstToken = first!.headers[0].value.replace(/^Bearer /, "");
+
+      const pendingList = callMcpRpc(first!.url, firstToken, "tools/call", { name: "list", arguments: {} });
+      await waitForLookup(1);
+      await host.revokeSession("ses_race");
+      releases.shift()!();
+      const listAfterRevoke = await pendingList;
+      expect(listAfterRevoke.body.result).toBeUndefined();
+      expect(String(listAfterRevoke.body.error?.message ?? "")).toContain("revoked");
+
+      const second = await host.buildMcpServer("ses_race", process.cwd());
+      const secondToken = second!.headers[0].value.replace(/^Bearer /, "");
+      const pendingLoad = callMcpRpc(second!.url, secondToken, "tools/call", { name: "load", arguments: { id: "demo" } });
+      await waitForLookup(2);
+      await host.revokeSession("ses_race");
+      releases.shift()!();
+      const loadAfterRevoke = await pendingLoad;
+      expect(loadAfterRevoke.body.result).toBeUndefined();
+      expect(String(loadAfterRevoke.body.error?.message ?? "")).toContain("revoked");
+    } finally {
+      await host.dispose();
+    }
   });
 
   test("caps <skill_files> listing at 30 entries and marks it sampled", async () => {

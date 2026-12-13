@@ -37,13 +37,35 @@ export function normalizePathKey(value: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-/** Resolves a filesystem path through symlinks when possible, falling back to `path.resolve`. */
+function isMissingPathError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as NodeJS.ErrnoException).code === "ENOENT");
+}
+
+/**
+ * Resolves a filesystem path through symlinks.
+ *
+ * @param value Path to canonicalize. Missing leaves are preserved below the nearest existing ancestor.
+ * @returns The canonical path when it exists, otherwise the canonical existing ancestor rejoined with the missing leaves.
+ */
 export function canonicalizePath(value: string): string {
   const resolved = path.resolve(value);
   try {
     return fs.realpathSync.native(resolved);
-  } catch {
-    return resolved;
+  } catch (error) {
+    if (!isMissingPathError(error)) return resolved;
+  }
+  const missingLeaves: string[] = [];
+  let current = resolved;
+  for (;;) {
+    const parent = path.dirname(current);
+    if (parent === current) return resolved;
+    missingLeaves.unshift(path.basename(current));
+    current = parent;
+    try {
+      return path.join(fs.realpathSync.native(current), ...missingLeaves);
+    } catch (error) {
+      if (!isMissingPathError(error)) return resolved;
+    }
   }
 }
 

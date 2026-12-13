@@ -16,7 +16,21 @@ rl.on("line", (line) => {
     if (msg.method === "initialize") {
       result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } };
     } else if (msg.method === "tools/list") {
-      result = { tools: [{ name: "ping_read", description: "Read-only ping", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } }] };
+      const tool = (name, annotations) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, ...(annotations ? { annotations } : {}) });
+      result = {
+        tools: [
+          tool("ping_read", { readOnlyHint: true, destructiveHint: false }),
+          tool("get_weather"),
+          tool("list_items"),
+          tool("mutate_records"),
+          tool("charge_card"),
+          tool("archive_item"),
+          tool("create_report"),
+          tool("custom_widget"),
+          tool("get_secret_things", { destructiveHint: true }),
+          tool("list_dangerous", { readOnlyHint: false })
+        ]
+      };
     } else if (msg.method === "tools/call") {
       result = { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
     }
@@ -24,6 +38,8 @@ rl.on("line", (line) => {
   }, delay);
 });
 `;
+
+const ALLOWED_PROXIED_TOOLS = ["get_weather", "list_items", "ping_read"];
 
 interface App {
   readonly host: CodeModeHost;
@@ -33,6 +49,7 @@ interface App {
   spawnedDuringDispose: boolean;
   workerSpawnedForRevoked: boolean;
   leakedProxiedClients: number;
+  readonly state: { revokeOnWebsearchPermission: boolean; websearchQueries: number };
 }
 
 interface Snap {
@@ -53,7 +70,9 @@ type Act =
   | { readonly op: "dispose" }
   | { readonly op: "burst5ThenRevoke" }
   | { readonly op: "burst5ThenDispose" }
-  | { readonly op: "connectRacingDispose" };
+  | { readonly op: "connectRacingDispose" }
+  | { readonly op: "probeReadOnlyCatalog" }
+  | { readonly op: "websearchThenRevoke" };
 
 type Reply =
   | { readonly op: "build"; readonly ok: boolean; readonly error?: string }
@@ -61,7 +80,9 @@ type Reply =
   | { readonly op: "dispose" }
   | { readonly op: "burst5ThenRevoke" }
   | { readonly op: "burst5ThenDispose" }
-  | { readonly op: "connectRacingDispose"; readonly leaked: number };
+  | { readonly op: "connectRacingDispose"; readonly leaked: number }
+  | { readonly op: "probeReadOnlyCatalog"; readonly ok: boolean; readonly tools: readonly string[]; readonly error: string | null }
+  | { readonly op: "websearchThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly queried: boolean };
 
 async function callExecute(target: { readonly url: string; readonly auth: string }, code: string): Promise<string> {
   try {
@@ -84,10 +105,30 @@ async function callExecute(target: { readonly url: string; readonly auth: string
 const cmHost = host<App, Act, Reply, Snap>({
   open() {
     const cwd = process.cwd();
+    const state = { revokeOnWebsearchPermission: false, websearchQueries: 0 };
     const h = new CodeModeHost(
       cwd,
       { enabled: true, mcpAllow: ["fake"] },
       () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
+      {
+        isWebsearchDisabled: () => false,
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => {
+            state.websearchQueries += 1;
+            return { data: { providerID: "tavily", results: [] } };
+          },
+        },
+        permission: {
+          assert: async () => {
+            if (state.revokeOnWebsearchPermission) {
+              state.revokeOnWebsearchPermission = false;
+              await h.revokeSession("s1");
+            }
+          },
+        },
+      },
+      () => "build",
     );
     return {
       host: h,
@@ -97,6 +138,7 @@ const cmHost = host<App, Act, Reply, Snap>({
       spawnedDuringDispose: false,
       workerSpawnedForRevoked: false,
       leakedProxiedClients: 0,
+      state,
     };
   },
   async act(app, a): Promise<Reply> {
@@ -160,6 +202,54 @@ const cmHost = host<App, Act, Reply, Snap>({
       app.disposedFinished = true;
       await Promise.allSettled(jobs);
       return { op: "burst5ThenDispose" };
+    }
+
+    if (a.op === "probeReadOnlyCatalog") {
+      if (!app.serverInfo || h.server.disposed) return { op: "probeReadOnlyCatalog", ok: false, tools: [], error: "no-server" };
+      const expectedAuth = app.serverInfo.auth;
+      const body = await callExecute(
+        app.serverInfo,
+        'const found = await search({ server: "fake" }); return found.map((item) => item.tool);',
+      );
+      const currentToken = h.server.capabilities.get("s1")?.token;
+      const revokedMidProbe = h.server.disposed || currentToken === undefined || `Bearer ${currentToken}` !== expectedAuth;
+      const failure = (error: string) => ({ op: "probeReadOnlyCatalog" as const, ok: false, tools: [], error: revokedMidProbe ? "revoked-during-probe" : error });
+      if (body.startsWith("err:")) return failure(body);
+      try {
+        const parsed = JSON.parse(body);
+        const text = parsed?.result?.content?.[0]?.text;
+        if (parsed?.result?.isError === true || typeof text !== "string") {
+          return failure(String(text ?? body));
+        }
+        const value = JSON.parse(text);
+        return {
+          op: "probeReadOnlyCatalog",
+          ok: true,
+          tools: Array.isArray(value?.result) ? value.result : [],
+          error: null,
+        };
+      } catch (err) {
+        return failure(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    if (a.op === "websearchThenRevoke") {
+      if (h.server.disposed) return { op: "websearchThenRevoke", ok: false, error: "disposed", queried: false };
+      if (!app.serverInfo) {
+        const res = await app.host.buildMcpServer("s1", app.cwd).catch(() => undefined);
+        if (res) app.serverInfo = { url: res.url, auth: res.headers?.[0]?.value ?? "" };
+      }
+      const cap = h.server.capabilities.get("s1");
+      if (!cap) return { op: "websearchThenRevoke", ok: false, error: "no-capability", queried: false };
+      const before = app.state.websearchQueries;
+      app.state.revokeOnWebsearchPermission = true;
+      let error: string | null = null;
+      try {
+        await h.executeOpenCodeWebsearch(cap, { query: "pinned query" }, Date.now() + 10_000);
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+      return { op: "websearchThenRevoke", ok: error === null, error, queried: app.state.websearchQueries > before };
     }
 
     // connectRacingDispose: an existing proxied client closes slowly while another stdio MCP connects
@@ -228,10 +318,37 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       choice({ op: "burst5ThenRevoke" }, 1),
       choice({ op: "burst5ThenDispose" }, 1),
       choice({ op: "connectRacingDispose" }, 1),
+      ...(snap.capCount > 0
+        ? [choice({ op: "probeReadOnlyCatalog" }, 2), choice({ op: "websearchThenRevoke" }, 2)]
+        : []),
     ];
   },
   act(w, a) {
     w.hosts.cmHost.send(a);
+  },
+  reply(_w, sent, reply) {
+    if (sent.action.op === "probeReadOnlyCatalog" && reply.op === "probeReadOnlyCatalog") {
+      if (!reply.ok && (reply.error === "no-server" || reply.error === "revoked-during-probe" || /^(?:err:)/i.test(String(reply.error ?? "")) || /unauthorized|revoked|disposed/i.test(String(reply.error ?? "")))) return;
+      assert(reply.ok, "read-only-catalog-probe-succeeds", `read-only catalog probe failed: ${reply.error}`);
+      assert(
+        JSON.stringify([...reply.tools].sort()) === JSON.stringify(ALLOWED_PROXIED_TOOLS),
+        "read-only-catalog-filters-out-non-read-only-tools",
+        `proxied read-only catalog exposed ${JSON.stringify(reply.tools)}`,
+      );
+    }
+    if (sent.action.op === "websearchThenRevoke" && reply.op === "websearchThenRevoke") {
+      if (reply.error === "no-capability" || reply.error === "disposed") return;
+      assert(
+        /revoked|disposed/i.test(String(reply.error ?? "")),
+        "websearch-rejected-after-capability-revoked",
+        `expected a revoked-capability error, got ${JSON.stringify(reply.error)}`,
+      );
+      assert(
+        !reply.queried,
+        "websearch-skips-provider-after-capability-revoked",
+        "tools.opencode.websearch queried the provider after the session capability was revoked",
+      );
+    }
   },
   check(w) {
     const snap = w.snapshots.cmHost;

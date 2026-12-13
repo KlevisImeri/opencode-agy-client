@@ -14,7 +14,7 @@ import {
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
-import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
@@ -215,6 +215,16 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
 const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree"]);
 const AGY_COMMAND_PATTERN =
   /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
+const AGY_EXECUTABLE_PATTERN = /^(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?=$|[\s;&|)"'`])/i;
+const SHELL_SEGMENT_SEPARATOR_RE = /&&|\|\||[;&|\n]|\$\(|`|\(|\)/;
+const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'`;&|()]*)\s*/;
+const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo"]);
+const SHELL_WRAPPER_OPTION_RE = /^(?:--|-{1,2}[A-Za-z0-9][^\s]*)\s*/;
+const SHELL_WRAPPER_VALUE_OPTIONS = new Set([
+  "-u", "--user", "-g", "--group", "-n", "-s", "--signal", "-k", "--kill-after",
+  "-c", "--close-from", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
+]);
+const SHELL_WRAPPER_NUMBER_RE = /^\d+(?:\.\d+)?[smhd]?\s*/;
 
 const BLOCKED_SUBAGENT_HASH_SUFFIX_RE =
   /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
@@ -238,40 +248,117 @@ export function isBlockedSubagentName(name: string, namespace?: string): boolean
     lower.startsWith("antigravity.")
   );
 }
-export function isAgyCommand(command: string): boolean {
-  return AGY_COMMAND_PATTERN.test(command);
+function stripShellWrapperPrefixes(segment: string): string {
+  let rest = segment;
+  for (;;) {
+    rest = rest.replace(/^\s+/, "");
+    const assignment = SHELL_ENV_ASSIGNMENT_RE.exec(rest);
+    if (assignment) {
+      rest = rest.slice(assignment[0].length);
+      continue;
+    }
+    const word = /^([A-Za-z_][A-Za-z0-9_.-]*)(?:\s+|$)/.exec(rest);
+    if (!word || !SHELL_WRAPPER_KEYWORDS.has(word[1].toLowerCase())) return rest;
+    rest = rest.slice(word[0].length);
+    for (;;) {
+      const option = SHELL_WRAPPER_OPTION_RE.exec(rest);
+      if (option) {
+        rest = rest.slice(option[0].length);
+        const optionName = option[0].trim();
+        if (SHELL_WRAPPER_VALUE_OPTIONS.has(optionName)) {
+          const value = /^[^\s"'`;&|()]+\s*/.exec(rest);
+          if (value) rest = rest.slice(value[0].length);
+        }
+        continue;
+      }
+      const number = SHELL_WRAPPER_NUMBER_RE.exec(rest);
+      if (number) {
+        rest = rest.slice(number[0].length);
+        continue;
+      }
+      const argument = SHELL_ENV_ASSIGNMENT_RE.exec(rest);
+      if (!argument) break;
+      rest = rest.slice(argument[0].length);
+    }
+  }
 }
 
-export function hasSensitiveShellToken(command: string): boolean {
+export function isAgyCommand(command: string): boolean {
+  const text = String(command ?? "");
+  if (AGY_COMMAND_PATTERN.test(text)) return true;
+  for (const segment of text.split(SHELL_SEGMENT_SEPARATOR_RE)) {
+    if (AGY_EXECUTABLE_PATTERN.test(stripShellWrapperPrefixes(segment))) return true;
+  }
+  return false;
+}
+
+const SENSITIVE_GLOB_BASENAME_RE =
+  /^(?:\.env|\.envrc|\.netrc|\.npmrc|\.pgpass|\.pypirc|\.htpasswd|\.my\.cnf|\.git-credentials|\.vault-token|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|auth|token|oauth_creds|service[-_]?account|application_default_credentials)(?:[.\-_].*)?$/i;
+
+function shellTokens(command: string): string[] {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | undefined;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
+  const flush = () => {
+    if (current) tokens.push(current);
+    current = "";
+  };
+  for (const ch of command) {
     if (quote) {
-      if (ch === quote) quote = undefined;
-      else current += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/[\s;&|()<>]/.test(ch)) {
-      if (current) {
-        tokens.push(current);
-        current = "";
+      if (ch === quote) {
+        flush();
+        quote = undefined;
+      } else {
+        current += ch;
       }
-    } else {
-      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      flush();
+      quote = ch;
+      continue;
+    }
+    if (/[\s;&|()<>]/.test(ch)) {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return tokens;
+}
+
+function isSensitiveGlobToken(token: string): boolean {
+  const globIndex = token.search(/[*?\[]/);
+  if (globIndex === -1) return false;
+  const prefix = token.slice(0, globIndex).replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!prefix) return false;
+  if (isSensitiveRelativePath(prefix)) return true;
+  const base = (prefix.split("/").pop() ?? "").replace(/[. ]+$/, "");
+  return base.length > 0 && SENSITIVE_GLOB_BASENAME_RE.test(base);
+}
+
+function isSensitiveShellToken(token: string): boolean {
+  const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
+  if (!cleaned) return false;
+  for (const candidate of [cleaned, cleaned.replace(/\\(.)/g, "$1")]) {
+    if (isSensitiveResource(candidate) || isSensitiveGlobToken(candidate)) return true;
+    const eqIdx = candidate.indexOf("=");
+    if (eqIdx > 0 && eqIdx < candidate.length - 1) {
+      const value = candidate.slice(eqIdx + 1).replace(/^["'`]+|["'`]+$/g, "");
+      if (value && (isSensitiveResource(value) || isSensitiveGlobToken(value))) return true;
     }
   }
-  if (current) tokens.push(current);
+  return false;
+}
 
-  for (const rawToken of tokens) {
-    const cleaned = rawToken.replace(/^["'`]+|["'`,;]+$/g, "");
-    if (!cleaned) continue;
-    if (isSensitiveResource(cleaned)) return true;
-    const eqIdx = cleaned.indexOf("=");
-    if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
-      const val = cleaned.slice(eqIdx + 1).replace(/^["'`]+|["'`]+$/g, "");
-      if (val && isSensitiveResource(val)) return true;
+export function hasSensitiveShellToken(command: string): boolean {
+  for (const rawToken of shellTokens(String(command ?? ""))) {
+    const candidates = new Set<string>([rawToken]);
+    for (const piece of rawToken.split(/[\s"'`]+/)) if (piece) candidates.add(piece);
+    for (const piece of rawToken.split(/[()[\]{},;]+/)) if (piece) candidates.add(piece);
+    for (const candidate of candidates) {
+      if (isSensitiveShellToken(candidate)) return true;
     }
   }
   return false;
@@ -573,6 +660,16 @@ export class SubagentBroker {
         cwd: boundCwd,
       }),
     };
+  }
+
+  private assertCapabilityActive(capability: Capability): void {
+    if (this.disposed || this.mcpServer.disposed) {
+      throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    }
+    const current = this.mcpServer.capabilities.get(capability.sessionID);
+    if (!current || current.token !== capability.token) {
+      throw new SubagentFailure("REVOKED", "SubagentRun capability was revoked");
+    }
   }
 
   private async issueValidatedCapability(
@@ -1030,6 +1127,14 @@ export class SubagentBroker {
         await dropAndPersist(item);
         continue;
       }
+      const recordedChildAgent =
+        isRecord(child.metadata?.opencodeAgyClientSubagent) && typeof child.metadata.opencodeAgyClientSubagent.agent === "string"
+          ? child.metadata.opencodeAgyClientSubagent.agent.trim()
+          : "";
+      if (this.detectChildDrift({ agent, model }, child) || (recordedChildAgent !== "" && recordedChildAgent !== agent)) {
+        await dropAndPersist(item);
+        continue;
+      }
 
       await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
       if (this.disposed) return;
@@ -1123,6 +1228,7 @@ export class SubagentBroker {
 
           const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
           const target = await this.resolveSubagentTarget(validated, subagents, capability);
+          this.assertCapabilityActive(capability);
           const autoAllowedByParentAgent = Boolean(primary && evaluateExplicitPermission(primary.permissions, "subagent", target.id) === "allow");
           const run = this.beginRun(capability, validated.description, target, {
             continueSessionID: validated.sessionID,
@@ -1359,12 +1465,15 @@ export class SubagentBroker {
       return { ...base, model };
     }
     const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
-    const childAgent =
-      typeof child.agent === "string" && child.agent.trim()
-        ? child.agent.trim()
-        : isRecord(child.metadata?.opencodeAgyClientSubagent) && typeof child.metadata.opencodeAgyClientSubagent.agent === "string"
-          ? child.metadata.opencodeAgyClientSubagent.agent
-          : "";
+    const recordedAgent =
+      isRecord(child.metadata?.opencodeAgyClientSubagent) && typeof child.metadata.opencodeAgyClientSubagent.agent === "string"
+        ? child.metadata.opencodeAgyClientSubagent.agent.trim()
+        : "";
+    const liveAgent = typeof child.agent === "string" ? child.agent.trim() : "";
+    if (recordedAgent && liveAgent && recordedAgent !== liveAgent) {
+      throw new SubagentFailure("AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
+    }
+    const childAgent = liveAgent || recordedAgent;
     if (!childAgent) throw new SubagentFailure("INVALID_INPUT", "OpenCode subagent child session has no agent");
     if (validated.agent && validated.agent !== childAgent) {
       throw new SubagentFailure("AGENT_NOT_ALLOWED", `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}"`);
@@ -1546,15 +1655,30 @@ export class SubagentBroker {
     throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
   }
 
+  private detectChildDrift(
+    expected: { readonly agent: string; readonly model: SubagentModel },
+    info: SessionInfo,
+  ): { readonly code: "AGENT_DRIFT" | "MODEL_DRIFT"; readonly message: string } | undefined {
+    if (info.agent !== undefined && info.agent !== expected.agent) {
+      return { code: "AGENT_DRIFT", message: "OpenCode subagent child changed away from the configured agent" };
+    }
+    if (info.model?.providerID === ACP_PROVIDER_ID || (info.model && !isModelSame(expected.model, info.model))) {
+      return {
+        code: "MODEL_DRIFT",
+        message:
+          info.model?.providerID === ACP_PROVIDER_ID
+            ? "OpenCode subagent child switched to the agy-client provider"
+            : "OpenCode subagent child changed away from the configured model",
+      };
+    }
+    return undefined;
+  }
+
   private checkChildModel(run: SubagentRun, info: SessionInfo): void {
-    if (info.agent !== undefined && info.agent !== run.agent) {
-      this.abortRun(run, "AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
-      throw this.abortFailure(run);
-    }
-    if (info.model?.providerID === ACP_PROVIDER_ID || (info.model && !isModelSame(run.model, info.model))) {
-      this.abortRun(run, "MODEL_DRIFT", info.model?.providerID === ACP_PROVIDER_ID ? "OpenCode subagent child switched to the agy-client provider" : "OpenCode subagent child changed away from the configured model");
-      throw this.abortFailure(run);
-    }
+    const drift = this.detectChildDrift(run, info);
+    if (!drift) return;
+    this.abortRun(run, drift.code, drift.message);
+    throw this.abortFailure(run);
   }
 
   private evaluatePermission(event: any): void {

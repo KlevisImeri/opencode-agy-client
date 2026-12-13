@@ -67,7 +67,7 @@ export function scrubSecrets(text, secrets) {
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
     .replace(
-      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*["']?[^\s"']+["']?/gi,
+      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m, name) => `${name}=[REDACTED]`,
     );
 }
@@ -135,6 +135,20 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   return false;
 }
 
+const SENSITIVE_QUERY_PARAM_WORDS = new Set([
+  "token", "secret", "password", "passwd", "pwd", "key", "signature", "sig",
+  "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer",
+]);
+
+/** Checks whether a URL query parameter name denotes a credential regardless of position or suffixes. */
+function isSensitiveQueryParamName(name) {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some((word) => SENSITIVE_QUERY_PARAM_WORDS.has(word));
+}
+
 /** Checks whether an OpenCode permission resource string references a sensitive URL, credential, or path. */
 export function isSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
@@ -142,8 +156,9 @@ export function isSensitiveResource(resource) {
   if (/^https?:\/\//i.test(value)) {
     try {
       const url = new URL(value);
-      if (url.username || url.password || /[?&](?:token|secret|key|password|signature)=/i.test(url.search)) {
-        return true;
+      if (url.username || url.password) return true;
+      for (const name of url.searchParams.keys()) {
+        if (isSensitiveQueryParamName(name)) return true;
       }
       value = url.pathname;
     } catch {

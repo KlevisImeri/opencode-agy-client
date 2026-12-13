@@ -1,9 +1,11 @@
-import { expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets } from "../src/security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
+import { requestPinnedTarget, resolvePinnedTarget } from "../src/code-mode-mcp.mjs";
 
 const lowerAlnum = (minLength: number, maxLength: number) =>
   gen.string({ charset: "alphanumeric", minLength, maxLength }).map((value) => value.toLowerCase());
@@ -440,3 +442,139 @@ propTest(
     .example([{ rawPath: ".git/config", expected: true }])
     .example([{ rawPath: ".env", expected: true }]),
 );
+
+// --- Slice B #1: isSensitiveResource detects credential query parameters in any position ---
+
+const sensitiveQueryName = gen.constantFrom(
+  "api_key",
+  "apikey",
+  "access_token",
+  "refreshToken",
+  "token",
+  "secret",
+  "client_secret",
+  "password",
+  "signature",
+  "X-Amz-Credential",
+);
+const benignQueryName = gen.constantFrom("page", "q", "limit", "cursor", "sort", "lang", "monkey");
+const queryPosition = gen.constantFrom("first", "second");
+
+const sensitiveQueryUrl = gen
+  .tuple(sensitiveQueryName, queryPosition, gen.bool())
+  .map(([name, position, secure]) => {
+    const query = position === "first" ? `${name}=abc123&page=2` : `page=2&${name}=abc123`;
+    return `${secure ? "https" : "http"}://api.example.com/v1/items?${query}`;
+  });
+
+const benignQueryUrl = gen
+  .tuple(benignQueryName, queryPosition)
+  .map(([name, position]) => {
+    const query = position === "first" ? `${name}=abc123&page=2` : `page=2&${name}=abc123`;
+    return `https://api.example.com/v1/items?${query}`;
+  });
+
+propTest(
+  "isSensitiveResource flags credential query parameters regardless of position in the query string",
+  property(sensitiveQueryUrl, (url) => {
+    expect(isSensitiveResource(url)).toBe(true);
+  })
+    .example(["https://api.example.com/data?api_key=sk_123&access_token=abc"])
+    .example(["https://api.example.com/data?page=2&access_token=abc"])
+    .example(["https://api.example.com/data?token=abc"])
+    .example(["https://api.example.com/data?X-Amz-Signature=deadbeef"]),
+);
+
+propTest(
+  "isSensitiveResource allows ordinary query parameters",
+  property(benignQueryUrl, (url) => {
+    expect(isSensitiveResource(url)).toBe(false);
+  })
+    .example(["https://api.example.com/data?page=2&q=bun"])
+    .example(["https://api.example.com/data?monkey=banana"]),
+);
+
+// --- Slice B #2: scrubSecrets redacts quoted multi-word secret values ---
+
+const secretPhrase = gen
+  .tuple(lowerAlnum(3, 6), lowerAlnum(3, 6))
+  .map(([first, second]) => `${first} ${second}`);
+
+const quotedSecretCase = gen
+  .tuple(
+    gen.constantFrom("password", "secret", "token", "api_key", "client_secret"),
+    gen.constantFrom('"', "'", "`"),
+    secretPhrase,
+    gen.constantFrom("json", "assignment", "yaml"),
+  )
+  .map(([name, quote, phrase, shape]) => {
+    const text =
+      shape === "json"
+        ? `{"${name}": ${quote}${phrase}${quote}}`
+        : shape === "assignment"
+          ? `${name}=${quote}${phrase}${quote}`
+          : `${name}: ${quote}${phrase}${quote},`;
+    return { name, phrase, text };
+  });
+
+propTest(
+  "scrubSecrets redacts the full quoted multi-word secret value",
+  property(quotedSecretCase, ({ name, phrase, text }) => {
+    const out = scrubSecrets(text);
+    expect(out).not.toContain(phrase);
+    const residue = out.replaceAll(name, "").replaceAll("[REDACTED]", "");
+    for (const word of phrase.split(" ")) {
+      expect(residue).not.toContain(word);
+    }
+    expect(out).toContain(`${name}=[REDACTED]`);
+    expect(scrubSecrets(out)).toBe(out);
+  })
+    .example([{ name: "password", phrase: "my secret pass", text: '{"password": "my secret pass"}' }])
+    .example([{ name: "secret", phrase: "two words", text: "secret='two words'" }])
+    .example([{ name: "token", phrase: "alpha beta", text: "token: `alpha beta`," }]),
+);
+
+// --- Slice B #3: webfetch resolves once and connects to the validated address ---
+
+describe("webfetch pinned transport", () => {
+  test("resolvePinnedTarget rejects non-http schemes, local hosts, and private address literals", async () => {
+    await expect(resolvePinnedTarget("file:///etc/passwd")).rejects.toThrow("http and https");
+    await expect(resolvePinnedTarget("https://user:pass@example.com/")).rejects.toThrow("credentials");
+    await expect(resolvePinnedTarget("http://localhost/")).rejects.toThrow("local or private host");
+    await expect(resolvePinnedTarget("http://127.0.0.1/")).rejects.toThrow("private address");
+    await expect(resolvePinnedTarget("http://[::1]/")).rejects.toThrow("private address");
+    await expect(resolvePinnedTarget("http://169.254.169.254/latest/meta-data")).rejects.toThrow("private address");
+    await expect(resolvePinnedTarget("http://93.184.216.34/")).resolves.toMatchObject({
+      hostname: "93.184.216.34",
+      address: "93.184.216.34",
+      family: 4,
+    });
+  });
+
+  test("requestPinnedTarget dials the validated address while keeping the Host header and path", async () => {
+    const seen: Array<{ host: string | undefined; url: string | undefined }> = [];
+    const server = http.createServer((req, res) => {
+      seen.push({ host: req.headers.host, url: req.url });
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("pinned-ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      const target = {
+        url: new URL(`http://pinned.example:${port}/probe?x=1`),
+        hostname: "pinned.example",
+        address: "127.0.0.1",
+        family: 4 as const,
+      };
+      const response = await requestPinnedTarget(target, { "User-Agent": "code-test" }, new AbortController().signal);
+      const chunks: Buffer[] = [];
+      for await (const chunk of response) chunks.push(Buffer.from(chunk));
+      expect(Buffer.concat(chunks).toString("utf8")).toBe("pinned-ok");
+      expect(seen).toEqual([{ host: `pinned.example:${port}`, url: "/probe?x=1" }]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

@@ -1,5 +1,7 @@
 import dns from "node:dns/promises";
 import fs from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
@@ -595,7 +597,7 @@ export function isPrivateAddress(address) {
   return family === 4 ? isPrivateIpv4(address) : family === 6 ? isPrivateIpv6(address) : true;
 }
 
-async function assertPublicUrl(rawUrl) {
+export async function resolvePinnedTarget(rawUrl) {
   const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("webfetch only supports http and https URLs");
   if (url.username || url.password) throw new Error("webfetch URLs cannot contain credentials");
@@ -603,15 +605,38 @@ async function assertPublicUrl(rawUrl) {
   if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
     throw new Error(`webfetch blocked a local or private host: ${hostname}`);
   }
-  let resolved;
-  if (net.isIP(hostname)) {
-    resolved = [{ address: hostname, family: net.isIP(hostname) }];
-  } else {
-    resolved = await dns.lookup(hostname, { all: true, verbatim: true });
-  }
+  const literalFamily = net.isIP(hostname);
+  const resolved = literalFamily
+    ? [{ address: hostname, family: literalFamily }]
+    : await dns.lookup(hostname, { all: true, verbatim: true });
   if (!resolved || resolved.length === 0) throw new Error(`webfetch could not resolve host: ${hostname}`);
   if (resolved.some((e) => isPrivateAddress(e.address))) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
-  return url;
+  const [pinned] = resolved;
+  return { url, hostname, address: pinned.address, family: pinned.family };
+}
+
+function firstHeaderValue(value) {
+  return Array.isArray(value) ? (typeof value[0] === "string" ? value[0] : undefined) : typeof value === "string" ? value : undefined;
+}
+
+export function requestPinnedTarget(target, headers, signal) {
+  const isHttps = target.url.protocol === "https:";
+  const options = {
+    method: "GET",
+    agent: false,
+    host: target.address,
+    family: target.family,
+    port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+    path: `${target.url.pathname}${target.url.search}`,
+    headers: { ...headers, Host: target.url.host },
+    signal,
+    ...(isHttps && net.isIP(target.hostname) === 0 ? { servername: target.hostname } : {}),
+  };
+  return new Promise((resolve, reject) => {
+    const request = (isHttps ? https : http).request(options, resolve);
+    request.on("error", reject);
+    request.end();
+  });
 }
 
 async function webfetchTool(input, limits) {
@@ -629,53 +654,42 @@ async function webfetchTool(input, limits) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let url = await assertPublicUrl(rawUrl);
+    let target = await resolvePinnedTarget(rawUrl);
     let response;
     for (let redirects = 0; redirects <= 5; redirects += 1) {
-      response = await fetch(url, {
-        signal: controller.signal,
-        redirect: "manual",
-        headers: { Accept: acceptHeader, "User-Agent": "code/0.7.1" },
-      });
-      const location = response.headers.get("location");
-      if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
-      await response.body?.cancel().catch(() => {});
+      response = await requestPinnedTarget(target, { Accept: acceptHeader, "User-Agent": "code/0.7.1" }, controller.signal);
+      const location = firstHeaderValue(response.headers.location);
+      if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0) || !location) break;
+      response.destroy();
       if (redirects === 5) throw new Error("webfetch redirect limit exceeded");
-      url = await assertPublicUrl(new URL(location, url));
+      target = await resolvePinnedTarget(new URL(location, target.url));
     }
-    const contentType = response.headers.get("content-type") ?? "";
+    const status = response.statusCode ?? 0;
+    const contentType = firstHeaderValue(response.headers["content-type"]) ?? "";
     const chunks = [];
     let received = 0;
     let truncated = false;
     const decoder = new TextDecoder();
-    const reader = response.body?.getReader();
-    if (reader) {
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            received += value.byteLength;
-            if (received > limits.maxFileBytes) {
-              truncated = true;
-              await reader.cancel().catch(() => {});
-              break;
-            }
-            chunks.push(decoder.decode(value, { stream: true }));
-          }
+    try {
+      for await (const chunk of response) {
+        received += chunk.byteLength;
+        if (received > limits.maxFileBytes) {
+          truncated = true;
+          break;
         }
-        if (!truncated) chunks.push(decoder.decode());
-      } finally {
-        reader.releaseLock?.();
+        chunks.push(decoder.decode(chunk, { stream: true }));
       }
+      if (!truncated) chunks.push(decoder.decode());
+    } finally {
+      response.destroy();
     }
     let content = scrubSecrets(chunks.join(""));
     if (format === "json") {
       if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-      return { url: url.href, status: response.status, contentType, json: JSON.parse(content), truncated: false };
+      return { url: target.url.href, status, contentType, json: JSON.parse(content), truncated: false };
     }
     if (format === "markdown" || format === "text") {
-      if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, url.href) : htmlToText(content);
+      if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
       if (/json/i.test(contentType) && !truncated) {
         try {
           content = JSON.stringify(JSON.parse(content));
@@ -690,7 +704,7 @@ async function webfetchTool(input, limits) {
       content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
       truncated = true;
     }
-    return { url: url.href, status: response.status, contentType, content, truncated };
+    return { url: target.url.href, status, contentType, content, truncated };
   } finally {
     clearTimeout(timer);
   }

@@ -84,7 +84,15 @@ const MUTATING_TOOL_WORDS = new Set([
   "fill", "press", "navigate", "upload", "deploy", "install", "kill", "cancel", "reset", "clear", "drop", "modify",
   "agent", "crawl", "submit", "start", "launch", "trigger", "schedule", "import", "export", "sync", "publish", "login",
   "auth", "add", "append", "insert", "upsert", "replace", "rename", "move", "merge", "commit", "push", "approve",
-  "reject", "revoke", "grant", "shell", "sql", "chown", "chmod",
+  "reject", "revoke", "grant", "shell", "sql", "chown", "chmod", "mkdir", "touch", "mv", "copy", "archive",
+  "rollback", "revert", "mutate", "charge", "refund",
+]);
+
+const SAFE_READ_ONLY_TOOL_WORDS = new Set([
+  "get", "list", "read", "search", "find", "fetch", "describe", "inspect", "check", "status", "resolve", "geocode",
+  "explore", "analyze", "suggest", "scrape", "map", "crawl", "extract", "lookup", "view", "show", "count", "stats",
+  "info", "ping", "health", "help", "docs", "schema", "diff", "log", "history", "tree", "grep", "glob", "ls", "cat",
+  "head", "tail", "reverse",
 ]);
 
 interface SessionCapability extends McpSessionCapability {
@@ -169,7 +177,8 @@ function isReadOnlyMcpTool(tool: {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  return !words.some((w) => MUTATING_TOOL_WORDS.has(w));
+  if (words.some((w) => MUTATING_TOOL_WORDS.has(w))) return false;
+  return words.some((w) => SAFE_READ_ONLY_TOOL_WORDS.has(w));
 }
 
 function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): unknown {
@@ -737,6 +746,12 @@ export class CodeModeHost {
     await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0)));
   }
 
+  private assertSessionCapabilityActive(cap: SessionCapability): void {
+    if (this.server.disposed) throw new Error("CodeModeHost has been disposed");
+    const current = this.server.capabilities.get(cap.sessionID);
+    if (!current || current.token !== cap.token) throw new Error("Code Mode session was revoked");
+  }
+
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     if (this.reaperTimer) {
@@ -1230,6 +1245,7 @@ export class CodeModeHost {
       save: ["*"],
       metadata: { query, ...(providerID ? { providerID } : {}) },
     });
+    this.assertSessionCapabilityActive(cap);
 
     const controller = new AbortController();
     const timeoutMs = Math.max(1_000, deadlineMs - Date.now());
