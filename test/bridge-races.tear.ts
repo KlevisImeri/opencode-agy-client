@@ -4,8 +4,9 @@ import { AgySessionBridge, type BridgeContext } from "../src/session-bridge.js";
 const COOLDOWN_KEY = "opencode-agy-client:cooldowns:v1";
 const TOS_DISABLED_ERROR =
   "Google Antigravity is disabled in this account for violation of Terms of Service (code 403)";
+const QUOTA_429_ERROR = "RESOURCE_EXHAUSTED (code 429): RetryDelay: 120s";
 
-type CooldownBucket = "none" | "gemini" | "global";
+type CooldownBucket = "none" | "gemini" | "global" | "claude-gpt";
 type ModelID = "gemini-4-neon" | "claude-sonnet-4-6";
 type SessionID = "s1" | "s2";
 type ConnID = "conn-a" | "conn-b";
@@ -17,6 +18,12 @@ interface CooldownApp {
   activeCooldownBucket: CooldownBucket;
   tosLatchedForConn: ConnID | null;
   tosTriggerInFlight: number;
+  establish429InFlight: number;
+  quota429Bucket: CooldownBucket;
+  session429Untripped: number;
+  session429Bypassed: number;
+  session429Spawns: number;
+  usageFailureMismatch: string | null;
   procSpawns: number;
   procSpawnsDuringCooldown: number;
   procSpawnsDuringTos: number;
@@ -32,6 +39,11 @@ interface CooldownSnapshot {
   readonly activeConnId: ConnID;
   readonly activeCooldownBucket: CooldownBucket;
   readonly tosLatchedForConn: ConnID | null;
+  readonly quota429Bucket: CooldownBucket;
+  readonly session429Untripped: number;
+  readonly session429Bypassed: number;
+  readonly session429Spawns: number;
+  readonly usageFailureMismatch: string | null;
   readonly procSpawnsDuringCooldown: number;
   readonly procSpawnsDuringTos: number;
   readonly bypassedRequests: number;
@@ -46,7 +58,9 @@ type Action =
   | { readonly op: "clearCooldown" }
   | { readonly op: "triggerTosDisable"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "expireCooldownPast60s" }
-  | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" };
+  | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" }
+  | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID }
+  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" };
 
 type Reply =
   | { readonly op: "seedAndReload"; readonly bucket: "gemini" | "global" }
@@ -54,11 +68,14 @@ type Reply =
   | { readonly op: "clearCooldown" }
   | { readonly op: "triggerTosDisable"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "expireCooldownPast60s"; readonly blockKind: string }
-  | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string };
+  | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string }
+  | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
+  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string };
 
 function cooldownCovers(bucket: CooldownBucket, modelID: ModelID): boolean {
   if (bucket === "global") return true;
   if (bucket === "gemini") return modelID.includes("gemini");
+  if (bucket === "claude-gpt") return !modelID.includes("gemini");
   return false;
 }
 
@@ -142,10 +159,12 @@ function fakeCreateProc(app: CooldownApp) {
       app.procSpawnsDuringTos += 1;
     }
     const throwTos = app.tosTriggerInFlight > 0;
+    const throw429 = app.establish429InFlight > 0;
     return {
       isClosed: true,
       dispose: async () => {},
       initialize: async () => {
+        if (throw429) throw new Error(QUOTA_429_ERROR);
         throw new Error(throwTos ? TOS_DISABLED_ERROR : "fake-proc-called");
       },
     };
@@ -176,6 +195,12 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       activeCooldownBucket: "none",
       tosLatchedForConn: null,
       tosTriggerInFlight: 0,
+      establish429InFlight: 0,
+      quota429Bucket: "none",
+      session429Untripped: 0,
+      session429Bypassed: 0,
+      session429Spawns: 0,
+      usageFailureMismatch: null,
       procSpawns: 0,
       procSpawnsDuringCooldown: 0,
       procSpawnsDuringTos: 0,
@@ -195,6 +220,7 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       seedCooldown(app.store, action.bucket);
       app.activeCooldownBucket = action.bucket;
       app.tosLatchedForConn = null;
+      app.quota429Bucket = "none";
       app.bridge = makeBridge(app);
       return { op: "seedAndReload", bucket: action.bucket };
     }
@@ -204,8 +230,70 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       app.store.delete(COOLDOWN_KEY);
       app.activeCooldownBucket = "none";
       app.tosLatchedForConn = null;
+      app.quota429Bucket = "none";
       app.bridge = makeBridge(app);
       return { op: "clearCooldown" };
+    }
+
+    if (action.op === "recordUsageFailure") {
+      const bridge = app.bridge;
+      const error =
+        action.kind === "tos"
+          ? new Error(TOS_DISABLED_ERROR)
+          : new Error(QUOTA_429_ERROR);
+      const block = bridge.recordUsageFailure(error);
+      if ((bridge as any).disposed === true) {
+        return { op: "recordUsageFailure", kind: action.kind, blockKind: "plugin_disposed" };
+      }
+      const cooldowns = (bridge as any).cooldownsByBucket as Map<string, unknown>;
+      const tripped = action.kind === "tos" ? block.kind === "tos_disabled" : cooldowns.has("global");
+      if (!tripped) {
+        app.usageFailureMismatch = `${action.kind} => ${block.kind}`;
+      }
+      if (block.kind === "tos_disabled") {
+        app.tosLatchedForConn = app.activeConnId;
+        app.activeCooldownBucket = "global";
+      } else if (block.kind === "cooldown") {
+        app.activeCooldownBucket = "global";
+      }
+      return { op: "recordUsageFailure", kind: action.kind, blockKind: block.kind };
+    }
+
+    if (action.op === "establishQuota429") {
+      const bridge = app.bridge;
+      const bucket: CooldownBucket = action.modelID.includes("gemini") ? "gemini" : "claude-gpt";
+      app.establish429InFlight += 1;
+      let rawFinish = "missing_finish";
+      try {
+        const result = await bridge.createLanguageModel(action.modelID).doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+          headers: {
+            "x-opencode-request-kind": "primary",
+            "x-opencode-session-id": action.sessionID,
+          },
+        } as any);
+        const reader = result.stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+        }
+      } catch (err) {
+        const status = (err as { readonly statusCode?: number })?.statusCode;
+        rawFinish = status ? `api_error_${status}` : "error";
+      } finally {
+        app.establish429InFlight -= 1;
+      }
+      if ((bridge as any).disposed === true) {
+        return { op: "establishQuota429", sessionID: action.sessionID, modelID: action.modelID, rawFinish: "plugin_disposed" };
+      }
+      if (rawFinish === "circuit_open" || rawFinish === "tos_disabled" || rawFinish === "plugin_disposed") {
+        return { op: "establishQuota429", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
+      }
+      const cooldowns = (bridge as any).cooldownsByBucket as Map<string, unknown>;
+      if (!cooldowns.has(bucket)) app.session429Untripped += 1;
+      app.quota429Bucket = bucket;
+      return { op: "establishQuota429", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
     }
 
     if (action.op === "triggerTosDisable") {
@@ -269,6 +357,7 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       if (action.target !== prevConn || block.kind === "none") {
         app.tosLatchedForConn = null;
         app.activeCooldownBucket = "none";
+        app.quota429Bucket = "none";
       }
       if (action.target !== prevConn && app.tosTriggerInFlight === 0 && app.bridge.getTosDisabledState() !== undefined) {
         app.tosRemainedAfterIdentitySwitch = true;
@@ -278,6 +367,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
 
     const coveredAtStart = cooldownCovers(app.activeCooldownBucket, action.modelID);
     const tosActiveAtStart = app.tosLatchedForConn === app.activeConnId;
+    const quota429CoveredAtStart = cooldownCovers(app.quota429Bucket, action.modelID);
+    const spawnsBefore = app.procSpawns;
     if (!coveredAtStart) {
       app.inFlightUncoveredBySession.set(
         action.sessionID,
@@ -345,6 +436,12 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
     ) {
       app.tosBypassedRequests += 1;
     }
+    if (quota429CoveredAtStart && app.quota429Bucket !== "none") {
+      if (rawFinish !== "circuit_open" && rawFinish !== "tos_disabled" && rawFinish !== "plugin_disposed") {
+        app.session429Bypassed += 1;
+      }
+      if (app.procSpawns > spawnsBefore) app.session429Spawns += 1;
+    }
     return { op: "sendPrompt", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
   },
   observe(app): CooldownSnapshot {
@@ -352,6 +449,11 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       activeConnId: app.activeConnId,
       activeCooldownBucket: app.activeCooldownBucket,
       tosLatchedForConn: app.tosLatchedForConn,
+      quota429Bucket: app.quota429Bucket,
+      session429Untripped: app.session429Untripped,
+      session429Bypassed: app.session429Bypassed,
+      session429Spawns: app.session429Spawns,
+      usageFailureMismatch: app.usageFailureMismatch,
       procSpawnsDuringCooldown: app.procSpawnsDuringCooldown,
       procSpawnsDuringTos: app.procSpawnsDuringTos,
       bypassedRequests: app.bypassedRequests,
@@ -377,12 +479,18 @@ export default test<Action>({
         choice({ op: "seedAndReload", bucket: "gemini" }, 2),
         choice({ op: "seedAndReload", bucket: "global" }, 1),
         choice({ op: "triggerTosDisable", sessionID: "s1", modelID: "gemini-4-neon" }, 3),
+        choice({ op: "establishQuota429", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
+        choice({ op: "recordUsageFailure", kind: "quota" }, 1),
+        choice({ op: "recordUsageFailure", kind: "tos" }, 1),
       ];
     }
     const options: Choice<Action>[] = [];
     for (const sessionID of ["s1", "s2"] as const) {
       for (const modelID of ["gemini-4-neon", "claude-sonnet-4-6"] as const) {
-        const blocked = snap.tosLatchedForConn !== null || cooldownCovers(snap.activeCooldownBucket, modelID);
+        const blocked =
+          snap.tosLatchedForConn !== null ||
+          cooldownCovers(snap.activeCooldownBucket, modelID) ||
+          cooldownCovers(snap.quota429Bucket, modelID);
         options.push(choice({ op: "sendPrompt", sessionID, modelID }, blocked ? 3 : 1));
       }
     }
@@ -429,6 +537,26 @@ export default test<Action>({
       !snap.tosRemainedAfterIdentitySwitch,
       "tos-latch-clears-on-credential-switch",
       "ToS disable latch remained active after switching agy-client credentials",
+    );
+    assert(
+      snap.session429Untripped === 0,
+      "session-establishment-429-trips-model-cooldown",
+      `${snap.session429Untripped} session-establishment 429 failure(s) did not trip the model cooldown breaker`,
+    );
+    assert(
+      snap.session429Bypassed === 0,
+      "session-429-cooldown-blocks-covered-requests",
+      `${snap.session429Bypassed} request(s) bypassed the model cooldown tripped by a session-establishment 429`,
+    );
+    assert(
+      snap.session429Spawns === 0,
+      "session-429-cooldown-blocks-proc-spawns",
+      `${snap.session429Spawns} ACP process spawn(s) started while a session-establishment 429 cooldown covered the model`,
+    );
+    assert(
+      snap.usageFailureMismatch === null,
+      "record-usage-failure-classifies-403-429",
+      `recordUsageFailure returned an unexpected block state: ${snap.usageFailureMismatch ?? ""}`,
     );
   },
 });

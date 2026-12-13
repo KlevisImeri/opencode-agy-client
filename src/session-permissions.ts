@@ -212,7 +212,7 @@ function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
 export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {
   const trimmed = command.trim();
   if (!trimmed || trimmed.length > 4096) return undefined;
-  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(trimmed)) return undefined;
   if (scrubSecrets(trimmed) !== trimmed) return undefined;
 
   const tokens: string[] = [];
@@ -276,6 +276,9 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
   const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
   if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key)) return undefined;
+  // Versioned interpreter binaries (`python3.12`, `node20`, `ruby3.2`, `perl5`, `php8.3`) run the same unsafely.
+  const cmd0Base = cmd0Key.replace(/\d+(?:\.\d+)*$/, "");
+  if (cmd0Base && cmd0Base !== cmd0Key && UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Base)) return undefined;
 
   const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
   let arity = 1;

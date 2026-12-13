@@ -416,12 +416,25 @@ function truncateStringFields(value: unknown, perFieldCap: number): unknown {
   return value;
 }
 
+function buildCappedPreviewJson(rawJson: string, maxChars: number): string {
+  let previewLength = Math.max(0, Math.min(rawJson.length, maxChars - 32));
+  let json = JSON.stringify({ truncated: true, preview: rawJson.slice(0, previewLength) });
+  while (json.length > maxChars && previewLength > 0) {
+    previewLength = Math.max(0, previewLength - Math.max(1, json.length - maxChars));
+    json = JSON.stringify({ truncated: true, preview: rawJson.slice(0, previewLength) });
+  }
+  if (json.length <= maxChars) return json;
+  const marker = JSON.stringify({ truncated: true });
+  if (marker.length <= maxChars) return marker;
+  return maxChars >= 2 ? "{}" : "";
+}
+
 export function serializeCappedToolInput(
   normalized: unknown,
   options?: { readonly scrub?: boolean; readonly maxChars?: number },
 ): string {
   const scrub = options?.scrub ?? true;
-  const maxChars = options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS;
+  const maxChars = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
   const prepared = scrubUnknownValue(normalized ?? {}, scrub);
   const rawJson = JSON.stringify(prepared) ?? "{}";
   if (rawJson.length <= maxChars) return rawJson;
@@ -432,10 +445,7 @@ export function serializeCappedToolInput(
     if (json.length <= maxChars) return json;
   }
 
-  return JSON.stringify({
-    truncated: true,
-    preview: rawJson.slice(0, Math.max(0, maxChars - 64)),
-  });
+  return buildCappedPreviewJson(rawJson, maxChars);
 }
 
 function readExitCodeFromRecord(obj: Record<string, unknown>): number | undefined {

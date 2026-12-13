@@ -29,9 +29,16 @@ interface LifecycleApp {
   readonly lockedTitles: Map<SessionID, string>;
   readonly titleSeqBySession: Map<SessionID, number>;
   readonly inFlightDeleteBySession: Map<SessionID, number>;
+  readonly commitChains: Map<SessionID, Promise<void>>;
   lockedTitleLost: boolean;
   titleNotClearedOnDelete: boolean;
   hasDuplicateBatchBuffer: boolean;
+  crashTargets: Set<string>;
+  nextIsolatedId: number;
+  promptOnClosedProc: boolean;
+  promptDuringCrashFinish: string | null;
+  reapKilledPrompt: string | null;
+  forkResurrected: boolean;
 }
 
 interface LifecycleSnapshot {
@@ -44,6 +51,10 @@ interface LifecycleSnapshot {
   readonly lockedTitleLost: boolean;
   readonly titleNotClearedOnDelete: boolean;
   readonly hasDuplicateBatchBuffer: boolean;
+  readonly promptOnClosedProc: boolean;
+  readonly promptDuringCrashFinish: string | null;
+  readonly reapKilledPrompt: string | null;
+  readonly forkResurrected: boolean;
   readonly disposed: boolean;
 }
 
@@ -58,6 +69,9 @@ type Action =
   | { readonly op: "commitRevert"; readonly sessionID: SessionID }
   | { readonly op: "deleteSession"; readonly sessionID: SessionID }
   | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1"; readonly childID: "child-1" | "child-2" }
+  | { readonly op: "promptDuringProcReplacement" }
+  | { readonly op: "reapVsLivePrompt" }
+  | { readonly op: "forkThenDelete" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -71,13 +85,41 @@ type Reply =
   | { readonly op: "commitRevert"; readonly sessionID: SessionID }
   | { readonly op: "deleteSession"; readonly sessionID: SessionID }
   | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1"; readonly childID: "child-1" | "child-2"; readonly rawFinish: string }
+  | { readonly op: "promptDuringProcReplacement"; readonly rawFinish: string }
+  | { readonly op: "reapVsLivePrompt"; readonly rawFinish: string }
+  | { readonly op: "forkThenDelete"; readonly resurrected: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function makeBridgeContext(store: Map<string, unknown>): BridgeContext {
+async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: ModelID, text = "ping"): Promise<string> {
+  try {
+    const result = await bridge.createLanguageModel(modelID).doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      headers: {
+        "x-opencode-request-kind": "primary",
+        "x-opencode-session-id": sessionID,
+        "x-opencode-agent": "build",
+      },
+    } as any);
+    const reader = result.stream.getReader();
+    let rawFinish = "missing_finish";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+      if (value?.type === "error") rawFinish = `error:${String(value.error?.message ?? value.error).slice(0, 80)}`;
+    }
+    return rawFinish;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /Session was deleted|plugin was disposed/i.test(msg) ? "aborted" : `throw:${msg.slice(0, 80)}`;
+  }
+}
+
+function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp): BridgeContext {
   return {
     location: { directory: process.cwd() },
     storage: {
@@ -94,6 +136,18 @@ function makeBridgeContext(store: Map<string, unknown>): BridgeContext {
     },
     session: {
       async get(): Promise<unknown> {
+        return undefined;
+      },
+    },
+    agent: {
+      async get(): Promise<unknown> {
+        await yieldTick();
+        for (const target of [...app.crashTargets]) {
+          const victim = [...app.liveProcs.values()].find((proc) => proc.sessionID === target && !proc.isClosed);
+          if (!victim) continue;
+          app.crashTargets.delete(target);
+          (victim as any).crash();
+        }
         return undefined;
       },
     },
@@ -209,7 +263,10 @@ function fakeCreateProc(app: LifecycleApp) {
       },
       async prompt(_sessionId: string): Promise<any> {
         await yieldTick();
-        if (proc.isClosed) throw new Error("proc closed");
+        if (proc.isClosed) {
+          app.promptOnClosedProc = true;
+          throw new Error("proc closed");
+        }
         handlers.onUpdate?.(`acp-${id}`, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "pong" },
@@ -275,11 +332,18 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       lockedTitles: new Map(),
       titleSeqBySession: new Map(),
       inFlightDeleteBySession: new Map(),
+      commitChains: new Map(),
       lockedTitleLost: false,
       titleNotClearedOnDelete: false,
       hasDuplicateBatchBuffer: false,
+      crashTargets: new Set<string>(),
+      nextIsolatedId: 0,
+      promptOnClosedProc: false,
+      promptDuringCrashFinish: null,
+      reapKilledPrompt: null,
+      forkResurrected: false,
     };
-    const bridge = new AgySessionBridge(makeBridgeContext(store), process.cwd(), {
+    const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
       disableHandover: true,
       subagentBroker: makeFakeSubagentBroker() as any,
@@ -366,16 +430,24 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
     }
 
     if (action.op === "commitRevert") {
-      const s = (app.bridge as any).sessions.get(action.sessionID);
-      const hadPendingAck = Boolean(s?.pendingRevertCommitAck);
-      if (hadPendingAck) app.checkingRevertCommitAckFor = action.sessionID;
-      try {
-        await app.bridge.handleRevertCommitted(action.sessionID);
-      } finally {
-        if (app.checkingRevertCommitAckFor === action.sessionID) {
-          app.checkingRevertCommitAckFor = null;
+      // One staged revert produces one commit event per session; serialize duplicate sends so the
+      // ack watcher below observes a single handleRevertCommitted call at a time.
+      const previous = app.commitChains.get(action.sessionID) ?? Promise.resolve();
+      const run = previous.then(async () => {
+        if (app.disposed || ((app.bridge as any).sessions as Map<string, any>).get(action.sessionID)?.deleted) return;
+        const s = (app.bridge as any).sessions.get(action.sessionID);
+        const hadPendingAck = Boolean(s?.pendingRevertCommitAck);
+        if (hadPendingAck) app.checkingRevertCommitAckFor = action.sessionID;
+        try {
+          await app.bridge.handleRevertCommitted(action.sessionID);
+        } finally {
+          if (app.checkingRevertCommitAckFor === action.sessionID) {
+            app.checkingRevertCommitAckFor = null;
+          }
         }
-      }
+      });
+      app.commitChains.set(action.sessionID, run.catch(() => {}));
+      await run;
       return { op: "commitRevert", sessionID: action.sessionID };
     }
 
@@ -427,6 +499,63 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       return { op: "sendSubagentBatch", sessionID: action.sessionID, childID: action.childID, rawFinish };
     }
 
+    if (action.op === "promptDuringProcReplacement") {
+      const sid = `iso-crash-${++app.nextIsolatedId}`;
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        createProc: fakeCreateProc(app),
+      });
+      const first = await runTurn(isolated, sid, "gemini-4-neon", "first");
+      app.crashTargets.add(sid);
+      const second = await runTurn(isolated, sid, "gemini-4-neon", "second");
+      app.crashTargets.delete(sid);
+      app.promptDuringCrashFinish = second;
+      await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      return { op: "promptDuringProcReplacement", rawFinish: `${first}|${second}` };
+    }
+
+    if (action.op === "reapVsLivePrompt") {
+      const sid = `iso-reap-${++app.nextIsolatedId}`;
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        subagentBroker: makeFakeSubagentBroker() as any,
+        createProc: fakeCreateProc(app),
+      });
+      await runTurn(isolated, sid, "gemini-4-neon", "warm");
+      const sessions = (isolated as any).sessions as Map<string, any>;
+      const tracked = sessions.get(sid);
+      if (tracked) tracked.lastActivityAt = Date.now() - 16 * 60_000;
+      const reapPromise = (isolated as any).reapIdleSessions();
+      const finish = await runTurn(isolated, sid, "gemini-4-neon", "live");
+      await Promise.allSettled([reapPromise]);
+      if (finish !== "end_turn") app.reapKilledPrompt = finish;
+      await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      return { op: "reapVsLivePrompt", rawFinish: finish };
+    }
+
+    if (action.op === "forkThenDelete") {
+      const parentID = `iso-fork-parent-${++app.nextIsolatedId}`;
+      const childID = `iso-fork-child-${++app.nextIsolatedId}`;
+      const forkStore = new Map<string, unknown>();
+      const isolated = new AgySessionBridge(makeBridgeContext(forkStore, app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        createProc: fakeCreateProc(app),
+      });
+      await runTurn(isolated, parentID, "gemini-4-neon", "parent");
+      const forkPromise = isolated.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
+      const deletePromise = isolated.deleteSession(childID);
+      await Promise.allSettled([forkPromise, deletePromise]);
+      await yieldTick();
+      await yieldTick();
+      const resurrected = forkStore.has(`opencode-agy-client:session:${childID}`);
+      if (resurrected) app.forkResurrected = true;
+      await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      return { op: "forkThenDelete", resurrected };
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
     return { op: "dispose" };
@@ -466,6 +595,10 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       lockedTitleLost: app.lockedTitleLost,
       titleNotClearedOnDelete: app.titleNotClearedOnDelete,
       hasDuplicateBatchBuffer: app.hasDuplicateBatchBuffer,
+      promptOnClosedProc: app.promptOnClosedProc,
+      promptDuringCrashFinish: app.promptDuringCrashFinish,
+      reapKilledPrompt: app.reapKilledPrompt,
+      forkResurrected: app.forkResurrected,
       disposed: app.disposed,
     };
   },
@@ -505,6 +638,9 @@ export default test<Action>({
     options.push(choice({ op: "deleteSession", sessionID: "s1" }, 1));
     options.push(choice({ op: "sendSubagentBatch", sessionID: "s1", childID: "child-1" }, 2));
     options.push(choice({ op: "sendSubagentBatch", sessionID: "s1", childID: "child-2" }, 2));
+    options.push(choice({ op: "promptDuringProcReplacement" }, 2));
+    options.push(choice({ op: "reapVsLivePrompt" }, 2));
+    options.push(choice({ op: "forkThenDelete" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -547,6 +683,26 @@ export default test<Action>({
       !snap.disposed || snap.liveCount === 0,
       "no-live-procs-after-dispose",
       `${snap.liveCount} ACP process(es) still live after disposeAll (s1=${snap.liveBySession.s1}, s2=${snap.liveBySession.s2}, s3=${snap.liveBySession.s3})`,
+    );
+    assert(
+      !snap.promptOnClosedProc,
+      "no-prompt-on-closed-proc",
+      "a prompt was submitted to an ACP process that had already exited or was replaced",
+    );
+    assert(
+      snap.promptDuringCrashFinish === null || snap.promptDuringCrashFinish === "end_turn",
+      "prompt-survives-proc-replacement",
+      `a turn prepared against a replaced ACP process finished with ${snap.promptDuringCrashFinish}`,
+    );
+    assert(
+      snap.reapKilledPrompt === null,
+      "reap-never-kills-active-turn",
+      `reapIdleSessions killed a concurrently started turn: ${snap.reapKilledPrompt}`,
+    );
+    assert(
+      !snap.forkResurrected,
+      "fork-tombstone-blocks-resurrection",
+      "handleSessionForked wrote ACP session state for a session deleted by deleteSession",
     );
   },
 });

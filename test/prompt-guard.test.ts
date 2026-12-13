@@ -4,19 +4,25 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
 import {
+  buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   canonicalJson,
   capSubagentBackgroundResults,
   classifyQuotaError,
   decideHistorySync,
+  extractPriorPromptMessages,
   fingerprintPromptGroups,
   formatCooldownDuration,
   isGlobalBreakerError,
+  isQuotaFailureError,
   isTosDisabledError,
   parseQuotaRetrySeconds,
   summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
 import { isSensitiveRelativePath } from "../src/security.mjs";
+import { clearAgyQuotaCache, shouldFallbackToPlainAgyUsage } from "../src/binary.js";
+import { deriveSafeShellSavePattern } from "../src/session-permissions.js";
+import { serializeCappedToolInput } from "../src/session-tools.js";
 import {
   createAcpApiCallError,
   mapAcpStopReason,
@@ -375,6 +381,16 @@ describe("quota error parsing, classification, and cooldown duration formatting"
     expect(parseQuotaRetrySeconds("Quota resets at 2026-12-12T08:18:24Z", fixedNow)).toBe(19_104);
     expect(parseQuotaRetrySeconds('"quotaResetTimeStamp": "2026-12-12T04:30:00.000Z"', fixedNow)).toBe(5_400);
     expect(parseQuotaRetrySeconds("Retry-After: 2026-12-12T03:05:00Z", fixedNow)).toBe(300);
+    // Explicit absolute reset timestamps win over stale relative duration prose in the same message.
+    expect(
+      parseQuotaRetrySeconds(
+        "You have reached your 5-hour usage limit. It will reset in 5h18m24s. Resets at 2026-12-12T03:30:00Z",
+        fixedNow,
+      ),
+    ).toBe(1_800);
+    expect(
+      parseQuotaRetrySeconds("Quota exceeded. Retry in 2h 15m (quotaResetTimeStamp: 2026-12-12T03:10:00Z)", fixedNow),
+    ).toBe(600);
 
     // Non-duration or past/zero strings return undefined instead of fabricating a duration.
     expect(parseQuotaRetrySeconds("5-hour usage limit reached", fixedNow)).toBeUndefined();
@@ -447,6 +463,210 @@ describe("quota error parsing, classification, and cooldown duration formatting"
     expect(formatCooldownDuration(19_104)).toBe("5h 18m");
     expect(formatCooldownDuration(86_400)).toBe("1d");
     expect(formatCooldownDuration(93_600)).toBe("1d 2h");
+  });
+});
+
+describe("usage failure classification", () => {
+  test("isQuotaFailureError separates 429/quota failures from 403/ToS and local errors", () => {
+    for (const text of [
+      "RESOURCE_EXHAUSTED (code 429): RetryDelay: 120s",
+      "API error (attempt 2): too many requests",
+      "Individual quota reached",
+      "5-hour usage limit reached",
+      "Quota exceeded for metric: generate_content_free_tier_requests",
+      "rate limited",
+    ]) {
+      expect(isQuotaFailureError(text)).toBe(true);
+    }
+    for (const text of [
+      "disabled in this account for violation of Terms of Service (code 403)",
+      "PERMISSION_DENIED (code 403): quota project denied",
+      "Antigravity CLI (\"agy\") was not found",
+      "agy usage --json exited with code 1",
+      "",
+    ]) {
+      expect(isQuotaFailureError(text)).toBe(false);
+    }
+  });
+});
+
+describe("bounded history checkpoints", () => {
+  const acpReply = (text: string) => ({
+    role: "assistant",
+    content: [{ type: "text", text, providerOptions: { "agy-client": { acp: true } } }],
+  });
+  const externalReply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+
+  const buildPrompt = (turns: number) => {
+    const prompt: any[] = [];
+    for (let i = 0; i < turns; i++) {
+      prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
+      prompt.push(acpReply(`reply-${i}`));
+    }
+    return prompt;
+  };
+
+  test("sessions with more than 512 groups round-trip without duplicate catch-up handoffs", () => {
+    const prompt = buildPrompt(700);
+    const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
+    expect(window.checkpoints.length).toBe(512);
+    expect(window.prefixCount).toBe(1_400 - 512);
+    expect(window.prefixMessages).toBeGreaterThan(0);
+    expect(window.prefixDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    // Reload: only the persisted window survives, then the ACP reply for the last turn arrives.
+    const priorPrompt = [...prompt, acpReply("final")];
+    const decision = decideHistorySync(priorPrompt, window.checkpoints, {
+      interrupted: false,
+      prefixCount: window.prefixCount,
+      prefixDigest: window.prefixDigest,
+      prefixMessages: window.prefixMessages,
+    });
+    expect(decision).toEqual({ kind: "continue" });
+  });
+
+  test("bounded checkpoints still detect prefix edits and external tail turns", () => {
+    const prompt = buildPrompt(600);
+    const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
+    const options = {
+      interrupted: false,
+      prefixCount: window.prefixCount,
+      prefixDigest: window.prefixDigest,
+      prefixMessages: window.prefixMessages,
+    };
+
+    const priorPrompt = [...prompt, acpReply("final")];
+    const edited = [...priorPrompt];
+    edited[0] = { role: "user", content: [{ type: "text", text: "tampered" }] };
+    expect(decideHistorySync(edited, window.checkpoints, options)).toEqual({ kind: "changed" });
+
+    const external = [...priorPrompt, externalReply("external turn")];
+    expect(decideHistorySync(external, window.checkpoints, options)).toEqual({
+      kind: "catch-up",
+      deltaStart: priorPrompt.length,
+    });
+  });
+
+  test("under-cap prompts keep the full checkpoint list and prefix grouping", () => {
+    const prompt = buildPrompt(4);
+    const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
+    expect(window).toEqual({
+      checkpoints: fingerprintPromptGroups(prompt).map(({ hash, role }) => ({ hash, role })),
+      prefixCount: 0,
+      prefixDigest: "",
+      prefixMessages: 0,
+    });
+    expect(decideHistorySync([...prompt, acpReply("final")], window.checkpoints, {})).toEqual({ kind: "continue" });
+  });
+
+  test("bounded checkpoints stay aligned when system messages are filtered between turns", () => {
+    const prompt = [
+      { role: "system", content: [{ type: "text", text: "system prompt" }] },
+      ...buildPrompt(600),
+    ];
+    const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
+    const nextTurn = [...prompt, acpReply("final"), { role: "user", content: [{ type: "text", text: "next" }] }];
+    const priorPrompt = extractPriorPromptMessages(nextTurn);
+    expect(decideHistorySync(priorPrompt, window.checkpoints, {
+      interrupted: false,
+      prefixCount: window.prefixCount,
+      prefixDigest: window.prefixDigest,
+      prefixMessages: window.prefixMessages,
+    })).toEqual({ kind: "continue" });
+  });
+});
+
+describe("shell save pattern multiline and versioned interpreter guards", () => {
+  const cwd = process.cwd();
+
+  test("multiline commands never produce a save pattern", () => {
+    for (const command of [
+      "git status\ngit diff",
+      "git status\rgit diff",
+      "git status\r\ngit diff",
+      "git status --short\nrm -rf /",
+      'git commit -m "line1\nline2"',
+      "git log --format=%H\nrm -rf /",
+      'rg "a\nb" src',
+      "git log\u000b--oneline",
+    ]) {
+      expect(deriveSafeShellSavePattern(command, cwd)).toBeUndefined();
+    }
+    expect(deriveSafeShellSavePattern("git status --short", cwd)).toBe("git status *");
+  });
+
+  test("versioned interpreter binaries are rejected as insecure save prefixes", () => {
+    for (const command of [
+      'python3.12 -c "print(1)"',
+      "python3.12 -V",
+      "python3.11 -m http.server",
+      'node20 -e "process.exit(0)"',
+      "ruby3.2 -e 1",
+      "perl5 -e 1",
+      "php8.3 -v",
+      'python3.12.exe -c "print(1)"',
+    ]) {
+      expect(deriveSafeShellSavePattern(command, cwd)).toBeUndefined();
+    }
+    expect(deriveSafeShellSavePattern("python3 -V", cwd)).toBeUndefined();
+  });
+});
+
+describe("capped tool input serialization", () => {
+  test("truncation fallback always honors the maxChars bound", () => {
+    const payloads = [
+      { text: '"'.repeat(4_000) },
+      { text: "\\".repeat(4_000) },
+      { text: "\u0000".repeat(4_000) },
+      { text: "😀".repeat(2_000) },
+      { a: "x".repeat(6_000), b: "y".repeat(6_000) },
+    ];
+    for (const maxChars of [2, 8, 17, 18, 19, 31, 32, 33, 64, 100, 512, 8_192]) {
+      for (const payload of payloads) {
+        const serialized = serializeCappedToolInput(payload, { maxChars });
+        expect(serialized.length).toBeLessThanOrEqual(maxChars);
+        expect(() => JSON.parse(serialized)).not.toThrow();
+      }
+    }
+  });
+});
+
+describe("agy usage quota fetch fallbacks", () => {
+  test("only an unsupported --json flag justifies a second plain usage spawn", () => {
+    expect(shouldFallbackToPlainAgyUsage(new Error('agy usage --json exited with code 1\nunknown flag: --json'))).toBe(true);
+    expect(shouldFallbackToPlainAgyUsage(new Error("flag provided but not defined: -json"))).toBe(true);
+    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nRESOURCE_EXHAUSTED (code 429)"))).toBe(false);
+    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nPermission denied (code 403)"))).toBe(false);
+    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json terminated by signal SIGTERM"))).toBe(false);
+    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nunauthenticated: sign in"))).toBe(false);
+    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json stdout exceeded 1048576 bytes"))).toBe(false);
+  });
+
+  test("failed usage polls are negatively cached and cleared by clearAgyQuotaCache", async () => {
+    const { fetchAgyQuotaStructured } = await import("../src/binary.js");
+    const previousAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    let spawns = 0;
+    const usageRunner = async (args: readonly string[]): Promise<string> => {
+      spawns += 1;
+      if (args.includes("--json")) throw new Error("agy usage --json exited with code 1\nRESOURCE_EXHAUSTED (code 429)");
+      throw new Error("plain usage must not be spawned for a quota failure");
+    };
+    try {
+      clearAgyQuotaCache();
+      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      expect(spawns).toBe(1);
+      // A sequential poll within the negative TTL must not spawn again.
+      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      expect(spawns).toBe(1);
+      clearAgyQuotaCache();
+      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      expect(spawns).toBe(2);
+    } finally {
+      clearAgyQuotaCache();
+      if (previousAgyBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = previousAgyBin;
+    }
   });
 });
 

@@ -570,10 +570,32 @@ function runAgyUsage(
 }
 
 const DEFAULT_AGY_QUOTA_CACHE_TTL_MS = 60_000;
+const DEFAULT_AGY_QUOTA_FAILURE_TTL_MS = 5_000;
 const DEFAULT_AGY_QUOTA_LAST_SEEN_MAX_AGE_MS = 10 * 60_000;
 const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaLastSeen = new Map<string, { fetchedAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
+const agyQuotaFailureCache = new Map<string, { readonly expiresAtMs: number; readonly message: string }>();
+
+/** Clears every cached `agy usage` snapshot, failure marker, and last-seen record. */
+export function clearAgyQuotaCache(): void {
+  agyQuotaCache.clear();
+  agyQuotaLastSeen.clear();
+  agyQuotaFailureCache.clear();
+}
+
+const AGY_USAGE_JSON_UNSUPPORTED_PATTERN =
+  /\bunknown (?:flag|option|argument)\b|\bunrecognized (?:flag|option|argument)\b|\bflag provided but not defined\b|\binvalid (?:flag|option)\b|--json\b[^\n]{0,40}\b(?:not (?:supported|recognized)|unsupported|unknown)\b/i;
+
+/**
+ * Reports whether a failed `agy usage --json` call means the installed CLI has no JSON output.
+ * Quota, auth, timeout, and process failures must not trigger a second spawn.
+ */
+export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
+  if (error instanceof AgyNotFoundError) return false;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return AGY_USAGE_JSON_UNSUPPORTED_PATTERN.test(message);
+}
 
 interface CachedAgyQuota {
   readonly snapshot: AgyQuotaSnapshot;
@@ -629,6 +651,8 @@ export async function fetchAgyQuotaStructured(options?: {
   readonly timeoutMs?: number;
   readonly agyVersion?: string;
   readonly cacheTtlMs?: number;
+  readonly failureCacheTtlMs?: number;
+  readonly usageRunner?: (args: readonly string[]) => Promise<string>;
 }): Promise<AgyQuotaSnapshot> {
   const binary = resolveAgyBinary(process.env);
   const authMethod = options?.authMethod;
@@ -636,9 +660,11 @@ export async function fetchAgyQuotaStructured(options?: {
   const timeoutMs = options?.timeoutMs ?? 60_000;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_AGY_QUOTA_CACHE_TTL_MS;
+  const failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_AGY_QUOTA_FAILURE_TTL_MS;
   const keyFp = quotaKeyFingerprint(options?.apiKey);
   const lastSeenKey = `${binary}\0${authMethod ?? ""}\0${keyFp}`;
   const cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${keyFp}`;
+  const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey));
 
   if (cacheTtlMs > 0) {
     const cached = agyQuotaCache.get(cacheKey);
@@ -648,31 +674,48 @@ export async function fetchAgyQuotaStructured(options?: {
     }
   }
 
+  const cachedFailure = agyQuotaFailureCache.get(cacheKey);
+  if (cachedFailure) {
+    if (cachedFailure.expiresAtMs > Date.now()) throw new Error(cachedFailure.message);
+    agyQuotaFailureCache.delete(cacheKey);
+  }
+
   const inFlight = agyQuotaInFlight.get(cacheKey);
   if (inFlight) return inFlight;
 
   const pending = (async (): Promise<AgyQuotaSnapshot> => {
-    let buckets: AgyQuotaBucket[];
-    if (tryJson) {
-      try {
-        const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs, options?.apiKey);
-        buckets = parseAgyUsageJson(stdout) ?? parseAgyUsageTsv(stdout);
-      } catch (err) {
-        if (err instanceof AgyNotFoundError) throw err;
-        const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
+    try {
+      let buckets: AgyQuotaBucket[];
+      if (tryJson) {
+        try {
+          const stdout = await runUsage(["usage", "--json"]);
+          buckets = parseAgyUsageJson(stdout) ?? parseAgyUsageTsv(stdout);
+        } catch (err) {
+          if (!shouldFallbackToPlainAgyUsage(err)) throw err;
+          const stdout = await runUsage(["usage"]);
+          buckets = parseAgyUsageTsv(stdout);
+        }
+      } else {
+        const stdout = await runUsage(["usage"]);
         buckets = parseAgyUsageTsv(stdout);
       }
-    } else {
-      const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
-      buckets = parseAgyUsageTsv(stdout);
+      const snapshot: AgyQuotaSnapshot = { buckets };
+      const fetchedAtMs = Date.now();
+      agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs, snapshot });
+      agyQuotaFailureCache.delete(cacheKey);
+      if (cacheTtlMs > 0) {
+        agyQuotaCache.set(cacheKey, { expiresAtMs: fetchedAtMs + cacheTtlMs, snapshot });
+      }
+      return snapshot;
+    } catch (err) {
+      if (!(err instanceof AgyNotFoundError) && failureTtlMs > 0) {
+        agyQuotaFailureCache.set(cacheKey, {
+          expiresAtMs: Date.now() + failureTtlMs,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
     }
-    const snapshot: AgyQuotaSnapshot = { buckets };
-    const fetchedAtMs = Date.now();
-    agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs, snapshot });
-    if (cacheTtlMs > 0) {
-      agyQuotaCache.set(cacheKey, { expiresAtMs: fetchedAtMs + cacheTtlMs, snapshot });
-    }
-    return snapshot;
   })();
 
   agyQuotaInFlight.set(cacheKey, pending);
