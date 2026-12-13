@@ -301,6 +301,14 @@ export class WorktreeBridgeHost {
     this.httpServer.capabilities.delete(sessionID);
   }
 
+  private assertCapabilityActive(cap: WorktreeSessionCapability): void {
+    if (this.httpServer.disposed) throw new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been disposed`);
+    const current = this.httpServer.capabilities.get(cap.sessionID);
+    if (!current || current.token !== cap.token) {
+      throw new Error("OpenCode worktree session capability was revoked");
+    }
+  }
+
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
     return {
       enabled: this.isEnabled,
@@ -440,7 +448,7 @@ export class WorktreeBridgeHost {
   private async callTool(cap: WorktreeSessionCapability, toolName: string, args: Record<string, unknown>): Promise<McpTextToolResult> {
     switch (toolName) {
       case WORKTREE_TOOL_LIST:
-        return this.callList(args);
+        return this.callList(cap, args);
       case WORKTREE_TOOL_CREATE:
         return this.callCreate(cap, args);
       case WORKTREE_TOOL_REMOVE:
@@ -452,7 +460,7 @@ export class WorktreeBridgeHost {
     }
   }
 
-  private async callList(args: Record<string, unknown>): Promise<McpTextToolResult> {
+  private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateOptionalArgs(args, ["refresh"] as const);
     if ("error" in parsed) return fail(parsed.error);
     const refreshRaw = parsed.value.refresh;
@@ -470,6 +478,7 @@ export class WorktreeBridgeHost {
       }
     }
     const raw = await list.call(this.openCodeCtx.worktree, { projectID });
+    this.assertCapabilityActive(cap);
     return ok({ worktrees: normalizeRecordedWorktrees(raw) });
   }
 
@@ -495,7 +504,9 @@ export class WorktreeBridgeHost {
       }
       if (field === "from") {
         const resolved = expandDirectory(validated.value, cap.cwd);
-        if (isSensitiveResource(resolved)) return fail(`Refused sensitive path "${field}".`);
+        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizePath(resolved))) {
+          return fail(`Refused sensitive path "${field}".`);
+        }
         let stat: fs.Stats;
         try {
           stat = fs.statSync(resolved);
@@ -555,6 +566,7 @@ export class WorktreeBridgeHost {
         // Keep the recorded-worktree gate intact if refresh fails.
       }
     }
+    this.assertCapabilityActive(cap);
     if (!match) {
       return fail(
         `Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`,
@@ -581,6 +593,7 @@ export class WorktreeBridgeHost {
         `worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`,
       );
     }
+    this.assertCapabilityActive(cap);
     try {
       await worktree.remove.call(worktree, { projectID, directory: match.directory, force });
     } catch (error) {

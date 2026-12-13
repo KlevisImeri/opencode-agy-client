@@ -5,6 +5,7 @@ import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { AgySessionBridge, deriveToolTitle, normalizeToolDisplayName } from "../src/session-bridge.js";
+import { canonicalizePath, normalizePathKey } from "../src/mcp-http.js";
 import { isBlockedSubagentName } from "../src/subagent-broker.js";
 import {
   WorktreeBridgeHost,
@@ -728,6 +729,121 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(genericErr.isError).toBe(true);
         expect(genericErr.content[0].text).toContain("Git failed to prune worktree");
         expect(genericErr.content[0].text).not.toContain("forceRequired: true");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("canonicalizePath resolves the nearest existing ancestor through a junction for missing leaves", async () => {
+    await withTempDir("agy-worktree-canon-", async (root) => {
+      const realParent = path.join(root, "real-parent");
+      fs.mkdirSync(realParent);
+      const link = path.join(root, "benign-link");
+      fs.symlinkSync(realParent, link, process.platform === "win32" ? "junction" : "dir");
+
+      const expectedMissing = path.join(fs.realpathSync(realParent), "missing", "leaf.txt");
+      expect(normalizePathKey(canonicalizePath(path.join(link, "missing", "leaf.txt")))).toBe(normalizePathKey(expectedMissing));
+      expect(normalizePathKey(canonicalizePath(link))).toBe(normalizePathKey(fs.realpathSync(realParent)));
+    });
+  });
+
+  test("worktree_create canonicalizes a missing directory leaf through a junction before the sensitive-path gate", async () => {
+    await withTempDir("agy-worktree-create-canon-", async (root) => {
+      const sensitiveDir = path.join(root, ".env.d");
+      fs.mkdirSync(sensitiveDir);
+      const link = path.join(root, "benign-parent");
+      fs.symlinkSync(sensitiveDir, link, process.platform === "win32" ? "junction" : "dir");
+
+      const created: any[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_canon",
+          worktree: {
+            create: async (input) => {
+              created.push(input);
+              return { directory: path.join(root, "created-wt") };
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_canon", root);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
+          name: "worktree_create",
+          arguments: { directory: path.join(link, "new-worktree") },
+        });
+        expect(res.body.result.isError).toBe(true);
+        expect(res.body.result.content[0].text).toContain('Refused sensitive path "directory"');
+        expect(created).toHaveLength(0);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_remove re-checks the capability after the permission await and skips the mutation", async () => {
+    await withTempDir("agy-worktree-remove-race-", async (root) => {
+      const workspaceRoot = path.join(root, "workspace");
+      fs.mkdirSync(workspaceRoot);
+      const removable = path.join(root, "recorded-wt");
+      fs.mkdirSync(removable);
+
+      const removeCalls: any[] = [];
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_race",
+          worktree: {
+            list: async () => [{ directory: removable }],
+            remove: async (input) => {
+              removeCalls.push(input);
+            },
+          },
+          permission: {
+            assert: async () => {
+              await host.revokeSession("ses_remove_race");
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_remove_race", workspaceRoot);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
+          name: "worktree_remove",
+          arguments: { directory: removable },
+        });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(removeCalls).toHaveLength(0);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_list re-checks the capability after the lookup await and returns no data", async () => {
+    await withTempDir("agy-worktree-list-race-", async (root) => {
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_race",
+          worktree: {
+            list: async () => {
+              await host.revokeSession("ses_list_race");
+              return [{ directory: path.join(root, "wt") }];
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_list_race", root);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_list", arguments: {} });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
       } finally {
         await host.dispose();
       }

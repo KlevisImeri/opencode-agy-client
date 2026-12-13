@@ -342,6 +342,7 @@ export async function resolveOpenCodeSkills(
     const norm = normalizeSkillId(entry.id);
     const info = catalogById.get(norm) ?? catalogByName.get(norm);
     if (info) {
+      if (info.autoinvoke === false) continue;
       resolved.push({
         id: entry.id,
         ...(info.name ? { name: info.name } : {}),
@@ -692,6 +693,14 @@ export class SkillBridgeHost {
     this.httpServer.capabilities.delete(sessionID);
   }
 
+  private assertCapabilityActive(cap: SkillSessionCapability): void {
+    if (this.httpServer.disposed) throw new Error(`${SKILL_MCP_SERVER_NAME} MCP server has been disposed`);
+    const current = this.httpServer.capabilities.get(cap.sessionID);
+    if (!current || current.token !== cap.token) {
+      throw new Error("OpenCode skill session capability was revoked");
+    }
+  }
+
   getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
     return { enabled: this.isEnabled, activeSessions: this.httpServer.capabilities.size };
   }
@@ -715,6 +724,7 @@ export class SkillBridgeHost {
     } catch {
       return { error: notAvailable };
     }
+    this.assertCapabilityActive(cap);
     const targetNorm = normalizeSkillId(rawId);
     let byId: ResolvedOpenCodeSkill | undefined;
     let byName: ResolvedOpenCodeSkill | undefined;
@@ -751,6 +761,7 @@ export class SkillBridgeHost {
       const detail = error instanceof Error ? error.message : String(error);
       return { error: `OpenCode skill "${candidate.id}" was not approved (${detail}).` };
     }
+    this.assertCapabilityActive(cap);
     return { skill: candidate };
   }
 
@@ -793,6 +804,7 @@ export class SkillBridgeHost {
           ? (rawArgs as Record<string, unknown>)
           : {};
         const allSkills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
+        this.assertCapabilityActive(cap);
         const skills = allSkills.filter((s) => s.autoinvoke !== false);
 
         if (toolName === SKILL_TOOL_LIST) {
