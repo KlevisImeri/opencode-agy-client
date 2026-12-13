@@ -102,6 +102,8 @@ export interface GuiComposerPillInput {
   readonly entries: readonly QuotaEntryLike[];
   readonly loading: boolean;
   readonly hasError: boolean;
+  /** Icon for the healthy and idle capsule states; defaults to the app's `status` icon. */
+  readonly idleIcon?: IconName;
   readonly block?: AgyBlockState;
   readonly alert?: string;
   readonly updateAvailable?: boolean;
@@ -345,6 +347,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
   const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
+  const idleIcon: IconName = input.idleIcon ?? "status";
 
   let label: string;
   let icon: IconName;
@@ -353,7 +356,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
 
   if (quotaBadge) {
     label = formatGuiPillLabel(quotaBadge);
-    icon = quotaLevelToPillIcon(quotaBadge.level);
+    icon = quotaBadge.level === "ok" ? idleIcon : quotaLevelToPillIcon(quotaBadge.level);
     tone = quotaLevelToPillTone(quotaBadge.level);
     quotaDetail = formatGuiQuotaRowDetail(quotaBadge);
   } else if (sidebarAlert || input.hasError) {
@@ -363,12 +366,12 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     quotaDetail = "unavailable";
   } else if (input.loading) {
     label = "AGY …";
-    icon = "status";
+    icon = idleIcon;
     tone = undefined;
     quotaDetail = "loading…";
   } else {
     label = "AGY";
-    icon = "status";
+    icon = idleIcon;
     tone = undefined;
     quotaDetail = undefined;
   }

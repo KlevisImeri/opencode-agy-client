@@ -1524,13 +1524,14 @@ function buildComposerPillView(input) {
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
   const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
+  const idleIcon = input.idleIcon ?? "status";
   let label;
   let icon;
   let tone;
   let quotaDetail;
   if (quotaBadge) {
     label = formatGuiPillLabel(quotaBadge);
-    icon = quotaLevelToPillIcon(quotaBadge.level);
+    icon = quotaBadge.level === "ok" ? idleIcon : quotaLevelToPillIcon(quotaBadge.level);
     tone = quotaLevelToPillTone(quotaBadge.level);
     quotaDetail = formatGuiQuotaRowDetail(quotaBadge);
   } else if (sidebarAlert || input.hasError) {
@@ -1540,12 +1541,12 @@ function buildComposerPillView(input) {
     quotaDetail = "unavailable";
   } else if (input.loading) {
     label = "AGY …";
-    icon = "status";
+    icon = idleIcon;
     tone = undefined;
     quotaDetail = "loading…";
   } else {
     label = "AGY";
-    icon = "status";
+    icon = idleIcon;
     tone = undefined;
     quotaDetail = undefined;
   }
@@ -1884,11 +1885,15 @@ function formatQuotaBridgeTokenDescription(tokenInfo) {
 var QUOTA_REFRESH_MS = 5 * 60 * 1000;
 var RECONNECT_DEBOUNCE_MS = 2000;
 var AUTO_UPDATE_DELAY_MS = 1500;
+var AGY_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" ' + 'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' + '<ellipse cx="8" cy="8" rx="6.3" ry="3.15" transform="rotate(-30 8 8)"/>' + '<circle cx="8" cy="8" r="2.25"/>' + "</svg>";
 var UpdatePrefsSchema = import_effect.Schema.Struct({
   autoCheck: import_effect.Schema.Boolean,
   lastCheckedAt: import_effect.Schema.Number
 });
 var gui_default = import_gui.Plugin.define({
+  icons: {
+    antigravity: AGY_ICON_SVG
+  },
   stores: {
     updatePrefs: import_gui.Store.global(UpdatePrefsSchema, {
       autoCheck: true,
@@ -1899,6 +1904,7 @@ var gui_default = import_gui.Plugin.define({
     const opts = resolveGuiOptions(ctx.options);
     if (!opts.enabled)
       return;
+    const agyIcon = ctx.icons.antigravity;
     const [guiState, updateGuiState] = ctx.storage.memory("agy-quota-state-v2", {
       initial: {
         refreshTick: 0,
@@ -2806,6 +2812,7 @@ var gui_default = import_gui.Plugin.define({
           entries,
           loading: isActiveServer && quotaFetch.loading,
           hasError: Boolean(alert) || isActiveServer && quotaFetch.error !== undefined,
+          idleIcon: agyIcon,
           ...block ? { block } : {},
           ...alert ? { alert } : {},
           updateAvailable: Boolean(guiState.updateAvailable),
@@ -2864,7 +2871,7 @@ var gui_default = import_gui.Plugin.define({
     ctx.add(import_gui.SettingsPage, {
       id: AGY_SETTINGS_PAGE_ID,
       title: "Antigravity",
-      icon: "sliders",
+      icon: agyIcon,
       entries: AGY_SETTINGS_SEARCH_ENTRIES,
       render() {
         const ui = ctx.ui;

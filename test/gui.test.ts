@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Schema } from "effect";
 import { Host } from "@opencode/plugin/host";
+import type { IconName } from "@opencode/plugin/gui";
 import { Rpc } from "@opencode/plugin/rpc";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
@@ -63,6 +64,8 @@ const SAMPLE_ENTRIES: readonly QuotaEntryLike[] = [
 ];
 
 const NOW_MS = Date.parse("2026-12-12T04:15:00.000Z");
+
+const BRAND_ICON = "opencode-agy-client:antigravity" as IconName;
 
 describe("GUI pure helpers", () => {
   test("resolveGuiOptions normalizes defaults and boolean flags", () => {
@@ -467,6 +470,89 @@ describe("GUI pure helpers", () => {
     });
   });
 
+  test("buildComposerPillView uses the declared icon for healthy and idle states while keeping alert semantics", () => {
+    const actions = {
+      showStatus: () => {},
+      showVerboseStatus: () => {},
+      showQuota: () => {},
+      refreshSession: () => {},
+    };
+    const base = {
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      nowMs: NOW_MS,
+      actions,
+    };
+
+    const healthy = buildComposerPillView({
+      ...base,
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+    });
+    expect(healthy!.icon).toBe(BRAND_ICON);
+    expect(healthy!.tone).toBe("success");
+    // Per-bucket rows keep their own status icons and tones
+    expect(healthy!.rows?.find((r) => r.id === "bucket-0")?.icon).toBe("status");
+    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.icon).toBe("warning");
+
+    const fallback = buildComposerPillView({
+      ...base,
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+    });
+    expect(fallback!.icon).toBe("status");
+
+    const loadingView = buildComposerPillView({
+      ...base,
+      entries: [],
+      loading: true,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+    });
+    expect(loadingView!.icon).toBe(BRAND_ICON);
+
+    const idleView = buildComposerPillView({
+      ...base,
+      entries: [],
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+    });
+    expect(idleView!.icon).toBe(BRAND_ICON);
+
+    const warnView = buildComposerPillView({
+      ...base,
+      modelID: "claude-sonnet-4-5",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+    });
+    expect(warnView!.icon).toBe("warning");
+
+    const lowView = buildComposerPillView({
+      ...base,
+      entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+    });
+    expect(lowView!.icon).toBe("circle-exclamation");
+
+    const errorView = buildComposerPillView({
+      ...base,
+      entries: [],
+      loading: false,
+      hasError: true,
+      idleIcon: BRAND_ICON,
+    });
+    expect(errorView!.icon).toBe("warning");
+    expect(errorView!.tone).toBe("warning");
+  });
+
   test("settings search entries, quota indicator conversion, and override counting cover all settings", () => {
     const ids = AGY_SETTINGS_SEARCH_ENTRIES.map((entry) => entry.id);
     expect(ids[0]).toBe(AGY_SETTINGS_PAGE_ID);
@@ -731,6 +817,23 @@ describe("GUI pure helpers", () => {
 });
 
 describe("GUI entrypoint bundle and runtime contract", () => {
+  test("src/gui.ts declares the inline SVG Antigravity icon and wires it through ctx.icons", () => {
+    const source = readFileSync(path.join(repoRoot, "src", "gui.ts"), "utf8");
+    const iconBlock = source.match(/const AGY_ICON_SVG =([\s\S]*?);\r?\n/)?.[1] ?? "";
+    expect(iconBlock).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+    expect(iconBlock).toContain('viewBox="0 0 16 16"');
+    expect(iconBlock).toContain('fill="none"');
+    expect(iconBlock).toContain('stroke="currentColor"');
+    expect(iconBlock).toContain("stroke-width=");
+    expect(iconBlock).not.toContain("<script");
+    expect(iconBlock).not.toContain("id=");
+    expect(source).toMatch(/icons:\s*\{\s*antigravity:\s*AGY_ICON_SVG,/);
+    expect(source).toContain("const agyIcon = ctx.icons.antigravity;");
+    expect(source).toContain("idleIcon: agyIcon");
+    expect(source).toContain("icon: agyIcon");
+    expect(source).not.toContain('icon: "sliders"');
+  });
+
   test("Host.resolve discovers ./gui-experimental as a CommonJS bundle with only allowed externals including solid-js", async () => {
     const resolved = Host.resolve({ directory: repoRoot });
     expect(resolved.gui).toBeDefined();
@@ -866,6 +969,9 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     const pluginDef = fakeModule.exports.default;
     expect(typeof pluginDef?.setup).toBe("function");
+    expect(pluginDef.icons?.antigravity).toMatch(/^<svg[^>]*viewBox="0 0 16 16"[^>]*>/);
+    expect(pluginDef.icons.antigravity).toContain('stroke="currentColor"');
+    expect(pluginDef.icons.antigravity).toContain('fill="none"');
 
     const rpcCalls: Array<{ server: string; method: string; input: unknown; options: unknown }> = [];
     let legacyEventsOnCalls = 0;
@@ -1011,6 +1117,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       options: {},
       signal: pluginAbort.signal,
       client: sidecarClient,
+      icons: { antigravity: BRAND_ICON },
       stores: {
         updatePrefs: {
           get value() {
@@ -1141,6 +1248,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     const pillAfterPush = pills[0].show({ session: currentSession, screen: currentScreen });
     expect(pillAfterPush.label).toBe("AGY 62%");
+    expect(pillAfterPush.icon).toBe(BRAND_ICON);
     expect(pillAfterPush.rows.some((r: any) => r.id === "bucket-0" && r.label === "Gemini 3 Pro" && r.detail === "62%")).toBe(true);
 
     // state_changed ToS block immediately overrides cached 62% pill and pauses quota polling
@@ -1152,6 +1260,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     const pillWhileTos = pills[0].show({ session: currentSession, screen: currentScreen });
     expect(pillWhileTos.label).toBe("AGY disabled");
     expect(pillWhileTos.tone).toBe("danger");
+    expect(pillWhileTos.icon).toBe("circle-exclamation");
     expect(pillWhileTos.rows[0].id).toBe("alert");
     expect(pillWhileTos.rows[0].detail).toBe("ToS");
 
@@ -1903,6 +2012,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       options: { gui: { quotaPill: false, commands: false } },
       signal: abortController.signal,
       client: mockClient,
+      icons: { antigravity: BRAND_ICON },
       stores: {
         updatePrefs: {
           get value() {
@@ -1950,6 +2060,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(settingsPages).toHaveLength(1);
     expect(settingsPages[0].id).toBe(AGY_SETTINGS_PAGE_ID);
     expect(settingsPages[0].title).toBe("Antigravity");
+    expect(settingsPages[0].icon).toBe(BRAND_ICON);
     expect(settingsPages[0].entries).toEqual(AGY_SETTINGS_SEARCH_ENTRIES);
 
     // Initially commands are disabled and pill is hidden
@@ -1979,6 +2090,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     });
     expect(commands[0].enabled).toBe(true);
     expect(pills[0].show({ session, screen })?.title).toBe("Antigravity");
+    expect(pills[0].show({ session, screen })?.icon).toBe(BRAND_ICON);
     expect(updatePrefsState.autoCheck).toBe(true);
 
     // Render SettingsPage and inspect sections & controls
