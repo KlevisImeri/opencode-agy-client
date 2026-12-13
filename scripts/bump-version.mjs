@@ -93,6 +93,33 @@ for (const file of targets) {
   planned.push({ path: file, rel: relative(repoRoot, file).split("\\").join("/"), count, text });
 }
 
+// Rune manifest: only the top-level version assignment is a version literal.
+const runeManifestPath = join(repoRoot, "src", "rune", "plugin.toml");
+let runeManifest = null; // { path, rel, version, count, text }
+if (existsSync(runeManifestPath)) {
+  let text;
+  try {
+    text = readFileSync(runeManifestPath, "utf8");
+  } catch (err) {
+    fail(`cannot read src/rune/plugin.toml: ${err.message}`);
+  }
+  const match = /^version[ \t]*=[ \t]*"([^"]*)"/m.exec(text);
+  if (!match) {
+    fail('src/rune/plugin.toml is missing a top-level version = "x.y.z" assignment');
+  }
+  const manifestVersion = match[1];
+  if (!VERSION_RE.test(manifestVersion)) {
+    fail(`src/rune/plugin.toml version "${manifestVersion}" is not a plain semver version`);
+  }
+  runeManifest = {
+    path: runeManifestPath,
+    rel: "src/rune/plugin.toml",
+    version: manifestVersion,
+    count: manifestVersion === newVersion ? 0 : 1,
+    text: text.replace(`version = "${manifestVersion}"`, `version = "${newVersion}"`),
+  };
+}
+
 // CHANGELOG: ensure an "## Unreleased" heading exists; never touch history.
 const changelogPath = join(repoRoot, "CHANGELOG.md");
 let changelogText = null;
@@ -109,6 +136,13 @@ console.log(dryRun ? "Planned changes:" : "Updating files:");
 console.log(`  package.json: ${pkgCount} replacement(s) (version field)`);
 for (const p of planned) {
   console.log(`  ${p.rel}: ${p.count} replacement(s)`);
+}
+if (runeManifest !== null) {
+  console.log(
+    `  ${runeManifest.rel}: ${runeManifest.count} replacement(s) (version = "${runeManifest.version}" -> "${newVersion}")`,
+  );
+} else {
+  console.log("  src/rune/plugin.toml: not found, skipped");
 }
 if (changelogText !== null) {
   console.log(`  CHANGELOG.md: ${changelogNeedsInsert ? 'insert "## Unreleased" heading' : '"## Unreleased" already present, no change'}`);
@@ -136,6 +170,14 @@ for (const p of planned) {
     writeFileSync(p.path, p.text.split(oldVersion).join(newVersion), "utf8");
   } catch (err) {
     fail(`cannot write ${p.rel}: ${err.message}`);
+  }
+}
+
+if (runeManifest !== null && runeManifest.count > 0) {
+  try {
+    writeFileSync(runeManifest.path, runeManifest.text, "utf8");
+  } catch (err) {
+    fail(`cannot write ${runeManifest.rel}: ${err.message}`);
   }
 }
 

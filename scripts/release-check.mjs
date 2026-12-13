@@ -61,6 +61,21 @@ function walkSrc(dir) {
   return out.sort();
 }
 
+function readTomlString(text, key) {
+  const match = new RegExp(`^${key}[ \\t]*=[ \\t]*"([^"]*)"`, "m").exec(text);
+  return match === null ? null : match[1];
+}
+
+// Rune plugins load as Psychoscript CommonJS; static ESM statements are rejected there.
+const ESM_STATEMENT_RE = /^\s*(?:import|export)\b/;
+
+const RUNE_MANIFEST_FILES = [
+  "src/rune/plugin.toml",
+  "src/rune/init.js",
+  "src/rune/helpers.js",
+  "src/rune/icons/antigravity.svg",
+];
+
 function npmCmd() {
   return process.platform === "win32" ? "npm.cmd" : "npm";
 }
@@ -182,6 +197,71 @@ for (const s of sites) {
   console.log(`  site ${s}`);
 }
 
+// --- 2b. Rune plugin manifest and Psychoscript sources ------------------------------
+const runeDir = join(repoRoot, "src", "rune");
+const runeManifestPath = join(runeDir, "plugin.toml");
+if (!existsSync(runeManifestPath)) {
+  fail("src/rune/plugin.toml exists");
+} else {
+  pass("src/rune/plugin.toml exists");
+  const manifest = readFileSync(runeManifestPath, "utf8");
+
+  const manifestId = readTomlString(manifest, "id");
+  if (manifestId === "opencode-agy-client") {
+    pass('Rune manifest id is "opencode-agy-client"');
+  } else {
+    fail(`Rune manifest id is "opencode-agy-client" (got ${JSON.stringify(manifestId)})`);
+  }
+
+  const manifestVersion = readTomlString(manifest, "version");
+  if (manifestVersion === pkgVersion) {
+    pass(`Rune manifest version matches package.json (${pkgVersion})`);
+  } else {
+    fail(`Rune manifest version matches package.json (${pkgVersion}) (got ${JSON.stringify(manifestVersion)})`);
+  }
+
+  const manifestContract = readTomlString(manifest, "contract");
+  if (typeof manifestContract === "string" && /^\d+\.\d+$/.test(manifestContract)) {
+    pass(`Rune manifest contract is MAJOR.MINOR (${manifestContract})`);
+  } else {
+    fail(`Rune manifest contract is MAJOR.MINOR (got ${JSON.stringify(manifestContract)})`);
+  }
+
+  const manifestEntry = readTomlString(manifest, "entry");
+  if (manifestEntry === "init.js") {
+    pass('Rune manifest entry is "init.js"');
+  } else {
+    fail(`Rune manifest entry is "init.js" (got ${JSON.stringify(manifestEntry)})`);
+  }
+
+  const runeSources = walkSrc(runeDir).filter((file) => file.endsWith(".js"));
+  if (runeSources.length === 0) {
+    fail("src/rune contains Psychoscript JavaScript sources");
+  }
+  for (const file of runeSources) {
+    const rel = relative(repoRoot, file).split("\\").join("/");
+    const text = readFileSync(file, "utf8");
+    const esmSites = [];
+    text.split("\n").forEach((line, idx) => {
+      if (ESM_STATEMENT_RE.test(line)) esmSites.push(`${rel}:${idx + 1}`);
+    });
+    if (esmSites.length === 0) {
+      pass(`Rune source ${rel} has no ESM import/export statements`);
+    } else {
+      fail(`Rune source ${rel} has no ESM import/export statements (${esmSites.slice(0, 5).join(", ")})`);
+    }
+    const check = run(process.execPath, ["--check", file]);
+    if (check.error) {
+      fail(`node --check ${rel} runs (${check.error.message})`);
+    } else if (check.status !== 0) {
+      const out = `${check.stderr || ""}`.trim().split("\n").slice(0, 3).join(" ");
+      fail(`node --check ${rel} succeeds (exit ${check.status}${out ? `: ${out}` : ""})`);
+    } else {
+      pass(`node --check ${rel}`);
+    }
+  }
+}
+
 // --- 3. CHANGELOG heading -------------------------------------------------------
 const changelogPath = join(repoRoot, "CHANGELOG.md");
 if (existsSync(changelogPath)) {
@@ -287,6 +367,12 @@ if (skipPack) {
         }
         // npm pack may include only src files that match files:["src"] plus the
         // always-included package.json/README.md/LICENSE.
+        const missingRune = RUNE_MANIFEST_FILES.filter((f) => !expected.has(f));
+        if (missingRune.length === 0) {
+          pass(`npm pack expected files cover every Rune plugin file (${RUNE_MANIFEST_FILES.length} files)`);
+        } else {
+          fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
+        }
         const actual = new Set(packedFiles);
         const missing = [...expected].filter((f) => !actual.has(f)).sort();
         const extra = [...actual].filter((f) => !expected.has(f)).sort();

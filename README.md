@@ -13,6 +13,7 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 - **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`, including explicit permission-gated loading of `autoinvoke: false` skills) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
 - **TUI commands, settings dialog, quota badge, and sidebar panel**: Adds Antigravity actions and an interactive `Antigravity: Settings` dialog to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
 - **Desktop GUI (`./gui-experimental`)**: Adds the `Antigravity` Settings page to OpenCode Desktop, command-palette actions with scrollable status/quota dialogs, and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
+- **Rune Desktop GUI (`src/rune/`)**: Adds the `Antigravity` Settings page, a composer quota and alert pill with per-bucket rows, status and quota dialogs, and six command-palette actions to OpenCode Rune. Rune support ships alongside the Electron Desktop entry during the transition.
 
 ## Requirements
 
@@ -54,11 +55,33 @@ Install and verify opencode-agy-client for me.
 4. Restart OpenCode if required, run /connect (or `opencode auth login agy-client`), connect Antigravity Client (ACP), and select Google login (personal, via agy) or another auth method, then select an agy-client/* model and run /agy-status verbose.
 5. Show me the agy binary path, auth source, and model catalog lines from /agy-status verbose so I can confirm all three show connected with no alerts.
 6. For optional bridges, ask me which MCP servers to allow.
-7. Open Antigravity Settings in the TUI or Desktop and set the Code Mode MCP Access and ACP MCP Forwarding allowlists with my answers. Leave out example server names from documentation.
+7. Open Antigravity Settings in the TUI, Desktop, or Rune and set the Code Mode MCP Access and ACP MCP Forwarding allowlists with my answers. Leave out example server names from documentation.
 8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an agy-client/* model.
 ```
 
 </details>
+
+## OpenCode Rune Desktop
+
+Rune discovers plugins from its own plugins folder. Install or link this checkout with the Rune installer:
+
+```sh
+# copy src/rune/ into <rune-data>/plugins/opencode-agy-client
+npm run install:rune
+
+# link the working tree so edits apply on reload
+npm run install:rune -- --link
+
+# other channels or a custom folder
+node scripts/install-rune-plugin.mjs --channel stable
+npm run install:rune -- --target <dir>
+
+# preview or remove
+npm run install:rune -- --dry-run
+npm run install:rune -- --uninstall
+```
+
+The installer uses `--target`, then `RUNE_DIRS_ROOT`, then the platform Rune data directory for `--channel dev` (default), `stable`, `beta`, or `debug`. To try the plugin without installing it, pass `--plugin-dir <path>/src/rune` to Rune. Electron Desktop (`./gui-experimental`) keeps working in parallel.
 
 ## Authentication
 
@@ -85,13 +108,14 @@ Forwarded Antigravity workflow commands (require an `agy-client/*` model): `/agy
 
 ## Configuration
 
-A minimal install needs no plugin options. Configure runtime settings in **Antigravity Settings**, available in OpenCode Desktop and the TUI command palette. OpenCode MCP allowlists, quota bridge settings, bridge toggles, fallback authentication, and update checks all live there.
+A minimal install needs no plugin options. Configure runtime settings in **Antigravity Settings**, available in OpenCode Desktop, OpenCode Rune, and the TUI command palette. OpenCode MCP allowlists, quota bridge settings, bridge toggles, fallback authentication, and update checks all live there.
 
 If an older install still has an `options` block in `opencode.jsonc`, the plugin imports those values into saved settings once on startup and then ignores the block. Remove it after the first startup; the plugin reports stale options under **Alerts** in `/agy-status` and in the Settings notice.
 
-### Settings UI (Desktop & TUI)
+### Settings UI (Desktop, Rune & TUI)
 
 - **OpenCode Desktop**: Open **Settings → Antigravity** (always registered).
+- **OpenCode Rune**: Open **Settings → Antigravity** (always registered), or run **Antigravity: Show status** from the command palette.
 - **OpenCode TUI**: Open the command palette and run **Antigravity: Settings** (always registered).
 - **Precedence**: saved UI settings override built-in defaults. `OPENCODE_AGY_QUOTA_BRIDGE_PORT` and `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` override the matching quota bridge fields and lock them read-only. Resetting from the UI clears saved runtime overrides and reverts to built-in defaults.
 - **Live vs. `/agy-refresh`**:
@@ -270,7 +294,7 @@ Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch
 
 ## Advanced documentation
 
-See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI badge and sidebar details, Desktop GUI (`./gui-experimental`), pricing and quota cooldown rules, child-process environment filtering, session and bridge internals, and quota bridge security notes.
+See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI badge and sidebar details, Desktop GUI (`./gui-experimental`) and Rune GUI (`src/rune/`), pricing and quota cooldown rules, child-process environment filtering, session and bridge internals, and quota bridge security notes.
 
 ## Terms notice
 
@@ -283,6 +307,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 - **Update**: Run `opencode plugin update`.
 - **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.7.1`).
 - **Disable**: Prefix the plugin entry in `plugins` with `-`.
+- **Remove the Rune plugin**: Run `npm run install:rune -- --uninstall`.
 
 ## License
 

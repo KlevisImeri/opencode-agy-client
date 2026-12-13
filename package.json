@@ -16,6 +16,7 @@
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
     "check-release": "node scripts/release-check.mjs",
+    "install:rune": "node scripts/install-rune-plugin.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs",
     "build:gui": "node scripts/build-gui.mjs",
     "typecheck": "tsc --noEmit",
