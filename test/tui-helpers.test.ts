@@ -715,7 +715,7 @@ describe("TUI settings helpers", () => {
         eligible: false,
         type: "remote",
         status: "connected",
-        detail: "remote · connected · ineligible for Code Mode",
+        detail: "remote · connected · not available in Code Mode",
       },
       {
         name: "legacy-mcp",
@@ -752,7 +752,7 @@ describe("TUI settings helpers", () => {
     });
     expect(envLocked.canEdit).toBe(false);
     expect(envLocked.canClear).toBe(false);
-    expect(envLocked.valueText).toBe("••••••••9999 (env, read-only)");
+    expect(envLocked.valueText).toBe("••••••••9999 (read-only)");
     expect(envLocked.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
 
     const stored = formatQuotaBridgeTokenStatus({
@@ -763,7 +763,7 @@ describe("TUI settings helpers", () => {
     });
     expect(stored.canEdit).toBe(true);
     expect(stored.canClear).toBe(true);
-    expect(stored.valueText).toBe("••••••••abcd (override)");
+    expect(stored.valueText).toBe("••••••••abcd (saved)");
 
     const none = formatQuotaBridgeTokenStatus({
       configured: false,
@@ -772,21 +772,21 @@ describe("TUI settings helpers", () => {
     });
     expect(none.canEdit).toBe(true);
     expect(none.canClear).toBe(false);
-    expect(none.valueText).toBe("Not configured (ephemeral)");
+    expect(none.valueText).toBe("Auto (per-session)");
 
     const autoPort = formatQuotaBridgePortStatus({ port: 0, source: "default", readOnly: false });
     expect(autoPort.canEdit).toBe(true);
-    expect(autoPort.valueText).toBe("Auto (ephemeral)");
-    expect(autoPort.description).toContain("automatic ephemeral loopback port");
+    expect(autoPort.valueText).toBe("Auto (OS-assigned)");
+    expect(autoPort.description).toContain("automatic localhost port");
 
     const storedPort = formatQuotaBridgePortStatus({ port: 47921, source: "storage", readOnly: false });
     expect(storedPort.canEdit).toBe(true);
-    expect(storedPort.valueText).toBe("47921 (override)");
-    expect(storedPort.description).toContain("Stored port override");
+    expect(storedPort.valueText).toBe("47921 (saved)");
+    expect(storedPort.description).toContain("Saved port");
 
     const envPort = formatQuotaBridgePortStatus({ port: 47922, source: "env", readOnly: true });
     expect(envPort.canEdit).toBe(false);
-    expect(envPort.valueText).toBe("47922 (env, read-only)");
+    expect(envPort.valueText).toBe("47922 (read-only)");
     expect(envPort.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_PORT");
 
     expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
@@ -990,7 +990,7 @@ describe("TUI settings helpers", () => {
     const portRow = buildSettingsMenuRows(snapWithPortOverride).find(
       (item) => item.kind === "row" && item.id === "quotaBridge.port",
     );
-    expect(portRow).toMatchObject({ value: "47921 (override)", overridden: true, disabled: false });
+    expect(portRow).toMatchObject({ value: "47921 (saved)", overridden: true, disabled: false });
 
     // An env-locked port renders read-only
     const envPortRow = buildSettingsMenuRows(
@@ -998,7 +998,7 @@ describe("TUI settings helpers", () => {
         quotaBridgePort: { port: 47922, source: "env", readOnly: true },
       }),
     ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
-    expect(envPortRow).toMatchObject({ value: "47922 (env, read-only)", disabled: true });
+    expect(envPortRow).toMatchObject({ value: "47922 (read-only)", disabled: true });
   });
 
   test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {

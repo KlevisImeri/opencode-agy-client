@@ -21,7 +21,7 @@ export interface AcpApiCallErrorOptions {
 
 /** Builds a typed non-retryable `@ai-sdk/provider` `APICallError` for hard upstream ACP failures. */
 export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallError {
-  const message = scrubSecrets(options.message).trim() || "Antigravity upstream API error";
+  const message = scrubSecrets(options.message).trim() || "Antigravity API error";
   const retryAfterSec =
     typeof options.retryAfterSeconds === "number" && Number.isFinite(options.retryAfterSeconds) && options.retryAfterSeconds > 0
       ? Math.ceil(options.retryAfterSeconds)
@@ -81,7 +81,7 @@ export function toUpstreamApiCallError(error: unknown): APICallError {
       data: error.data,
     });
   }
-  const rawMessage = error instanceof Error ? error.message : String(error ?? "Antigravity upstream API error");
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "Antigravity API error");
   const cause = error instanceof Error ? error : undefined;
   const retryAfterSeconds = parseQuotaRetrySeconds(rawMessage);
 

@@ -438,7 +438,7 @@ export default Plugin.define({
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         setRequiresRefresh(false);
         context.ui.toast.show({
-          message: "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
+          message: "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
           variant: "success",
         });
       } catch (err) {
@@ -718,7 +718,7 @@ export default Plugin.define({
             applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
             void openSettingsDialog({
               selectedRowId: "quotaBridge.token",
-              notice: "Quota Bridge token override saved.",
+              notice: "Quota bridge token saved.",
             });
           } catch (err) {
             if (!disposed) {
@@ -734,7 +734,7 @@ export default Plugin.define({
           const raw = await context.ui.dialog.prompt({
             title: "Set Quota Bridge Port",
             description:
-              "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic ephemeral port.",
+              "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic localhost port.",
             placeholder: "1-65535, or 0 for Auto",
           });
           if (disposed) return;
@@ -753,7 +753,7 @@ export default Plugin.define({
             applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
             void openSettingsDialog({
               selectedRowId: "quotaBridge.port",
-              notice: validated.port === null ? "Quota Bridge port set to Auto." : "Quota Bridge port override saved.",
+              notice: validated.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
             });
           } catch (err) {
             if (!disposed) {
@@ -768,9 +768,9 @@ export default Plugin.define({
         async function confirmAndResetOverrides(): Promise<void> {
           const confirmed = await context.ui.dialog.confirm({
             title: "Reset Antigravity Settings",
-            message: "Reset all runtime settings overrides back to defaults?",
+            message: "Reset all saved settings back to built-in defaults?",
             label: {
-              confirm: "Reset overrides",
+              confirm: "Reset all settings",
               cancel: "Cancel",
             },
           });
@@ -787,8 +787,8 @@ export default Plugin.define({
               selectedRowId: "reset.all",
               notice:
                 res.changedKeys.length > 0
-                  ? "All runtime settings overrides were reset."
-                  : "No runtime overrides were active.",
+                  ? "All saved settings were reset."
+                  : "No saved settings were active.",
             });
           } catch (err) {
             if (!disposed) {
@@ -862,7 +862,7 @@ export default Plugin.define({
             case "quotaBridge.port":
               if (snap.quotaBridgePort.readOnly) {
                 setErrorText(
-                  "Quota Bridge port is read-only because OPENCODE_AGY_QUOTA_BRIDGE_PORT is set in the environment.",
+                  "Quota bridge port is read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set in the environment.",
                 );
                 return;
               }
@@ -871,7 +871,7 @@ export default Plugin.define({
             case "quotaBridge.token":
               if (snap.quotaBridgeToken.readOnly) {
                 setErrorText(
-                  "Quota Bridge token is read-only because OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set in the environment.",
+                  "Quota bridge token is read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set in the environment.",
                 );
                 return;
               }
@@ -880,7 +880,7 @@ export default Plugin.define({
             case "quotaBridge.token.clear":
               void runSettingsMutation(
                 () => rpc.updateSettings({ quotaBridge: { token: null } }, optsForCall),
-                "Quota Bridge token override cleared.",
+                "Quota bridge token cleared.",
               );
               return;
             case "codeMode.mcpAllow":
@@ -1378,7 +1378,7 @@ export default Plugin.define({
             return `Press Enter/Space to ${srv.selected ? "remove" : "add"} "${srv.name}" (${srv.detail}).`;
           }
           const row = selectedMainRow();
-          return row ? `${row.description}${row.overridden ? " (* runtime override)" : ""}` : "";
+          return row ? `${row.description}${row.overridden ? " (* saved setting)" : ""}` : "";
         });
 
         // Footer

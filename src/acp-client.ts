@@ -330,7 +330,7 @@ export class AcpProcess {
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
       onOverflow: () => {
-        this.failAllPending(new Error(`ACP stdout buffer overflow: exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; killing agy process`));
+        this.failAllPending(new Error(`Antigravity ACP output buffer exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; stopping agy process`));
         void this.dispose(0);
       },
     });

@@ -26,6 +26,7 @@ import type {
   AgySettingsSection,
   AgyUpdateSettingsInput,
 } from "./rpc.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./tui-helpers.js";
 
 export const SETTINGS_STORAGE_KEY = "opencode-agy-client:settings:v1";
 export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migrated:v1";
@@ -286,7 +287,7 @@ function validateSpecPatchValue(spec: SettingFieldSpec, raw: unknown): Validatio
         : {
             ok: false,
             code: "invalid_port",
-            message: "quotaBridge.port must be an integer from 1 to 65535 (or 0 / null for auto).",
+            message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
           };
     }
   }
@@ -585,7 +586,7 @@ export function applyPatchToOverrides(
   getExternalEnvQuotaPort?: () => number | undefined,
 ): OverridesMutationResult {
   if (!isPlainRecord(patch)) {
-    return { ok: false, code: "invalid_input", message: "Settings update payload must be an object." };
+    return { ok: false, code: "invalid_input", message: "Settings update request must be an object." };
   }
   const next: Record<string, any> = pruneEmptyOverrides(current);
 
@@ -612,7 +613,7 @@ export function applyPatchToOverrides(
         return {
           ok: false,
           code: "port_env_locked",
-          message: `quotaBridge.port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set in the environment.`,
+          message: `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set in the environment.`,
         };
       }
       const port = sectionPatch.port;
@@ -625,7 +626,7 @@ export function applyPatchToOverrides(
         return {
           ok: false,
           code: "invalid_port",
-          message: "quotaBridge.port must be an integer from 1 to 65535 (or 0 / null for auto).",
+          message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
         };
       }
     }
@@ -645,7 +646,7 @@ export function applyPatchToOverrides(
         return {
           ok: false,
           code: "token_env_locked",
-          message: `quotaBridge.token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set in the environment.`,
+          message: `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set in the environment.`,
         };
       }
       if (sectionPatch.token === null || sectionPatch.token === "") {
@@ -655,8 +656,7 @@ export function applyPatchToOverrides(
           return {
             ok: false,
             code: "invalid_token",
-            message:
-              "quotaBridge.token must be at least 32 characters with no surrounding whitespace (or empty/null to clear).",
+            message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no surrounding whitespace (or empty to clear).`,
           };
         }
         if (!isPlainRecord(next.quotaBridge)) next.quotaBridge = {};
@@ -665,7 +665,7 @@ export function applyPatchToOverrides(
         return {
           ok: false,
           code: "invalid_token",
-          message: "quotaBridge.token must be a string (at least 32 characters) or null.",
+          message: `Quota bridge token must be a string (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) or null.`,
         };
       }
     }
@@ -679,7 +679,7 @@ export function applyResetToOverrides(
   input: AgyResetSettingsInput | undefined,
 ): OverridesMutationResult {
   if (input !== undefined && !isPlainRecord(input)) {
-    return { ok: false, code: "invalid_input", message: "resetSettings input must be an object." };
+    return { ok: false, code: "invalid_input", message: "Settings reset request must be an object." };
   }
   const sections = Array.isArray(input?.sections) ? input.sections : [];
   const keys = Array.isArray(input?.keys) ? input.keys : [];

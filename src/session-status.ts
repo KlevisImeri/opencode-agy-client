@@ -158,9 +158,15 @@ function formatSessionSkills(skills: NonNullable<NonNullable<AgyStatusSnapshot["
   return `${skills.state} (${skills.count})`;
 }
 
+function formatSubagentsOmittedReason(
+  reason: NonNullable<NonNullable<AgyStatusSnapshot["session"]>["subagentsOmittedReason"]>,
+): string {
+  return reason === "no eligible non-agy-client subagents" ? "no non-agy-client subagents configured" : reason;
+}
+
 function formatQuotaBridgeValue(info: AgyStatusSnapshot["bridges"]["quotaBridge"]): string {
   if (!info.enabled) return "disabled";
-  if (info.active && info.url) return `active ${info.url}${info.fallback ? " (fallback port)" : ""}`;
+  if (info.active && info.url) return `active ${info.url}${info.fallback ? " (auto port fallback)" : ""}`;
   return "inactive";
 }
 
@@ -269,7 +275,7 @@ function buildRuntimeRows(snapshot: AgyStatusSnapshot, mode: StatusFormatMode): 
       ["agy CLI", snapshot.agyVersion ? `\`v${snapshot.agyVersion}\`` : formatAgyCliValue(snapshot)],
       ["Auth", `\`${authMethod}\` (source: ${authSource})`],
       ["Sessions", sessionsValue],
-      ["Catalog", catalogValue],
+      ["Models", catalogValue],
       ...(quotaLine ? ([["Quota (cached)", quotaLine]] as const) : []),
     ];
   }
@@ -282,7 +288,7 @@ function buildRuntimeRows(snapshot: AgyStatusSnapshot, mode: StatusFormatMode): 
     ["agy CLI", formatAgyCliValue(snapshot)],
     ["Auth", `${authMethod} (${authSource})`],
     ["Sessions", sessionsValue],
-    ["Catalog", catalogValue],
+    ["Models", catalogValue],
     ...(quotaLine ? ([["Quota", quotaLine]] as const) : []),
   ];
 }
@@ -310,7 +316,9 @@ function buildSessionRows(
   ];
   if (s.contextUsed !== undefined) rows.push(["Context", formatContextUsage(s.contextUsed, s.contextSize)]);
   if (s.skills) rows.push(["Skills", formatSessionSkills(s.skills)]);
-  if (s.subagentsOmittedReason) rows.push(["Subagents", `omitted (${s.subagentsOmittedReason})`]);
+  if (s.subagentsOmittedReason) {
+    rows.push(["Subagents", `omitted (${formatSubagentsOmittedReason(s.subagentsOmittedReason)})`]);
+  }
   if (s.stepsSummary) rows.push(["Steps", s.stepsSummary]);
   if (verbose) {
     rows.push(["Workspace", md ? `\`${s.cwd}\`` : s.cwd]);

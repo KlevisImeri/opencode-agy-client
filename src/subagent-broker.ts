@@ -592,7 +592,7 @@ export class SubagentBroker {
   }
 
   async start(): Promise<void> {
-    if (this.disposed) throw new Error("SubagentRun broker was disposed");
+    if (this.disposed) throw new Error("Subagent broker has been shut down");
     if (this.started) return;
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
@@ -601,7 +601,7 @@ export class SubagentBroker {
         this.registrations.push(await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)));
         this.registrations.push(await this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e)));
         await this.mcpServer.ensureStarted();
-        if (this.disposed) throw new Error("SubagentRun broker was disposed during startup");
+        if (this.disposed) throw new Error("Subagent broker has been shut down during startup");
         this.started = true;
       } catch (error) {
         await this.disposeHooks();
@@ -664,11 +664,11 @@ export class SubagentBroker {
 
   private assertCapabilityActive(capability: Capability): void {
     if (this.disposed || this.mcpServer.disposed) {
-      throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+      throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     }
     const current = this.mcpServer.capabilities.get(capability.sessionID);
     if (!current || current.token !== capability.token) {
-      throw new SubagentFailure("REVOKED", "SubagentRun capability was revoked");
+      throw new SubagentFailure("REVOKED", "Subagent session access was revoked");
     }
   }
 
@@ -677,19 +677,19 @@ export class SubagentBroker {
     boundCwd: string,
     resolvedAgent: string,
   ): Promise<SubagentCapability> {
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     try {
       return { ...(await this.mcpServer.issueCapability(this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent))) };
     } catch (error) {
       if (this.disposed || this.mcpServer.disposed) {
-        throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+        throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
       }
       throw error;
     }
   }
 
   async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
     return this.issueValidatedCapability(parentSessionID, boundCwd, resolvedAgent);
   }
@@ -704,7 +704,7 @@ export class SubagentBroker {
     }
     await this.start();
     if (this.disposed || this.mcpServer.disposed) {
-      throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+      throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     }
     try {
       return await this.mcpServer.issueSessionServer({
@@ -713,7 +713,7 @@ export class SubagentBroker {
       });
     } catch (error) {
       if (this.disposed || this.mcpServer.disposed) {
-        throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+        throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
       }
       throw error;
     }
@@ -912,7 +912,7 @@ export class SubagentBroker {
     this.mcpServer.capabilities.delete(parentSessionID);
     const runs = this.activeParentRuns(parentSessionID);
     if (runs.length > 0) {
-      await Promise.allSettled(runs.map((run) => this.cancelRun(run, "REVOKED", "SubagentRun capability was revoked")));
+      await Promise.allSettled(runs.map((run) => this.cancelRun(run, "REVOKED", "Subagent session access was revoked")));
     }
   }
 
@@ -1023,7 +1023,7 @@ export class SubagentBroker {
       if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
         await this.ctx.storage.set(this.interruptedRunsStorageKey(), { savedAt: Date.now(), runs: persisted }).catch(() => {});
       }
-      await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed", { removeIfUnsettled: false })));
+      await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false })));
       await this.mcpServer.dispose();
       await this.disposeHooks();
       this.runs.clear();
@@ -1218,7 +1218,7 @@ export class SubagentBroker {
         if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) {
           throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         }
-        if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "SubagentRun broker was disposed", capability.token);
+        if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "Subagent broker has been shut down", capability.token);
 
         try {
           const validated = this.validateInput(isRecord(rawArgs) ? { ...rawArgs, action: toolName } : { action: toolName });
@@ -1317,7 +1317,7 @@ export class SubagentBroker {
       readonly detached?: boolean;
     },
   ): SubagentRun {
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     const claimedChildID = options?.childSessionID ?? options?.continueSessionID;
     if (claimedChildID && this.childRuns.has(claimedChildID)) {
       throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimedChildID}" already has an active run`);

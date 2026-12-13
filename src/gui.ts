@@ -376,7 +376,7 @@ export default Plugin.define({
         if (!parsed) {
           if (!options?.silent) {
             updateGuiState((draft) => {
-              draft.settingsError = "Received an invalid settings payload from the Antigravity server.";
+              draft.settingsError = "Received an invalid settings response from the Antigravity server.";
             });
           }
           return undefined;
@@ -478,9 +478,8 @@ export default Plugin.define({
       if (ctx.signal.aborted || guiState.settingsSaving) return false;
       const confirmed = await ctx.dialogs.confirm({
         title: "Reset Antigravity settings?",
-        description:
-          "This clears all saved Antigravity setting overrides and reverts to built-in defaults.",
-        confirm: "Reset overrides",
+        description: "This clears all saved settings and reverts to built-in defaults.",
+        confirm: "Reset all settings",
         cancel: "Cancel",
       });
       if (ctx.signal.aborted || !confirmed) return false;
@@ -521,8 +520,8 @@ export default Plugin.define({
         ctx.toast.show({
           title: "Antigravity Settings Reset",
           description: parsed.requiresRefresh
-            ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes."
-            : "Saved overrides cleared and reverted to built-in defaults.",
+            ? "Saved settings cleared. Run /agy-refresh in active sessions to apply bridge and MCP changes."
+            : "All saved settings were reset.",
           variant: "success",
         });
         return true;
@@ -558,14 +557,14 @@ export default Plugin.define({
       }
       await mutateSettings(
         { quotaBridge: { token: validation.token } },
-        { clearTokenDraft: true, successMessage: "Quota bridge token updated." },
+        { clearTokenDraft: true, successMessage: "Quota bridge token saved." },
       );
     }
 
     async function clearQuotaBridgeToken(): Promise<void> {
       await mutateSettings(
         { quotaBridge: { token: null } },
-        { clearTokenDraft: true, successMessage: "Quota bridge token override cleared." },
+        { clearTokenDraft: true, successMessage: "Quota bridge token cleared." },
       );
     }
 
@@ -582,7 +581,7 @@ export default Plugin.define({
         { quotaBridge: { port: validation.port } },
         {
           clearPortDraft: true,
-          successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port pinned.",
+          successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
         },
       );
     }
@@ -755,7 +754,7 @@ export default Plugin.define({
         ctx.toast.show({
           title: "Antigravity ACP session refreshed",
           description:
-            "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
+            "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
           variant: "success",
         });
       } catch (err) {
@@ -1254,7 +1253,7 @@ export default Plugin.define({
         return createComponent(ui.SettingsLayout, {
           title: "Antigravity",
           description:
-            "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over built-in defaults.",
+            "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings. Saved settings take precedence over built-in defaults.",
           actions: [
             createComponent(ui.Button, {
               variant: "neutral",
@@ -1313,7 +1312,7 @@ export default Plugin.define({
                 get children() {
                   return createComponent(ui.SettingsRow, {
                     title: "Loading Antigravity settings…",
-                    description: "Fetching effective configuration and available MCP servers.",
+                    description: "Loading Antigravity settings and available MCP servers.",
                     get children() {
                       return ui.Loader ? createComponent(ui.Loader, { size: "small" }) : undefined;
                     },
@@ -1350,7 +1349,7 @@ export default Plugin.define({
                     if (snapshot.legacyOptionsNotice) {
                       noticeRows.push(
                         createComponent(ui.SettingsRow, {
-                          title: "Legacy plugin options",
+                          title: "Old opencode.json(c) options",
                           description: snapshot.legacyOptionsNotice,
                         }),
                       );
@@ -1436,7 +1435,7 @@ export default Plugin.define({
                       id: "agy-tui-quota-indicator",
                       title: "TUI quota badge",
                       description:
-                        "Show the Antigravity quota badge in the TUI prompt footer (Auto yields to opencode-quota).",
+                        "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
                       get children() {
                         return createComponent(ui.Select<TuiQuotaIndicatorSelectValue>, {
                           label: "TUI quota badge",
@@ -1454,7 +1453,7 @@ export default Plugin.define({
                     createComponent(ui.SettingsRow, {
                       id: "agy-tui-sidebar",
                       title: "TUI sidebar quota panel",
-                      description: "Show Antigravity quota buckets and alerts in the TUI sidebar.",
+                      description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
                       get children() {
                         return createComponent(ui.Switch, {
                           label: "TUI sidebar quota panel",
@@ -1723,7 +1722,7 @@ export default Plugin.define({
                       id: "agy-quota-bridge-enabled",
                       title: "Enable local quota bridge",
                       description:
-                        "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers such as opencode-quota.",
+                        "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
                       get children() {
                         return createComponent(ui.Switch, {
                           label: "Enable local quota bridge",
@@ -1754,7 +1753,10 @@ export default Plugin.define({
                           return createComponent(ui.TextInput, {
                             label: "Quota bridge port",
                             value: "",
-                            placeholder: portInfo.port > 0 ? String(portInfo.port) : "Managed by environment",
+                            placeholder:
+                              portInfo.port > 0
+                                ? String(portInfo.port)
+                                : "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT)",
                             disabled: true,
                             onInput: () => {},
                           });
@@ -1765,7 +1767,7 @@ export default Plugin.define({
                             get value() {
                               return currentPortDraft();
                             },
-                            placeholder: portInfo.port > 0 ? `${portInfo.port} (override)` : "0 = Auto (ephemeral)",
+                            placeholder: portInfo.port > 0 ? `${portInfo.port} (saved)` : "0 = Auto (OS-assigned)",
                             get disabled() {
                               return guiState.settingsSaving;
                             },
@@ -1798,22 +1800,22 @@ export default Plugin.define({
                     }),
                     createComponent(ui.SettingsRow, {
                       id: "agy-quota-bridge-token",
-                      title: "Quota bridge Bearer token",
+                      title: "Quota bridge access token",
                       description: formatQuotaBridgeTokenDescription(tokenInfo),
                       get children() {
                         if (tokenInfo.readOnly) {
                           return createComponent(ui.TextInput, {
-                            label: "Quota bridge Bearer token",
+                            label: "Quota bridge access token",
                             type: "password",
                             value: "",
-                            placeholder: tokenInfo.masked ?? "Managed by environment",
+                            placeholder: tokenInfo.masked ?? "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
                             disabled: true,
                             onInput: () => {},
                           });
                         }
                         const controls: unknown[] = [
                           createComponent(ui.TextInput, {
-                            label: "Quota bridge Bearer token",
+                            label: "Quota bridge access token",
                             type: "password",
                             get value() {
                               return guiState.tokenDraft;
@@ -1880,8 +1882,8 @@ export default Plugin.define({
                     title: "Reset Antigravity settings",
                     description:
                       overrideCount > 0
-                        ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.`
-                        : "No saved overrides; currently using built-in defaults.",
+                        ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.`
+                        : "No saved settings; currently using built-in defaults.",
                     get children() {
                       return createComponent(ui.Button, {
                         variant: "danger",
@@ -1891,7 +1893,7 @@ export default Plugin.define({
                         onClick: () => {
                           void resetAllSettings();
                         },
-                        children: "Reset overrides",
+                        children: "Reset all settings",
                       });
                     },
                   });

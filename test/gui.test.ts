@@ -644,14 +644,14 @@ describe("GUI pure helpers", () => {
         mode: "default",
         available: true,
         eligible: false,
-        description: "remote · connected · local stdio only",
+        description: "remote · connected · requires a local stdio server",
       },
       {
         name: "excluded",
         mode: "deny",
         available: true,
         eligible: false,
-        description: "local · disabled · disabled in config · codemode: false",
+        description: "local · disabled · disabled in config · disabled by codemode: false",
       },
       {
         name: "stale-server",
@@ -705,7 +705,7 @@ describe("GUI pure helpers", () => {
         readOnly: false,
         masked: "abcd…wxyz",
       }),
-    ).toContain("Saved token override (abcd…wxyz)");
+    ).toContain("Saved token (abcd…wxyz)");
 
     expect(
       formatQuotaBridgeTokenDescription({
@@ -713,16 +713,16 @@ describe("GUI pure helpers", () => {
         source: "none",
         readOnly: false,
       }),
-    ).toContain("auto-generated ephemeral token");
+    ).toContain("temporary per-session token");
 
     expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toContain(
-      "Automatic ephemeral loopback port",
+      "Automatic localhost port",
     );
     expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toContain(
-      "Pinned to loopback port 47921",
+      "Fixed localhost port 47921",
     );
     expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toContain(
-      "Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
+      "Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
     );
 
     expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
@@ -2158,7 +2158,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     });
 
     // Writable quota bridge token: save clears raw secret from memory state immediately
-    const tokenRow = findRow("Quota Bridge", "Quota bridge Bearer token");
+    const tokenRow = findRow("Quota Bridge", "Quota bridge access token");
     const [tokenInput, saveBtn] = tokenRow.children;
     expect(tokenInput.kind).toBe("TextInput");
     expect(tokenInput.type).toBe("password");
@@ -2173,7 +2173,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     const storeState = memoryStores.get("agy-quota-state-v2");
     expect(storeState.tokenDraft).toBe("");
-    const tokenRowAfterSave = findRow("Quota Bridge", "Quota bridge Bearer token");
+    const tokenRowAfterSave = findRow("Quota Bridge", "Quota bridge access token");
     expect(tokenRowAfterSave.description).toContain("secr…9999");
     expect(tokenRowAfterSave.description).not.toContain(rawSecret);
     expect(tokenRowAfterSave.children).toHaveLength(3); // TextInput, Save, Clear
@@ -2186,7 +2186,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     // Quota bridge port renders, validates, saves, and clears cleanly
     const portRow = findRow("Quota Bridge", "Quota bridge port");
-    expect(portRow.description).toContain("Automatic ephemeral loopback port");
+    expect(portRow.description).toContain("Automatic localhost port");
     const [portInput, portSave] = portRow.children;
     expect(portInput.kind).toBe("TextInput");
     expect(portInput.invalid).toBe(false);
@@ -2203,8 +2203,8 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { port: 47921 } });
     expect(memoryStores.get("agy-quota-state-v2").portDraft).toBe("");
     const pinnedPortRow = findRow("Quota Bridge", "Quota bridge port");
-    expect(pinnedPortRow.description).toContain("Pinned to loopback port 47921");
-    expect(pinnedPortRow.children[0].placeholder).toBe("47921 (override)");
+    expect(pinnedPortRow.description).toContain("Fixed localhost port 47921");
+    expect(pinnedPortRow.children[0].placeholder).toBe("47921 (saved)");
 
     const pinnedPortInput = pinnedPortRow.children[0];
     pinnedPortInput.onInput("0");
@@ -2213,7 +2213,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     await Promise.resolve();
     expect(rpcLog.at(-1)?.input).toEqual({ quotaBridge: { port: null } });
     expect(findRow("Quota Bridge", "Quota bridge port").description).toContain(
-      "Automatic ephemeral loopback port",
+      "Automatic localhost port",
     );
 
     // Legacy opencode.json(c) options notice renders in the SettingsPage Notice section
@@ -2226,7 +2226,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(
       findSection("Notice")?.children?.some(
         (r: any) =>
-          r.title === "Legacy plugin options" &&
+          r.title === "Old opencode.json(c) options" &&
           r.description === "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings.",
       ),
     ).toBe(true);
@@ -2246,7 +2246,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
         changedKeys: [],
       },
     });
-    const envTokenRow = findRow("Quota Bridge", "Quota bridge Bearer token");
+    const envTokenRow = findRow("Quota Bridge", "Quota bridge access token");
     expect(envTokenRow.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
     expect(envTokenRow.children.kind).toBe("TextInput");
     expect(envTokenRow.children.disabled).toBe(true);
@@ -2280,9 +2280,9 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(rpcLog.some((c) => c.method === "resetSettings")).toBe(true);
-    expect(findRow("Quota Bridge", "Quota bridge port").description).toContain("Automatic ephemeral loopback port");
+    expect(findRow("Quota Bridge", "Quota bridge port").description).toContain("Automatic localhost port");
     expect(
-      findSection("Notice")?.children?.some((r: any) => r.title === "Legacy plugin options"),
+      findSection("Notice")?.children?.some((r: any) => r.title === "Old opencode.json(c) options"),
     ).not.toBe(true);
 
     abortController.abort();

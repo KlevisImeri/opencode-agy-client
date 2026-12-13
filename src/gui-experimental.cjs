@@ -1334,7 +1334,7 @@ function validateQuotaBridgePortInput(raw) {
     return { ok: true, port: null };
   const parsed = Number(trimmed);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    return { ok: false, message: "Quota Bridge port must be an integer from 1 to 65535 (or empty / 0 for Auto)." };
+    return { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
   }
   return { ok: true, port: parsed };
 }
@@ -1365,16 +1365,16 @@ function formatSettingsError(err) {
   const rawErrMsg = err instanceof Error && err.message.trim() ? normalizeSingleLine(err.message) : isRecord(err) && typeof err.message === "string" && err.message.trim() ? normalizeSingleLine(err.message) : "";
   if (!rawDataMsg && !rawErrMsg) {
     if (code === "token_env_locked") {
-      return "Quota bridge token is locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN.";
+      return "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).";
     }
     if (code === "invalid_token") {
       return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
     }
     if (code === "port_env_locked") {
-      return "Quota bridge port is locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT.";
+      return "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).";
     }
     if (code === "invalid_port") {
-      return "Quota bridge port must be an integer from 1 to 65535 (or 0 / empty for Auto).";
+      return "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).";
     }
     if (code === "invalid_auth_method") {
       return "Invalid authentication method.";
@@ -1683,7 +1683,7 @@ function buildComposerPillView(input) {
 }
 var AGY_SETTINGS_PAGE_ID = "antigravity";
 var TUI_QUOTA_INDICATOR_SELECT_OPTIONS = [
-  { value: "auto", label: "Auto (yield to opencode-quota)" },
+  { value: "auto", label: "Auto (hide when opencode-quota is active)" },
   { value: "true", label: "Always show" },
   { value: "false", label: "Hidden" }
 ];
@@ -1703,7 +1703,7 @@ var AGY_SETTINGS_SEARCH_ENTRIES = [
   {
     id: AGY_SETTINGS_PAGE_ID,
     title: "Antigravity",
-    description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings",
+    description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings",
     keywords: "antigravity agy acp plugin settings"
   },
   {
@@ -1727,7 +1727,7 @@ var AGY_SETTINGS_SEARCH_ENTRIES = [
   {
     id: "agy-tui-sidebar",
     title: "TUI sidebar quota panel",
-    description: "Show Antigravity quota buckets and alerts in the TUI sidebar",
+    description: "Show Antigravity quota groups and alerts in the TUI sidebar",
     keywords: "antigravity agy tui sidebar quota panel"
   },
   {
@@ -1787,26 +1787,26 @@ var AGY_SETTINGS_SEARCH_ENTRIES = [
   {
     id: "agy-quota-bridge-enabled",
     title: "Enable local quota bridge",
-    description: "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers",
+    description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota",
     keywords: "antigravity agy quotaBridge quota bridge http opencode-quota"
   },
   {
     id: "agy-quota-bridge-token",
-    title: "Quota bridge Bearer token",
-    description: "Manage the optional static Bearer token for the local quota bridge",
+    title: "Quota bridge access token",
+    description: "Manage the optional fixed access token for the local quota bridge",
     keywords: "antigravity agy quotaBridge token secret bearer auth"
   },
   {
     id: "agy-quota-bridge-port",
     title: "Quota bridge port",
-    description: "Pin the local quota bridge to a fixed loopback port, or use an automatic ephemeral port",
-    keywords: "antigravity agy quotaBridge port loopback http fixed ephemeral auto"
+    description: "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port",
+    keywords: "antigravity agy quotaBridge port localhost http fixed auto"
   },
   {
     id: "agy-settings-reset",
     title: "Reset Antigravity settings",
-    description: "Clear saved Antigravity setting overrides and revert to defaults",
-    keywords: "antigravity agy reset defaults overrides clear"
+    description: "Clear saved settings and revert to defaults",
+    keywords: "antigravity agy reset defaults saved clear"
   }
 ];
 function quotaIndicatorToSelectValue(value) {
@@ -1869,12 +1869,12 @@ function describeAvailableMcpServer(server, scope) {
   }
   if (scope === "codeMode") {
     if (server.codemode === false) {
-      parts.push("codemode: false");
+      parts.push("disabled by codemode: false");
     } else if (!server.codeModeEligible) {
-      parts.push("local stdio only");
+      parts.push("requires a local stdio server");
     }
   } else if (!server.forwardEligible) {
-    parts.push("not eligible for forwarding");
+    parts.push("not available for forwarding");
   }
   return parts.join(" · ");
 }
@@ -1930,22 +1930,22 @@ function applyMcpServerMode(allow, deny, serverName, mode) {
 function formatQuotaBridgeTokenDescription(tokenInfo) {
   const maskedText = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
   if (tokenInfo.readOnly) {
-    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Unset the environment variable to manage the token here.`;
+    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Read-only; unset the environment variable to manage the token here.`;
   }
   if (tokenInfo.configured && tokenInfo.source === "storage") {
-    return `Saved token override${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to replace it, or clear the override.`;
+    return `Saved token${maskedText}. Enter a new token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) to replace it, or clear it below.`;
   }
-  return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+  return `No fixed token set (using a temporary per-session token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
 }
 function formatQuotaBridgePortDescription(portInfo) {
-  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (ephemeral)";
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (OS-assigned)";
   if (portInfo.readOnly) {
-    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Unset the environment variable to manage the port here.`;
+    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
   }
   if (portInfo.source === "storage") {
-    return `Pinned to loopback port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
+    return `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
   }
-  return "Automatic ephemeral loopback port. Enter a port from 1 to 65535 to pin it, or 0 for Auto.";
+  return "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
 }
 
 // src/gui.ts
@@ -2187,7 +2187,7 @@ var gui_default = import_gui.Plugin.define({
         if (!parsed) {
           if (!options?.silent) {
             updateGuiState((draft) => {
-              draft.settingsError = "Received an invalid settings payload from the Antigravity server.";
+              draft.settingsError = "Received an invalid settings response from the Antigravity server.";
             });
           }
           return;
@@ -2286,8 +2286,8 @@ var gui_default = import_gui.Plugin.define({
         return false;
       const confirmed = await ctx.dialogs.confirm({
         title: "Reset Antigravity settings?",
-        description: "This clears all saved Antigravity setting overrides and reverts to built-in defaults.",
-        confirm: "Reset overrides",
+        description: "This clears all saved settings and reverts to built-in defaults.",
+        confirm: "Reset all settings",
         cancel: "Cancel"
       });
       if (ctx.signal.aborted || !confirmed)
@@ -2325,7 +2325,7 @@ var gui_default = import_gui.Plugin.define({
         });
         ctx.toast.show({
           title: "Antigravity Settings Reset",
-          description: parsed.requiresRefresh ? "Overrides cleared. Run /agy-refresh in active sessions to apply bridge/MCP changes." : "Saved overrides cleared and reverted to built-in defaults.",
+          description: parsed.requiresRefresh ? "Saved settings cleared. Run /agy-refresh in active sessions to apply bridge and MCP changes." : "All saved settings were reset.",
           variant: "success"
         });
         return true;
@@ -2359,10 +2359,10 @@ var gui_default = import_gui.Plugin.define({
         });
         return;
       }
-      await mutateSettings({ quotaBridge: { token: validation.token } }, { clearTokenDraft: true, successMessage: "Quota bridge token updated." });
+      await mutateSettings({ quotaBridge: { token: validation.token } }, { clearTokenDraft: true, successMessage: "Quota bridge token saved." });
     }
     async function clearQuotaBridgeToken() {
-      await mutateSettings({ quotaBridge: { token: null } }, { clearTokenDraft: true, successMessage: "Quota bridge token override cleared." });
+      await mutateSettings({ quotaBridge: { token: null } }, { clearTokenDraft: true, successMessage: "Quota bridge token cleared." });
     }
     async function saveQuotaBridgePort() {
       const validation = validateQuotaBridgePortInput(currentPortDraft());
@@ -2375,7 +2375,7 @@ var gui_default = import_gui.Plugin.define({
       }
       await mutateSettings({ quotaBridge: { port: validation.port } }, {
         clearPortDraft: true,
-        successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port pinned."
+        successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved."
       });
     }
     async function copyToClipboard(text, title) {
@@ -2531,7 +2531,7 @@ var gui_default = import_gui.Plugin.define({
         });
         ctx.toast.show({
           title: "Antigravity ACP session refreshed",
-          description: "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
+          description: "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
           variant: "success"
         });
       } catch (err) {
@@ -2971,7 +2971,7 @@ var gui_default = import_gui.Plugin.define({
         }
         return import_solid_js.createComponent(ui.SettingsLayout, {
           title: "Antigravity",
-          description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings. Saved overrides take precedence over built-in defaults.",
+          description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings. Saved settings take precedence over built-in defaults.",
           actions: [
             import_solid_js.createComponent(ui.Button, {
               variant: "neutral",
@@ -3030,7 +3030,7 @@ var gui_default = import_gui.Plugin.define({
                 get children() {
                   return import_solid_js.createComponent(ui.SettingsRow, {
                     title: "Loading Antigravity settings…",
-                    description: "Fetching effective configuration and available MCP servers.",
+                    description: "Loading Antigravity settings and available MCP servers.",
                     get children() {
                       return ui.Loader ? import_solid_js.createComponent(ui.Loader, { size: "small" }) : undefined;
                     }
@@ -3053,7 +3053,7 @@ var gui_default = import_gui.Plugin.define({
                   const noticeRows = [];
                   if (snapshot.legacyOptionsNotice) {
                     noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
-                      title: "Legacy plugin options",
+                      title: "Old opencode.json(c) options",
                       description: snapshot.legacyOptionsNotice
                     }));
                   }
@@ -3125,7 +3125,7 @@ var gui_default = import_gui.Plugin.define({
                   import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-tui-quota-indicator",
                     title: "TUI quota badge",
-                    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto yields to opencode-quota).",
+                    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
                     get children() {
                       return import_solid_js.createComponent(ui.Select, {
                         label: "TUI quota badge",
@@ -3143,7 +3143,7 @@ var gui_default = import_gui.Plugin.define({
                   import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-tui-sidebar",
                     title: "TUI sidebar quota panel",
-                    description: "Show Antigravity quota buckets and alerts in the TUI sidebar.",
+                    description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
                     get children() {
                       return import_solid_js.createComponent(ui.Switch, {
                         label: "TUI sidebar quota panel",
@@ -3368,7 +3368,7 @@ var gui_default = import_gui.Plugin.define({
                   import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-quota-bridge-enabled",
                     title: "Enable local quota bridge",
-                    description: "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers such as opencode-quota.",
+                    description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
                     get children() {
                       return import_solid_js.createComponent(ui.Switch, {
                         label: "Enable local quota bridge",
@@ -3394,7 +3394,7 @@ var gui_default = import_gui.Plugin.define({
                         return import_solid_js.createComponent(ui.TextInput, {
                           label: "Quota bridge port",
                           value: "",
-                          placeholder: portInfo.port > 0 ? String(portInfo.port) : "Managed by environment",
+                          placeholder: portInfo.port > 0 ? String(portInfo.port) : "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT)",
                           disabled: true,
                           onInput: () => {}
                         });
@@ -3405,7 +3405,7 @@ var gui_default = import_gui.Plugin.define({
                           get value() {
                             return currentPortDraft();
                           },
-                          placeholder: portInfo.port > 0 ? `${portInfo.port} (override)` : "0 = Auto (ephemeral)",
+                          placeholder: portInfo.port > 0 ? `${portInfo.port} (saved)` : "0 = Auto (OS-assigned)",
                           get disabled() {
                             return guiState.settingsSaving;
                           },
@@ -3438,22 +3438,22 @@ var gui_default = import_gui.Plugin.define({
                   }),
                   import_solid_js.createComponent(ui.SettingsRow, {
                     id: "agy-quota-bridge-token",
-                    title: "Quota bridge Bearer token",
+                    title: "Quota bridge access token",
                     description: formatQuotaBridgeTokenDescription(tokenInfo),
                     get children() {
                       if (tokenInfo.readOnly) {
                         return import_solid_js.createComponent(ui.TextInput, {
-                          label: "Quota bridge Bearer token",
+                          label: "Quota bridge access token",
                           type: "password",
                           value: "",
-                          placeholder: tokenInfo.masked ?? "Managed by environment",
+                          placeholder: tokenInfo.masked ?? "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
                           disabled: true,
                           onInput: () => {}
                         });
                       }
                       const controls = [
                         import_solid_js.createComponent(ui.TextInput, {
-                          label: "Quota bridge Bearer token",
+                          label: "Quota bridge access token",
                           type: "password",
                           get value() {
                             return guiState.tokenDraft;
@@ -3512,7 +3512,7 @@ var gui_default = import_gui.Plugin.define({
                 return import_solid_js.createComponent(ui.SettingsRow, {
                   id: "agy-settings-reset",
                   title: "Reset Antigravity settings",
-                  description: overrideCount > 0 ? `Clear ${overrideCount} saved override${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved overrides; currently using built-in defaults.",
+                  description: overrideCount > 0 ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved settings; currently using built-in defaults.",
                   get children() {
                     return import_solid_js.createComponent(ui.Button, {
                       variant: "danger",
@@ -3522,7 +3522,7 @@ var gui_default = import_gui.Plugin.define({
                       onClick: () => {
                         resetAllSettings();
                       },
-                      children: "Reset overrides"
+                      children: "Reset all settings"
                     });
                   }
                 });

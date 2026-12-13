@@ -213,7 +213,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         pauseReasonUnavailable = true;
       }
       if (pauseReasonUnavailable) {
-        return writeJson(res, 503, { error: "Quota bridge paused: quota pause state is unavailable." });
+        return writeJson(res, 503, { error: "Quota bridge paused: could not verify whether a quota cooldown or account block is active." });
       }
       if (typeof pauseReason === "string" && pauseReason.trim()) {
         return writeJson(res, 503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });

@@ -1421,7 +1421,7 @@ describe("status formatting and diagnostics", () => {
     expect(md).toContain("`acp_1234567890abcdef123456`");
     expect(md).toContain("`C:\\tools\\agy.exe`");
     expect(md).toContain("| ACP commands | 9 discovered |");
-    expect(md).toContain("| Quota bridge | active http://127.0.0.1:47921/quota (fallback port) |");
+    expect(md).toContain("| Quota bridge | active http://127.0.0.1:47921/quota (auto port fallback) |");
     expect(md).toContain("`C:\\Program Files\\nodejs\\node.exe` · `C:\\plugin\\src\\code-mode-mcp.mjs`");
     expect(md).toContain("override > agent.model > OpenCode default (non-agy-client)");
     expect(md).toContain("- **Workspace**: `D:\\work\\repo`");
@@ -2849,7 +2849,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(cappedBlockedErr.statusCode).toBe(429);
         expect(cappedBlockedErr.isRetryable).toBe(false);
         expect(cappedBlockedErr.message).toContain("1d remaining");
-        expect(cappedBlockedErr.message).toContain("upstream reset");
+        expect(cappedBlockedErr.message).toContain("quota resets in");
 
         // Switching credentials to a new auth identity clears bucket cooldowns.
         activeMethod = "agent-platform";

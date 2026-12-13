@@ -2,17 +2,17 @@
 
 [![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.5.1%20tested-2563eb?style=flat-square)
 
-Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`agy acp`). This plugin registers the `agy-client` provider and streams Antigravity's native tools, permissions, and compaction directly into OpenCode.
+Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`agy acp`). This plugin registers the `agy-client` provider and streams Antigravity's built-in tools, permissions, and compaction into OpenCode over the Agent Client Protocol (ACP).
 
 ![Antigravity Client in OpenCode Web: selecting a model, streaming Code Mode tools, and checking /agy-quota](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
 
-### Included out of the box
+### Included
 
-- **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external MCP servers until you add them to `codeMode.mcpAllow`.
+- **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external Model Context Protocol (MCP) servers until you add them to `codeMode.mcpAllow`.
 - **OpenCode subagents**: Lets `agy` delegate tasks to your configured non-`agy-client` OpenCode subagents automatically (omitted on Antigravity Orchestrator models).
 - **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`, including explicit permission-gated loading of `autoinvoke: false` skills) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
 - **TUI commands, settings dialog, quota badge, and sidebar panel**: Adds Antigravity actions and an interactive `Antigravity: Settings` dialog to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
-- **Desktop GUI (`./gui-experimental`)**: Adds a native `Antigravity` settings page in OpenCode Desktop Settings, command-palette actions with scrollable status/quota dialogs, and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
+- **Desktop GUI (`./gui-experimental`)**: Adds the `Antigravity` Settings page to OpenCode Desktop, command-palette actions with scrollable status/quota dialogs, and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
 
 ## Requirements
 
@@ -36,7 +36,7 @@ opencode plugin add github:bukanpeneliti/opencode-agy-client#0.7.1
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
 4. Select an `agy-client/*` model.
-5. Run `/agy-status` (or `/agy-status verbose` for binary and bridge paths) and confirm the `agy` CLI status and model catalog look healthy.
+5. Run `/agy-status` (or `/agy-status verbose` for binary and bridge paths) and confirm the status shows connected and the model catalog lists available models.
 
 ![Antigravity Client (ACP) models in OpenCode Settings](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/models.png)
 
@@ -52,7 +52,7 @@ Install and verify opencode-agy-client for me.
 2. Report the exact version, or stop and show me the error if a check fails.
 3. Ask whether I want the npm or GitHub install route, then run `opencode plugin add` for that route.
 4. Restart OpenCode if required, run /connect (or `opencode auth login agy-client`), connect Antigravity Client (ACP), and select Google login (personal, via agy) or another auth method, then select an agy-client/* model and run /agy-status verbose.
-5. Show me the agy binary path, auth source, and model catalog lines from /agy-status verbose so I can confirm all three look healthy.
+5. Show me the agy binary path, auth source, and model catalog lines from /agy-status verbose so I can confirm all three show connected with no alerts.
 6. For optional bridges, ask me which MCP servers to allow.
 7. Open Antigravity Settings in the TUI or Desktop and set the Code Mode MCP Access and ACP MCP Forwarding allowlists with my answers. Leave out example server names from documentation.
 8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an agy-client/* model.
@@ -98,7 +98,7 @@ If an older install still has an `options` block in `opencode.jsonc`, the plugin
   - UI toggles (`gui.*`, `tui.*`), automatic update checks (`updates.autoCheck`), and local quota bridge settings (`quotaBridge.enabled`, `quotaBridge.port`, `quotaBridge.token`) apply immediately without restarting active sessions.
   - Bridge toggles (`codeMode.enabled`, `skills`, `worktrees`), MCP allow/deny lists (`codeMode.mcpAllow`/`mcpDeny`, `mcpForward.*`), and fallback authentication changes apply to new ACP sessions automatically; run `/agy-refresh` (or use the banner action) for active sessions.
 - **Quota bridge token security**: Raw tokens are never returned or displayed after saving; the UI only shows masked status and source (`env`, `storage`, or `none`). When `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` is set in the environment, `quotaBridge.token` is read-only and takes precedence over saved tokens.
-- **Quota bridge port**: `0` (default) uses an automatic ephemeral port. Set a port from `1` to `65535` in Settings to pin it. When `OPENCODE_AGY_QUOTA_BRIDGE_PORT` is set, the port field is read-only and the environment value wins.
+- **Quota bridge port**: `0` (default) uses an automatic OS-assigned port. Set a port from `1` to `65535` in Settings to pin it. When `OPENCODE_AGY_QUOTA_BRIDGE_PORT` is set, the port field is read-only and the environment value wins.
 
 ### Code Mode and MCP servers
 
@@ -108,8 +108,8 @@ Code Mode runs batched read-only scripts in a sandboxed worker and returns compa
 
 Two separate allowlists control which OpenCode MCP servers an `agy` session can reach:
 
-- **Code Mode MCP Access** (`codeMode.mcpAllow`): Exposes OpenCode MCP servers inside the read-only Code Mode sandbox (mutating tools are filtered out automatically). Empty by default.
-- **ACP MCP Forwarding** (`mcpForward.allow`): Passes OpenCode MCP servers directly into Antigravity's native tool loop. Empty by default.
+- **Code Mode MCP Access** (`codeMode.mcpAllow`): Exposes OpenCode MCP servers inside the read-only Code Mode sandbox (tools that modify files or state are filtered out automatically). Empty by default.
+- **ACP MCP Forwarding** (`mcpForward.allow`): Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. Empty by default.
 
 Use the exact MCP server names from your OpenCode config. Leave out servers already configured in `agy` (`agy mcp list`) to avoid duplicate server processes and extra prompt tokens.
 
@@ -159,7 +159,7 @@ Use a new agent name for `agy-client/*` subagents so built-in `explore` and `gen
 
 ### OpenCode skills
 
-OpenCode skills advertised for the current session are exposed automatically through `opencode-skill` (`load`, `list`) and appear as native `Skill` tool calls in OpenCode. Skills configured with `autoinvoke: false` stay hidden from instructions and `list`, and can still be loaded explicitly by ID behind an OpenCode `skill` permission check. Turn off the **Skills bridge** toggle in Antigravity Settings to disable this bridge.
+OpenCode skills advertised for the current session are exposed automatically through `opencode-skill` (`load`, `list`) and appear as standard `Skill` tool calls in OpenCode. Skills configured with `autoinvoke: false` stay hidden from instructions and `list`, and can still be loaded explicitly by ID behind an OpenCode `skill` permission check. Turn off the **Skills bridge** toggle in Antigravity Settings to disable this bridge.
 
 ![Antigravity loading an OpenCode skill via opencode-skill in OpenCode Web](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/skills.gif)
 
@@ -173,7 +173,7 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | **Fallback authentication method** | cached login | Fallback ACP auth method when no OpenCode connection is set: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
 | **Code Mode bridge** | on | Enables the read-only Code Mode sandbox. |
 | **Code Mode MCP Access** | none | OpenCode MCP server names exposed read-only inside Code Mode. |
-| **ACP MCP Forwarding** | none | OpenCode MCP servers passed directly to Antigravity's native tool loop. |
+| **ACP MCP Forwarding** | none | OpenCode MCP servers passed directly to Antigravity's built-in tool loop. |
 | **Skills bridge** | on | Enables `opencode-skill`. |
 | **Worktrees bridge** | on | Enables `opencode-worktree`. |
 | **TUI command palette commands** | on | Shows Antigravity command-palette commands. |
@@ -182,9 +182,9 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | **Desktop command palette commands** | on | Shows Antigravity command-palette commands in OpenCode Desktop. |
 | **Desktop quota pill** | on | Shows the composer quota pill in OpenCode Desktop. |
 | **Automatic update checks** | on | Runs 24-hour background update checks in TUI and Desktop GUI. |
-| **Enable local quota bridge** | on | Serves the loopback HTTP quota bridge (`127.0.0.1/quota`). |
-| **Quota Bridge port** | `0` (Auto) | Fixed port (`1` to `65535`) or `0` for an ephemeral port. Falls back to an ephemeral port on collision. |
-| **Quota bridge Bearer token** | generated | Bearer token (at least 32 characters) for the quota bridge. |
+| **Enable local quota bridge** | on | Serves the HTTP quota bridge on localhost (`127.0.0.1`) at `/quota`. |
+| **Quota Bridge port** | `0` (Auto) | Fixed port (`1` to `65535`) or `0` for an automatic OS-assigned port. Falls back to an automatic OS-assigned port on collision. |
+| **Quota bridge Bearer token** | generated | Access token (HTTP Bearer, at least 32 characters) for the quota bridge. |
 
 </details>
 
@@ -193,11 +193,11 @@ OpenCode skills advertised for the current session are exposed automatically thr
 
 | Variable | Description |
 | --- | --- |
-| `AGY_BIN` | Explicit path to the native `agy` executable (takes precedence over `PATH`). |
+| `AGY_BIN` | Explicit path to the compiled `agy` executable (takes precedence over `PATH`). |
 | `ANTIGRAVITY_ACP_AUTH_METHOD` | Fallback auth method override (the saved fallback authentication setting takes precedence). |
 | `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js `24+` or Bun `1.4+` executable for Code Mode workers. |
-| `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Loopback quota bridge port (`1` to `65535`). Takes precedence over the saved **Quota Bridge port** setting and locks that field read-only. |
-| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Bearer token for the quota bridge. Takes precedence over saved UI settings and locks the token input read-only. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Quota bridge port on localhost (`127.0.0.1`), from `1` to `65535`. Takes precedence over the saved **Quota Bridge port** setting and locks that field read-only. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Access token (HTTP Bearer) for the quota bridge. Takes precedence over saved UI settings and locks the token input read-only. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Forwarded to Code Mode workers when set. |
 
 </details>
@@ -236,7 +236,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 <details>
 <summary>Permissions</summary>
 
-Native Antigravity tools map to OpenCode permissions:
+Antigravity's built-in tools map to OpenCode permissions:
 
 - `read`, `search` -> `read`
 - `edit`, `delete`, `move` -> `edit`
@@ -251,7 +251,7 @@ Bridge tools use dedicated permissions:
 - OpenCode worktrees -> `worktree_list` (`read`), `worktree_create` (`antigravity.opencode_worktree`), `worktree_remove` (`edit`), `session_move` (`antigravity.opencode_session_move`)
 - OpenCode subagents -> `opencode_agy_client.subagent`
 
-Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch`, workspace-scoped `antigravity.opencode_execute`, `skill`, and clean workspace-contained single `shell` commands), and are automatically omitted on `agy.security.warning`, worktree tools, external/sensitive paths, or compound, redirected, and variable-expanded shell commands.
+Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch`, workspace-scoped `antigravity.opencode_execute`, `skill`, and single workspace-contained `shell` commands (without pipes, redirection, or shell expansion)), and are automatically omitted on `agy.security.warning`, worktree tools, external/sensitive paths, or compound, redirected, and variable-expanded shell commands.
 
 </details>
 
@@ -259,22 +259,22 @@ Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch
 <summary>Troubleshooting</summary>
 
 - **`agy` missing or invalid `AGY_BIN`**: Install Antigravity CLI, sign in with `agy`, and add the executable to `PATH` (or set `AGY_BIN` to the executable path).
-- **Windows shim only (`.cmd`, `.bat`, `.ps1`)**: Install the native `agy.exe` on `PATH` or point `AGY_BIN` directly to `agy.exe`.
+- **Windows wrapper script only (`.cmd`, `.bat`, `.ps1`)**: Install the compiled `agy.exe` on `PATH` or point `AGY_BIN` directly to `agy.exe`.
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` for ACP or `1.5.22+` for JSON quota output.
 - **Unknown authentication method warning**: Use `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
 - **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off the **Code Mode bridge** toggle in Antigravity Settings.
 - **Quota port collision (`(fallback port)` in `/agy-status verbose`)**: Change **Quota Bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
-- **Subagent model entitlement errors**: Configure a non-`agy-client` model that your OpenCode provider account is entitled to use.
+- **Subagent model access errors**: Configure a non-`agy-client` model included in your OpenCode provider plan.
 
 </details>
 
 ## Advanced documentation
 
-See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin RPC (`opencode-agy-client/rpc`), TUI badge and sidebar details, Desktop GUI (`./gui-experimental`), pricing and quota cooldown rules, child-process environment filtering, session and bridge internals, and quota bridge security notes.
+See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI badge and sidebar details, Desktop GUI (`./gui-experimental`), pricing and quota cooldown rules, child-process environment filtering, session and bridge internals, and quota bridge security notes.
 
 ## Terms notice
 
-`opencode-agy-client` is a thin ACP client: it spawns the unmodified `agy acp --stdio` binary, keeps Antigravity's default agent, native tools, permissions, and agent loop intact, and adds optional capabilities only through standard ACP `mcpServers`. Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime, and sharing or pooling Antigravity entitlements across users is prohibited. Read the [Antigravity Terms](https://antigravity.google/terms) (Section 6) and [FAQ](https://antigravity.google/docs/faq) for the full policy.
+`opencode-agy-client` is a direct ACP client: it spawns the unmodified `agy acp --stdio` binary, keeps Antigravity's default agent, built-in tools, permissions, and agent loop intact, and adds optional capabilities only through standard ACP `mcpServers`. Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime, and sharing or pooling Antigravity account access across users is prohibited. Read the [Antigravity Terms](https://antigravity.google/terms) (Section 6 of the Terms of Service (ToS)) and [FAQ](https://antigravity.google/docs/faq) for the full policy.
 
 **Personal-login enforcement notice:** Google's automated enforcement can still suspend personal Antigravity accounts due to false positives or policy lag, and Google's appeal process grants only one reinstatement per account. If you use a personal login (`oauth-personal`), avoid running high-concurrency sessions, automated spawn/kill test loops, or other third-party Antigravity bridges or proxies on the same account. To avoid personal-account suspension risk, authenticate with a `Gemini API key` (`gemini-api-key`) or `Vertex AI / Agent Platform (ADC)` (`agent-platform`).
 

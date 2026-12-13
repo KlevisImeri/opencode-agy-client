@@ -480,7 +480,7 @@ export type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
 export type McpServerAccessMode = "default" | "allow" | "deny";
 
 export const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: readonly UiSelectOption<TuiQuotaIndicatorSelectValue>[] = [
-  { value: "auto", label: "Auto (yield to opencode-quota)" },
+  { value: "auto", label: "Auto (hide when opencode-quota is active)" },
   { value: "true", label: "Always show" },
   { value: "false", label: "Hidden" },
 ];
@@ -503,7 +503,7 @@ export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
   {
     id: AGY_SETTINGS_PAGE_ID,
     title: "Antigravity",
-    description: "Configure Antigravity (agy acp) UI surfaces, bridges, MCP allowlists, and quota bridge settings",
+    description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings",
     keywords: "antigravity agy acp plugin settings",
   },
   {
@@ -527,7 +527,7 @@ export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
   {
     id: "agy-tui-sidebar",
     title: "TUI sidebar quota panel",
-    description: "Show Antigravity quota buckets and alerts in the TUI sidebar",
+    description: "Show Antigravity quota groups and alerts in the TUI sidebar",
     keywords: "antigravity agy tui sidebar quota panel",
   },
   {
@@ -587,26 +587,26 @@ export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
   {
     id: "agy-quota-bridge-enabled",
     title: "Enable local quota bridge",
-    description: "Serve structured Antigravity quota over a loopback HTTP bridge for external consumers",
+    description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota",
     keywords: "antigravity agy quotaBridge quota bridge http opencode-quota",
   },
   {
     id: "agy-quota-bridge-token",
-    title: "Quota bridge Bearer token",
-    description: "Manage the optional static Bearer token for the local quota bridge",
+    title: "Quota bridge access token",
+    description: "Manage the optional fixed access token for the local quota bridge",
     keywords: "antigravity agy quotaBridge token secret bearer auth",
   },
   {
     id: "agy-quota-bridge-port",
     title: "Quota bridge port",
-    description: "Pin the local quota bridge to a fixed loopback port, or use an automatic ephemeral port",
-    keywords: "antigravity agy quotaBridge port loopback http fixed ephemeral auto",
+    description: "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port",
+    keywords: "antigravity agy quotaBridge port localhost http fixed auto",
   },
   {
     id: "agy-settings-reset",
     title: "Reset Antigravity settings",
-    description: "Clear saved Antigravity setting overrides and revert to defaults",
-    keywords: "antigravity agy reset defaults overrides clear",
+    description: "Clear saved settings and revert to defaults",
+    keywords: "antigravity agy reset defaults saved clear",
   },
 ];
 
@@ -687,12 +687,12 @@ function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeM
   }
   if (scope === "codeMode") {
     if (server.codemode === false) {
-      parts.push("codemode: false");
+      parts.push("disabled by codemode: false");
     } else if (!server.codeModeEligible) {
-      parts.push("local stdio only");
+      parts.push("requires a local stdio server");
     }
   } else if (!server.forwardEligible) {
-    parts.push("not eligible for forwarding");
+    parts.push("not available for forwarding");
   }
   return parts.join(" · ");
 }
@@ -767,22 +767,22 @@ export function applyMcpServerMode(
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
   const maskedText = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
   if (tokenInfo.readOnly) {
-    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Unset the environment variable to manage the token here.`;
+    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Read-only; unset the environment variable to manage the token here.`;
   }
   if (tokenInfo.configured && tokenInfo.source === "storage") {
-    return `Saved token override${maskedText}. Enter a new token (min ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} chars) to replace it, or clear the override.`;
+    return `Saved token${maskedText}. Enter a new token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) to replace it, or clear it below.`;
   }
-  return `No static token configured (using auto-generated ephemeral token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+  return `No fixed token set (using a temporary per-session token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
 }
 
-/** Formats Quota Bridge port metadata for Desktop Settings. `0` means an automatic ephemeral port. */
+/** Formats Quota Bridge port metadata for Desktop Settings. `0` means an automatic localhost port. */
 export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
-  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (ephemeral)";
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (OS-assigned)";
   if (portInfo.readOnly) {
-    return `Locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Unset the environment variable to manage the port here.`;
+    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
   }
   if (portInfo.source === "storage") {
-    return `Pinned to loopback port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
+    return `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
   }
-  return "Automatic ephemeral loopback port. Enter a port from 1 to 65535 to pin it, or 0 for Auto.";
+  return "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
 }

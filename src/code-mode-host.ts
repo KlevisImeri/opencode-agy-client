@@ -704,18 +704,18 @@ export class CodeModeHost {
   /** Registers a session capability and returns the HTTP MCP entry for `agy acp`. */
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
-    if (this.server.disposed) throw new Error("CodeModeHost has been disposed");
+    if (this.server.disposed) throw new Error("Code Mode server has been shut down");
     if (!fs.existsSync(WORKER_PATH)) {
       throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     }
     const resolvedRoot = path.resolve(this.defaultCwd);
     const resolvedCwd = path.resolve(cwd);
     if (!isPathInsideRoot(resolvedRoot, resolvedCwd)) {
-      throw new Error(`Code Mode cwd is outside the workspace root: ${cwd}`);
+      throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
     if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedCwd)) {
       if (!isPathInsideRoot(fs.realpathSync(resolvedRoot), fs.realpathSync(resolvedCwd))) {
-        throw new Error(`Code Mode cwd is outside the workspace root: ${cwd}`);
+        throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
       }
     }
     if (!this.lastResolvedNodeBinary) {
@@ -747,7 +747,7 @@ export class CodeModeHost {
   }
 
   private assertSessionCapabilityActive(cap: SessionCapability): void {
-    if (this.server.disposed) throw new Error("CodeModeHost has been disposed");
+    if (this.server.disposed) throw new Error("Code Mode server has been shut down");
     const current = this.server.capabilities.get(cap.sessionID);
     if (!current || current.token !== cap.token) throw new Error("Code Mode session was revoked");
   }
@@ -760,7 +760,7 @@ export class CodeModeHost {
     }
     for (const waiter of this.executionWaiters.splice(0)) {
       waiter.cleanup();
-      waiter.reject(new Error("CodeModeHost has been disposed"));
+      waiter.reject(new Error("Code Mode server has been shut down"));
     }
     const serverDispose = this.server.dispose();
     const allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]);
@@ -1329,7 +1329,7 @@ export class CodeModeHost {
     const selectedTargets =
       serverFilter === OPENCODE_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
     if (serverFilter && !includeOpenCode && selectedTargets.length === 0) {
-      throw new Error(`Unknown or unpermitted MCP server: ${serverFilter}`);
+      throw new Error(`Unknown or disallowed MCP server: ${serverFilter}`);
     }
 
     const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [];
@@ -1407,7 +1407,7 @@ export class CodeModeHost {
       throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on namespace "${OPENCODE_NAMESPACE}"${suffix}`);
     }
     const target = this.resolveMcpTargets().find((t) => t.name === serverName);
-    if (!target) throw new Error(`Unknown or unpermitted MCP server: ${serverName}`);
+    if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
     if (!client.allowedNames.has(toolName)) {
@@ -1435,7 +1435,7 @@ export class CodeModeHost {
 
   private acquireExecutionSlot(sessionID: string): Promise<void> {
     if (this.server.disposed) {
-      return Promise.reject(new Error("CodeModeHost has been disposed"));
+      return Promise.reject(new Error("Code Mode server has been shut down"));
     }
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) {
       this.activeExecutions += 1;
@@ -1471,7 +1471,7 @@ export class CodeModeHost {
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal): Promise<unknown> {
-    if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MiB limit");
+    if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MB limit");
     await this.acquireExecutionSlot(cap.sessionID);
     const currentCap = this.server.capabilities.get(cap.sessionID);
     if (
@@ -1613,7 +1613,7 @@ export class CodeModeHost {
         {
           maxBytes: Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024),
           onOverflow: () =>
-            finish(new Error(`Code Mode worker stdout exceeded ${Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024)}-byte line limit`)),
+            finish(new Error(`Code Mode worker output exceeded the ${Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024)}-byte line limit`)),
         },
       );
 

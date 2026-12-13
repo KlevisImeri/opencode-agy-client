@@ -1326,7 +1326,7 @@ export function buildMcpServerPickerItems(
     const eligible = mode === "codeMode" ? server.codeModeEligible : server.forwardEligible;
     const parts: string[] = [server.type, server.status];
     if (!eligible) {
-      parts.push(mode === "codeMode" ? "ineligible for Code Mode" : "ineligible for forwarding");
+      parts.push(mode === "codeMode" ? "not available in Code Mode" : "not available for forwarding");
     }
     items.push({
       name: server.name,
@@ -1371,47 +1371,47 @@ export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo): Quo
   const masked = info.masked || "••••••••";
   if (info.readOnly) {
     return {
-      valueText: `${masked} (env, read-only)`,
-      description: "Read-only: controlled by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN environment variable.",
+      valueText: `${masked} (read-only)`,
+      description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN). Unset the environment variable to manage the token here.",
       canEdit: false,
       canClear: false,
     };
   }
   if (info.source === "storage") {
     return {
-      valueText: `${masked} (override)`,
-      description: "Stored token override. Press Enter to replace (min 32 chars) or clear override below.",
+      valueText: `${masked} (saved)`,
+      description: `Saved token. Press Enter to replace it (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) or clear it below.`,
       canEdit: true,
       canClear: true,
     };
   }
   return {
-    valueText: "Not configured (ephemeral)",
-    description: "Using an auto-generated per-session token. Press Enter to set a persistent token (min 32 chars).",
+    valueText: "Auto (per-session)",
+    description: `Using a temporary per-session token. Press Enter to set a fixed token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters).`,
     canEdit: true,
     canClear: false,
   };
 }
 
-/** Formats Quota Bridge port metadata for TUI display. `0` means an automatic ephemeral port. */
+/** Formats Quota Bridge port metadata for TUI display. `0` means an automatic localhost port. */
 export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo): QuotaBridgePortView {
   if (info.readOnly) {
     return {
-      valueText: `${info.port} (env, read-only)`,
-      description: "Read-only: controlled by OPENCODE_AGY_QUOTA_BRIDGE_PORT environment variable.",
+      valueText: `${info.port} (read-only)`,
+      description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT). Unset the environment variable to manage the port here.",
       canEdit: false,
     };
   }
   if (info.source === "storage") {
     return {
-      valueText: `${info.port} (override)`,
-      description: "Stored port override. Press Enter to change it (1-65535) or clear it to Auto.",
+      valueText: `${info.port} (saved)`,
+      description: "Saved port. Press Enter to change it (1 to 65535) or clear it to Auto.",
       canEdit: true,
     };
   }
   return {
-    valueText: "Auto (ephemeral)",
-    description: "Using an automatic ephemeral loopback port. Press Enter to pin a port from 1 to 65535.",
+    valueText: "Auto (OS-assigned)",
+    description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).",
     canEdit: true,
   };
 }
@@ -1424,7 +1424,7 @@ export function validateQuotaBridgePortInput(
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
   const parsed = Number(trimmed);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    return { ok: false, message: "Quota Bridge port must be an integer from 1 to 65535 (or empty / 0 for Auto)." };
+    return { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
   }
   return { ok: true, port: parsed };
 }
@@ -1471,16 +1471,16 @@ export function formatSettingsError(err: unknown): string {
         : "";
   if (!rawDataMsg && !rawErrMsg) {
     if (code === "token_env_locked") {
-      return "Quota bridge token is locked by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN.";
+      return "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).";
     }
     if (code === "invalid_token") {
       return `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
     }
     if (code === "port_env_locked") {
-      return "Quota bridge port is locked by OPENCODE_AGY_QUOTA_BRIDGE_PORT.";
+      return "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).";
     }
     if (code === "invalid_port") {
-      return "Quota bridge port must be an integer from 1 to 65535 (or 0 / empty for Auto).";
+      return "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).";
     }
     if (code === "invalid_auth_method") {
       return "Invalid authentication method.";
@@ -1550,7 +1550,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
       id: "tui.quotaIndicator",
       label: "Quota indicator",
       value: formatQuotaIndicatorLabel(effective.tui.quotaIndicator),
-      description: "Prompt footer quota badge: Auto yields to opencode-quota, On always shows, Off hides.",
+      description: "Prompt footer quota badge: Auto hides when opencode-quota is active, On always shows, Off hides.",
       overridden: overrides.tui?.quotaIndicator !== undefined,
       cycleable: true,
     },
@@ -1559,7 +1559,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
       id: "tui.sidebar",
       label: "Sidebar quota panel",
       value: formatBooleanLabel(effective.tui.sidebar),
-      description: "Show the Antigravity Quota breakdown panel in the TUI sidebar.",
+      description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
       overridden: overrides.tui?.sidebar !== undefined,
     },
     {
@@ -1645,7 +1645,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
       id: "quotaBridge.enabled",
       label: "Quota HTTP bridge",
       value: formatBooleanLabel(effective.quotaBridge.enabled),
-      description: "Serve local loopback quota-v1 HTTP bridge for external consumers (applies immediately).",
+      description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).",
       overridden: overrides.quotaBridge?.enabled !== undefined,
     },
     {
@@ -1672,9 +1672,9 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     items.push({
       kind: "row",
       id: "quotaBridge.token.clear",
-      label: "Clear Quota Bridge token override",
+      label: "Clear saved quota bridge token",
       value: "Clear",
-      description: "Remove the stored token override and fall back to an ephemeral token.",
+      description: "Remove the saved token and use a temporary per-session token.",
       danger: true,
     });
   }
@@ -1730,9 +1730,9 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     {
       kind: "row",
       id: "reset.all",
-      label: "Reset all overrides",
-      value: hasOverrides ? "Reset" : "No overrides",
-      description: "Revert all runtime settings overrides back to defaults.",
+      label: "Reset all settings",
+      value: hasOverrides ? "Reset" : "No saved settings",
+      description: "Reset all saved settings back to built-in defaults.",
       danger: hasOverrides,
     },
   );

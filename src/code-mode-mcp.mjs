@@ -134,7 +134,7 @@ function assertReadablePath(root, absolute) {
 
 function assertNoColonPath(candidate) {
   const withoutDrivePrefix = String(candidate).replace(/^[A-Za-z]:(?:[\\/]|$)/, "");
-  if (withoutDrivePrefix.includes(":")) throw new Error(`Refusing to access colon/ADS path: ${candidate}`);
+  if (withoutDrivePrefix.includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
 }
 
 async function resolveExistingPath(root, candidate) {
@@ -949,7 +949,7 @@ function startCodeModeWorker() {
         return writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () => process.exit(0));
       }
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) {
-        return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MiB limit" }, () => process.exit(0));
+        return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       }
       const mcpServerNames = Array.isArray(msg.mcpServerNames)
         ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0)

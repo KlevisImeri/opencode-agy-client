@@ -73,8 +73,8 @@ const ACP_WORKFLOW_COMMANDS = [
   { name: "schedule", acpCommand: "schedule", description: "Run an instruction on a recurring schedule or one-time timer (Antigravity ACP)." },
   { name: "teamwork", acpCommand: "teamwork", description: "Invoke a team of Antigravity agents for large projects (Antigravity ACP)." },
   { name: "learn", acpCommand: "learn", description: "Reflect on recent successes or corrections to capture reusable skills or rules (Antigravity ACP)." },
-  { name: "boost", acpCommand: "boost", description: "Invoke the Boost multi-agent orchestrator for complex tasks (Antigravity ACP)." },
-  { name: "swarm", acpCommand: "swarm", description: "Run a parallel Antigravity agent swarm (Preview & Quota Heavy, Antigravity ACP)." },
+  { name: "boost", acpCommand: "boost", description: "Run Antigravity's multi-agent workflow for complex tasks (Antigravity ACP)." },
+  { name: "swarm", acpCommand: "swarm", description: "Run parallel Antigravity agents (Preview, uses high quota; Antigravity ACP)." },
 ] as const;
 
 interface CatalogModelReference {
@@ -507,7 +507,11 @@ export default Plugin.define({
         });
         editor.method.update({
           integrationID: ACP_PROVIDER_ID,
-          method: { id: "agent-platform", type: "external", label: "Vertex AI / Agent Platform (ADC)" },
+          method: {
+            id: "agent-platform",
+            type: "external",
+            label: "Vertex AI / Agent Platform (Application Default Credentials)",
+          },
         });
       });
       const migration = await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }));
@@ -803,7 +807,7 @@ export default Plugin.define({
       await ctx.command.transform((editor: any) => {
         editor.add({
           name: "agy-status",
-          description: "Show opencode-agy-client runtime, session, and bridge status (pass 'verbose' for diagnostics).",
+          description: "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).",
           execute: async (input: any) => {
             await bridge.resolveAuth().catch(() => {});
             const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim());
@@ -815,7 +819,7 @@ export default Plugin.define({
         });
         editor.add({
           name: "agy-quota",
-          description: "Show formatted Antigravity model quota from agy usage.",
+          description: "Show Antigravity model quota from agy usage.",
           execute: async (input: any) => {
             const result = await fetchAndBroadcastQuota();
             const output = result.ok
@@ -831,7 +835,7 @@ export default Plugin.define({
           description: "Refresh the current session's Antigravity ACP session while preserving OpenCode chat history.",
           execute: async (input: any) => {
             if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
-            await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).");
+            await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
           },
         });
         for (const cmd of ACP_WORKFLOW_COMMANDS) {

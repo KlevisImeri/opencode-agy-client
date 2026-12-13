@@ -1104,7 +1104,7 @@ try {
   const autoCheckRow = rowByTitle(initialLayout, "Updates", "Automatic update checks");
   const quotaBridgeRow = rowByTitle(initialLayout, "Quota Bridge", "Enable local quota bridge");
   const quotaPortRow = rowByTitle(initialLayout, "Quota Bridge", "Quota bridge port");
-  const quotaTokenRow = rowByTitle(initialLayout, "Quota Bridge", "Quota bridge Bearer token");
+  const quotaTokenRow = rowByTitle(initialLayout, "Quota Bridge", "Quota bridge access token");
   const resetRow = rowByTitle(initialLayout, "Reset", "Reset Antigravity settings");
   const noMcpRow = rowByTitle(initialLayout, "Code Mode MCP Access", "No OpenCode MCP servers detected");
   const defaults = settingsSnapshotRaw.effective;
@@ -1116,11 +1116,11 @@ try {
     autoCheckRow?.children?.checked === true &&
     quotaBridgeRow?.children?.checked === true &&
     typeof quotaPortRow?.description === "string" &&
-    quotaPortRow.description.includes("Automatic ephemeral loopback port") &&
+    quotaPortRow.description.includes("Automatic localhost port") &&
     typeof quotaTokenRow?.description === "string" &&
-    quotaTokenRow.description.includes("No static token configured") &&
+    quotaTokenRow.description.includes("No fixed token set") &&
     typeof resetRow?.description === "string" &&
-    resetRow.description.includes("No saved overrides") &&
+    resetRow.description.includes("No saved settings") &&
     Boolean(noMcpRow) &&
     defaults.gui.quotaPill === true &&
     defaults.skills === true &&
@@ -1294,7 +1294,7 @@ try {
     const layout = renderSettings();
     const portRow = rowByTitle(layout, "Quota Bridge", "Quota bridge port");
     const pillRow = rowByTitle(layout, "Desktop & TUI", "Desktop quota pill");
-    return Boolean(portRow?.description?.includes("Automatic ephemeral loopback port")) && pillRow?.children?.checked === true;
+    return Boolean(portRow?.description?.includes("Automatic localhost port")) && pillRow?.children?.checked === true;
   }, 20_000);
   check("settingsResetRenderOk", resetRenderOk, {
     sectionTitles: sectionTitles(renderSettings()),

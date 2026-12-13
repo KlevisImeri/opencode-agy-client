@@ -302,10 +302,10 @@ export class WorktreeBridgeHost {
   }
 
   private assertCapabilityActive(cap: WorktreeSessionCapability): void {
-    if (this.httpServer.disposed) throw new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been disposed`);
+    if (this.httpServer.disposed) throw new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been shut down`);
     const current = this.httpServer.capabilities.get(cap.sessionID);
     if (!current || current.token !== cap.token) {
-      throw new Error("OpenCode worktree session capability was revoked");
+      throw new Error("OpenCode worktree session access was revoked");
     }
   }
 

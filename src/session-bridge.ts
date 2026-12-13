@@ -443,7 +443,7 @@ function formatQuotaHaltedPrefix(options: {
   const cooldownText = formatCooldownDuration(cooldownSec);
   const verb = fromStreamNotice ? "Antigravity halted this turn" : "Antigravity halted";
   if (classification.kind === "unavailable") {
-    return `${verb}: model unavailable or zero quota on the ${bucket} bucket (${cooldownText} cooldown). Switch to another model or configure an API key via /connect:`;
+    return `${verb}: model unavailable or zero quota for the ${bucket} model group (${cooldownText} cooldown). Switch to another model or configure an API key via /connect:`;
   }
   if (classification.kind === "allowance") {
     if (classification.retrySeconds !== undefined) {
@@ -452,16 +452,16 @@ function formatQuotaHaltedPrefix(options: {
         resetText === cooldownText
           ? `resets in ${resetText}`
           : `resets in ${resetText}; ${cooldownText} cooldown`;
-      return `${verb} on a ${bucket} quota limit (${timing}). Switch to a model in another quota bucket or switch credentials via /connect:`;
+      return `${verb} on a ${bucket} quota limit (${timing}). Switch to a model in another quota group or switch accounts via /connect:`;
     }
-    return `${verb} on a ${bucket} quota limit (${cooldownText} cooldown). Switch to a model in another quota bucket or wait for the quota window to reset:`;
+    return `${verb} on a ${bucket} quota limit (${cooldownText} cooldown). Switch to a model in another quota group or wait for the quota window to reset:`;
   }
   if (classification.retrySeconds !== undefined) {
     const retryText = formatCooldownDuration(classification.retrySeconds);
     const timing =
       retryText === cooldownText
         ? `${cooldownText} cooldown`
-        : `${cooldownText} cooldown; upstream retry in ${retryText}`;
+        : `${cooldownText} cooldown; retry in ${retryText}`;
     return `${verb} on a ${bucket} rate limit (${timing}):`;
   }
   return `${verb} on a ${bucket} rate limit (${cooldownText} cooldown):`;
@@ -473,7 +473,7 @@ function formatCircuitOpenMessage(
 ): string {
   const remainingText = formatCooldownDuration(Math.max(1, Math.ceil((cooldown.until - nowMs) / 1000)));
   if (cooldown.bucket === "global") {
-    return `Antigravity global cooldown active (${remainingText} remaining) after upstream API error (${cooldown.reason}).`;
+    return `Antigravity global cooldown active (${remainingText} remaining) after an Antigravity API error (${cooldown.reason}).`;
   }
   if (cooldown.kind === "unavailable") {
     return `Antigravity ${cooldown.bucket} cooldown active (${remainingText} remaining): model unavailable or zero quota (${cooldown.reason}). Switch to another model or configure an API key via /connect.`;
@@ -481,11 +481,11 @@ function formatCircuitOpenMessage(
   if (cooldown.kind === "allowance") {
     const cappedSuffix =
       cooldown.retrySeconds !== undefined && cooldown.retrySeconds > COOLDOWN_MAX_MS / 1000
-        ? `; upstream reset ${formatCooldownDuration(cooldown.retrySeconds)}`
+        ? `; quota resets in ${formatCooldownDuration(cooldown.retrySeconds)}`
         : "";
-    return `Antigravity ${cooldown.bucket} quota cooldown active (${remainingText} remaining${cappedSuffix}) after upstream error (${cooldown.reason}). Switch to a model in another quota bucket or switch credentials via /connect.`;
+    return `Antigravity ${cooldown.bucket} quota cooldown active (${remainingText} remaining${cappedSuffix}) after an Antigravity error (${cooldown.reason}). Switch to a model in another quota group or switch accounts via /connect.`;
   }
-  return `Antigravity ${cooldown.bucket} cooldown active (${remainingText} remaining) after upstream API error (${cooldown.reason}).`;
+  return `Antigravity ${cooldown.bucket} cooldown active (${remainingText} remaining) after an Antigravity API error (${cooldown.reason}).`;
 }
 
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
@@ -2977,7 +2977,7 @@ export class AgySessionBridge {
       return {
         kind: "cooldown",
         untilMs: g.until,
-        message: `Antigravity global cooldown active (${formatCooldownDuration(Math.ceil((g.until - now) / 1000))} remaining) after upstream API error (${g.reason}).`,
+        message: `Antigravity global cooldown active (${formatCooldownDuration(Math.ceil((g.until - now) / 1000))} remaining) after an Antigravity API error (${g.reason}).`,
       };
     }
     return { kind: "none" };

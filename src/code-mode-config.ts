@@ -159,14 +159,14 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
   const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
   if (!trimmed) return os.tmpdir();
   if (trimmed.includes("\0")) {
-    throw new Error("Refusing MCP server cwd containing null bytes");
+    throw new Error("Refusing MCP server working directory containing null bytes");
   }
   const candidate = path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
     : baseDir
       ? path.resolve(baseDir, trimmed)
       : (() => {
-          throw new Error(`MCP server cwd must be an absolute path: ${trimmed}`);
+          throw new Error(`MCP server working directory must be an absolute path: ${trimmed}`);
         })();
   const isSensitive = (targetPath: string): boolean =>
     isSensitiveResource(targetPath) ||
