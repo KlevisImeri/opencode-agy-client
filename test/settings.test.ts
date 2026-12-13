@@ -6,7 +6,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 
 import plugin from "../src/index.js";
-import { QUOTA_BRIDGE_TOKEN_ENV } from "../src/quota-bridge.js";
+import { isValidQuotaBridgeToken, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge } from "../src/quota-bridge.js";
 import { AGY_RPC_EVENT_TYPES, AgyRpc } from "../src/rpc.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
 import {
@@ -571,6 +571,125 @@ describe("server settings persistence and RPC handlers", () => {
       await harness.cleanup();
     }
   });
+
+  test("a saved authMethod override of \"\" wins over opencode.jsonc authMethod at startup", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    const harness = await setupMockPlugin({
+      options: { authMethod: "gemini-api-key", quotaBridge: { enabled: false } },
+      initialStorage: { "opencode-agy-client:settings:v1": { authMethod: "" } },
+    });
+    try {
+      const snap = await harness.callRpc("getSettings");
+      expect(snap.effective.authMethod).toBe("");
+      expect(snap.overrides.authMethod).toBe("");
+
+      const status = await harness.callRpc("status", { verbose: true });
+      expect(status.summary).toContain("cached-login");
+      expect(status.summary).not.toContain("gemini-api-key");
+    } finally {
+      await harness.cleanup();
+      if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevAcpAuth !== undefined) process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
+    }
+  });
+
+  test("emits settings_changed and bumps updatedAt when a patch adds an override that matches the base value", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const harness = await setupMockPlugin({
+      options: { quotaBridge: { enabled: false }, tui: { sidebar: true } },
+    });
+    try {
+      const before = await harness.callRpc("getSettings");
+      expect(before.effective.tui.sidebar).toBe(true);
+      expect(before.overrides.tui).toBeUndefined();
+      const emittedBefore = harness.emittedEvents.filter((event) => event.type === "settings_changed").length;
+
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const res = await harness.callRpc("updateSettings", { tui: { sidebar: true } });
+      expect(res.changedKeys).toEqual([]);
+      expect(res.requiresRefresh).toBe(false);
+      expect(res.effective.tui.sidebar).toBe(true);
+      expect(res.overrides.tui).toEqual({ sidebar: true });
+      expect(res.updatedAt).toBeGreaterThan(before.updatedAt);
+
+      const emitted = harness.emittedEvents.filter((event) => event.type === "settings_changed");
+      expect(emitted.length).toBe(emittedBefore + 1);
+      expect(emitted.at(-1)?.payload.overrides.tui).toEqual({ sidebar: true });
+
+      const repeated = await harness.callRpc("updateSettings", { tui: { sidebar: true } });
+      expect(repeated.updatedAt).toBe(res.updatedAt);
+      expect(harness.emittedEvents.filter((event) => event.type === "settings_changed").length).toBe(emittedBefore + 1);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+});
+
+describe("quotaBridge.token strict validation and env-lock alignment", () => {
+  test("rejects padded, whitespace-only, and short tokens in config, storage, and update patches", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const valid = "v".repeat(40);
+    const padded = `  ${valid}  `;
+
+    expect(isValidQuotaBridgeToken(valid)).toBe(true);
+    expect(isValidQuotaBridgeToken("v".repeat(31))).toBe(false);
+    expect(isValidQuotaBridgeToken(" ".repeat(40))).toBe(false);
+    expect(isValidQuotaBridgeToken(padded)).toBe(false);
+    expect(isValidQuotaBridgeToken(`${valid}  `)).toBe(false);
+    expect(isValidQuotaBridgeToken(undefined)).toBe(false);
+
+    expect(parseBasePluginSettings({ quotaBridge: { token: padded } }).configQuotaToken).toBeUndefined();
+    expect(parseBasePluginSettings({ quotaBridge: { token: valid } }).configQuotaToken).toBe(valid);
+    expect(sanitizeStoredOverrides({ quotaBridge: { token: padded } }).quotaBridge).toBeUndefined();
+    expect(sanitizeStoredOverrides({ quotaBridge: { token: valid } }).quotaBridge).toEqual({ token: valid });
+
+    const paddedPatch = applyPatchToOverrides({}, { quotaBridge: { token: padded } }, () => undefined);
+    expect(paddedPatch.ok).toBe(false);
+    if (!paddedPatch.ok) {
+      expect(paddedPatch.code).toBe("invalid_token");
+    }
+    const whitespacePatch = applyPatchToOverrides({}, { quotaBridge: { token: " ".repeat(40) } }, () => undefined);
+    expect(whitespacePatch.ok).toBe(false);
+    if (!whitespacePatch.ok) {
+      expect(whitespacePatch.code).toBe("invalid_token");
+    }
+    const validPatch = applyPatchToOverrides({}, { quotaBridge: { token: valid } }, () => undefined);
+    expect(validPatch.ok).toBe(true);
+    if (validPatch.ok) {
+      expect(validPatch.next.quotaBridge).toEqual({ token: valid });
+    }
+
+    const state = resolveQuotaBridgeTokenState(parseBasePluginSettings({ quotaBridge: { token: padded } }), {}, undefined);
+    expect(state.info).toEqual({ configured: false, source: "none", readOnly: false });
+    expect(state.effectiveToken).toBeUndefined();
+  });
+
+  test("a short or padded OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is ignored instead of locking quotaBridge.token", async () => {
+    const storageToken = "s".repeat(40);
+    for (const envValue of ["short-env-token", `${"e".repeat(40)}  `, " ".repeat(40)]) {
+      process.env[QUOTA_BRIDGE_TOKEN_ENV] = envValue;
+      const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+      try {
+        const snap = await harness.callRpc("getSettings");
+        expect(snap.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
+
+        const updated = await harness.callRpc("updateSettings", { quotaBridge: { token: storageToken } });
+        expect(isRpcError(updated)).toBe(false);
+        expect(updated.quotaBridgeToken).toEqual({
+          configured: true,
+          source: "storage",
+          readOnly: false,
+          masked: "••••••••ssss",
+        });
+      } finally {
+        await harness.cleanup();
+      }
+    }
+  });
 });
 
 describe("AgySessionBridge.updateRuntimeConfig", () => {
@@ -770,3 +889,193 @@ propTest(
     .example([undefined, undefined, "c".repeat(28) + "9876"])
     .example([undefined, undefined, undefined]),
 );
+
+function quotaErrorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+describe("AgyQuotaBridge pause gate, error callback, and closed suppression", () => {
+  const BRIDGE_TEST_TOKEN = "t".repeat(40);
+  const MISSING_BINARY_SENTINEL = ["__nonexistent", "binary", "for", "quota-bridge", "test__"].join("_");
+
+  async function withMissingBinary<T>(run: () => Promise<T>): Promise<T> {
+    const previous = process.env.AGY_BIN;
+    process.env.AGY_BIN = MISSING_BINARY_SENTINEL;
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.AGY_BIN;
+      } else {
+        process.env.AGY_BIN = previous;
+      }
+    }
+  }
+
+  function authorize(): { readonly headers: Record<string, string> } {
+    return { headers: { Authorization: `Bearer ${BRIDGE_TEST_TOKEN}` } };
+  }
+
+  test("fails closed with an HTTP 503 pause when getQuotaPauseReason throws synchronously", async () => {
+    let versionCalls = 0;
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => {
+        versionCalls += 1;
+        return "1.6.0";
+      },
+      getQuotaPauseReason: () => {
+        throw new Error("pause state unavailable");
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      const body = (await res.json()) as { error?: string };
+      expect(res.status).toBe(503);
+      expect(body.error).toContain("paused");
+      expect(versionCalls).toBe(0);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("fails closed with an HTTP 503 pause when getQuotaPauseReason rejects asynchronously", async () => {
+    let versionCalls = 0;
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => {
+        versionCalls += 1;
+        return "1.6.0";
+      },
+      getQuotaPauseReason: async () => {
+        throw new Error("pause state unavailable");
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      expect(res.status).toBe(503);
+      expect(versionCalls).toBe(0);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("reports quota fetch failures through onQuotaError and survives a throwing callback", async () => {
+    const errors: unknown[] = [];
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => undefined,
+      getQuotaPauseReason: () => undefined,
+      onQuotaError: (err) => {
+        errors.push(err);
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    try {
+      await withMissingBinary(async () => {
+        const res = await fetch(handle.url, authorize());
+        expect(res.status).toBe(502);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(errors.length).toBe(1);
+        expect(quotaErrorText(errors[0]).length).toBeGreaterThan(0);
+      });
+    } finally {
+      await handle.close();
+    }
+
+    const throwingHandle = await startAgyQuotaBridge({
+      getAgyVersion: () => undefined,
+      getQuotaPauseReason: () => undefined,
+      onQuotaError: () => {
+        throw new Error("callback exploded");
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    try {
+      await withMissingBinary(async () => {
+        const res = await fetch(throwingHandle.url, authorize());
+        expect(res.status).toBe(502);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    } finally {
+      await throwingHandle.close();
+    }
+  });
+
+  test("re-reads the live authMethod getter on every quota request", async () => {
+    const getterCalls: Array<string | undefined> = [];
+    let currentMethod: string | undefined = "oauth-personal";
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => undefined,
+      authMethod: "oauth-business",
+      getAuthMethod: () => {
+        getterCalls.push(currentMethod);
+        return currentMethod;
+      },
+      getQuotaPauseReason: () => undefined,
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    try {
+      await withMissingBinary(async () => {
+        const first = await fetch(handle.url, authorize());
+        expect(first.status).toBe(502);
+        currentMethod = "gemini-api-key";
+        const second = await fetch(handle.url, authorize());
+        expect(second.status).toBe(502);
+        expect(getterCalls).toEqual(["oauth-personal", "gemini-api-key"]);
+      });
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("suppresses onQuotaError once the bridge is closed", async () => {
+    const errors: unknown[] = [];
+    let pauseCalls = 0;
+    let releasePause: () => void = () => {};
+    const pauseGate = new Promise<void>((resolve) => {
+      releasePause = resolve;
+    });
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => undefined,
+      getQuotaPauseReason: async () => {
+        pauseCalls += 1;
+        await pauseGate;
+        return undefined;
+      },
+      onQuotaError: (err) => {
+        errors.push(err);
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+      cacheTtlMs: 0,
+    });
+    await withMissingBinary(async () => {
+      const pending = fetch(handle.url, authorize()).catch(() => undefined);
+      for (let i = 0; i < 200 && pauseCalls === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(pauseCalls).toBe(1);
+      await handle.close();
+      releasePause();
+      await pending;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(errors).toEqual([]);
+    });
+  });
+});

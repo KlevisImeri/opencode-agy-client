@@ -38,6 +38,7 @@ import {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   resolveActiveBlockForBadge,
+  resolveLocalAutoCheckOption,
   resolveTuiOptions,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
@@ -286,6 +287,38 @@ describe("structured RPC events and block state helpers", () => {
       kind: "none",
       message: "agy binary not found",
     });
+
+    // A structured `kind: "none"` payload must still let the message fall back to ToS/cooldown classification.
+    expect(
+      extractBlockStateFromRpcError({
+        type: "quota_failed",
+        message: "Account disabled for violation of Terms of Service",
+        data: { kind: "none", message: "quota request failed" },
+      }),
+    ).toEqual({
+      kind: "tos_disabled",
+      message: "Account disabled for violation of Terms of Service",
+    });
+    expect(
+      extractBlockStateFromRpcError({
+        type: "quota_failed",
+        message: "Antigravity global cooldown active (55s remaining)",
+        data: { kind: "none", message: "Antigravity global cooldown active (55s remaining)" },
+      }),
+    ).toEqual({
+      kind: "cooldown",
+      message: "Antigravity global cooldown active (55s remaining)",
+    });
+    expect(
+      extractBlockStateFromRpcError({
+        type: "quota_failed",
+        message: "agy usage timed out",
+        data: { kind: "none", message: "agy usage timed out" },
+      }),
+    ).toEqual({
+      kind: "none",
+      message: "agy usage timed out",
+    });
   });
 
   test("formatQuotaBadge gives cooldown/ToS alerts priority over stale cached quota and hides expired cooldowns", () => {
@@ -429,6 +462,22 @@ describe("structured RPC events and block state helpers", () => {
 });
 
 describe("plugin update helpers", () => {
+  test("resolveLocalAutoCheckOption honors opencode.jsonc updates.autoCheck before getSettings returns", () => {
+    expect(resolveLocalAutoCheckOption({ updates: { autoCheck: false } })).toBe(false);
+    expect(resolveLocalAutoCheckOption({ updates: { autoCheck: true }, tui: { sidebar: false } })).toBe(true);
+    expect(resolveLocalAutoCheckOption({ updates: {} })).toBeUndefined();
+    expect(resolveLocalAutoCheckOption({ updates: "no" })).toBeUndefined();
+    expect(resolveLocalAutoCheckOption({})).toBeUndefined();
+    expect(resolveLocalAutoCheckOption(undefined)).toBeUndefined();
+    expect(resolveLocalAutoCheckOption(false)).toBeUndefined();
+
+    // The local option decides the cold-start auto-check gate on its own.
+    expect(shouldRunAutoUpdateCheck({ autoCheck: resolveLocalAutoCheckOption({ updates: { autoCheck: false } }) }, 1_000)).toBe(
+      false,
+    );
+    expect(shouldRunAutoUpdateCheck({ autoCheck: resolveLocalAutoCheckOption({}) }, 1_000)).toBe(true);
+  });
+
   test("findAgyPluginInstall detects package, local, other, and missing entries across { data } or arrays", () => {
     expect(
       findAgyPluginInstall({
@@ -733,9 +782,17 @@ describe("TUI settings helpers", () => {
       message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
     });
     const validSecret = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
-    expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
+    expect(validateQuotaBridgeTokenInput(validSecret)).toEqual({
       ok: true,
       token: validSecret,
+    });
+    expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
+      ok: false,
+      message: "Quota Bridge token must not contain leading or trailing whitespace.",
+    });
+    expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH))).toEqual({
+      ok: false,
+      message: "Quota Bridge token must not contain leading or trailing whitespace.",
     });
 
     expect(

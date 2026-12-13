@@ -643,10 +643,13 @@ describe("GUI pure helpers", () => {
     }
 
     const validToken = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
-    expect(validateQuotaBridgeTokenInput(`  ${validToken}  `)).toEqual({
+    expect(validateQuotaBridgeTokenInput(validToken)).toEqual({
       ok: true,
       token: validToken,
     });
+    expect(validateQuotaBridgeTokenInput(`  ${validToken}`).ok).toBe(false);
+    expect(validateQuotaBridgeTokenInput(`${validToken}  `).ok).toBe(false);
+    expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH)).ok).toBe(false);
 
     expect(formatSettingsError({ data: { code: "token_env_locked" } })).toContain(
       "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
@@ -1464,6 +1467,165 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     if (typeof bgCleanup === "function") bgCleanup();
     updateAbort.abort();
     if (typeof updateCleanup === "function") updateCleanup();
+
+    // 6. A late quota reply must not clear a newer cooldown block (monotonic sequence guard)
+    const seqAbort = new AbortController();
+    const seqData = makeMockData();
+    const seqToasts: any[] = [];
+    const seqCommands: any[] = [];
+    const seqPills: any[] = [];
+    const seqMemory = new Map<string, any>();
+    let seqRelease: () => void = () => {};
+    let seqGate: Promise<void> | undefined;
+    const seqError = {
+      type: "quota_failed",
+      message: "agy usage timed out",
+      data: { kind: "none", message: "agy usage timed out" },
+    };
+    const seqClient = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        status: async () => ({ summary: "seq status", markdown: "seq status", block: { kind: "none" } }),
+        quota: async () => {
+          const gate = seqGate;
+          seqGate = undefined;
+          if (gate) await gate;
+          throw seqError;
+        },
+        reset: async () => ({ reset: true }),
+        events: { on: () => () => {} },
+      }),
+    };
+    const seqSession = {
+      id: "ses_seq",
+      key: "seq\nses_seq",
+      directory: "D:\\seq\\repo",
+      location: { directory: "D:\\seq\\repo" },
+      server: { id: "seq", connected: true, client: seqClient, data: seqData },
+    };
+    const seqScreen = { composer: { model: () => ({ providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" }) } };
+    const seqCleanup = pluginDef.setup({
+      ...ctx,
+      signal: seqAbort.signal,
+      client: seqClient,
+      sessions: { current: () => seqSession, list: () => [seqSession] },
+      screen: { current: () => seqScreen },
+      servers: {
+        list: () => ["seq"],
+        get: (id: string) =>
+          id === "seq" ? { id: "seq", connected: true, client: seqClient, data: seqData } : undefined,
+      },
+      storage: {
+        memory: (key: string, { initial }: { initial: any }) => {
+          if (!seqMemory.has(key)) seqMemory.set(key, structuredClone(initial));
+          const store = seqMemory.get(key);
+          return [store, (mutate: (draft: any) => void) => mutate(store)] as const;
+        },
+      },
+      toast: {
+        show: (opts: unknown) => {
+          seqToasts.push(opts);
+          return { dismiss: () => {} };
+        },
+      },
+      add: (registry: any, item: any) => {
+        if (registry === CommandToken) seqCommands.push(item);
+        if (registry === ComposerPillToken) seqPills.push(item);
+        return () => {};
+      },
+    });
+    await flushReactive();
+    expect(seqData.listeners.has(AGY_RPC_EVENT_TYPES.stateChanged)).toBe(true);
+    expect(seqCommands.map((c) => readCommand(c).title)[2]).toBe("Antigravity: Show quota");
+
+    let releaseSeqGate: () => void = () => {};
+    seqGate = new Promise<void>((resolve) => {
+      releaseSeqGate = resolve;
+    });
+    const seqQuotaRun = readCommand(seqCommands[2]).run();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const seqCooldownUntil = Date.now() + 120_000;
+    seqData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      kind: "cooldown",
+      untilMs: seqCooldownUntil,
+      message: "Antigravity global cooldown active",
+    });
+    expect(seqMemory.get("agy-quota-state-v2").blocks.seq).toEqual({
+      kind: "cooldown",
+      untilMs: seqCooldownUntil,
+      message: "Antigravity global cooldown active",
+    });
+    releaseSeqGate();
+    await seqQuotaRun;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(seqMemory.get("agy-quota-state-v2").blocks.seq).toEqual({
+      kind: "cooldown",
+      untilMs: seqCooldownUntil,
+      message: "Antigravity global cooldown active",
+    });
+    expect(seqMemory.get("agy-quota-state-v2").alerts.seq).toBe("Antigravity global cooldown active");
+    expect(seqPills[0].show({ session: seqSession, screen: seqScreen }).label).toContain("AGY paused");
+    seqAbort.abort();
+    if (typeof seqCleanup === "function") seqCleanup();
+
+    // 7. opencode.jsonc updates.autoCheck: false wins over a stored autoCheck: true on cold start
+    const localAutoAbort = new AbortController();
+    const localAutoCalls: string[] = [];
+    const localAutoToasts: any[] = [];
+    const localAutoPrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const localAutoCleanup = pluginDef.setup({
+      ...ctx,
+      options: { updates: { autoCheck: false } },
+      signal: localAutoAbort.signal,
+      stores: {
+        updatePrefs: {
+          get value() {
+            return localAutoPrefs;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => {
+            mutate(localAutoPrefs);
+          },
+          set: (next: any) => {
+            Object.assign(localAutoPrefs, next);
+          },
+        },
+      },
+      client: {
+        plugin: {
+          list: async () => {
+            localAutoCalls.push("list");
+            return { data: [] };
+          },
+          check: async () => {
+            localAutoCalls.push("check");
+            return { data: [] };
+          },
+          update: async () => {
+            localAutoCalls.push("update");
+          },
+        },
+        rpc: () => ({}),
+      },
+      sessions: { current: () => undefined, list: () => [] },
+      screen: { current: () => undefined },
+      toast: {
+        show: (opts: unknown) => {
+          localAutoToasts.push(opts);
+          return { dismiss: () => {} };
+        },
+      },
+      add: () => () => {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1650));
+    expect(localAutoCalls).toEqual([]);
+    expect(localAutoToasts).toEqual([]);
+    localAutoAbort.abort();
+    if (typeof localAutoCleanup === "function") localAutoCleanup();
 
     // gui: false disables command and pill registration
     const disabledCommands: any[] = [];

@@ -569,7 +569,7 @@ function isBlockActive(block, nowMs = Date.now()) {
 }
 function extractBlockStateFromRpcError(err) {
   const message = formatRpcError(err);
-  if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind)) {
+  if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind) && err.data.kind !== "none") {
     const untilMs = typeof err.data.untilMs === "number" && Number.isFinite(err.data.untilMs) && err.data.untilMs > 0 ? err.data.untilMs : undefined;
     return {
       kind: err.data.kind,
@@ -809,6 +809,24 @@ function formatRpcError(err) {
   const line = normalizeSingleLine(message);
   return line || "Antigravity request failed.";
 }
+function createQuotaSequenceGuard() {
+  let seq = 0;
+  return {
+    next() {
+      seq += 1;
+      return seq;
+    },
+    isLatest(candidate) {
+      return candidate > 0 && candidate === seq;
+    },
+    invalidate() {
+      seq += 1;
+    },
+    current() {
+      return seq;
+    }
+  };
+}
 function subscribeServerReconnect(data, onReconnect) {
   if (typeof data?.on !== "function")
     return () => {};
@@ -950,6 +968,12 @@ function findAgyPluginInstall(plugins) {
     };
   }
   return { kind: "not_found" };
+}
+function resolveLocalAutoCheckOption(rawOptions) {
+  if (!isRecord(rawOptions))
+    return;
+  const updates = isRecord(rawOptions.updates) ? rawOptions.updates : undefined;
+  return updates && typeof updates.autoCheck === "boolean" ? updates.autoCheck : undefined;
 }
 function shouldRunAutoUpdateCheck(prefs, nowMs = Date.now(), intervalMs = UPDATE_CHECK_INTERVAL_MS) {
   if (prefs?.autoCheck === false)
@@ -1260,14 +1284,19 @@ function parseSettingsChangedEvent(raw) {
   };
 }
 function validateQuotaBridgeTokenInput(raw) {
-  const trimmed = raw.trim();
-  if (trimmed.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
+  if (raw !== raw.trim()) {
+    return {
+      ok: false,
+      message: "Quota Bridge token must not contain leading or trailing whitespace."
+    };
+  }
+  if (raw.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
     return {
       ok: false,
       message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`
     };
   }
-  return { ok: true, token: trimmed };
+  return { ok: true, token: raw };
 }
 function extractSettingsErrorCode(err) {
   if (!isRecord(err))
@@ -1891,8 +1920,9 @@ var gui_default = import_gui.Plugin.define({
         tokenDraft: ""
       }
     });
-    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const fallbackUpdatePrefs = { autoCheck: resolveLocalAutoCheckOption(ctx.options) ?? true, lastCheckedAt: 0 };
     const updatePrefsStore = ctx.stores?.updatePrefs;
+    let autoCheckOverride = resolveLocalAutoCheckOption(ctx.options);
     let updateStatus = "idle";
     let autoUpdateTimer;
     function setUpdateStatus(next) {
@@ -1904,13 +1934,15 @@ var gui_default = import_gui.Plugin.define({
     function getUpdatePrefs() {
       const value = updatePrefsStore?.value;
       return {
-        autoCheck: typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck,
+        autoCheck: autoCheckOverride ?? (typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck),
         lastCheckedAt: typeof value?.lastCheckedAt === "number" && Number.isFinite(value.lastCheckedAt) ? value.lastCheckedAt : fallbackUpdatePrefs.lastCheckedAt
       };
     }
     function setUpdatePrefs(patch) {
-      if (typeof patch.autoCheck === "boolean")
+      if (typeof patch.autoCheck === "boolean") {
+        autoCheckOverride = patch.autoCheck;
         fallbackUpdatePrefs.autoCheck = patch.autoCheck;
+      }
       if (typeof patch.lastCheckedAt === "number")
         fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
       if (patch.autoCheck === false && autoUpdateTimer !== undefined) {
@@ -1935,6 +1967,7 @@ var gui_default = import_gui.Plugin.define({
     }
     const lastQuotaFetchByServer = new Map;
     const lastClientByServer = new Map;
+    const quotaSeq = createQuotaSequenceGuard();
     let stopActiveSubscription;
     let stopActiveSettingsSubscription;
     let activeSettingsConnection;
@@ -1965,6 +1998,7 @@ var gui_default = import_gui.Plugin.define({
       });
     }
     function applyServerBlock(serverId, block) {
+      quotaSeq.invalidate();
       updateGuiState((draft) => {
         draft.blocks ??= {};
         draft.alerts ??= {};
@@ -2346,13 +2380,16 @@ var gui_default = import_gui.Plugin.define({
     async function runQuota(targetSession) {
       const title = "Antigravity Quota";
       const target = resolveTarget(targetSession, ctx.signal);
+      const seq = quotaSeq.next();
       try {
         const raw = await target.client.rpc(AgyRpc).quota({}, target.options);
         if (ctx.signal.aborted)
           return;
         const res = parseQuotaResponse(raw);
         const now = Date.now();
-        applyServerQuota(target.serverId, res.entries, now, "manual");
+        if (quotaSeq.isLatest(seq)) {
+          applyServerQuota(target.serverId, res.entries, now, "manual");
+        }
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
         const opened = Boolean(ctx.ui?.Code) && openScrollableModal({
           title,
@@ -2369,7 +2406,9 @@ var gui_default = import_gui.Plugin.define({
       } catch (err) {
         if (ctx.signal.aborted)
           return;
-        applyServerError(target.serverId, err);
+        if (quotaSeq.isLatest(seq)) {
+          applyServerError(target.serverId, err);
+        }
         ctx.toast.show({
           title,
           description: formatRpcError(err),
@@ -2635,8 +2674,11 @@ var gui_default = import_gui.Plugin.define({
         ...parsed.directory ? { location: { directory: parsed.directory } } : {},
         ...combinedSignal ? { signal: combinedSignal } : {}
       } : undefined;
+      const seq = quotaSeq.next();
       try {
         const raw = await serverClient.rpc(AgyRpc).quota({}, options);
+        if (combinedSignal?.aborted || !quotaSeq.isLatest(seq))
+          return;
         const res = parseQuotaResponse(raw);
         const now = Date.now();
         lastQuotaFetchByServer.set(parsed.serverId, now);
@@ -2652,7 +2694,7 @@ var gui_default = import_gui.Plugin.define({
           updatedAt: now
         };
       } catch (err) {
-        if (!combinedSignal?.aborted) {
+        if (!combinedSignal?.aborted && quotaSeq.isLatest(seq)) {
           applyServerError(parsed.serverId, err);
         }
         throw err;
@@ -2699,6 +2741,7 @@ var gui_default = import_gui.Plugin.define({
         onQuotaUpdated: (payload) => {
           if (subController.signal.aborted)
             return;
+          quotaSeq.next();
           applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
         },
         onStateChanged: (block) => {

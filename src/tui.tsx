@@ -22,6 +22,7 @@ import {
   isSettingsCommandReachable,
   moveSelectableIndex,
   parseBlockState,
+  resolveLocalAutoCheckOption,
   resolveTuiOptions,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
@@ -79,9 +80,10 @@ export default Plugin.define({
     let disposed = false;
     const quotaSeq = createQuotaSequenceGuard();
 
+    const localAutoCheck = resolveLocalAutoCheckOption(context.options);
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", {
       initial: {
-        autoCheck: true,
+        autoCheck: localAutoCheck ?? true,
         lastCheckedAt: 0,
       },
     });
@@ -157,6 +159,7 @@ export default Plugin.define({
     }
 
     function applyBlockState(block: AgyBlockState): void {
+      quotaSeq.invalidate();
       updateQuotaState((draft) => {
         if (block.kind === "none") {
           draft.block = undefined;
@@ -234,10 +237,15 @@ export default Plugin.define({
       if (latestSettings) {
         applySettingsSnapshot(latestSettings);
       }
-      const block = parseBlockState(status?.block);
-      if (block) {
-        applyBlockState(block);
-        if (isBlockActive(block, Date.now())) return;
+      if (status === undefined) {
+        // The status RPC failed, so the existing block state stays authoritative.
+        if (isBlockActive(quotaState.block, Date.now())) return;
+      } else {
+        const block = parseBlockState(status?.block);
+        if (block) {
+          applyBlockState(block);
+          if (isBlockActive(block, Date.now())) return;
+        }
       }
       if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) {
         await refreshQuota({ force: true });

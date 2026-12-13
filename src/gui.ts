@@ -51,6 +51,7 @@ import {
 } from "./gui-helpers.js";
 import {
   countSettingsOverrides,
+  createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
   formatQuotaDialogMessage,
   formatRpcError,
@@ -60,6 +61,7 @@ import {
   parseBlockState,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  resolveLocalAutoCheckOption,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
@@ -131,8 +133,9 @@ export default Plugin.define({
       },
     });
 
-    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
+    const fallbackUpdatePrefs = { autoCheck: resolveLocalAutoCheckOption(ctx.options) ?? true, lastCheckedAt: 0 };
     const updatePrefsStore = ctx.stores?.updatePrefs;
+    let autoCheckOverride: boolean | undefined = resolveLocalAutoCheckOption(ctx.options);
     let updateStatus: PluginUpdateStatus = "idle";
     let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -146,7 +149,9 @@ export default Plugin.define({
     function getUpdatePrefs(): PluginUpdatePrefs {
       const value = updatePrefsStore?.value;
       return {
-        autoCheck: typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck,
+        autoCheck:
+          autoCheckOverride ??
+          (typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck),
         lastCheckedAt:
           typeof value?.lastCheckedAt === "number" && Number.isFinite(value.lastCheckedAt)
             ? value.lastCheckedAt
@@ -155,7 +160,10 @@ export default Plugin.define({
     }
 
     function setUpdatePrefs(patch: Partial<PluginUpdatePrefs>): void {
-      if (typeof patch.autoCheck === "boolean") fallbackUpdatePrefs.autoCheck = patch.autoCheck;
+      if (typeof patch.autoCheck === "boolean") {
+        autoCheckOverride = patch.autoCheck;
+        fallbackUpdatePrefs.autoCheck = patch.autoCheck;
+      }
       if (typeof patch.lastCheckedAt === "number") fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
       if (patch.autoCheck === false && autoUpdateTimer !== undefined) {
         clearTimeout(autoUpdateTimer);
@@ -179,6 +187,7 @@ export default Plugin.define({
 
     const lastQuotaFetchByServer = new Map<string, number>();
     const lastClientByServer = new Map<string, unknown>();
+    const quotaSeq = createQuotaSequenceGuard();
     let stopActiveSubscription: (() => void) | undefined;
     let stopActiveSettingsSubscription: (() => void) | undefined;
     let activeSettingsConnection: GuiServerConnection | undefined;
@@ -217,6 +226,7 @@ export default Plugin.define({
     }
 
     function applyServerBlock(serverId: string, block: AgyBlockState): void {
+      quotaSeq.invalidate();
       updateGuiState((draft) => {
         draft.blocks ??= {};
         draft.alerts ??= {};
@@ -648,12 +658,15 @@ export default Plugin.define({
     async function runQuota(targetSession?: MountedSession): Promise<void> {
       const title = "Antigravity Quota";
       const target = resolveTarget(targetSession, ctx.signal);
+      const seq = quotaSeq.next();
       try {
         const raw = await target.client.rpc(AgyRpc).quota({}, target.options);
         if (ctx.signal.aborted) return;
         const res = parseQuotaResponse(raw);
         const now = Date.now();
-        applyServerQuota(target.serverId, res.entries, now, "manual");
+        if (quotaSeq.isLatest(seq)) {
+          applyServerQuota(target.serverId, res.entries, now, "manual");
+        }
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
         const opened =
           Boolean(ctx.ui?.Code) &&
@@ -671,7 +684,9 @@ export default Plugin.define({
         }
       } catch (err) {
         if (ctx.signal.aborted) return;
-        applyServerError(target.serverId, err);
+        if (quotaSeq.isLatest(seq)) {
+          applyServerError(target.serverId, err);
+        }
         ctx.toast.show({
           title,
           description: formatRpcError(err),
@@ -986,8 +1001,10 @@ export default Plugin.define({
                 ...(combinedSignal ? { signal: combinedSignal } : {}),
               }
             : undefined;
+        const seq = quotaSeq.next();
         try {
           const raw = await serverClient.rpc(AgyRpc).quota({}, options);
+          if (combinedSignal?.aborted || !quotaSeq.isLatest(seq)) return undefined;
           const res = parseQuotaResponse(raw);
           const now = Date.now();
           lastQuotaFetchByServer.set(parsed.serverId, now);
@@ -1003,7 +1020,7 @@ export default Plugin.define({
             updatedAt: now,
           } satisfies GuiQuotaSnapshot;
         } catch (err) {
-          if (!combinedSignal?.aborted) {
+          if (!combinedSignal?.aborted && quotaSeq.isLatest(seq)) {
             applyServerError(parsed.serverId, err);
           }
           throw err;
@@ -1053,6 +1070,7 @@ export default Plugin.define({
         const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
           onQuotaUpdated: (payload) => {
             if (subController.signal.aborted) return;
+            quotaSeq.next();
             applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
           },
           onStateChanged: (block) => {

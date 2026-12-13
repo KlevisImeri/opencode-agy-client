@@ -10,6 +10,7 @@ interface App {
   readonly sockets: Set<net.Socket>;
   readonly prevAgyBin: string | undefined;
   globalBlocked: boolean;
+  pauseThrows: boolean;
   unblockedGrants: number;
   fetchCalledWhileBlocked: number;
   closeStarted: boolean;
@@ -20,6 +21,7 @@ interface App {
 
 interface Snap {
   readonly globalBlocked: boolean;
+  readonly pauseThrows: boolean;
   readonly fetchCalledWhileBlocked: number;
   readonly closeStarted: boolean;
   readonly firstCloseDone: boolean;
@@ -34,6 +36,7 @@ type Act =
   | { readonly op: "reqBadOrigin" }
   | { readonly op: "reqWrongMethod" }
   | { readonly op: "toggleGlobalBlock" }
+  | { readonly op: "togglePauseThrow" }
   | { readonly op: "reqAuthorized" }
   | { readonly op: "close" };
 
@@ -43,11 +46,14 @@ type Reply =
   | { readonly op: "reqBadOrigin"; readonly status: number | "err" }
   | { readonly op: "reqWrongMethod"; readonly status: number | "err" }
   | { readonly op: "toggleGlobalBlock"; readonly globalBlocked: boolean }
+  | { readonly op: "togglePauseThrow"; readonly pauseThrows: boolean }
   | {
       readonly op: "reqAuthorized";
       readonly status: number | "err";
       readonly blockedBefore: boolean;
       readonly blockedAfter: boolean;
+      readonly pauseThrowsBefore: boolean;
+      readonly pauseThrowsAfter: boolean;
     }
   | { readonly op: "close"; readonly timedOut: boolean };
 
@@ -60,6 +66,7 @@ const quotaHost = host<App, Act, Reply, Snap>({
       sockets: new Set(),
       prevAgyBin,
       globalBlocked: false,
+      pauseThrows: false,
       unblockedGrants: 0,
       fetchCalledWhileBlocked: 0,
       closeStarted: false,
@@ -77,6 +84,9 @@ const quotaHost = host<App, Act, Reply, Snap>({
         return "1.6.0";
       },
       getQuotaPauseReason: () => {
+        if (app.pauseThrows) {
+          throw new Error("pause state unavailable");
+        }
         if (app.globalBlocked) {
           return "Antigravity global cooldown active (55s remaining) after upstream API error (PERMISSION_DENIED).";
         }
@@ -139,16 +149,35 @@ const quotaHost = host<App, Act, Reply, Snap>({
       app.globalBlocked = !app.globalBlocked;
       return { op: "toggleGlobalBlock", globalBlocked: app.globalBlocked };
     }
+    if (a.op === "togglePauseThrow") {
+      app.pauseThrows = !app.pauseThrows;
+      return { op: "togglePauseThrow", pauseThrows: app.pauseThrows };
+    }
     if (a.op === "reqAuthorized") {
       const blockedBefore = app.globalBlocked;
+      const pauseThrowsBefore = app.pauseThrows;
       try {
         const res = await fetch(app.handle.url, {
           headers: { Authorization: `Bearer ${VALID_TOKEN}` },
         });
         await res.text().catch(() => {});
-        return { op: "reqAuthorized", status: res.status, blockedBefore, blockedAfter: app.globalBlocked };
+        return {
+          op: "reqAuthorized",
+          status: res.status,
+          blockedBefore,
+          blockedAfter: app.globalBlocked,
+          pauseThrowsBefore,
+          pauseThrowsAfter: app.pauseThrows,
+        };
       } catch {
-        return { op: "reqAuthorized", status: "err", blockedBefore, blockedAfter: app.globalBlocked };
+        return {
+          op: "reqAuthorized",
+          status: "err",
+          blockedBefore,
+          blockedAfter: app.globalBlocked,
+          pauseThrowsBefore,
+          pauseThrowsAfter: app.pauseThrows,
+        };
       }
     }
     const isSecond = app.closeStarted;
@@ -173,6 +202,7 @@ const quotaHost = host<App, Act, Reply, Snap>({
   observe(app): Snap {
     return {
       globalBlocked: app.globalBlocked,
+      pauseThrows: app.pauseThrows,
       fetchCalledWhileBlocked: app.fetchCalledWhileBlocked,
       closeStarted: app.closeStarted,
       firstCloseDone: app.firstCloseDone,
@@ -207,6 +237,7 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
       choice({ op: "reqBadOrigin" }, 2),
       choice({ op: "reqWrongMethod" }, 2),
       choice({ op: "toggleGlobalBlock" }, 3),
+      choice({ op: "togglePauseThrow" }, 3),
       choice({ op: "reqAuthorized" }, 4),
       choice({ op: "close" }, 2),
     ];
@@ -229,7 +260,23 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
       assert(ok, "wrong-method-returns-405", `expected 405 (or err during close), got ${reply.status}`);
     }
     if (sent.action.op === "reqAuthorized" && reply.op === "reqAuthorized") {
-      if (reply.blockedBefore && reply.blockedAfter) {
+      if (reply.pauseThrowsBefore && reply.pauseThrowsAfter) {
+        const ok = snap.closeStarted ? reply.status === 503 || reply.status === "err" : reply.status === 503;
+        assert(
+          ok,
+          "throwing-pause-provider-fails-closed",
+          `expected 503 while getQuotaPauseReason threw, got ${reply.status}`,
+        );
+      } else if (reply.pauseThrowsBefore !== reply.pauseThrowsAfter) {
+        const ok = snap.closeStarted
+          ? reply.status === 503 || reply.status === 502 || reply.status === "err"
+          : reply.status === 503 || reply.status === 502;
+        assert(
+          ok,
+          "pause-provider-toggle-returns-503-or-502",
+          `expected 503 or 502 during pause-provider toggle, got ${reply.status}`,
+        );
+      } else if (reply.blockedBefore && reply.blockedAfter) {
         const ok = snap.closeStarted ? reply.status === 503 || reply.status === "err" : reply.status === 503;
         assert(ok, "global-block-returns-503", `expected 503 while globally blocked, got ${reply.status}`);
       } else if (!reply.blockedBefore && !reply.blockedAfter) {
