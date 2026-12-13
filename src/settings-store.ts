@@ -7,7 +7,7 @@ import {
   type McpForwardOptions,
 } from "./code-mode-config.js";
 import { resolveGuiOptions } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
+import { isValidQuotaBridgeToken, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
 import type {
   AgyAuthMethodSetting,
   AgyAvailableMcpServer,
@@ -286,8 +286,7 @@ export function parseBasePluginSettings(rawOpts: Record<string, any>): BasePlugi
   const normalizedCodeMode = normalizeCodeModeOptions(rawCodeMode);
   const rawMcpForward = isPlainRecord(rawOpts.mcpForward) ? rawOpts.mcpForward : undefined;
   const rawQuotaBridge = isPlainRecord(rawOpts.quotaBridge) ? rawOpts.quotaBridge : undefined;
-  const configQuotaToken =
-    typeof rawQuotaBridge?.token === "string" && rawQuotaBridge.token.length >= 32 ? rawQuotaBridge.token : undefined;
+  const configQuotaToken = isValidQuotaBridgeToken(rawQuotaBridge?.token) ? rawQuotaBridge.token : undefined;
   const authMethod = normalizeAuthMethodValue(rawOpts.authMethod) ?? "";
 
   return {
@@ -334,7 +333,7 @@ export function sanitizeStoredOverrides(raw: unknown): StoredSettingsOverrides {
     const sanitized = sanitizeSpecValue(spec, candidate);
     if (sanitized !== undefined) writeSpecValue(out, spec, sanitized);
   }
-  if (isPlainRecord(raw.quotaBridge) && typeof raw.quotaBridge.token === "string" && raw.quotaBridge.token.length >= 32) {
+  if (isPlainRecord(raw.quotaBridge) && isValidQuotaBridgeToken(raw.quotaBridge.token)) {
     if (!isPlainRecord(out.quotaBridge)) out.quotaBridge = {};
     out.quotaBridge.token = raw.quotaBridge.token;
   }
@@ -354,6 +353,14 @@ export function pruneEmptyOverrides(overrides: StoredSettingsOverrides): StoredS
   return next as StoredSettingsOverrides;
 }
 
+/**
+ * Compares two stored override trees after pruning, so a semantic no-op patch
+ * (same effective value, unchanged overrides) does not trigger a settings event.
+ */
+export function areStoredOverridesEqual(a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean {
+  return JSON.stringify(pruneEmptyOverrides(a)) === JSON.stringify(pruneEmptyOverrides(b));
+}
+
 export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettingsOverrides {
   const out: Record<string, any> = {};
   for (const spec of SETTING_FIELDS) {
@@ -361,7 +368,7 @@ export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettin
     if (val !== undefined) writeSpecValue(out, spec, cloneSpecValue(spec, val));
   }
   const token = overrides.quotaBridge?.token;
-  if (typeof token === "string" && token.length >= 32) {
+  if (isValidQuotaBridgeToken(token)) {
     if (!isPlainRecord(out.quotaBridge)) out.quotaBridge = {};
     out.quotaBridge.hasTokenOverride = true;
   }
@@ -414,7 +421,7 @@ export function resolveQuotaBridgeTokenState(
     };
   }
   const storedToken = overrides.quotaBridge?.token;
-  if (typeof storedToken === "string" && storedToken.length >= 32) {
+  if (isValidQuotaBridgeToken(storedToken)) {
     return {
       info: {
         configured: true,
@@ -425,7 +432,7 @@ export function resolveQuotaBridgeTokenState(
       effectiveToken: storedToken,
     };
   }
-  if (typeof base.configQuotaToken === "string" && base.configQuotaToken.length >= 32) {
+  if (isValidQuotaBridgeToken(base.configQuotaToken)) {
     return {
       info: {
         configured: true,
@@ -493,11 +500,12 @@ export function applyPatchToOverrides(
       if (sectionPatch.token === null || sectionPatch.token === "") {
         if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge.token;
       } else if (typeof sectionPatch.token === "string") {
-        if (sectionPatch.token.length < 32) {
+        if (!isValidQuotaBridgeToken(sectionPatch.token)) {
           return {
             ok: false,
             code: "invalid_token",
-            message: "quotaBridge.token must be at least 32 characters (or empty/null to clear).",
+            message:
+              "quotaBridge.token must be at least 32 characters with no surrounding whitespace (or empty/null to clear).",
           };
         }
         if (!isPlainRecord(next.quotaBridge)) next.quotaBridge = {};

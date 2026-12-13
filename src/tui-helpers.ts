@@ -172,7 +172,7 @@ export function isBlockActive(block: AgyBlockState | undefined, nowMs = Date.now
  */
 export function extractBlockStateFromRpcError(err: unknown): AgyBlockState {
   const message = formatRpcError(err);
-  if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind)) {
+  if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind) && err.data.kind !== "none") {
     const untilMs =
       typeof err.data.untilMs === "number" && Number.isFinite(err.data.untilMs) && err.data.untilMs > 0
         ? err.data.untilMs
@@ -772,6 +772,16 @@ export function findAgyPluginInstall(plugins: unknown): AgyPluginInstallInfo {
 }
 
 /**
+ * Reads `updates.autoCheck` from the raw plugin options so cold starts honor
+ * `opencode.jsonc` before (or without) a successful `getSettings` reply.
+ */
+export function resolveLocalAutoCheckOption(rawOptions: unknown): boolean | undefined {
+  if (!isRecord(rawOptions)) return undefined;
+  const updates = isRecord(rawOptions.updates) ? rawOptions.updates : undefined;
+  return updates && typeof updates.autoCheck === "boolean" ? updates.autoCheck : undefined;
+}
+
+/**
  * Returns `true` when client-side automatic update checks are enabled and the 24-hour
  * cooldown window since `lastCheckedAt` has elapsed.
  */
@@ -1357,14 +1367,19 @@ export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo): Quo
 export function validateQuotaBridgeTokenInput(
   raw: string,
 ): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
-  const trimmed = raw.trim();
-  if (trimmed.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
+  if (raw !== raw.trim()) {
+    return {
+      ok: false,
+      message: "Quota Bridge token must not contain leading or trailing whitespace.",
+    };
+  }
+  if (raw.length < QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
     return {
       ok: false,
       message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
     };
   }
-  return { ok: true, token: trimmed };
+  return { ok: true, token: raw };
 }
 
 /** Extracts a structured `AgySettingsErrorCode` from a `settings_error` RPC rejection, if present. */

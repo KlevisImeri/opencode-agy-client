@@ -32,6 +32,7 @@ interface QuotaV1Response {
 interface AgyQuotaBridgeOptions {
   readonly getAgyVersion: () => string | undefined;
   readonly authMethod?: string;
+  readonly getAuthMethod?: () => string | undefined;
   readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }>;
   readonly getQuotaPauseReason?: (authIdentity?: string) => string | undefined | Promise<string | undefined>;
   readonly onQuotaFetched?: (payload: {
@@ -39,6 +40,7 @@ interface AgyQuotaBridgeOptions {
     readonly text: string;
     readonly updatedAt: number;
   }) => void | Promise<void>;
+  readonly onQuotaError?: (err: unknown) => void | Promise<void>;
   readonly cwd?: string;
   readonly port?: number;
   readonly token?: string;
@@ -118,10 +120,18 @@ function listenOnce(server: Server, port: number): Promise<void> {
   });
 }
 
+/**
+ * Returns `true` for a Quota Bridge token that the bridge accepts: at least 32 characters
+ * with no surrounding whitespace, so padded and whitespace-only values are rejected.
+ */
+export function isValidQuotaBridgeToken(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 32 && value === value.trim();
+}
+
 function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean } {
-  if (typeof optionsToken === "string" && optionsToken.length >= 32) return { token: optionsToken, wroteEnvToken: false };
+  if (isValidQuotaBridgeToken(optionsToken)) return { token: optionsToken, wroteEnvToken: false };
   const fromEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  if (typeof fromEnv === "string" && fromEnv.length >= 32) return { token: fromEnv, wroteEnvToken: false };
+  if (isValidQuotaBridgeToken(fromEnv)) return { token: fromEnv, wroteEnvToken: false };
   const token = randomBytes(32).toString("hex");
   process.env[QUOTA_BRIDGE_TOKEN_ENV] = token;
   return { token, wroteEnvToken: true };
@@ -149,6 +159,8 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     }
   };
 
+  let closed = false;
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
     if (!isLoopbackHostHeader(req.headers.host)) return writeJson(res, 403, { error: "Forbidden host" });
@@ -169,7 +181,8 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     if (pathname !== "/quota") return writeJson(res, 404, { error: "Not found" });
     if (req.method !== "GET") return writeJson(res, 405, { error: "Method not allowed" });
 
-    let authMethod = options.authMethod;
+    const liveAuthMethod = typeof options.getAuthMethod === "function" ? options.getAuthMethod() : undefined;
+    let authMethod = liveAuthMethod ?? options.authMethod;
     let apiKey: string | undefined;
     let authIdentity: string | undefined;
     if (typeof options.resolveAuth === "function") {
@@ -181,7 +194,16 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       }
     }
     if (typeof options.getQuotaPauseReason === "function") {
-      const pauseReason = await Promise.resolve(options.getQuotaPauseReason(authIdentity)).catch(() => undefined);
+      let pauseReason: string | undefined;
+      let pauseReasonUnavailable = false;
+      try {
+        pauseReason = await options.getQuotaPauseReason(authIdentity);
+      } catch {
+        pauseReasonUnavailable = true;
+      }
+      if (pauseReasonUnavailable) {
+        return writeJson(res, 503, { error: "Quota bridge paused: quota pause state is unavailable." });
+      }
       if (typeof pauseReason === "string" && pauseReason.trim()) {
         return writeJson(res, 503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });
       }
@@ -199,18 +221,31 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         return writeJson(res, 503, { error: "No quota buckets returned by agy usage" });
       }
       const payload = toQuotaV1Payload(snapshot.buckets);
-      if (typeof options.onQuotaFetched === "function") {
-        const text = formatAgyQuotaBuckets(snapshot.buckets);
-        void Promise.resolve(
-          options.onQuotaFetched({
-            entries: payload.entries,
-            text,
-            updatedAt: Date.now(),
-          }),
-        ).catch(() => {});
+      const onFetched = options.onQuotaFetched;
+      if (typeof onFetched === "function" && !closed) {
+        const fetched = {
+          entries: payload.entries,
+          text: formatAgyQuotaBuckets(snapshot.buckets),
+          updatedAt: Date.now(),
+        };
+        void (async () => {
+          if (closed) return;
+          try {
+            await onFetched(fetched);
+          } catch {}
+        })();
       }
       return writeJson(res, 200, payload);
     } catch (err) {
+      const onError = options.onQuotaError;
+      if (typeof onError === "function" && !closed) {
+        void (async () => {
+          if (closed) return;
+          try {
+            await onError(err);
+          } catch {}
+        })();
+      }
       return writeJson(res, 502, {
         error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined),
       });
@@ -243,7 +278,6 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const address = server.address();
   const boundPort = address && typeof address === "object" ? address.port : requestedPort;
 
-  let closed = false;
   let closePromise: Promise<void> | undefined;
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;

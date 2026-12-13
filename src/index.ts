@@ -4,6 +4,7 @@ import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
 import {
+  isValidQuotaBridgeToken,
   QUOTA_BRIDGE_TOKEN_ENV,
   startAgyQuotaBridge,
   toQuotaV1Payload,
@@ -37,6 +38,7 @@ import {
 import {
   applyPatchToOverrides,
   applyResetToOverrides,
+  areStoredOverridesEqual,
   buildAvailableMcpServers,
   createSettingsMutationQueue,
   diffEffectiveSettings,
@@ -330,7 +332,7 @@ export default Plugin.define({
     };
 
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
-      authMethod: effectiveSettings.authMethod || (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
+      authMethod: effectiveSettings.authMethod || undefined,
       codeMode: toBridgeCodeModeOptions(effectiveSettings),
       mcpForward: toBridgeMcpForwardOptions(effectiveSettings),
       getOpenCodeMcpServers: () => openCodeMcpServers,
@@ -367,7 +369,7 @@ export default Plugin.define({
     }
     if (quotaBridgeRaw && quotaBridgeRaw.token !== undefined) {
       const t = quotaBridgeRaw.token;
-      if (typeof t !== "string" || t.length < 32) {
+      if (!isValidQuotaBridgeToken(t)) {
         bridge.addStartupWarning("quota bridge", "Invalid quotaBridge.token; ignoring it and using the default token resolution.");
       }
     }
@@ -376,7 +378,7 @@ export default Plugin.define({
     let appliedQuotaBridgeExplicitToken: string | undefined;
     const getExternalEnvQuotaToken = (): string | undefined => {
       const raw = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      if (typeof raw !== "string" || !raw.trim()) return undefined;
+      if (!isValidQuotaBridgeToken(raw)) return undefined;
       if (quotaBridgeHandle?.wroteEnvToken && raw === quotaBridgeHandle.token) return undefined;
       return raw;
     };
@@ -415,6 +417,7 @@ export default Plugin.define({
         const handle = await startAgyQuotaBridge({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: effectiveSettings.authMethod || undefined,
+          getAuthMethod: () => effectiveSettings.authMethod || undefined,
           resolveAuth: async () => {
             const auth = await bridge.resolveAuth();
             return { authMethod: auth.method, apiKey: auth.apiKey, identity: auth.identity };
@@ -846,11 +849,13 @@ export default Plugin.define({
       const nextEffective = mergeEffectiveSettings(baseSettings, nextOverrides);
       const nextToken = resolveQuotaBridgeTokenState(baseSettings, nextOverrides, externalEnvToken).effectiveToken;
       const changedKeys = diffEffectiveSettings(prevEffective, nextEffective, prevToken, nextToken);
+      const overridesChanged = !areStoredOverridesEqual(storedOverrides, nextOverrides);
+      const snapshotChanged = changedKeys.length > 0 || overridesChanged;
 
       await persistOverrides(nextOverrides);
       storedOverrides = nextOverrides;
       effectiveSettings = nextEffective;
-      if (changedKeys.length > 0) {
+      if (snapshotChanged) {
         settingsUpdatedAt = Date.now();
       }
 
@@ -869,7 +874,7 @@ export default Plugin.define({
       }
 
       const snapshot = await buildCurrentSettingsSnapshot();
-      if (changedKeys.length > 0) {
+      if (snapshotChanged) {
         await rpcRegistration?.events
           .emit("settings_changed", {
             ...snapshot,
