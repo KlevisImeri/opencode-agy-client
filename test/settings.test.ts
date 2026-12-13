@@ -6,6 +6,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 
 import plugin from "../src/index.js";
+import { clearAgyQuotaCache, fetchAgyQuotaStructured } from "../src/binary.js";
 import { isValidQuotaBridgeToken, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge } from "../src/quota-bridge.js";
 import { AGY_RPC_EVENT_TYPES, AgyRpc } from "../src/rpc.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
@@ -1077,5 +1078,109 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(errors).toEqual([]);
     });
+  });
+});
+
+describe("TOS-5: agy usage failures trip the server breaker", () => {
+  const QUOTA_429_FAILURE = "RESOURCE_EXHAUSTED (code 429) Individual quota reached";
+  const TOS_403_FAILURE = "PERMISSION_DENIED (code 403): account disabled in this account for violation of Terms of Service";
+
+  async function withFakeAgyBinary<T>(run: () => Promise<T>): Promise<T> {
+    const previous = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.AGY_BIN;
+      } else {
+        process.env.AGY_BIN = previous;
+      }
+    }
+  }
+
+  // Seeds the real `agy usage` failure cache through the documented usage-runner seam, so the
+  // plugin's unmodified quota fetch path throws this message without spawning a process.
+  async function primeAgyUsageFailure(message: string): Promise<void> {
+    clearAgyQuotaCache();
+    await fetchAgyQuotaStructured({
+      cacheTtlMs: 0,
+      failureCacheTtlMs: 60_000,
+      usageRunner: async () => {
+        throw new Error(message);
+      },
+    }).catch(() => {});
+  }
+
+  test("an agy usage 429 failure through rpc.quota trips the breaker and returns the cooldown block", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+    try {
+      await withFakeAgyBinary(async () => {
+        await primeAgyUsageFailure(QUOTA_429_FAILURE);
+        const res = await harness.callRpc("quota");
+        expect(isRpcError(res)).toBe(true);
+        if (!isRpcError(res)) return;
+        expect(res.name).toBe("quota_failed");
+        expect(res.message).toContain("RESOURCE_EXHAUSTED");
+        expect(res.data.kind).toBe("cooldown");
+        expect(typeof res.data.untilMs).toBe("number");
+        expect(res.data.untilMs).toBeGreaterThan(Date.now());
+
+        const status = await harness.callRpc("status", { verbose: true });
+        expect(status.block.kind).toBe("cooldown");
+      });
+    } finally {
+      await harness.cleanup();
+      clearAgyQuotaCache();
+    }
+  });
+
+  test("an agy usage 403 ToS-disabled failure through rpc.quota returns the tos_disabled block", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: false } } });
+    try {
+      await withFakeAgyBinary(async () => {
+        await primeAgyUsageFailure(TOS_403_FAILURE);
+        const res = await harness.callRpc("quota");
+        expect(isRpcError(res)).toBe(true);
+        if (!isRpcError(res)) return;
+        expect(res.name).toBe("quota_failed");
+        expect(res.message).toContain("Terms of Service");
+        expect(res.data.kind).toBe("tos_disabled");
+        expect(res.data.untilMs).toBeUndefined();
+      });
+    } finally {
+      await harness.cleanup();
+      clearAgyQuotaCache();
+    }
+  });
+
+  test("a quota-bridge 429 failure trips the breaker through onQuotaError", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const token = "z".repeat(32) + "5150";
+    const harness = await setupMockPlugin({ options: { quotaBridge: { enabled: true, port: 0, token } } });
+    try {
+      await withFakeAgyBinary(async () => {
+        await primeAgyUsageFailure(QUOTA_429_FAILURE);
+        const status = await harness.callRpc("status", { verbose: true });
+        const url = status.summary.match(/http:\/\/127\.0\.0\.1:\d+\/quota/)?.[0];
+        expect(typeof url).toBe("string");
+        if (!url) return;
+
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        expect(res.status).toBe(502);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        const quota = await harness.callRpc("quota");
+        expect(isRpcError(quota)).toBe(true);
+        if (!isRpcError(quota)) return;
+        expect(quota.data.kind).toBe("cooldown");
+        expect(quota.message).toContain("global cooldown");
+      });
+    } finally {
+      await harness.cleanup();
+      clearAgyQuotaCache();
+    }
   });
 });

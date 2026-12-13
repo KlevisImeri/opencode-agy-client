@@ -424,6 +424,13 @@ export default Plugin.define({
           },
           getQuotaPauseReason: (identity) => bridge.checkGlobalBlockReason(identity),
           onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
+          onQuotaError: async (err) => {
+            const auth = await bridge.resolveAuth().catch(() => undefined);
+            bridge.recordUsageFailure(err, {
+              authMethod: auth?.method ?? (effectiveSettings.authMethod || undefined),
+              apiKey: auth?.apiKey,
+            });
+          },
           port: quotaBridgePort,
           token: desiredExplicitToken,
         });
@@ -682,11 +689,12 @@ export default Plugin.define({
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };
       } catch (err) {
+        const block = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
         const message = scrubSecrets(
           err instanceof Error ? err.message : String(err),
           auth?.apiKey ? [auth.apiKey] : undefined,
         );
-        return { ok: false as const, blocked: false as const, message };
+        return { ok: false as const, blocked: false as const, block, message };
       }
     };
 
@@ -947,7 +955,11 @@ export default Plugin.define({
                   ...(result.block.untilMs !== undefined ? { untilMs: result.block.untilMs } : {}),
                 });
               }
-              return rpcContext.error("quota_failed", result.message, { message: result.message, kind: "none" });
+              return rpcContext.error("quota_failed", result.message, {
+                message: result.message,
+                kind: result.block.kind,
+                ...(result.block.untilMs !== undefined ? { untilMs: result.block.untilMs } : {}),
+              });
             }
             return { text: result.text, entries: result.entries };
           },
