@@ -72,6 +72,7 @@ export default Plugin.define({
     let lastRefreshedAt = 0;
     let updateStatus: PluginUpdateStatus = "idle";
     let disposed = false;
+    const [settingsDialogGeneration, setSettingsDialogGeneration] = createSignal(0);
     const quotaSeq = createQuotaSequenceGuard();
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", {
@@ -614,7 +615,17 @@ export default Plugin.define({
       const startIndex = resumeRowIndex >= 0 ? resumeRowIndex : moveSelectableIndex(initialRows, -1, 1);
       const initialScrollTop = Math.max(0, resume?.scrollTop ?? 0);
 
-      const close = () => context.ui.dialog.clear();
+      const generation = settingsDialogGeneration() + 1;
+      setSettingsDialogGeneration(generation);
+      const [dialogClosed, setDialogClosed] = createSignal(false);
+      const isCurrentGeneration = () => !disposed && generation === settingsDialogGeneration();
+      const isActiveDialog = () => isCurrentGeneration() && !dialogClosed();
+      const close = () => {
+        if (dialogClosed()) return;
+        setDialogClosed(true);
+        context.ui.dialog.clear();
+      };
+
       context.ui.dialog.show(() => {
         const scrollRef: { current: any } = { current: undefined };
         const [activeMcpView, setActiveMcpView] = createSignal<AgyMcpListKind | undefined>(resume?.mcpView);
@@ -684,6 +695,7 @@ export default Plugin.define({
 
         async function promptFilterText(): Promise<void> {
           const resumeState = resumeContext();
+          close();
           const raw = await context.ui.dialog.prompt({
             title: "Filter Antigravity Settings",
             description:
@@ -691,7 +703,7 @@ export default Plugin.define({
             placeholder: "For example: quota, MCP, token",
             value: filterText(),
           });
-          if (disposed) return;
+          if (!isCurrentGeneration()) return;
           if (raw === undefined) {
             void openSettingsDialog(resumeState);
             return;
@@ -741,13 +753,14 @@ export default Plugin.define({
 
         async function promptAndSaveQuotaToken(): Promise<void> {
           const resumeState = resumeContext();
+          close();
           const raw = await context.ui.dialog.prompt({
             title: "Set Quota Bridge Token",
             description:
               "Enter a token with at least 32 characters. Leave empty or press Esc to cancel. The raw token is never displayed after saving.",
             placeholder: "Minimum 32 characters",
           });
-          if (disposed) return;
+          if (!isCurrentGeneration()) return;
           if (raw === undefined || raw.trim() === "") {
             void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.token" });
             return;
@@ -779,13 +792,14 @@ export default Plugin.define({
 
         async function promptAndSaveQuotaBridgePort(): Promise<void> {
           const resumeState = resumeContext();
+          close();
           const raw = await context.ui.dialog.prompt({
             title: "Set Quota Bridge Port",
             description:
               "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic localhost port.",
             placeholder: "1-65535, or 0 for Auto",
           });
-          if (disposed) return;
+          if (!isCurrentGeneration()) return;
           if (raw === undefined) {
             void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.port" });
             return;
@@ -817,6 +831,7 @@ export default Plugin.define({
 
         async function confirmAndResetOverrides(): Promise<void> {
           const resumeState = resumeContext();
+          close();
           const confirmed = await context.ui.dialog.confirm({
             title: "Reset Antigravity Settings",
             message: "Reset all saved settings back to built-in defaults?",
@@ -825,7 +840,7 @@ export default Plugin.define({
               cancel: "Cancel",
             },
           });
-          if (disposed) return;
+          if (!isCurrentGeneration()) return;
           if (confirmed !== true) {
             void openSettingsDialog({ ...resumeState, selectedRowId: "reset.all" });
             return;
@@ -996,9 +1011,8 @@ export default Plugin.define({
           if (row) activateMainRow(row, direction);
         }
 
-        context.keymap.layer(() => ({
-          mode: "modal",
-          commands: [
+        context.keymap.layer(() => {
+          const commands = [
             { bind: "up", title: "Previous setting", group: "Dialog", run: () => moveSelection(-1) },
             { bind: "k", title: "Previous setting", group: "Dialog", run: () => moveSelection(-1) },
             { bind: "down", title: "Next setting", group: "Dialog", run: () => moveSelection(1) },
@@ -1082,22 +1096,29 @@ export default Plugin.define({
               },
             },
             {
-              bind: "escape",
-              title: "Clear filter / Close",
+              bind: "c",
+              title: "Clear filter",
               group: "Dialog",
               run: () => {
-                if (filterText()) {
-                  setFilterText("");
-                  scrollRef.current?.scrollTo?.(0);
-                  return;
-                }
-                close();
+                if (activeMcpView() || !filterText()) return;
+                setFilterText("");
+                scrollRef.current?.scrollTo?.(0);
               },
             },
             { bind: "return", title: "Toggle / Select", group: "Dialog", run: () => activateCurrent(1) },
             { bind: "space", title: "Toggle / Select", group: "Dialog", run: () => activateCurrent(1) },
-          ],
-        }));
+          ];
+          return {
+            mode: "modal",
+            enabled: isActiveDialog,
+            commands: commands.map((command) => ({
+              ...command,
+              run: () => {
+                if (isActiveDialog()) command.run();
+              },
+            })),
+          };
+        });
 
         const root = createElement("box");
         setProp(root, "flexDirection", "column");
@@ -1175,22 +1196,16 @@ export default Plugin.define({
           },
         });
 
-        // Active filter banner
-        const filterBanner = createComponent(Show, {
-          get when() {
-            return filterText();
-          },
-          children: (text: () => string) => {
-            const box = createElement("box");
-            setProp(box, "flexDirection", "row");
-            const txt = createElement("text");
-            setProp(txt, "wrapMode", "word");
-            effect(() => setProp(txt, "fg", mutedColor()));
-            insert(txt, () => `Filter: ${text()} (press / to change, esc to clear)`);
-            insert(box, txt);
-            return box;
-          },
-        });
+        // Always a child of the dialog root: removing a dynamic child clears its siblings
+        // through the renderer's insert cleanup, which otherwise empties the whole dialog.
+        const filterBanner = createElement("box");
+        setProp(filterBanner, "flexDirection", "row");
+        effect(() => setProp(filterBanner, "visible", Boolean(filterText())));
+        const filterBannerText = createElement("text");
+        setProp(filterBannerText, "wrapMode", "word");
+        effect(() => setProp(filterBannerText, "fg", mutedColor()));
+        insert(filterBannerText, () => `Filter: ${filterText()} (press / to change, c to clear)`);
+        insert(filterBanner, filterBannerText);
 
         // Notice banner
         const noticeBanner = createComponent(Show, {
@@ -1224,8 +1239,10 @@ export default Plugin.define({
           children: () => {
             const listBox = createElement("box");
             setProp(listBox, "flexDirection", "column");
+            const listWrap = createElement("box");
+            setProp(listWrap, "flexDirection", "column");
             insert(
-              listBox,
+              listWrap,
               createComponent(For, {
                 get each() {
                   return menuItems();
@@ -1317,24 +1334,17 @@ export default Plugin.define({
               }),
             );
 
+            insert(listBox, listWrap);
+
+            const emptyEl = createElement("text");
+            setProp(emptyEl, "wrapMode", "word");
+            effect(() => setProp(emptyEl, "fg", mutedColor()));
+            effect(() => setProp(emptyEl, "visible", filterText().trim() !== "" && menuItems().length === 0));
             insert(
-              listBox,
-              createComponent(Show, {
-                get when() {
-                  return filterText().trim() !== "" && menuItems().length === 0;
-                },
-                children: () => {
-                  const emptyEl = createElement("text");
-                  setProp(emptyEl, "wrapMode", "word");
-                  effect(() => setProp(emptyEl, "fg", mutedColor()));
-                  insert(
-                    emptyEl,
-                    () => `No settings match "${filterText()}". Press / to change the filter or esc to clear it.`,
-                  );
-                  return emptyEl;
-                },
-              }),
+              emptyEl,
+              () => `No settings match "${filterText()}". Press / to change the filter or c to clear it.`,
             );
+            insert(listBox, emptyEl);
             return listBox;
           },
         });
@@ -1497,7 +1507,7 @@ export default Plugin.define({
           }
           const row = selectedMainRow();
           if (!row && filterText().trim() !== "") {
-            return `No settings match "${filterText()}". Press / to change the filter or esc to clear it.`;
+            return `No settings match "${filterText()}". Press / to change the filter or c to clear it.`;
           }
           return row ? `${row.description}${row.overridden ? " (* saved setting)" : ""}` : "";
         });
@@ -1515,7 +1525,7 @@ export default Plugin.define({
             return "↑/↓ navigate · enter/space toggle · backspace/← back · esc close";
           }
           if (filterText()) {
-            return "↑/↓ navigate · / change filter · backspace delete · esc clear filter";
+            return "↑/↓ navigate · / change filter · backspace delete · c clear filter · esc close";
           }
           return "↑/↓ navigate · enter/space toggle · ←/→ cycle · / filter · esc close";
         });
@@ -1556,6 +1566,8 @@ export default Plugin.define({
           }, 0);
         }
         return root;
+      }, () => {
+        setDialogClosed(true);
       });
       context.ui.dialog.set({ size: "xlarge", centered: true });
     }
