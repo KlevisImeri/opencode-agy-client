@@ -846,6 +846,151 @@ export function extractOpenCodeDate(system: unknown): string | undefined {
   return undefined;
 }
 
+/** Provider option keys that carry one turn's context inside `providerOptions[ACP_PROVIDER_ID]`. */
+export const ACP_TURN_CONTEXT_KEYS = {
+  agent: "agent",
+  agentSystem: "agentSystem",
+  instructions: "instructions",
+  skills: "skills",
+  date: "date",
+} as const;
+
+/** Per-turn context captured by `session.hook("context")` for one ACP request. */
+export interface AcpTurnContext {
+  readonly agent?: string;
+  readonly agentSystem?: string;
+  readonly instructions?: string;
+  readonly skills?: readonly OpenCodeSkillEntry[];
+  readonly date?: string;
+}
+
+/** Minimal `ctx.agent` surface needed to resolve an agent system prompt. */
+export interface AgentSystemApi {
+  get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
+}
+
+const ACP_TURN_CONTEXT_MAX_AGENT = 200;
+const ACP_TURN_CONTEXT_MAX_AGENT_SYSTEM = 16_000;
+const ACP_TURN_CONTEXT_MAX_INSTRUCTIONS = 64_000;
+const ACP_TURN_CONTEXT_MAX_SKILLS = 200;
+const ACP_TURN_CONTEXT_MAX_SKILL_ID = 200;
+const ACP_TURN_CONTEXT_MAX_SKILL_DESCRIPTION = 4_000;
+const ACP_TURN_CONTEXT_MAX_DATE = 240;
+
+function readAcpTextOption(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text ? text.slice(0, maxChars) : undefined;
+}
+
+function readAcpSkillOptions(value: unknown): OpenCodeSkillEntry[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: OpenCodeSkillEntry[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const id = readAcpTextOption((entry as { readonly id?: unknown }).id, ACP_TURN_CONTEXT_MAX_SKILL_ID);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const description =
+      readAcpTextOption((entry as { readonly description?: unknown }).description, ACP_TURN_CONTEXT_MAX_SKILL_DESCRIPTION) ?? "";
+    out.push({ id, description });
+    if (out.length >= ACP_TURN_CONTEXT_MAX_SKILLS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Writes one turn's context into OpenCode session request options. OpenCode forwards non-generation
+ * option keys as `LanguageModelV3CallOptions.providerOptions[ACP_PROVIDER_ID]` for this request.
+ *
+ * @param options - OpenCode `SessionRequest.options` object for the current request.
+ * @param context - Per-turn values resolved by the context hook.
+ */
+export function writeAcpTurnContext(options: unknown, context: AcpTurnContext): void {
+  if (!options || typeof options !== "object") return;
+  const bag = options as Record<string, unknown>;
+  const agent = readAcpTextOption(context.agent, ACP_TURN_CONTEXT_MAX_AGENT);
+  if (agent) bag[ACP_TURN_CONTEXT_KEYS.agent] = agent;
+  const agentSystem = readAcpTextOption(context.agentSystem, ACP_TURN_CONTEXT_MAX_AGENT_SYSTEM);
+  if (agentSystem) bag[ACP_TURN_CONTEXT_KEYS.agentSystem] = agentSystem;
+  const instructions = readAcpTextOption(context.instructions, ACP_TURN_CONTEXT_MAX_INSTRUCTIONS);
+  if (instructions) bag[ACP_TURN_CONTEXT_KEYS.instructions] = instructions;
+  const skills = readAcpSkillOptions(context.skills);
+  if (skills) bag[ACP_TURN_CONTEXT_KEYS.skills] = skills;
+  const date = readAcpTextOption(context.date, ACP_TURN_CONTEXT_MAX_DATE);
+  if (date) bag[ACP_TURN_CONTEXT_KEYS.date] = date;
+}
+
+/**
+ * Reads the per-turn context that `writeAcpTurnContext` attached to a request. Missing or malformed
+ * values stay absent so the caller can fall back to stored session state per key.
+ *
+ * @param providerOptions - `LanguageModelV3CallOptions.providerOptions` for the current request.
+ * @returns Validated per-turn values from the `ACP_PROVIDER_ID` bag.
+ */
+export function readAcpTurnContext(providerOptions: unknown): AcpTurnContext {
+  if (!providerOptions || typeof providerOptions !== "object") return {};
+  const raw = (providerOptions as Record<string, unknown>)[ACP_PROVIDER_ID];
+  if (!raw || typeof raw !== "object") return {};
+  const bag = raw as Record<string, unknown>;
+  const agent = readAcpTextOption(bag[ACP_TURN_CONTEXT_KEYS.agent], ACP_TURN_CONTEXT_MAX_AGENT);
+  const agentSystem = readAcpTextOption(bag[ACP_TURN_CONTEXT_KEYS.agentSystem], ACP_TURN_CONTEXT_MAX_AGENT_SYSTEM);
+  const instructions = readAcpTextOption(bag[ACP_TURN_CONTEXT_KEYS.instructions], ACP_TURN_CONTEXT_MAX_INSTRUCTIONS);
+  const skills = readAcpSkillOptions(bag[ACP_TURN_CONTEXT_KEYS.skills]);
+  const date = readAcpTextOption(bag[ACP_TURN_CONTEXT_KEYS.date], ACP_TURN_CONTEXT_MAX_DATE);
+  return {
+    ...(agent ? { agent } : {}),
+    ...(agentSystem ? { agentSystem } : {}),
+    ...(instructions ? { instructions } : {}),
+    ...(skills ? { skills } : {}),
+    ...(date ? { date } : {}),
+  };
+}
+
+/**
+ * Reports whether `text` already appears in `container` after whitespace normalization, so a prompt
+ * block is not injected twice.
+ *
+ * @param text - Candidate text that may already be present.
+ * @param container - Larger prompt text that may already include the candidate.
+ */
+export function isPromptTextAlreadyContained(text: string | undefined, container: string | undefined): boolean {
+  const needle = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!needle) return false;
+  return (container ?? "").replace(/\s+/g, " ").includes(needle);
+}
+
+/**
+ * Resolves the selected OpenCode agent's system prompt through `ctx.agent.get`.
+ *
+ * @param agentApi - OpenCode `ctx.agent` service, when the host exposes it.
+ * @param agentID - Agent selected for the request.
+ * @param cwd - Workspace directory used to resolve location-scoped agents.
+ * @returns Trimmed agent system prompt, or `undefined` when the agent is missing, has no prompt,
+ *   is not an agent mode this bridge injects, or the lookup fails.
+ */
+export async function resolveAgentSystem(
+  agentApi: AgentSystemApi | undefined,
+  agentID: string,
+  cwd?: string,
+): Promise<string | undefined> {
+  const id = agentID.trim();
+  if (!id || typeof agentApi?.get !== "function") return undefined;
+  try {
+    const res = await agentApi.get({
+      agentID: id,
+      ...(cwd ? { location: { directory: cwd } } : {}),
+    });
+    const entry = res?.data && typeof res.data === "object" ? res.data : res;
+    if (!entry || !AGENT_SYSTEM_MODES.has(entry.mode) || typeof entry.system !== "string") return undefined;
+    const system = entry.system.trim();
+    return system ? system.slice(0, ACP_TURN_CONTEXT_MAX_AGENT_SYSTEM) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Formats the one-line notice sent when the OpenCode date changes between turns.
  *
@@ -2199,20 +2344,7 @@ export class AgySessionBridge {
   }
 
   private async loadAgentSystem(cwd: string, agentId: string): Promise<string | undefined> {
-    const id = agentId.trim();
-    if (!id || typeof this.ctx.agent?.get !== "function") return undefined;
-    try {
-      const res = await this.ctx.agent.get({
-        agentID: id,
-        ...(cwd ? { location: { directory: cwd } } : {}),
-      });
-      const entry = res?.data && typeof res.data === "object" ? res.data : res;
-      if (!entry || !AGENT_SYSTEM_MODES.has(entry.mode) || typeof entry.system !== "string") return undefined;
-      const sys = entry.system.trim();
-      return sys ? sys.slice(0, 16_000) : undefined;
-    } catch {
-      return undefined;
-    }
+    return resolveAgentSystem(this.ctx.agent, agentId, cwd);
   }
 
   private isSubagentBrokerEnabled(): boolean {
@@ -5144,6 +5276,16 @@ export class AgySessionBridge {
         }
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
+        // Snapshot per-turn context before the first await: concurrent context hooks mutate the stored
+        // session values, so this request must keep the values OpenCode attached for it.
+        const turnContext = readAcpTurnContext(options?.providerOptions);
+        const sessionAtEntry = bridge.sessions.get(sessionID);
+        const storedTurnContext: AcpTurnContext = {
+          ...(sessionAtEntry?.agent ? { agent: sessionAtEntry.agent } : {}),
+          ...(sessionAtEntry?.openCodeInstructions ? { instructions: sessionAtEntry.openCodeInstructions } : {}),
+          ...(sessionAtEntry?.openCodeSkills ? { skills: sessionAtEntry.openCodeSkills } : {}),
+          ...(sessionAtEntry?.openCodeDate ? { date: sessionAtEntry.openCodeDate } : {}),
+        };
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
         if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) {
           await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
@@ -5198,12 +5340,13 @@ export class AgySessionBridge {
         const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim();
         const rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
         const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
-        if (reqAgent) {
-          s.agent = reqAgent;
+        const agentForTurn = turnContext.agent || reqAgent || storedTurnContext.agent || s.agent;
+        if (turnContext.agent || reqAgent) {
+          s.agent = agentForTurn;
           s.agentExplicit = true;
         }
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
-        if (s.agent === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
+        if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
           return {
             stream: bridge.immediateStream(
               "orchestrator_model_disallowed",
@@ -5408,27 +5551,28 @@ export class AgySessionBridge {
             if (handoff) promptBlocks = [handoff, ...promptBlocks];
           }
           if (sessionState === "fresh") s.injectedAgentInstructions = undefined;
-          if (s.injectedAgentInstructions !== s.agent) {
-            const customSystem = await bridge.loadAgentSystem(s.cwd, s.agent).catch(() => undefined);
-            if (customSystem) {
+          const baseInstructions = (turnContext.instructions ?? storedTurnContext.instructions)?.trim() || undefined;
+          if (s.injectedAgentInstructions !== agentForTurn) {
+            const customSystem = turnContext.agentSystem ?? (await bridge.loadAgentSystem(s.cwd, agentForTurn).catch(() => undefined));
+            if (customSystem && !isPromptTextAlreadyContained(customSystem, baseInstructions)) {
               promptBlocks = [
                 {
                   type: "text",
-                  text: `[Active OpenCode agent: ${s.agent}]\nFollow these agent-specific workflow instructions in this session. When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.\n${customSystem}\n[End active OpenCode agent instructions]`,
+                  text: `[Active OpenCode agent: ${agentForTurn}]\nFollow these agent-specific workflow instructions in this session. When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.\n${customSystem}\n[End active OpenCode agent instructions]`,
                 },
                 ...promptBlocks,
               ];
-            } else if (s.injectedAgentInstructions !== undefined) {
+            } else if (!customSystem && s.injectedAgentInstructions !== undefined) {
               promptBlocks = [
                 {
                   type: "text",
-                  text: `[Active OpenCode agent switched to: ${s.agent}. Previous custom agent restrictions no longer apply.]`,
+                  text: `[Active OpenCode agent switched to: ${agentForTurn}. Previous custom agent restrictions no longer apply.]`,
                 },
                 ...promptBlocks,
               ];
             }
-            s.injectedAgentInstructions = s.agent;
-            void bridge.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, s.agent).catch(() => {});
+            s.injectedAgentInstructions = agentForTurn;
+            void bridge.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, agentForTurn).catch(() => {});
           }
           if (sessionState === "fresh") s.injectedOpenCodeInstructionsHash = undefined;
           const codeModeBlock =
@@ -5442,10 +5586,10 @@ export class AgySessionBridge {
             s.worktreeBridgeAttached === true && bridge.worktreesEnabled && !bridge.worktreeBridgeWarning && bridge.worktreeBridgeHost
               ? buildOpenCodeWorktreeInstructionBlock(bridge.worktreeBridgeHost.getAvailableToolNames())
               : undefined;
-          const baseInstructions = s.openCodeInstructions?.trim() || undefined;
+          const skillsForTurn = turnContext.skills ?? storedTurnContext.skills;
           const resolvedSkills =
-            s.openCodeSkills?.length && bridge.isSkillBridgeEnabled()
-              ? await resolveOpenCodeSkills(s.openCodeSkills, s.cwd, { skillApi: bridge.ctx.skill })
+            skillsForTurn?.length && bridge.isSkillBridgeEnabled()
+              ? await resolveOpenCodeSkills(skillsForTurn, s.cwd, { skillApi: bridge.ctx.skill })
               : undefined;
           s.resolvedOpenCodeSkills = resolvedSkills?.length ? resolvedSkills : undefined;
           const skillsBlock = s.resolvedOpenCodeSkills?.length
@@ -5477,7 +5621,7 @@ export class AgySessionBridge {
             void bridge.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
           }
           if (sessionState === "fresh") s.lastOpenCodeDate = undefined;
-          const nextDate = s.openCodeDate?.trim() || undefined;
+          const nextDate = (turnContext.date ?? storedTurnContext.date)?.trim() || undefined;
           if (nextDate) {
             if (s.lastOpenCodeDate && s.lastOpenCodeDate !== nextDate) {
               promptBlocks = [{ type: "text", text: formatDateRolloverNotice(nextDate) }, ...promptBlocks];
