@@ -13,6 +13,7 @@ import {
 import {
   ACP_PROVIDER_ID,
   defaultContextLimitForModel,
+  flagAcpToolErrors,
   PLUGIN_ID,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -24,6 +25,8 @@ import {
   extractOpenCodeDate,
   extractOpenCodeInstructions,
   isTempDirectory,
+  resolveAgentSystem,
+  writeAcpTurnContext,
 } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import {
@@ -508,6 +511,7 @@ export default Plugin.define({
         }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });
+      bridge.markCatalogApplied();
     });
 
     await bridge.syncConnectionHealth().catch(() => {});
@@ -536,17 +540,23 @@ export default Plugin.define({
       input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id));
     }, { providerID: ACP_PROVIDER_ID });
 
-    await ctx.session.hook("context", (input: any) => {
+    await ctx.session.hook("context", async (input: any) => {
       stripLocalCommandReportMessages(input);
       if (input.model?.providerID === ACP_PROVIDER_ID) {
+        flagAcpToolErrors(input.messages);
         sanitizeForAcpModel(input.messages);
-        bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
-        bridge.setSessionInstructions(
-          input.sessionID,
-          extractOpenCodeInstructions(input.system, { cwd: bridge.getSessionCwd(input.sessionID) }),
-        );
-        bridge.setSessionSkills(input.sessionID, extractOpenCodeSkillEntries(input.system, input.messages));
-        bridge.setSessionDate(input.sessionID, extractOpenCodeDate(input.system));
+        const sessionID = String(input.sessionID ?? "");
+        const agentID = String(input.agent ?? "build");
+        const cwd = sessionID ? bridge.getSessionCwd(sessionID) : undefined;
+        const instructions = extractOpenCodeInstructions(input.system, { cwd });
+        const skills = extractOpenCodeSkillEntries(input.system, input.messages);
+        const date = extractOpenCodeDate(input.system);
+        const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
+        bridge.setSessionAgent(sessionID, agentID);
+        bridge.setSessionInstructions(sessionID, instructions);
+        bridge.setSessionSkills(sessionID, skills);
+        bridge.setSessionDate(sessionID, date);
+        writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
         input.system = [];
         input.tools = {};
       } else {
@@ -1091,14 +1101,15 @@ export default Plugin.define({
               if (evt.type === "credential.switched" || evt.type === "credential.updated") {
                 received = true;
                 const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
+                const activeConn = providerFallbackEnabled
+                  ? await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined)
+                  : undefined;
+                // The activation flip from `enabled` to `auto` changes the transform output, so reconcile it
+                // before the bridge reload and reuse that reload instead of issuing a second one.
+                const activationChanged = providerFallbackEnabled && Boolean(activeConn);
+                if (activationChanged) providerFallbackEnabled = false;
                 const reloadedByCredentialChange = await bridge.handleCredentialChanged(integrationID).catch(() => false);
-                if (providerFallbackEnabled) {
-                  const activeConn = await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
-                  if (activeConn) {
-                    providerFallbackEnabled = false;
-                    if (!reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
-                  }
-                }
+                if (activationChanged && !reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
                 continue;
               }
               const sid = evt?.data?.sessionID;

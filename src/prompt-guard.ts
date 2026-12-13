@@ -505,6 +505,63 @@ function stripProviderOptions(value: unknown, seen: Set<object> = new Set()): un
   return value;
 }
 
+function readAcpToolFlags(part: any): Record<string, unknown> | undefined {
+  for (const bag of [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native]) {
+    const flags = bag?.[ACP_PROVIDER_ID];
+    if (flags && typeof flags === "object") return flags as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function toolResultPayload(part: any): any {
+  return part?.result ?? part?.output ?? part?.content;
+}
+
+function isErrorToolResult(part: any): boolean {
+  const type = toolResultPayload(part)?.type;
+  return type === "error" || type === "error-text" || type === "error-json";
+}
+
+/** Returns true for OpenCode's structured aborted tool error (`{ error: { type: "aborted" } }`). */
+function isAbortedToolResult(part: any): boolean {
+  const payload = toolResultPayload(part);
+  const value = payload && typeof payload === "object" && "value" in payload ? payload.value : payload;
+  return Boolean(value && typeof value === "object" && value.error?.type === "aborted");
+}
+
+/** Classifies a tool-result part as a normal result, a tool error, or an aborted or rejected call. */
+function toolResultStatus(part: any): "result" | "error" | "aborted" {
+  const flags = readAcpToolFlags(part);
+  if (flags?.toolAborted === true || isAbortedToolResult(part)) return "aborted";
+  if (flags?.toolError === true || isErrorToolResult(part)) return "error";
+  return "result";
+}
+
+/** Marks failed or aborted ACP tool-result parts in `providerMetadata` before upstream output flattening. */
+export function flagAcpToolErrors(messages: any[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || !Array.isArray(msg.content)) continue;
+    let changed = false;
+    const nextContent = msg.content.map((part: any) => {
+      if (!part || part.type !== "tool-result" || !isErrorToolResult(part)) return part;
+      changed = true;
+      return {
+        ...part,
+        providerMetadata: {
+          ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}),
+          [ACP_PROVIDER_ID]: {
+            ...(readAcpToolFlags(part) ?? {}),
+            toolError: true,
+            toolAborted: isAbortedToolResult(part),
+          },
+        },
+      };
+    });
+    if (changed) messages[i] = { ...msg, content: nextContent };
+  }
+}
+
 function normalizeFileData(data: unknown): unknown {
   if (data instanceof URL) return data.href;
   if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
@@ -722,9 +779,8 @@ export function buildHistoryCheckpointWindow(
   };
 }
 
-/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
-function hasUnmatchedToolCall(messages: readonly any[]): boolean {
-  const pending = new Set<string>();
+/** Adds each `tool-call` to `pending` and removes each matching `tool-result` from the same message slice. */
+function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): void {
   for (const msg of messages) {
     if (!Array.isArray(msg?.content)) continue;
     for (const part of msg.content) {
@@ -732,6 +788,12 @@ function hasUnmatchedToolCall(messages: readonly any[]): boolean {
       else if (part?.type === "tool-result" && typeof part.toolCallId === "string") pending.delete(part.toolCallId);
     }
   }
+}
+
+/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
+function hasUnmatchedToolCall(messages: readonly any[]): boolean {
+  const pending = new Set<string>();
+  applyToolCallBalance(pending, messages);
   return pending.size > 0;
 }
 
@@ -793,16 +855,99 @@ export function decideHistorySync(
   if (idx >= priorGroups.length) {
     return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
   }
-  return { kind: "catch-up", deltaStart: groupOffset + priorGroups[idx].start };
+  const deltaStart = groupOffset + priorGroups[idx].start;
+  // A catch-up delta may not begin at a tool-result whose tool-call stays in the matched prefix:
+  // the pair would be split across the checkpoint boundary.
+  if (deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart))) return { kind: "changed" };
+  return { kind: "catch-up", deltaStart };
+}
+
+/** A matched checkpoint boundary whose prefix closes every tool-call with its tool-result. */
+export interface SafeSyncBoundary {
+  /** Prompt index just past the last group covered by the boundary. */
+  readonly start: number;
+  /** Number of leading checkpoint groups the boundary covers. */
+  readonly matchedGroups: number;
+  /** Matched checkpoint prefix up to and including `matchedGroups`. */
+  readonly history: readonly HistoryCheckpoint[];
+}
+
+/**
+ * Finds the latest checkpoint boundary whose matched prefix closes every tool pair.
+ *
+ * @param prompt Messages in the order sent upstream.
+ * @param saved Checkpoint prefix that `prompt` is matched against.
+ * @param options `includeFinalUserGroup` keeps the final user group inside the boundary; window
+ *   validation uses it because the stored group is the turn that was actually sent.
+ * @returns The latest safe boundary, or `undefined` when no group matches or no prefix is closed.
+ */
+export function findSafeSyncBoundary(
+  prompt: readonly any[],
+  saved: readonly HistoryCheckpoint[],
+  options?: { readonly includeFinalUserGroup?: boolean },
+): SafeSyncBoundary | undefined {
+  if (!Array.isArray(saved) || saved.length === 0) return undefined;
+  const groups = fingerprintPromptGroups(prompt, saved);
+  const pending = new Set<string>();
+  let found: SafeSyncBoundary | undefined;
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    // Undo can resubmit identical input; keep the current user group for the new turn.
+    if (options?.includeFinalUserGroup !== true && i === groups.length - 1 && group.role === "user") break;
+    const checkpoint = saved[i];
+    if (!checkpoint || checkpoint.hash !== group.hash || checkpoint.role !== group.role) break;
+    applyToolCallBalance(pending, prompt.slice(group.start, group.end));
+    if (pending.size === 0) {
+      found = { start: group.end, matchedGroups: i + 1, history: saved.slice(0, i + 1) };
+    }
+  }
+  return found;
+}
+
+/**
+ * Caps a rebuilt checkpoint window at its last closed tool boundary.
+ *
+ * A revert, branch, or changed history can leave a prompt that ends between a `tool-call` and its
+ * `tool-result`; persisting that prefix reports a split pair on every later turn.
+ *
+ * @param prompt Messages of the rebuilt turn.
+ * @param window Window built from the same prompt; returned unchanged when every tool pair closes.
+ * @param options `savedPrefix` preserves user group boundaries from the previous checkpoint set.
+ * @returns A window covering only the groups up to the last closed tool pair.
+ */
+export function capHistoryWindowAtToolBoundary(
+  prompt: readonly any[],
+  window: PersistedHistoryWindow,
+  options?: { readonly savedPrefix?: readonly HistoryCheckpoint[] },
+): PersistedHistoryWindow {
+  const savedPrefix = options?.savedPrefix ?? [];
+  const groups = fingerprintPromptGroups(prompt, savedPrefix);
+  if (groups.length === 0) return window;
+  const safe = findSafeSyncBoundary(
+    prompt,
+    groups.map(({ hash, role }) => ({ hash, role })),
+    { includeFinalUserGroup: true },
+  );
+  if (!safe || safe.matchedGroups >= groups.length) return window;
+  if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
+  return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix });
+}
+
+function formatHandoffToolResult(part: any): string {
+  const name = String(part?.toolName ?? part?.name ?? "tool");
+  const detail = summarizeToolResultValue(toolResultPayload(part), 1200).trim();
+  const label = `[${toolResultStatus(part)}] tool \`${name}\``;
+  return detail ? `${label}: ${detail}` : label;
 }
 
 function extractPlainTextFromHandoffMessage(msg: any): string {
-  if (!msg || (msg.role !== "user" && msg.role !== "assistant") || isLocalStatusMessage(msg)) return "";
+  if (!msg || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg)) return "";
   if (typeof msg.content === "string") return scrubSecrets(msg.content).trim();
   if (!Array.isArray(msg.content)) return "";
   const chunks: string[] = [];
   for (const part of msg.content) {
     if (part?.type === "text" && typeof part.text === "string" && part.text) chunks.push(part.text);
+    else if (part?.type === "tool-result") chunks.push(formatHandoffToolResult(part));
     else if (msg.role === "user" && part?.type === "file") chunks.push(`[Attached file: ${String(part.filename ?? "file")}]`);
   }
   return scrubSecrets(chunks.join("\n")).trim();
@@ -844,7 +989,8 @@ export function buildPlainTextHandoffBlock(
   const entries = messages
     .map((m) => {
       const text = extractPlainTextFromHandoffMessage(m);
-      return text ? `[${m.role === "user" ? "Historical user" : "Historical assistant"}]: ${text}` : "";
+      const role = m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant";
+      return text ? `[${role}]: ${text}` : "";
     })
     .filter(Boolean);
   if (entries.length === 0) return undefined;
@@ -902,14 +1048,15 @@ function stringifyCompact(value: unknown, maxLen = 2000): string {
   return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
 }
 
-function summarizeToolResultValue(result: any): string {
-  if (!result || typeof result !== "object") return stringifyCompact(result);
+function summarizeToolResultValue(result: any, maxLen = 6000): string {
+  if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);
   if (result.type === "content" && Array.isArray(result.value)) {
-    return result.value
+    const text = result.value
       .map((item: any) => (item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""} ${item?.name ?? ""}]`))
       .join("\n");
+    return text.length <= maxLen ? text : `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`;
   }
-  return stringifyCompact("value" in result ? result.value : result, 6000);
+  return stringifyCompact("value" in result ? result.value : result, maxLen);
 }
 
 /** Rewrites compaction, effort, and provider media ref parts before OpenCode serializes history for ACP. */
@@ -984,7 +1131,9 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         changed = true;
         nextContent.push({
           type: "text",
-          text: scrubSecrets(`[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`),
+          text: scrubSecrets(
+            `[Antigravity tool \`${toolName}\` ${toolResultStatus(part)}: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`,
+          ),
         });
       } else {
         nextContent.push(part);

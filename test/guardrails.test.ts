@@ -3248,6 +3248,55 @@ describe("history checkpoint interrupted state", () => {
     });
   });
 
+  test("revert rebuild persists checkpoints only up to the last closed tool pair", async () => {
+    await withTempDir("agy-revert-boundary-", async (directory) => {
+      const sid = "ses_revert_boundary";
+      const historyKey = `opencode-agy-client:history:${sid}`;
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "completed" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const headers = {
+          "x-opencode-session-id": sid,
+          "x-opencode-request-kind": "primary",
+          "x-opencode-agent": "build",
+        };
+        const user1 = { role: "user", content: [{ type: "text", text: "Start the task" }] };
+        const turn1 = await model.doStream({ prompt: [user1], headers } as any);
+        await harness.drainStream(turn1.stream);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+
+        harness.bridge.markRevertStaged(sid, true);
+        const danglingCall = {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc_revert", toolName: "read", input: { path: "a.ts" } }],
+        };
+        const user2 = { role: "user", content: [{ type: "text", text: "After the revert" }] };
+        const turn2 = await model.doStream({ prompt: [user1, danglingCall, user2], headers } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(2);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("upgrades legacy array history checkpoints seamlessly on read and completion", async () => {
     await withTempDir("agy-legacy-history-", async (directory) => {
       const sid = "ses_legacy_hist";
@@ -3350,6 +3399,7 @@ describe("catalog and health probe", () => {
     let authMethod = options?.authMethod ?? "oauth-personal";
     let apiKey = options?.apiKey ?? "AIzaSy-test-secret-key-1234567890";
     let connId = `conn_${authMethod}`;
+    let connType: string | undefined;
 
     const ctx: any = {
       location: { directory, project: { id: "proj_probe" } },
@@ -3361,7 +3411,8 @@ describe("catalog and health probe", () => {
       },
       integration: {
         connection: {
-          active: async () => (hasConnection ? { id: connId, label: authMethod } : undefined),
+          active: async () =>
+            hasConnection ? { id: connId, ...(connType ? { type: connType } : {}), label: authMethod } : undefined,
           resolve: async () =>
             authMethod === "key"
               ? { credential: { type: "key", key: apiKey } }
@@ -3397,10 +3448,12 @@ describe("catalog and health probe", () => {
         readonly authMethod?: "oauth-personal" | "oauth-business" | "agent-platform" | "key";
         readonly apiKey?: string;
         readonly id?: string;
+        readonly type?: string;
       }) => {
         if (next.active !== undefined) hasConnection = next.active;
         if (next.authMethod !== undefined) authMethod = next.authMethod;
         if (next.apiKey !== undefined) apiKey = next.apiKey;
+        if (next.type !== undefined) connType = next.type;
         connId = next.id ?? `conn_${authMethod}`;
       },
     };
@@ -3689,6 +3742,180 @@ describe("catalog and health probe", () => {
     } finally {
       await h.bridge.disposeAll({ allowHandover: false });
     }
+  });
+
+  test("applies a connection's cached catalog immediately on switch before the refresh probe finishes", async () => {
+    let personalProbes = 0;
+    let notifyRefreshStarted!: () => void;
+    const refreshStarted = new Promise<void>((resolve) => {
+      notifyRefreshStarted = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    const h = makeProbeHarness({
+      authMethod: "oauth-personal",
+      probeRunner: async (input) => {
+        if (input.auth.method === "oauth-business") return sampleSessionModels("gemini-business", "Gemini Business");
+        personalProbes += 1;
+        if (personalProbes > 1) {
+          notifyRefreshStarted();
+          await refreshGate;
+        }
+        return sampleSessionModels("gemini-personal", "Gemini Personal");
+      },
+    });
+    try {
+      await h.bridge.resolveAuth();
+      expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      await h.bridge.waitForCatalogProbe();
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-personal")).toBe(true);
+
+      h.setConnection({ authMethod: "oauth-business" });
+      await h.bridge.handleCredentialChanged("agy-client");
+      await h.bridge.waitForCatalogProbe();
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(true);
+      const reloadsBeforeSwitchBack = h.getReloadCount();
+
+      h.setConnection({ authMethod: "oauth-personal" });
+      const switchingBack = h.bridge.handleCredentialChanged("agy-client");
+      await refreshStarted;
+
+      // The cached catalog and the new source connection apply while the refresh probe is still running.
+      expect((h.bridge.getSourceConnection() as any)?.id).toBe("conn_oauth-personal");
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-personal")).toBe(true);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(false);
+      expect(h.getReloadCount()).toBe(reloadsBeforeSwitchBack + 1);
+      expect(await switchingBack).toBe(true);
+
+      releaseRefresh();
+      await h.bridge.waitForCatalogProbe();
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-personal")).toBe(true);
+    } finally {
+      releaseRefresh();
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("drops a stale catalog probe result when the active connection changes mid-flight", async () => {
+    let probeCalls = 0;
+    let notifyStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+
+    const h = makeProbeHarness({
+      authMethod: "oauth-personal",
+      probeRunner: async () => {
+        probeCalls += 1;
+        if (probeCalls === 1) {
+          notifyStarted();
+          await staleGate;
+          return sampleSessionModels("gemini-stale", "Gemini Stale");
+        }
+        return sampleSessionModels("gemini-fresh", "Gemini Fresh");
+      },
+    });
+    try {
+      // Two distinct connection records resolve the same auth identity, so only the connection key changes.
+      h.setConnection({ id: "conn_shared", type: "personal" });
+      await h.bridge.resolveAuth();
+      const staleProbe = h.bridge.probeCatalogAndHealth({ force: true });
+      await started;
+
+      h.setConnection({ id: "conn_shared", type: "business" });
+      await h.bridge.resolveAuth();
+      releaseStale();
+
+      expect(await staleProbe).toEqual({ status: "skipped", reason: "connection-changed" });
+      await h.bridge.waitForCatalogProbe();
+      expect(probeCalls).toBe(2);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-stale")).toBe(false);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-fresh")).toBe(true);
+      expect(h.getReloadCount()).toBe(1);
+    } finally {
+      releaseStale();
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("does not reload the provider when a probe returns an identical catalog for the same connection", async () => {
+    const h = makeProbeHarness({
+      probeRunner: async () => sampleSessionModels("gemini-same", "Gemini Same"),
+    });
+    try {
+      await h.bridge.resolveAuth();
+      expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      await h.bridge.waitForCatalogProbe();
+      expect(h.getReloadCount()).toBe(1);
+      expect(await h.bridge.reloadIfChanged()).toBe(false);
+      expect(h.getReloadCount()).toBe(1);
+
+      expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      await h.bridge.waitForCatalogProbe();
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-same")).toBe(true);
+      expect(h.getReloadCount()).toBe(1);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("skips the queued replacement probe while a global cooldown or ToS latch is active", async () => {
+    const runGuardedReprobe = async (trip: (bridge: AgySessionBridge) => void) => {
+      let probeCalls = 0;
+      let notifyStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        notifyStarted = resolve;
+      });
+      let releaseStale!: () => void;
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStale = resolve;
+      });
+      const h = makeProbeHarness({
+        probeRunner: async () => {
+          probeCalls += 1;
+          if (probeCalls === 1) {
+            notifyStarted();
+            await staleGate;
+            return sampleSessionModels("gemini-blocked-stale", "Gemini Blocked Stale");
+          }
+          return sampleSessionModels("gemini-blocked-fresh", "Gemini Blocked Fresh");
+        },
+      });
+      try {
+        h.setConnection({ id: "conn_guard", type: "personal" });
+        await h.bridge.resolveAuth();
+        const staleProbe = h.bridge.probeCatalogAndHealth({ force: true });
+        await started;
+        h.setConnection({ id: "conn_guard", type: "business" });
+        await h.bridge.resolveAuth();
+        trip(h.bridge);
+        releaseStale();
+        expect(await staleProbe).toEqual({ status: "skipped", reason: "connection-changed" });
+        await h.bridge.waitForCatalogProbe();
+        expect(probeCalls).toBe(1);
+        expect(h.bridge.getModels().some((m) => m.id === "gemini-blocked-stale")).toBe(false);
+        expect(h.bridge.getModels().some((m) => m.id === "gemini-blocked-fresh")).toBe(false);
+      } finally {
+        releaseStale();
+        await h.bridge.disposeAll({ allowHandover: false });
+      }
+    };
+
+    await runGuardedReprobe((bridge) => {
+      bridge.recordUsageFailure("RESOURCE_EXHAUSTED (code 429): RetryDelay: 60s");
+      expect(bridge.getGlobalBlockState().kind).not.toBe("none");
+    });
+    await runGuardedReprobe((bridge) => {
+      bridge.recordUsageFailure("Antigravity is disabled in this account for violation of Terms of Service.");
+      expect(bridge.getTosDisabledState()?.reason).toContain("Terms of Service");
+    });
   });
 
   test("skips probing when a global cooldown or ToS disable latch is active", async () => {
