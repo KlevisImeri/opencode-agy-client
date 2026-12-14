@@ -1,4 +1,5 @@
-import { createComponent, createElement, effect, insert, setProp } from "@opentui/solid";
+/** @jsxImportSource @opentui/solid */
+import { createElement, effect, setProp } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createMemo, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
@@ -400,6 +401,58 @@ export default Plugin.define({
       return feedback.info.base;
     }
 
+    function DialogHeader(props: { readonly title: () => string; readonly onClose: () => void }) {
+      return (
+        <box flexDirection="row" justifyContent="space-between">
+          <text fg={baseText()}>{props.title()}</text>
+          <text flexShrink={0} fg={mutedColor()} onMouseUp={() => props.onClose()}>esc</text>
+        </box>
+      );
+    }
+
+    function DialogButton(props: { readonly label: string; readonly onPress: () => void }) {
+      return (
+        <box paddingLeft={3} paddingRight={3} onMouseUp={() => props.onPress()} backgroundColor={focusedBackground()}>
+          <text fg={focusedText()}>{props.label}</text>
+        </box>
+      );
+    }
+
+    function Banner(props: {
+      readonly text: () => string;
+      readonly color: () => string;
+      readonly visible?: () => boolean;
+    }) {
+      return (
+        <box visible={props.visible ? props.visible() : true}>
+          <text wrapMode="word" fg={props.color()}>{props.text()}</text>
+        </box>
+      );
+    }
+
+    function SettingsRow(props: {
+      readonly label: () => string;
+      readonly value: () => string;
+      readonly labelColor: () => string;
+      readonly valueColor: () => string;
+      readonly focused: () => boolean;
+      readonly onPress: () => void;
+    }) {
+      return (
+        <box
+          flexDirection="row"
+          justifyContent="space-between"
+          paddingLeft={1}
+          paddingRight={1}
+          onMouseUp={() => props.onPress()}
+          backgroundColor={props.focused() ? focusedBackground() : undefined}
+        >
+          <text fg={props.labelColor()}>{props.label()}</text>
+          <text flexShrink={0} fg={props.valueColor()}>{props.value()}</text>
+        </box>
+      );
+    }
+
     function toast(title: string | undefined, message: string, variant: ToastVariant, duration?: number): void {
       context.ui.toast.show({
         ...(title !== undefined ? { title } : {}),
@@ -438,31 +491,9 @@ export default Plugin.define({
           ],
         }));
 
-        const root = createElement("box");
-        setProp(root, "flexDirection", "column");
-        setProp(root, "paddingLeft", 3);
-        setProp(root, "paddingRight", 3);
-        setProp(root, "paddingBottom", 1);
-        setProp(root, "gap", 1);
-
-        const header = createElement("box");
-        setProp(header, "flexDirection", "row");
-        setProp(header, "justifyContent", "space-between");
-
-        const titleEl = createElement("text");
-        effect(() => setProp(titleEl, "fg", baseText()));
-        insert(titleEl, title);
-
-        const escEl = createElement("text");
-        setProp(escEl, "flexShrink", 0);
-        setProp(escEl, "onMouseUp", close);
-        effect(() => setProp(escEl, "fg", mutedColor()));
-        insert(escEl, "esc");
-
-        insert(header, titleEl);
-        insert(header, escEl);
-
-        function createMarkdownEl(): any | undefined {
+        // The host supplies the markdown renderable only when it is available, and
+        // building it can throw, so it stays a guarded imperative node.
+        function createMarkdownNode(): any | undefined {
           if (!markdownSyntaxStyle) return undefined;
           try {
             const el = createElement("markdown");
@@ -476,51 +507,26 @@ export default Plugin.define({
           }
         }
 
-        const body = createElement("scrollbox");
-        scrollRef.current = body;
+        const markdownNode = options?.markdown === true ? createMarkdownNode() : undefined;
         const maxHeight = Math.max(8, (context.renderer?.height ?? 32) - 8);
-        setProp(body, "maxHeight", maxHeight);
-        setProp(body, "contentOptions", { minHeight: 0 });
-        setProp(body, "scrollbarOptions", { visible: true });
 
-        const markdownEl = options?.markdown === true ? createMarkdownEl() : undefined;
-        if (markdownEl) {
-          insert(body, markdownEl);
-        } else {
-          const msgEl = createElement("text");
-          setProp(msgEl, "wrapMode", "word");
-          effect(() => setProp(msgEl, "fg", mutedColor()));
-          insert(msgEl, message);
-          insert(body, msgEl);
-        }
-
-        const footer = createElement("box");
-        setProp(footer, "flexDirection", "row");
-        setProp(footer, "justifyContent", "space-between");
-        setProp(footer, "alignItems", "center");
-
-        const hintEl = createElement("text");
-        effect(() => setProp(hintEl, "fg", mutedColor()));
-        insert(hintEl, "↑/↓ scroll · enter close");
-
-        const okBtn = createElement("box");
-        setProp(okBtn, "paddingLeft", 3);
-        setProp(okBtn, "paddingRight", 3);
-        setProp(okBtn, "onMouseUp", close);
-        effect(() => setProp(okBtn, "backgroundColor", focusedBackground()));
-
-        const okText = createElement("text");
-        effect(() => setProp(okText, "fg", focusedText()));
-        insert(okText, "ok");
-        insert(okBtn, okText);
-
-        insert(footer, hintEl);
-        insert(footer, okBtn);
-
-        insert(root, header);
-        insert(root, body);
-        insert(root, footer);
-        return root;
+        return (
+          <box flexDirection="column" paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
+            <DialogHeader title={() => title} onClose={close} />
+            <scrollbox
+              ref={(el: any) => (scrollRef.current = el)}
+              maxHeight={maxHeight}
+              contentOptions={{ minHeight: 0 }}
+              scrollbarOptions={{ visible: true }}
+            >
+              {markdownNode ? markdownNode : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
+            </scrollbox>
+            <box flexDirection="row" justifyContent="space-between" alignItems="center">
+              <text fg={mutedColor()}>↑/↓ scroll · enter close</text>
+              <DialogButton label="ok" onPress={close} />
+            </box>
+          </box>
+        );
       });
       context.ui.dialog.set({ size, centered: true });
     }
@@ -1190,345 +1196,7 @@ export default Plugin.define({
           };
         });
 
-        const root = createElement("box");
-        setProp(root, "flexDirection", "column");
-        setProp(root, "paddingLeft", 3);
-        setProp(root, "paddingRight", 3);
-        setProp(root, "paddingBottom", 1);
-        setProp(root, "gap", 1);
-
-        // Header
-        const header = createElement("box");
-        setProp(header, "flexDirection", "row");
-        setProp(header, "justifyContent", "space-between");
-
-        const titleEl = createElement("text");
-        effect(() => setProp(titleEl, "fg", baseText()));
-        insert(titleEl, () => {
-          const kind = activeMcpView();
-          return kind ? `Antigravity Settings › ${mcpListMeta(kind).title}` : "Antigravity Settings";
-        });
-
-        const escEl = createElement("text");
-        setProp(escEl, "flexShrink", 0);
-        setProp(escEl, "onMouseUp", close);
-        effect(() => setProp(escEl, "fg", mutedColor()));
-        insert(escEl, "esc");
-
-        insert(header, titleEl);
-        insert(header, escEl);
-
-        // Refresh banner
-        const refreshBanner = createComponent(Show, {
-          get when() {
-            return requiresRefresh();
-          },
-          children: () => {
-            const box = createElement("box");
-            const txt = createElement("text");
-            setProp(txt, "wrapMode", "word");
-            effect(() => setProp(txt, "fg", quotaColor("warn")));
-            insert(txt, "Bridge, MCP, or auth settings changed. Run /agy-refresh to apply to active sessions.");
-            insert(box, txt);
-            return box;
-          },
-        });
-
-        // Legacy plugin options banner
-        const legacyBanner = createComponent(Show, {
-          get when() {
-            return settingsSnapshot()?.legacyOptionsNotice;
-          },
-          children: (msg: () => string) => {
-            const box = createElement("box");
-            const txt = createElement("text");
-            setProp(txt, "wrapMode", "word");
-            effect(() => setProp(txt, "fg", quotaColor("warn")));
-            insert(txt, () => msg());
-            insert(box, txt);
-            return box;
-          },
-        });
-
-        // Error banner
-        const errorBanner = createComponent(Show, {
-          get when() {
-            return errorText();
-          },
-          children: (msg: () => string) => {
-            const box = createElement("box");
-            const txt = createElement("text");
-            setProp(txt, "wrapMode", "word");
-            effect(() => setProp(txt, "fg", quotaColor("low")));
-            insert(txt, () => `Error: ${msg()}`);
-            insert(box, txt);
-            return box;
-          },
-        });
-
-        // Always a child of the dialog root: removing a dynamic child clears its siblings
-        // through the renderer's insert cleanup, which otherwise empties the whole dialog.
-        const filterBanner = createElement("box");
-        setProp(filterBanner, "flexDirection", "row");
-        effect(() => setProp(filterBanner, "visible", Boolean(filterText())));
-        const filterBannerText = createElement("text");
-        setProp(filterBannerText, "wrapMode", "word");
-        effect(() => setProp(filterBannerText, "fg", mutedColor()));
-        insert(filterBannerText, () => `Filter: ${filterText()} (press / to change, c to clear)`);
-        insert(filterBanner, filterBannerText);
-
-        // Notice banner
-        const noticeBanner = createComponent(Show, {
-          get when() {
-            return noticeText();
-          },
-          children: (msg: () => string) => {
-            const box = createElement("box");
-            const txt = createElement("text");
-            setProp(txt, "wrapMode", "word");
-            effect(() => setProp(txt, "fg", quotaColor("ok")));
-            insert(txt, () => msg());
-            insert(box, txt);
-            return box;
-          },
-        });
-
-        // Scrollable body
-        const body = createElement("scrollbox");
-        scrollRef.current = body;
-        const maxHeight = Math.max(10, (context.renderer?.height ?? 34) - 13);
-        setProp(body, "maxHeight", maxHeight);
-        setProp(body, "contentOptions", { minHeight: 0 });
-        setProp(body, "scrollbarOptions", { visible: true });
-
-        // Main view vs MCP server picker view
-        const mainView = createComponent(Show, {
-          get when() {
-            return !activeMcpView();
-          },
-          children: () => {
-            const listBox = createElement("box");
-            setProp(listBox, "flexDirection", "column");
-            const listWrap = createElement("box");
-            setProp(listWrap, "flexDirection", "column");
-            insert(
-              listWrap,
-              createComponent(For, {
-                get each() {
-                  return menuItems();
-                },
-                children: (item: SettingsMenuItem, index: () => number) => {
-                  if (item.kind === "section") {
-                    const secBox = createElement("box");
-                    setProp(secBox, "flexDirection", "row");
-                    setProp(secBox, "justifyContent", "space-between");
-                    setProp(secBox, "paddingTop", index() === 0 ? 0 : 1);
-
-                    const secTitle = createElement("text");
-                    effect(() => setProp(secTitle, "fg", baseText()));
-                    insert(secTitle, item.title);
-                    insert(secBox, secTitle);
-
-                    if (item.note) {
-                      const secNote = createElement("text");
-                      setProp(secNote, "flexShrink", 0);
-                      effect(() => setProp(secNote, "fg", mutedColor()));
-                      insert(secNote, item.note);
-                      insert(secBox, secNote);
-                    }
-                    return secBox;
-                  }
-
-                  const rowBox = createElement("box");
-                  setProp(rowBox, "flexDirection", "row");
-                  setProp(rowBox, "justifyContent", "space-between");
-                  setProp(rowBox, "paddingLeft", 1);
-                  setProp(rowBox, "paddingRight", 1);
-                  setProp(rowBox, "onMouseUp", () => {
-                    setSelectedIndex(index());
-                    activateMainRow(item, 1);
-                  });
-                  effect(() => {
-                    const isFocused = selectedIndex() === index();
-                    setProp(rowBox, "backgroundColor", isFocused ? focusedBackground() : undefined);
-                  });
-
-                  const leftEl = createElement("text");
-                  effect(() => {
-                    const isFocused = selectedIndex() === index();
-                    setProp(
-                      leftEl,
-                      "fg",
-                      isFocused
-                        ? focusedText()
-                        : item.danger
-                          ? quotaColor("low")
-                          : item.disabled
-                            ? mutedColor()
-                            : baseText(),
-                    );
-                  });
-                  insert(leftEl, () => {
-                    const pointer = selectedIndex() === index() ? "▸ " : "  ";
-                    const tag = item.overridden ? " *" : "";
-                    return `${pointer}${item.label}${tag}`;
-                  });
-
-                  const rightEl = createElement("text");
-                  setProp(rightEl, "flexShrink", 0);
-                  effect(() => {
-                    const isFocused = selectedIndex() === index();
-                    setProp(
-                      rightEl,
-                      "fg",
-                      isFocused ? focusedText() : item.danger ? quotaColor("low") : mutedColor(),
-                    );
-                  });
-                  insert(rightEl, item.value);
-
-                  insert(rowBox, leftEl);
-                  insert(rowBox, rightEl);
-                  return rowBox;
-                },
-              }),
-            );
-
-            insert(listBox, listWrap);
-
-            const emptyEl = createElement("text");
-            setProp(emptyEl, "wrapMode", "word");
-            effect(() => setProp(emptyEl, "fg", mutedColor()));
-            effect(() => setProp(emptyEl, "visible", filterText().trim() !== "" && menuItems().length === 0));
-            insert(
-              emptyEl,
-              () => `No settings match "${filterText()}". Press / to change the filter or c to clear it.`,
-            );
-            insert(listBox, emptyEl);
-            return listBox;
-          },
-        });
-
-        const mcpPickerView = createComponent(Show, {
-          get when() {
-            return activeMcpView();
-          },
-          children: () => {
-            const listBox = createElement("box");
-            setProp(listBox, "flexDirection", "column");
-
-            insert(
-              listBox,
-              createComponent(Show, {
-                get when() {
-                  return mcpItems().length === 0;
-                },
-                children: () => {
-                  const emptyEl = createElement("text");
-                  setProp(emptyEl, "wrapMode", "word");
-                  effect(() => setProp(emptyEl, "fg", mutedColor()));
-                  insert(
-                    emptyEl,
-                    "No OpenCode MCP servers discovered and no entries configured in this list.",
-                  );
-                  return emptyEl;
-                },
-              }),
-            );
-
-            insert(
-              listBox,
-              createComponent(For, {
-                get each() {
-                  return mcpItems();
-                },
-                children: (srv: McpServerPickerItem, index: () => number) => {
-                  const rowBox = createElement("box");
-                  setProp(rowBox, "flexDirection", "row");
-                  setProp(rowBox, "justifyContent", "space-between");
-                  setProp(rowBox, "paddingLeft", 1);
-                  setProp(rowBox, "paddingRight", 1);
-                  setProp(rowBox, "onMouseUp", () => {
-                    setMcpSelectedIndex(index());
-                    activateMcpIndex(index());
-                  });
-                  effect(() => {
-                    const isFocused = mcpSelectedIndex() === index();
-                    setProp(rowBox, "backgroundColor", isFocused ? focusedBackground() : undefined);
-                  });
-
-                  const leftEl = createElement("text");
-                  effect(() => {
-                    const isFocused = mcpSelectedIndex() === index();
-                    setProp(
-                      leftEl,
-                      "fg",
-                      isFocused
-                        ? focusedText()
-                        : srv.stale
-                          ? quotaColor("warn")
-                          : baseText(),
-                    );
-                  });
-                  insert(leftEl, () => {
-                    const pointer = mcpSelectedIndex() === index() ? "▸ " : "  ";
-                    const mark = srv.selected ? "[x]" : "[ ]";
-                    return `${pointer}${mark} ${srv.name}`;
-                  });
-
-                  const rightEl = createElement("text");
-                  setProp(rightEl, "flexShrink", 0);
-                  effect(() => {
-                    const isFocused = mcpSelectedIndex() === index();
-                    setProp(
-                      rightEl,
-                      "fg",
-                      isFocused ? focusedText() : srv.stale ? quotaColor("warn") : mutedColor(),
-                    );
-                  });
-                  insert(rightEl, srv.detail);
-
-                  insert(rowBox, leftEl);
-                  insert(rowBox, rightEl);
-                  return rowBox;
-                },
-              }),
-            );
-
-            // Back row at the bottom of MCP picker
-            const backRow = createElement("box");
-            setProp(backRow, "flexDirection", "row");
-            setProp(backRow, "paddingLeft", 1);
-            setProp(backRow, "paddingRight", 1);
-            setProp(backRow, "paddingTop", 1);
-            setProp(backRow, "onMouseUp", () => setActiveMcpView(undefined));
-            effect(() => {
-              const isFocused = mcpSelectedIndex() === mcpItems().length;
-              setProp(backRow, "backgroundColor", isFocused ? focusedBackground() : undefined);
-            });
-            const backText = createElement("text");
-            effect(() => {
-              const isFocused = mcpSelectedIndex() === mcpItems().length;
-              setProp(backText, "fg", isFocused ? focusedText() : mutedColor());
-            });
-            insert(backText, () => {
-              const pointer = mcpSelectedIndex() === mcpItems().length ? "▸ " : "  ";
-              return `${pointer}← Back to settings`;
-            });
-            insert(backRow, backText);
-            insert(listBox, backRow);
-
-            return listBox;
-          },
-        });
-
-        insert(body, mainView);
-        insert(body, mcpPickerView);
-
-        // Selected item description line
-        const detailEl = createElement("text");
-        setProp(detailEl, "wrapMode", "word");
-        effect(() => setProp(detailEl, "fg", mutedColor()));
-        insert(detailEl, () => {
+        function detailText(): string {
           if (busy()) return "Saving settings…";
           const mcpKind = activeMcpView();
           if (mcpKind) {
@@ -1546,17 +1214,9 @@ export default Plugin.define({
             return `No settings match "${filterText()}". Press / to change the filter or c to clear it.`;
           }
           return row ? `${row.description}${row.overridden ? " (* saved setting)" : ""}` : "";
-        });
+        }
 
-        // Footer
-        const footer = createElement("box");
-        setProp(footer, "flexDirection", "row");
-        setProp(footer, "justifyContent", "space-between");
-        setProp(footer, "alignItems", "center");
-
-        const hintEl = createElement("text");
-        effect(() => setProp(hintEl, "fg", mutedColor()));
-        insert(hintEl, () => {
+        function hintText(): string {
           if (activeMcpView()) {
             return "↑/↓ navigate · enter/space toggle · backspace/← back · esc close";
           }
@@ -1564,38 +1224,168 @@ export default Plugin.define({
             return "↑/↓ navigate · / change filter · backspace delete · c clear filter · esc close";
           }
           return "↑/↓ navigate · enter/space toggle · ←/→ cycle · / filter · esc close";
-        });
+        }
 
-        const closeBtn = createElement("box");
-        setProp(closeBtn, "paddingLeft", 3);
-        setProp(closeBtn, "paddingRight", 3);
-        setProp(closeBtn, "onMouseUp", close);
-        effect(() => setProp(closeBtn, "backgroundColor", focusedBackground()));
-
-        const closeText = createElement("text");
-        effect(() => setProp(closeText, "fg", focusedText()));
-        insert(closeText, "close");
-        insert(closeBtn, closeText);
-
-        insert(footer, hintEl);
-        insert(footer, closeBtn);
-
-        insert(root, header);
-        insert(root, filterBanner);
-        insert(root, legacyBanner);
-        insert(root, refreshBanner);
-        insert(root, errorBanner);
-        insert(root, noticeBanner);
-        insert(root, body);
-        insert(root, detailEl);
-        insert(root, footer);
+        const maxHeight = Math.max(10, (context.renderer?.height ?? 34) - 13);
+        const tree = (
+          <box flexDirection="column" paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
+            <DialogHeader
+              title={() => {
+                const kind = activeMcpView();
+                return kind ? `Antigravity Settings › ${mcpListMeta(kind).title}` : "Antigravity Settings";
+              }}
+              onClose={close}
+            />
+            {/* Kept mounted with a reactive visible prop: removing a dynamic child clears its siblings. */}
+            <Banner
+              visible={() => Boolean(filterText())}
+              color={() => mutedColor()}
+              text={() => `Filter: ${filterText()} (press / to change, c to clear)`}
+            />
+            <Show when={settingsSnapshot()?.legacyOptionsNotice}>
+              {(msg: () => string) => <Banner text={msg} color={() => quotaColor("warn")} />}
+            </Show>
+            <Show when={requiresRefresh()}>
+              {() => (
+                <Banner
+                  text={() => "Bridge, MCP, or auth settings changed. Run /agy-refresh to apply to active sessions."}
+                  color={() => quotaColor("warn")}
+                />
+              )}
+            </Show>
+            <Show when={errorText()}>
+              {(msg: () => string) => <Banner text={() => `Error: ${msg()}`} color={() => quotaColor("low")} />}
+            </Show>
+            <Show when={noticeText()}>
+              {(msg: () => string) => <Banner text={msg} color={() => quotaColor("ok")} />}
+            </Show>
+            <scrollbox
+              ref={(el: any) => (scrollRef.current = el)}
+              maxHeight={maxHeight}
+              contentOptions={{ minHeight: 0 }}
+              scrollbarOptions={{ visible: true }}
+            >
+              <Show when={!activeMcpView()}>
+                {() => (
+                  <box flexDirection="column">
+                    <box flexDirection="column">
+                      <For each={menuItems()}>
+                        {(item: SettingsMenuItem, index: () => number) => {
+                          if (item.kind === "section") {
+                            return (
+                              <box
+                                flexDirection="row"
+                                justifyContent="space-between"
+                                paddingTop={index() === 0 ? 0 : 1}
+                              >
+                                <text fg={baseText()}>{item.title}</text>
+                                {item.note ? <text flexShrink={0} fg={mutedColor()}>{item.note}</text> : null}
+                              </box>
+                            );
+                          }
+                          return (
+                            <SettingsRow
+                              focused={() => selectedIndex() === index()}
+                              onPress={() => {
+                                setSelectedIndex(index());
+                                activateMainRow(item, 1);
+                              }}
+                              label={() =>
+                                `${selectedIndex() === index() ? "▸ " : "  "}${item.label}${item.overridden ? " *" : ""}`
+                              }
+                              labelColor={() =>
+                                selectedIndex() === index()
+                                  ? focusedText()
+                                  : item.danger
+                                    ? quotaColor("low")
+                                    : item.disabled
+                                      ? mutedColor()
+                                      : baseText()
+                              }
+                              value={() => item.value}
+                              valueColor={() =>
+                                selectedIndex() === index()
+                                  ? focusedText()
+                                  : item.danger
+                                    ? quotaColor("low")
+                                    : mutedColor()
+                              }
+                            />
+                          );
+                        }}
+                      </For>
+                    </box>
+                    <text
+                      wrapMode="word"
+                      fg={mutedColor()}
+                      visible={filterText().trim() !== "" && menuItems().length === 0}
+                    >
+                      {`No settings match "${filterText()}". Press / to change the filter or c to clear it.`}
+                    </text>
+                  </box>
+                )}
+              </Show>
+              <Show when={activeMcpView()}>
+                {() => (
+                  <box flexDirection="column">
+                    <Show when={mcpItems().length === 0}>
+                      {() => (
+                        <text wrapMode="word" fg={mutedColor()}>
+                          No OpenCode MCP servers discovered and no entries configured in this list.
+                        </text>
+                      )}
+                    </Show>
+                    <For each={mcpItems()}>
+                      {(srv: McpServerPickerItem, index: () => number) => (
+                        <SettingsRow
+                          focused={() => mcpSelectedIndex() === index()}
+                          onPress={() => {
+                            setMcpSelectedIndex(index());
+                            activateMcpIndex(index());
+                          }}
+                          label={() =>
+                            `${mcpSelectedIndex() === index() ? "▸ " : "  "}${srv.selected ? "[x]" : "[ ]"} ${srv.name}`
+                          }
+                          labelColor={() =>
+                            mcpSelectedIndex() === index() ? focusedText() : srv.stale ? quotaColor("warn") : baseText()
+                          }
+                          value={() => srv.detail}
+                          valueColor={() =>
+                            mcpSelectedIndex() === index() ? focusedText() : srv.stale ? quotaColor("warn") : mutedColor()
+                          }
+                        />
+                      )}
+                    </For>
+                    <box
+                      flexDirection="row"
+                      paddingLeft={1}
+                      paddingRight={1}
+                      paddingTop={1}
+                      onMouseUp={() => setActiveMcpView(undefined)}
+                      backgroundColor={mcpSelectedIndex() === mcpItems().length ? focusedBackground() : undefined}
+                    >
+                      <text fg={mcpSelectedIndex() === mcpItems().length ? focusedText() : mutedColor()}>
+                        {`${mcpSelectedIndex() === mcpItems().length ? "▸ " : "  "}← Back to settings`}
+                      </text>
+                    </box>
+                  </box>
+                )}
+              </Show>
+            </scrollbox>
+            <text wrapMode="word" fg={mutedColor()}>{detailText()}</text>
+            <box flexDirection="row" justifyContent="space-between" alignItems="center">
+              <text fg={mutedColor()}>{hintText()}</text>
+              <DialogButton label="close" onPress={close} />
+            </box>
+          </box>
+        );
         if (initialScrollTop > 0) {
           setTimeout(() => {
             if (disposed) return;
             scrollRef.current?.scrollTo?.(initialScrollTop);
           }, 0);
         }
-        return root;
+        return tree;
       }, () => {
         setDialogClosed(true);
       });
@@ -1664,195 +1454,85 @@ export default Plugin.define({
       );
     }
 
-    const disposeSlot = context.ui.slot({
-      append: "prompt.footer",
-      render: () =>
-        createComponent(Show, {
-          get when() {
-            return currentBadge();
-          },
-          children: (badge: () => QuotaBadgeView) => {
-            const wrapper = createElement("box");
-            setProp(wrapper, "flexDirection", "row");
-            setProp(wrapper, "alignItems", "center");
-            effect(() => {
-              if (quotaPluginActive()) {
-                setProp(wrapper, "flexShrink", 0);
-                setProp(wrapper, "paddingLeft", 2);
-                setProp(wrapper, "flexGrow", 0);
-                setProp(wrapper, "justifyContent", undefined);
-              } else {
-                setProp(wrapper, "flexShrink", undefined);
-                setProp(wrapper, "paddingLeft", 0);
-                setProp(wrapper, "flexGrow", 1);
-                setProp(wrapper, "justifyContent", "flex-end");
-              }
-            });
+    cleanups.push(
+      context.ui.slot({
+        append: "prompt.footer",
+        render: () => (
+          <Show when={currentBadge()}>
+            {(badge: () => QuotaBadgeView) => (
+              <box
+                flexDirection="row"
+                alignItems="center"
+                flexShrink={quotaPluginActive() ? 0 : undefined}
+                paddingLeft={quotaPluginActive() ? 2 : 0}
+                flexGrow={quotaPluginActive() ? 0 : 1}
+                justifyContent={quotaPluginActive() ? undefined : "flex-end"}
+              >
+                <box flexDirection="row" flexShrink={0} onMouseUp={() => void runQuota()}>
+                  <text fg={mutedColor()}>{badge().prefix}</text>
+                  <text fg={quotaColor(badge().level)}>{badge().filled}</text>
+                  <text fg={mutedColor()}>{badge().empty}</text>
+                  <text fg={quotaColor(badge().level)}>{badge().pctText}</text>
+                  <text fg={mutedColor()}>{badge().resetText}</text>
+                </box>
+              </box>
+            )}
+          </Show>
+        ),
+      }),
+    );
 
-              const inner = createElement("box");
-              setProp(inner, "flexDirection", "row");
-              setProp(inner, "flexShrink", 0);
-              setProp(inner, "onMouseUp", () => {
-                void runQuota();
-              });
+    cleanups.push(
+      context.ui.slot({
+        append: "sidebar.content",
+        render: (input) => (
+          <Show when={currentSidebar()}>
+            {(view: () => QuotaSidebarView) => (
+              <box flexDirection="column" onMouseUp={() => void runQuota(input?.sessionID)}>
+                <text fg={baseText()}>{view().title}</text>
+                <box flexDirection="column">
+                  <Show when={view().rows.length > 0}>
+                    {() => (
+                      <box flexDirection="column">
+                        <For each={view().rows}>
+                          {(row: QuotaSidebarRow) => (
+                            <box flexDirection="column">
+                              <box flexDirection="row" justifyContent="space-between">
+                                <text fg={mutedColor()}>{row.label}</text>
+                                <text flexShrink={0} fg={quotaColor(row.level)}>{row.pctText}</text>
+                              </box>
+                              <box flexDirection="row" justifyContent="space-between">
+                                <box flexDirection="row" flexShrink={0}>
+                                  <text fg={quotaColor(row.level)}>{row.filled}</text>
+                                  <text fg={mutedColor()}>{row.empty}</text>
+                                </box>
+                                <Show when={row.resetText}>
+                                  {() => <text flexShrink={0} fg={mutedColor()}>{row.resetText}</text>}
+                                </Show>
+                              </box>
+                            </box>
+                          )}
+                        </For>
+                      </box>
+                    )}
+                  </Show>
+                </box>
+                <box flexDirection="column">
+                  <Show when={view().alert}>
+                    {(alert: () => QuotaSidebarAlert) => (
+                      <box paddingTop={view().rows.length > 0 ? 1 : 0}>
+                        <text wrapMode="word" fg={quotaColor(alert().level)}>{alert().text}</text>
+                      </box>
+                    )}
+                  </Show>
+                </box>
+              </box>
+            )}
+          </Show>
+        ),
+      }),
+    );
 
-              const prefixEl = createElement("text");
-              effect(() => setProp(prefixEl, "fg", mutedColor()));
-              insert(prefixEl, () => badge().prefix);
-
-              const filledEl = createElement("text");
-              effect(() => setProp(filledEl, "fg", quotaColor(badge().level)));
-              insert(filledEl, () => badge().filled);
-
-              const emptyEl = createElement("text");
-              effect(() => setProp(emptyEl, "fg", mutedColor()));
-              insert(emptyEl, () => badge().empty);
-
-              const pctEl = createElement("text");
-              effect(() => setProp(pctEl, "fg", quotaColor(badge().level)));
-              insert(pctEl, () => badge().pctText);
-
-              const resetEl = createElement("text");
-              effect(() => setProp(resetEl, "fg", mutedColor()));
-              insert(resetEl, () => badge().resetText);
-
-              insert(inner, prefixEl);
-              insert(inner, filledEl);
-              insert(inner, emptyEl);
-              insert(inner, pctEl);
-              insert(inner, resetEl);
-              insert(wrapper, inner);
-              return wrapper;
-            },
-          }),
-      });
-    if (typeof disposeSlot === "function") cleanups.push(disposeSlot);
-
-    const disposeSidebarSlot = context.ui.slot({
-      append: "sidebar.content",
-        render: (input) =>
-          createComponent(Show, {
-            get when() {
-              return currentSidebar();
-            },
-            children: (view: () => QuotaSidebarView) => {
-              const section = createElement("box");
-              setProp(section, "flexDirection", "column");
-              setProp(section, "onMouseUp", () => {
-                void runQuota(input?.sessionID);
-              });
-
-              const titleEl = createElement("text");
-              effect(() => setProp(titleEl, "fg", baseText()));
-              insert(titleEl, () => view().title);
-
-              const rowsWrap = createElement("box");
-              setProp(rowsWrap, "flexDirection", "column");
-              insert(
-                rowsWrap,
-                createComponent(Show, {
-                  get when() {
-                    return view().rows.length > 0;
-                  },
-                  children: () => {
-                    const list = createElement("box");
-                    setProp(list, "flexDirection", "column");
-                    insert(
-                      list,
-                      createComponent(For, {
-                        get each() {
-                          return view().rows;
-                        },
-                        children: (row: QuotaSidebarRow) => {
-                          const rowBox = createElement("box");
-                          setProp(rowBox, "flexDirection", "column");
-
-                          const topLine = createElement("box");
-                          setProp(topLine, "flexDirection", "row");
-                          setProp(topLine, "justifyContent", "space-between");
-
-                          const labelEl = createElement("text");
-                          effect(() => setProp(labelEl, "fg", mutedColor()));
-                          insert(labelEl, row.label);
-
-                          const pctEl = createElement("text");
-                          setProp(pctEl, "flexShrink", 0);
-                          effect(() => setProp(pctEl, "fg", quotaColor(row.level)));
-                          insert(pctEl, row.pctText);
-
-                          insert(topLine, labelEl);
-                          insert(topLine, pctEl);
-
-                          const bottomLine = createElement("box");
-                          setProp(bottomLine, "flexDirection", "row");
-                          setProp(bottomLine, "justifyContent", "space-between");
-
-                          const barBox = createElement("box");
-                          setProp(barBox, "flexDirection", "row");
-                          setProp(barBox, "flexShrink", 0);
-
-                          const filledEl = createElement("text");
-                          effect(() => setProp(filledEl, "fg", quotaColor(row.level)));
-                          insert(filledEl, row.filled);
-
-                          const emptyEl = createElement("text");
-                          effect(() => setProp(emptyEl, "fg", mutedColor()));
-                          insert(emptyEl, row.empty);
-
-                          insert(barBox, filledEl);
-                          insert(barBox, emptyEl);
-                          insert(bottomLine, barBox);
-
-                          if (row.resetText) {
-                            const resetEl = createElement("text");
-                            setProp(resetEl, "flexShrink", 0);
-                            effect(() => setProp(resetEl, "fg", mutedColor()));
-                            insert(resetEl, row.resetText);
-                            insert(bottomLine, resetEl);
-                          }
-
-                          insert(rowBox, topLine);
-                          insert(rowBox, bottomLine);
-                          return rowBox;
-                        },
-                      }),
-                    );
-                    return list;
-                  },
-                }),
-              );
-
-              const alertWrap = createElement("box");
-              setProp(alertWrap, "flexDirection", "column");
-              insert(
-                alertWrap,
-                createComponent(Show, {
-                  get when() {
-                    return view().alert;
-                  },
-                  children: (alert: () => QuotaSidebarAlert) => {
-                    const alertBox = createElement("box");
-                    effect(() => setProp(alertBox, "paddingTop", view().rows.length > 0 ? 1 : 0));
-
-                    const alertEl = createElement("text");
-                    setProp(alertEl, "wrapMode", "word");
-                    effect(() => setProp(alertEl, "fg", quotaColor(alert().level)));
-                    insert(alertEl, () => alert().text);
-
-                    insert(alertBox, alertEl);
-                    return alertBox;
-                  },
-                }),
-              );
-
-              insert(section, titleEl);
-              insert(section, rowsWrap);
-              insert(section, alertWrap);
-              return section;
-            },
-          }),
-      });
-    if (typeof disposeSidebarSlot === "function") cleanups.push(disposeSidebarSlot);
 
     cleanups.push(
       subscribeAgyRpcEvents(context.data, {
