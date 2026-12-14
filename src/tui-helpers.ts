@@ -473,6 +473,15 @@ function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: numbe
 }
 
 /**
+ * Formats the modal close-command title for a text dialog so the keymap shows
+ * which dialog Enter closes, falling back to a generic label when the title is blank.
+ */
+export function formatDialogCloseTitle(title: string): string {
+  const normalized = title.trim();
+  return normalized ? `Close ${normalized.toLowerCase()}` : "Close dialog";
+}
+
+/**
  * Formats quota entries as an aligned plain-text dialog message with a label,
  * 10-cell progress bar, percentage, and compact reset countdown column.
  */
