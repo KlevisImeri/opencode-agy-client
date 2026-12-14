@@ -12,252 +12,145 @@ const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
-
 export const ACP_STREAM_API_ERROR_NOTICE_PATTERN =
   /^\s*(?:⚠\uFE0F?\s*)?(?:API error \(attempt \d+\)|RESOURCE_EXHAUSTED\b|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|[^\n]*disabled in this account for violation of Terms of Service|Error:\s*(?:API error|.*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code (?:403|429)\)|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service)))/i;
-
 export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
-
 export const ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN = /^\s*⚠\uFE0F?\s*failed to construct executor:\s*unknown model key\b/i;
-
-export const ACP_UNKNOWN_MODEL_KEY_HINT = "Antigravity could not resolve the model key for this ACP session. Run `/agy-refresh` to start a fresh ACP session (your OpenCode chat stays intact and recent turns are handed off automatically, up to 64 KB), then resend your message. If the error persists, switch models or update `agy`.";
+export const ACP_UNKNOWN_MODEL_KEY_HINT =
+  "Antigravity could not resolve the model key for this ACP session. Run `/agy-refresh` to start a fresh ACP session (your OpenCode chat stays intact and recent turns are handed off automatically, up to 64 KB), then resend your message. If the error persists, switch models or update `agy`.";
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
+export interface HistoryCheckpoint { readonly hash: string; readonly role: "user" | "assistant" | "tool"; }
+interface HistoryGroup extends HistoryCheckpoint { readonly start: number; readonly end: number; }
+type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
-export interface HistoryCheckpoint {
-  readonly hash: string;
-  readonly role: "user" | "assistant" | "tool";
-}
-
-interface HistoryGroup extends HistoryCheckpoint {
-  readonly start: number;
-  readonly end: number;
-}
-
-type HistorySyncDecision =
-  | { readonly kind: "untracked" }
-  | { readonly kind: "continue" }
-  | { readonly kind: "catch-up"; readonly deltaStart: number }
-  | { readonly kind: "changed" };
-
-export function defaultContextLimitForModel(modelID: string): number {
-  return (modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576;
-}
-
+export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
 export const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
-
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
-
-export const isGlobalBreakerError = (message: string): boolean =>
-  /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
-
-const QUOTA_FAILURE_PATTERN =
-  /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i;
-
-/** Returns true for upstream 429/quota/rate-limit failures that should trip a cooldown breaker. */
+export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 export const isQuotaFailureError = (message: string): boolean =>
-  typeof message === "string" && QUOTA_FAILURE_PATTERN.test(message);
-
-/** Returns true when the given Antigravity model ID represents an Orchestrator model. */
+  typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
 export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
-
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();
-  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt";
-  if (id.includes("gemini") || isOrchestratorModel(id)) return "gemini";
-  return "other";
+  return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || isOrchestratorModel(id) ? "gemini" : "other";
 }
 
 export type QuotaErrorKind = "unavailable" | "allowance" | "burst";
+export interface QuotaErrorClassification { readonly kind: QuotaErrorKind; readonly retrySeconds?: number; }
 
-export interface QuotaErrorClassification {
-  readonly kind: QuotaErrorKind;
-  readonly retrySeconds?: number;
-}
+const VALID_UNITS = [
+  ["d", 86_400], ["h", 3_600], ["m", 60], ["s", 1], ["ms", 0.001],
+] as const;
+const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = Object.fromEntries([
+  ["day", "d"], ["days", "d"], ["hr", "h"], ["hrs", "h"], ["hour", "h"], ["hours", "h"],
+  ["min", "m"], ["mins", "m"], ["minute", "m"], ["minutes", "m"], ["sec", "s"], ["secs", "s"], ["second", "s"], ["seconds", "s"],
+  ["msec", "ms"], ["msecs", "ms"], ["millisecond", "ms"], ["milliseconds", "ms"],
+  ...VALID_UNITS.map(([g]) => [g, g] as const),
+].map(([k, g]) => [k, { scale: VALID_UNITS.find(([u]) => u === g)![1], group: g }] as const));
 
-const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = {
-  d: { scale: 86_400, group: "d" },
-  day: { scale: 86_400, group: "d" },
-  days: { scale: 86_400, group: "d" },
-  h: { scale: 3_600, group: "h" },
-  hr: { scale: 3_600, group: "h" },
-  hrs: { scale: 3_600, group: "h" },
-  hour: { scale: 3_600, group: "h" },
-  hours: { scale: 3_600, group: "h" },
-  m: { scale: 60, group: "m" },
-  min: { scale: 60, group: "m" },
-  mins: { scale: 60, group: "m" },
-  minute: { scale: 60, group: "m" },
-  minutes: { scale: 60, group: "m" },
-  s: { scale: 1, group: "s" },
-  sec: { scale: 1, group: "s" },
-  secs: { scale: 1, group: "s" },
-  second: { scale: 1, group: "s" },
-  seconds: { scale: 1, group: "s" },
-  ms: { scale: 0.001, group: "ms" },
-  msec: { scale: 0.001, group: "ms" },
-  msecs: { scale: 0.001, group: "ms" },
-  millisecond: { scale: 0.001, group: "ms" },
-  milliseconds: { scale: 0.001, group: "ms" },
-};
+const DUR_TOK = "\\d+(?:\\.\\d+)?\\s*(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])";
+const COMP_DUR = `${DUR_TOK}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)${DUR_TOK}){0,4}`;
+const DURATION_TOKEN_RE = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])`, "gi");
+const STRUCTURED_RETRY_DELAY_RE = new RegExp(`["']?\\bretry[-_ ]?(?:delay|after)["']?\\s*[:=]\\s*["']?(${COMP_DUR}|\\d+(?:\\.\\d+)?(?![a-zA-Z0-9-]))["']?`, "gi");
+const EXPLICIT_RETRY_PHRASE_RE = new RegExp(`\\b(?:please\\s+)?(?:retry|try\\s+again|resets?|resetting|available|cooldown|wait(?:ing)?)\\s*(?:in|after|for|:)?\\s*(${COMP_DUR})`, "gi");
+const PREPOSITION_DURATION_RE = new RegExp(`\\b(?:in|after)\\s+(${COMP_DUR})`, "gi");
+const ISO_TS = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})";
+const CONTEXTUAL_ISO_RE = new RegExp(`(?:reset(?:s|ting|Time(?:Stamp)?)?|quotaResetTimeStamp|retry(?:At|[-_ ]?at|[-_ ]?after)?|available(?:\\s+at)?|until)["']?\\s*(?:at|[:=])?\\s*["']?(${ISO_TS})`, "gi");
+const ANY_ISO_RE = new RegExp(`(${ISO_TS})`, "g");
 
-const DURATION_TOKEN_SOURCE =
-  "\\d+(?:\\.\\d+)?\\s*(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])";
-const COMPOUND_DURATION_SOURCE = `${DURATION_TOKEN_SOURCE}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)${DURATION_TOKEN_SOURCE}){0,4}`;
-const DURATION_TOKEN_RE =
-  /(\d+(?:\.\d+)?)\s*(milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])/gi;
-
-const STRUCTURED_RETRY_DELAY_RE = new RegExp(
-  `["']?\\bretry[-_ ]?(?:delay|after)["']?\\s*[:=]\\s*["']?(${COMPOUND_DURATION_SOURCE}|\\d+(?:\\.\\d+)?(?![a-zA-Z0-9-]))["']?`,
-  "gi",
-);
-const EXPLICIT_RETRY_PHRASE_RE = new RegExp(
-  `\\b(?:please\\s+)?(?:retry|try\\s+again|resets?|resetting|available|cooldown|wait(?:ing)?)\\s*(?:in|after|for|:)?\\s*(${COMPOUND_DURATION_SOURCE})`,
-  "gi",
-);
-const PREPOSITION_DURATION_RE = new RegExp(`\\b(?:in|after)\\s+(${COMPOUND_DURATION_SOURCE})`, "gi");
-const ISO_TIMESTAMP_SOURCE = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})";
-const CONTEXTUAL_ISO_TIMESTAMP_RE = new RegExp(
-  `(?:reset(?:s|ting|Time(?:Stamp)?)?|quotaResetTimeStamp|retry(?:At|[-_ ]?at|[-_ ]?after)?|available(?:\\s+at)?|until)["']?\\s*(?:at|[:=])?\\s*["']?(${ISO_TIMESTAMP_SOURCE})`,
-  "gi",
-);
-const ANY_ISO_TIMESTAMP_RE = new RegExp(`(${ISO_TIMESTAMP_SOURCE})`, "g");
-
-const QUOTA_UNAVAILABLE_PATTERN =
-  /\blimit\s*:\s*0\b|\bzero[- ]quota\b|\bquota\s+(?:is\s+)?0\b|\bno\s+(?:remaining\s+)?quota\s+(?:available|allocated|granted)\b|\bmodel_not_available\b|\bmodel\b[^\n.]{0,80}\b(?:not\s+available|unavailable|not\s+supported|not\s+enabled|restricted)\b|\b(?:not\s+available|unavailable)\s+(?:on|for|in)\s+(?:your|this)\s+(?:plan|tier|account|region|subscription)\b|\b(?:tier\s+upgrade|upgrade\s+(?:to|your)\s+(?:a\s+)?(?:paid|pro|ultra|higher|plan|tier)|requires?\s+(?:a\s+)?(?:paid|pro|ultra|billing|upgrade)|enable\s+billing|billing\s+(?:account\s+)?required)\b|\bfree\s+tier\b[^\n.]{0,80}\b(?:not\s+available|unavailable|restricted|unsupported)\b/i;
-
-const QUOTA_LONG_ALLOWANCE_PATTERN =
-  /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b/i;
-
-const QUOTA_BURST_PATTERN =
-  /\b(?:per\s+(?:minute|second)|requests?\s+per\s+min(?:ute)?|tokens?\s+per\s+min(?:ute)?|RPM|TPM|QPM|QPS|RequestsPerMinute|TokensPerMinute|too\s+many\s+requests|rate\s+limit(?:ed)?|burst)\b/i;
-
-const QUOTA_GENERIC_ALLOWANCE_PATTERN =
-  /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\s+reset|resets?)\b|\b(?:resets?\s+(?:in|at)|will\s+reset)\b/i;
-
-const LONG_RETRY_ALLOWANCE_THRESHOLD_SEC = 300;
+const QUOTA_UNAVAILABLE_RE = /\blimit\s*:\s*0\b|\bzero[- ]quota\b|\bquota\s+(?:is\s+)?0\b|\bno\s+(?:remaining\s+)?quota\s+(?:available|allocated|granted)\b|\bmodel_not_available\b|\bmodel\b[^\n.]{0,80}\b(?:not\s+available|unavailable|not\s+supported|not\s+enabled|restricted)\b|\b(?:not\s+available|unavailable)\s+(?:on|for|in)\s+(?:your|this)\s+(?:plan|tier|account|region|subscription)\b|\b(?:tier\s+upgrade|upgrade\s+(?:to|your)\s+(?:a\s+)?(?:paid|pro|ultra|higher|plan|tier)|requires?\s+(?:a\s+)?(?:paid|pro|ultra|billing|upgrade)|enable\s+billing|billing\s+(?:account\s+)?required)\b|\bfree\s+tier\b[^\n.]{0,80}\b(?:not\s+available|unavailable|restricted|unsupported)\b/i;
+const QUOTA_LONG_RE = /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b/i;
+const QUOTA_BURST_RE = /\b(?:per\s+(?:minute|second)|requests?\s+per\s+min(?:ute)?|tokens?\s+per\s+min(?:ute)?|RPM|TPM|QPM|QPS|RequestsPerMinute|TokensPerMinute|too\s+many\s+requests|rate\s+limit(?:ed)?|burst)\b/i;
+const QUOTA_GENERIC_RE = /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\s+reset|resets?)\b|\b(?:resets?\s+(?:in|at)|will\s+reset)\b/i;
 
 function parseDurationFragment(raw: string): number | undefined {
-  let total = 0;
-  let matched = false;
-  const seenGroups = new Set<string>();
+  let total = 0, matched = false;
+  const seen = new Set<string>();
   DURATION_TOKEN_RE.lastIndex = 0;
-  for (const match of raw.matchAll(DURATION_TOKEN_RE)) {
-    const value = Number(match[1]);
-    const unitInfo = DURATION_UNIT_SECONDS[match[2].toLowerCase()];
-    if (!Number.isFinite(value) || !unitInfo) continue;
-    if (seenGroups.has(unitInfo.group)) break;
-    seenGroups.add(unitInfo.group);
-    total += value * unitInfo.scale;
+  for (const m of raw.matchAll(DURATION_TOKEN_RE)) {
+    const val = Number(m[1]), info = DURATION_UNIT_SECONDS[m[2].toLowerCase()];
+    if (!Number.isFinite(val) || !info) continue;
+    if (seen.has(info.group)) break;
+    seen.add(info.group);
+    total += val * info.scale;
     matched = true;
   }
-  if (!matched || !Number.isFinite(total) || total <= 0) return undefined;
-  return Math.ceil(total);
+  return matched && Number.isFinite(total) && total > 0 ? Math.ceil(total) : undefined;
 }
 
-/**
- * Parses an explicit retry or quota reset duration (in seconds) from an upstream Google/ACP error message.
- *
- * Supports structured fields (`retryDelay`, `Retry-After`), natural-language compound durations
- * (`retry in 5h18m24s`, `resets in 2h 15m`, `try again in 120s`, `in 45m`), and future ISO-8601 timestamps.
- * A contextual `Resets at <ISO-8601>` timestamp takes precedence over relative duration prose.
- */
-export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
-  if (typeof text !== "string" || !text.trim()) return undefined;
-
-  STRUCTURED_RETRY_DELAY_RE.lastIndex = 0;
-  for (const match of text.matchAll(STRUCTURED_RETRY_DELAY_RE)) {
-    const raw = match[1]?.trim() ?? "";
-    if (!raw) continue;
-    const parsed = /[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw));
-    if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) return parsed;
+function firstIsoSeconds(re: RegExp, text: string, nowMs: number): number | undefined {
+  re.lastIndex = 0;
+  for (const m of text.matchAll(re)) {
+    const ts = Date.parse(m[1] ?? "");
+    if (Number.isFinite(ts) && ts > nowMs) { const sec = Math.ceil((ts - nowMs) / 1000); if (sec > 0) return sec; }
   }
-
-  // Contextual absolute reset timestamps win over relative "in <duration>" prose, which can be stale or rounded.
-  CONTEXTUAL_ISO_TIMESTAMP_RE.lastIndex = 0;
-  for (const match of text.matchAll(CONTEXTUAL_ISO_TIMESTAMP_RE)) {
-    const ts = Date.parse(match[1] ?? "");
-    if (!Number.isFinite(ts) || ts <= nowMs) continue;
-    const deltaSec = Math.ceil((ts - nowMs) / 1000);
-    if (deltaSec > 0) return deltaSec;
-  }
-
-  EXPLICIT_RETRY_PHRASE_RE.lastIndex = 0;
-  for (const match of text.matchAll(EXPLICIT_RETRY_PHRASE_RE)) {
-    const parsed = parseDurationFragment(match[1] ?? "");
-    if (parsed !== undefined) return parsed;
-  }
-
-  PREPOSITION_DURATION_RE.lastIndex = 0;
-  for (const match of text.matchAll(PREPOSITION_DURATION_RE)) {
-    const parsed = parseDurationFragment(match[1] ?? "");
-    if (parsed !== undefined) return parsed;
-  }
-
-  ANY_ISO_TIMESTAMP_RE.lastIndex = 0;
-  for (const match of text.matchAll(ANY_ISO_TIMESTAMP_RE)) {
-    const ts = Date.parse(match[1] ?? "");
-    if (!Number.isFinite(ts) || ts <= nowMs) continue;
-    const deltaSec = Math.ceil((ts - nowMs) / 1000);
-    if (deltaSec > 0) return deltaSec;
-  }
-
   return undefined;
 }
 
-/**
- * Classifies a Google/ACP 429 or quota error into `unavailable` (zero-quota/tier-restricted model),
- * `allowance` (quota/usage-limit exhaustion or long reset window), or `burst` (short rate limit).
- */
-export function classifyQuotaError(text: string, nowMs = Date.now()): QuotaErrorClassification {
-  const normalized = typeof text === "string" ? text : "";
-  const retrySeconds = parseQuotaRetrySeconds(normalized, nowMs);
-  const withRetry = (kind: QuotaErrorKind): QuotaErrorClassification =>
-    retrySeconds !== undefined ? { kind, retrySeconds } : { kind };
-
-  if (QUOTA_UNAVAILABLE_PATTERN.test(normalized)) return withRetry("unavailable");
-  if (retrySeconds !== undefined && retrySeconds >= LONG_RETRY_ALLOWANCE_THRESHOLD_SEC) return withRetry("allowance");
-  if (QUOTA_LONG_ALLOWANCE_PATTERN.test(normalized)) return withRetry("allowance");
-  if (QUOTA_BURST_PATTERN.test(normalized)) return withRetry("burst");
-  if (QUOTA_GENERIC_ALLOWANCE_PATTERN.test(normalized)) return withRetry("allowance");
-  return withRetry("burst");
+function firstDurationSeconds(re: RegExp, text: string): number | undefined {
+  re.lastIndex = 0;
+  for (const m of text.matchAll(re)) { const p = parseDurationFragment(m[1] ?? ""); if (p !== undefined) return p; }
+  return undefined;
 }
 
-/** Formats a cooldown or quota reset duration in seconds into a concise human-readable string (e.g. `60s`, `45m`, `5h 18m`, `1d 2h`). */
+/** Parses an explicit retry or quota reset duration (in seconds) from an upstream Google/ACP error message. */
+export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  STRUCTURED_RETRY_DELAY_RE.lastIndex = 0;
+  for (const m of text.matchAll(STRUCTURED_RETRY_DELAY_RE)) {
+    const raw = m[1]?.trim() ?? "";
+    const parsed = raw ? (/[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw))) : undefined;
+    if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return (
+    firstIsoSeconds(CONTEXTUAL_ISO_RE, text, nowMs) ??
+    firstDurationSeconds(EXPLICIT_RETRY_PHRASE_RE, text) ??
+    firstDurationSeconds(PREPOSITION_DURATION_RE, text) ??
+    firstIsoSeconds(ANY_ISO_RE, text, nowMs)
+  );
+}
+
+/** Classifies a Google/ACP 429 or quota error into `unavailable`, `allowance`, or `burst`. */
+export function classifyQuotaError(text: string, nowMs = Date.now()): QuotaErrorClassification {
+  const normalized = typeof text === "string" ? text : "", retrySeconds = parseQuotaRetrySeconds(normalized, nowMs);
+  const res = (kind: QuotaErrorKind): QuotaErrorClassification => (retrySeconds !== undefined ? { kind, retrySeconds } : { kind });
+  if (QUOTA_UNAVAILABLE_RE.test(normalized)) return res("unavailable");
+  if (retrySeconds !== undefined && retrySeconds >= 300) return res("allowance");
+  if (QUOTA_LONG_RE.test(normalized)) return res("allowance");
+  if (QUOTA_BURST_RE.test(normalized)) return res("burst");
+  return res(QUOTA_GENERIC_RE.test(normalized) ? "allowance" : "burst");
+}
+
+/** Formats a cooldown duration in seconds into a concise human-readable string. */
 export function formatCooldownDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
-  const total = Math.ceil(seconds);
-  if (total <= 60) return `${total}s`;
-  if (total < 3_600) {
-    const mins = Math.floor(total / 60);
-    const secs = total % 60;
-    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const t = Math.ceil(seconds);
+  if (t <= 60) return `${t}s`;
+  const parts: Array<[number, number, string, string]> = [[3_600, 60, "m", "s"], [86_400, 3_600, "h", "m"]];
+  for (const [limit, div, u1, u2] of parts) {
+    if (t < limit) {
+      const a = Math.floor(t / div), b = div === 60 ? t % 60 : Math.floor((t % 3_600) / 60);
+      return b > 0 ? `${a}${u1} ${b}${u2}` : `${a}${u1}`;
+    }
   }
-  if (total < 86_400) {
-    const hours = Math.floor(total / 3_600);
-    const mins = Math.floor((total % 3_600) / 60);
-    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  }
-  const days = Math.floor(total / 86_400);
-  const hours = Math.floor((total % 86_400) / 3_600);
-  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  const d = Math.floor(t / 86_400), h = Math.floor((t % 86_400) / 3_600);
+  return h > 0 ? `${d}d ${h}h` : `${d}d`;
 }
 
-const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024;
-const MAX_EMBEDDED_PDF_BASE64_CHARS = 14_000_000;
-const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, MAX_EMBEDDED_PDF_BASE64_CHARS = 14_000_000, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const DATA_B64_RE = /^data:[^;]+;base64,(.*)$/s;
 
 function fileDataToBase64(data: unknown): string | undefined {
   if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
   if (typeof data !== "string" || !data) return undefined;
   if (data.startsWith("data:")) {
-    const payload = /^data:[^;]+;base64,(.*)$/s.exec(data)?.[1];
-    return payload && payload.length % 4 === 0 && !/\s/.test(payload) && BASE64_PATTERN.test(payload) ? payload : undefined;
+    const p = DATA_B64_RE.exec(data)?.[1];
+    return p && p.length % 4 === 0 && !/\s/.test(p) && BASE64_RE.test(p) ? p : undefined;
   }
   if (data.length >= 32 && data.length % 4 === 0 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) {
-    if (data.startsWith("/") && !data.startsWith("/9j/")) return undefined;
-    if (BASE64_PATTERN.test(data)) return data;
+    return (!data.startsWith("/") || data.startsWith("/9j/")) && BASE64_RE.test(data) ? data : undefined;
   }
   return undefined;
 }
@@ -276,25 +169,15 @@ function localPathToFileUri(raw: unknown): string | undefined {
 function isTextLikeMediaType(mediaType: unknown): boolean {
   if (typeof mediaType !== "string") return false;
   const mime = mediaType.split(";")[0]?.trim().toLowerCase() ?? "";
-  return (
-    mime.startsWith("text/") ||
-    mime.endsWith("+json") ||
-    mime.endsWith("+xml") ||
-    /^application\/(?:json|xml|(?:x-)?yaml|javascript|typescript)$/.test(mime)
-  );
+  return mime.startsWith("text/") || mime.endsWith("+json") || mime.endsWith("+xml") || /^application\/(?:json|xml|(?:x-)?yaml|javascript|typescript)$/.test(mime);
 }
 
 function fileDataToText(data: unknown): string | undefined {
-  if (data instanceof Uint8Array) {
-    const text = Buffer.from(data.subarray(0, MAX_EMBEDDED_TEXT_BYTES)).toString("utf8");
-    return text || undefined;
-  }
+  if (data instanceof Uint8Array) return Buffer.from(data.subarray(0, MAX_EMBEDDED_TEXT_BYTES)).toString("utf8") || undefined;
   if (typeof data !== "string" || !data) return undefined;
   if (data.startsWith("data:")) {
-    const b64 = /^data:[^;]+;base64,(.*)$/s.exec(data)?.[1];
-    if (b64) {
-      return Buffer.from(b64, "base64").subarray(0, MAX_EMBEDDED_TEXT_BYTES).toString("utf8") || undefined;
-    }
+    const b64 = DATA_B64_RE.exec(data)?.[1];
+    if (b64) return Buffer.from(b64, "base64").subarray(0, MAX_EMBEDDED_TEXT_BYTES).toString("utf8") || undefined;
     const comma = data.indexOf(",");
     return comma !== -1 ? data.slice(comma + 1, comma + 1 + MAX_EMBEDDED_TEXT_BYTES) || undefined : undefined;
   }
@@ -312,31 +195,22 @@ export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
 /** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers. */
 export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string {
   if (!text.includes("<background-result")) return text;
-  const re = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g;
-  return text.replace(re, (full, attrText: string, body: string) => {
-    const kindMatch = /\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrText);
-    const kind = (kindMatch?.[1] ?? kindMatch?.[2] ?? "").trim();
-    if (kind !== "subagent") return full;
-    if (Buffer.byteLength(body, "utf8") <= maxBytes) return full;
-    const idMatch = /\bsessionID\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrText);
-    const sessionID = (idMatch?.[1] ?? idMatch?.[2] ?? "").trim();
-    const footer = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sessionID || "unknown"}]\n`;
-    const footerBytes = Buffer.byteLength(footer, "utf8");
-    const budget = Math.max(0, maxBytes - footerBytes);
+  return text.replace(/<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g, (full, attrs: string, body: string) => {
+    const kind = (/\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)?.[1] ?? /\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)?.[2] ?? "").trim();
+    if (kind !== "subagent" || Buffer.byteLength(body, "utf8") <= maxBytes) return full;
+    const sidMatch = /\bsessionID\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+    const sid = (sidMatch?.[1] ?? sidMatch?.[2] ?? "").trim();
+    const footer = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
+    const budget = Math.max(0, maxBytes - Buffer.byteLength(footer, "utf8"));
     let trimmed = Buffer.from(body, "utf8").subarray(0, budget).toString("utf8");
     while (Buffer.byteLength(trimmed, "utf8") > budget) trimmed = trimmed.slice(0, -1);
-    trimmed = trimmed.replace(/\uFFFD+$/u, "");
-    return `<background-result${attrText}>${trimmed}${footer}</background-result>`;
+    return `<background-result${attrs}>${trimmed.replace(/\uFFFD+$/u, "")}${footer}</background-result>`;
   });
 }
 
 /** Extracts trailing user messages' text, images, and optional embedded resources; excludes system/prior turns. */
-export function buildThinPromptBlocks(
-  prompt: readonly any[],
-  options?: { readonly embeddedContext?: boolean; readonly image?: boolean },
-): AcpContentBlock[] {
-  const allowEmbedded = options?.embeddedContext !== false;
-  const allowImage = options?.image !== false;
+export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean; readonly image?: boolean }): AcpContentBlock[] {
+  const allowEmbedded = options?.embeddedContext !== false, allowImage = options?.image !== false;
   const blocks: AcpContentBlock[] = [];
   for (const userMsg of extractTrailingUserMessages(prompt)) {
     if (!Array.isArray(userMsg?.content)) continue;
@@ -348,36 +222,17 @@ export function buildThinPromptBlocks(
       if (part?.type !== "file") continue;
       const b64 = fileDataToBase64(part.data);
       const rawMime = typeof part.mediaType === "string" ? part.mediaType.split(";")[0]?.trim().toLowerCase() ?? "" : "";
-      const rawUri =
-        typeof part.data === "string" && part.data.startsWith("file://")
-          ? part.data
-          : typeof part.url === "string" && part.url.startsWith("file://")
-            ? part.url
-            : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
+      const rawUri = typeof part.data === "string" && part.data.startsWith("file://") ? part.data
+        : typeof part.url === "string" && part.url.startsWith("file://") ? part.url
+          : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
       if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
         blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
       } else if (allowEmbedded && rawUri) {
-        blocks.push({
-          type: "resource_link",
-          uri: rawUri,
-          ...(typeof part.filename === "string" ? { name: part.filename } : {}),
-          ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}),
-        });
+        blocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
       } else if (allowEmbedded && rawMime === "application/pdf" && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
-        blocks.push({
-          type: "resource",
-          resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 },
-        });
-      } else if (allowEmbedded && isTextLikeMediaType(part.mediaType)) {
-        const text = fileDataToText(part.data);
-        if (text) {
-          blocks.push({
-            type: "resource",
-            resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text },
-          });
-          continue;
-        }
-        blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 } });
+      } else if (allowEmbedded && isTextLikeMediaType(part.mediaType) && fileDataToText(part.data)) {
+        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text: fileDataToText(part.data)! } });
       } else {
         blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       }
@@ -386,613 +241,300 @@ export function buildThinPromptBlocks(
   return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }];
 }
 
-const hasAcpMeta = (obj: any): boolean => {
-  if (!obj || typeof obj !== "object") return false;
-  for (const bag of [obj.providerMetadata, obj.providerOptions, obj.metadata, obj.native]) {
-    if (!bag || typeof bag !== "object") continue;
-    if (ACP_PROVIDER_ID in bag || bag.acp === true) return true;
-  }
-  return obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID;
-};
+const hasAcpMeta = (obj: any): boolean =>
+  Boolean(obj && typeof obj === "object" && (
+    [obj.providerMetadata, obj.providerOptions, obj.metadata, obj.native].some((b) => b && typeof b === "object" && (ACP_PROVIDER_ID in b || b.acp === true)) ||
+    obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
+  ));
+const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
+const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (h[ACP_PROVIDER_ID]?.localStatus === true || (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID] ?? h.metadata?.[ACP_PROVIDER_ID])?.localStatus === true));
+const isLocalStatusMessage = (msg: any) => isLocalStatusMeta(msg) || (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
 
-const hasAcpMarker = (msg: any): boolean =>
-  msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
+export const hasNonAcpAssistantHistory = (prompt: readonly any[]) =>
+  prompt.some((m) => m?.role === "assistant" && Array.isArray(m.content) && m.content.length > 0 && !isLocalStatusMessage(m) && !hasAcpMarker(m));
 
-const isLocalStatusMeta = (holder: any): boolean =>
-  Boolean(
-    holder &&
-      typeof holder === "object" &&
-      (holder[ACP_PROVIDER_ID]?.localStatus === true ||
-        (holder.providerMetadata?.[ACP_PROVIDER_ID] ?? holder.providerOptions?.[ACP_PROVIDER_ID] ?? holder.metadata?.[ACP_PROVIDER_ID])?.localStatus === true),
-  );
-
-const isLocalStatusMessage = (msg: any): boolean =>
-  isLocalStatusMeta(msg) ||
-  (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
-
-/** Returns true if any non-local assistant message in the prompt was produced by another provider. */
-export const hasNonAcpAssistantHistory = (prompt: readonly any[]): boolean =>
-  prompt.some(
-    (msg) => msg?.role === "assistant" && Array.isArray(msg.content) && msg.content.length > 0 && !isLocalStatusMessage(msg) && !hasAcpMarker(msg),
-  );
-
-/** Returns all non-system messages prior to the trailing contiguous user messages. */
-export function extractPriorPromptMessages(prompt: readonly any[]): any[] {
+export function extractPriorPromptMessages(prompt: readonly any[]) {
   const nonSystem = prompt.filter((m) => m?.role !== "system");
   return nonSystem.slice(0, nonSystem.length - extractTrailingUserMessages(nonSystem).length);
 }
 
-/** Slices only the trailing external-provider turns from prior prompt history. */
-export function sliceDeltaMessages(priorPrompt: readonly any[], trailingExternalAssistantCount: number): any[] {
-  if (trailingExternalAssistantCount <= 0) return [];
-  const indices: number[] = [];
-  priorPrompt.forEach((msg, i) => {
-    if (msg?.role === "assistant" && Array.isArray(msg.content) && msg.content.length > 0 && !isLocalStatusMessage(msg)) {
-      indices.push(i);
-    }
-  });
+export function sliceDeltaMessages(priorPrompt: readonly any[], count: number) {
+  if (count <= 0) return [];
+  const indices = priorPrompt.flatMap((m, i) => (m?.role === "assistant" && Array.isArray(m.content) && m.content.length > 0 && !isLocalStatusMessage(m) ? [i] : []));
   if (indices.length === 0) return [];
-  let startIdx = indices[Math.max(0, indices.length - trailingExternalAssistantCount)];
-  while (startIdx > 0 && priorPrompt[startIdx - 1]?.role === "user") startIdx--;
-  return priorPrompt.slice(startIdx);
+  let start = indices[Math.max(0, indices.length - count)];
+  while (start > 0 && priorPrompt[start - 1]?.role === "user") start--;
+  return priorPrompt.slice(start);
 }
 
 function canonicalJsonInner(value: unknown, seen: Set<object>): string | undefined {
-  if (value === null) return "null";
-  if (typeof value === "string") return JSON.stringify(value);
+  if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
   if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
-  if (typeof value === "boolean") return JSON.stringify(value);
   if (typeof value === "bigint") return JSON.stringify(String(value));
-  if (typeof value === "undefined" || typeof value === "function" || typeof value === "symbol") return undefined;
   if (value instanceof URL) return JSON.stringify(value.href);
   if (value instanceof Date) return JSON.stringify(value.toISOString());
-  if (value instanceof Uint8Array) return JSON.stringify(Buffer.from(value).toString("base64"));
-  if (value instanceof ArrayBuffer) return JSON.stringify(Buffer.from(new Uint8Array(value)).toString("base64"));
-  if (typeof value !== "object") return undefined;
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    return JSON.stringify(Buffer.from(value instanceof Uint8Array ? value : new Uint8Array(value)).toString("base64"));
+  }
+  if (!value || typeof value !== "object") return undefined;
   if (seen.has(value)) return JSON.stringify("[Circular]");
   seen.add(value);
   try {
-    if (Array.isArray(value)) {
-      return `[${value.map((item) => canonicalJsonInner(item, seen) ?? "null").join(",")}]`;
-    }
-    const keys = Object.keys(value).sort();
-    const entries: string[] = [];
-    for (const key of keys) {
-      const encoded = canonicalJsonInner((value as Record<string, unknown>)[key], seen);
-      if (encoded !== undefined) entries.push(`${JSON.stringify(key)}:${encoded}`);
-    }
+    if (Array.isArray(value)) return `[${value.map((x) => canonicalJsonInner(x, seen) ?? "null").join(",")}]`;
+    const entries = Object.keys(value).sort().flatMap((k) => {
+      const enc = canonicalJsonInner((value as Record<string, unknown>)[k], seen);
+      return enc !== undefined ? [`${JSON.stringify(k)}:${enc}`] : [];
+    });
     return `{${entries.join(",")}}`;
-  } finally {
-    seen.delete(value);
-  }
+  } finally { seen.delete(value); }
 }
 
-/** Serializes a value as deterministic JSON with sorted object keys. */
-export function canonicalJson(value: unknown): string {
-  return canonicalJsonInner(value, new Set()) ?? "null";
+export const canonicalJson = (value: unknown) => canonicalJsonInner(value, new Set()) ?? "null";
+const sha256Hex = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+
+function stripProviderOptions(value: unknown, seen = new Set<object>()): unknown {
+  if (!value || typeof value !== "object" || seen.has(value)) return value;
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
+  seen.add(value);
+  try {
+    return Array.isArray(value)
+      ? value.map((item) => stripProviderOptions(item, seen))
+      : Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([k]) => k !== "providerOptions").map(([k, v]) => [k, stripProviderOptions(v, seen)]));
+  } finally { seen.delete(value); }
 }
 
-/** Returns the SHA-256 hex digest of the canonical JSON encoding of a value. */
-function sha256Hex(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
-}
-
-function stripProviderOptions(value: unknown, seen: Set<object> = new Set()): unknown {
-  if (Array.isArray(value)) {
-    if (seen.has(value)) return value;
-    seen.add(value);
-    try {
-      return value.map((item) => stripProviderOptions(item, seen));
-    } finally {
-      seen.delete(value);
-    }
-  }
-  if (value && typeof value === "object") {
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return value;
-    if (seen.has(value)) return value;
-    seen.add(value);
-    try {
-      const out: Record<string, unknown> = {};
-      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-        if (key !== "providerOptions") out[key] = stripProviderOptions(val, seen);
-      }
-      return out;
-    } finally {
-      seen.delete(value);
-    }
-  }
-  return value;
-}
-
-function readAcpToolFlags(part: any): Record<string, unknown> | undefined {
-  for (const bag of [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native]) {
-    const flags = bag?.[ACP_PROVIDER_ID];
-    if (flags && typeof flags === "object") return flags as Record<string, unknown>;
-  }
-  return undefined;
-}
-
-function toolResultPayload(part: any): any {
-  return part?.result ?? part?.output ?? part?.content;
-}
-
-function isErrorToolResult(part: any): boolean {
-  const type = toolResultPayload(part)?.type;
-  return type === "error" || type === "error-text" || type === "error-json";
-}
-
-/** Returns true for OpenCode's structured aborted tool error (`{ error: { type: "aborted" } }`). */
-function isAbortedToolResult(part: any): boolean {
-  const payload = toolResultPayload(part);
-  const value = payload && typeof payload === "object" && "value" in payload ? payload.value : payload;
-  return Boolean(value && typeof value === "object" && value.error?.type === "aborted");
-}
-
-/** Classifies a tool-result part as a normal result, a tool error, or an aborted or rejected call. */
-function toolResultStatus(part: any): "result" | "error" | "aborted" {
-  const flags = readAcpToolFlags(part);
-  if (flags?.toolAborted === true || isAbortedToolResult(part)) return "aborted";
-  if (flags?.toolError === true || isErrorToolResult(part)) return "error";
-  return "result";
-}
+const readAcpToolFlags = (part: any): Record<string, unknown> | undefined =>
+  [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native].map((b) => b?.[ACP_PROVIDER_ID]).find((f) => f && typeof f === "object");
+const toolResultPayload = (part: any) => part?.result ?? part?.output ?? part?.content;
+const isErrorToolResult = (part: any) => ["error", "error-text", "error-json"].includes(toolResultPayload(part)?.type);
+const isAbortedToolResult = (part: any) => {
+  const p = toolResultPayload(part), v = p && typeof p === "object" && "value" in p ? p.value : p;
+  return Boolean(v && typeof v === "object" && v.error?.type === "aborted");
+};
+const toolResultStatus = (part: any): "result" | "error" | "aborted" => {
+  const f = readAcpToolFlags(part);
+  return f?.toolAborted === true || isAbortedToolResult(part) ? "aborted" : f?.toolError === true || isErrorToolResult(part) ? "error" : "result";
+};
 
 /** Marks failed or aborted ACP tool-result parts in `providerMetadata` before upstream output flattening. */
 export function flagAcpToolErrors(messages: any[]): void {
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!msg || !Array.isArray(msg.content)) continue;
+  rewriteMsgContents(messages, (msg) => {
     let changed = false;
-    const nextContent = msg.content.map((part: any) => {
+    const next = msg.content.map((part: any) => {
       if (!part || part.type !== "tool-result" || !isErrorToolResult(part)) return part;
       changed = true;
-      return {
-        ...part,
-        providerMetadata: {
-          ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}),
-          [ACP_PROVIDER_ID]: {
-            ...(readAcpToolFlags(part) ?? {}),
-            toolError: true,
-            toolAborted: isAbortedToolResult(part),
-          },
-        },
-      };
+      return { ...part, providerMetadata: { ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}), [ACP_PROVIDER_ID]: { ...(readAcpToolFlags(part) ?? {}), toolError: true, toolAborted: isAbortedToolResult(part) } } };
     });
-    if (changed) messages[i] = { ...msg, content: nextContent };
-  }
+    return changed ? next : undefined;
+  });
 }
 
-function normalizeFileData(data: unknown): unknown {
-  if (data instanceof URL) return data.href;
-  if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
-  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data)).toString("base64");
-  return data ?? null;
-}
+const normalizeFileData = (data: unknown) => data instanceof URL ? data.href : data instanceof Uint8Array ? Buffer.from(data).toString("base64") : data instanceof ArrayBuffer ? Buffer.from(new Uint8Array(data)).toString("base64") : (data ?? null);
 
-/** Returns the visible, hashable parts of a prompt message. */
 function visibleMessageParts(msg: any): unknown[] {
   if (!msg || typeof msg !== "object") return [];
   if (typeof msg.content === "string") return msg.content ? [{ type: "text", text: msg.content }] : [];
   if (!Array.isArray(msg.content)) return [];
   const out: unknown[] = [];
-  let textBuffer = "";
-  const flushText = (): void => {
-    if (textBuffer) {
-      out.push({ type: "text", text: textBuffer });
-      textBuffer = "";
-    }
-  };
+  let textBuf = "";
+  const flush = () => { if (textBuf) { out.push({ type: "text", text: textBuf }); textBuf = ""; } };
   for (const part of msg.content) {
-    if (typeof part === "string") {
-      textBuffer += part;
-      continue;
-    }
-    if (!part || typeof part !== "object") continue;
-    switch (part.type) {
-      case "reasoning":
-        continue;
-      case "text":
-        if (typeof part.text === "string") textBuffer += part.text;
-        else if (typeof part.content === "string") textBuffer += part.content;
-        continue;
-      case "file":
-      case "image":
-        flushText();
-        out.push({
-          type: "file",
-          mediaType: part.mediaType ?? part.mimeType ?? null,
-          filename: part.filename ?? null,
-          data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source),
-        });
-        continue;
-      case "tool-call":
-        flushText();
-        out.push({
-          type: "tool-call",
-          id: part.toolCallId ?? part.id ?? null,
-          name: part.toolName ?? part.name ?? null,
-          input: part.input ?? part.args ?? part.arguments ?? null,
-        });
-        continue;
-      case "tool-result":
-        flushText();
-        out.push({
-          type: "tool-result",
-          id: part.toolCallId ?? part.id ?? null,
-          name: part.toolName ?? part.name ?? null,
-          output: stripProviderOptions(part.output ?? part.result ?? null),
-        });
-        continue;
-      default:
-        continue;
-    }
+    if (typeof part === "string") { textBuf += part; continue; }
+    if (!part || typeof part !== "object" || part.type === "reasoning") continue;
+    if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : typeof part.content === "string" ? part.content : ""; continue; }
+    flush();
+    if (part.type === "file" || part.type === "image") out.push({ type: "file", mediaType: part.mediaType ?? part.mimeType ?? null, filename: part.filename ?? null, data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source) });
+    else if (part.type === "tool-call") out.push({ type: "tool-call", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, input: part.input ?? part.args ?? part.arguments ?? null });
+    else if (part.type === "tool-result") out.push({ type: "tool-result", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, output: stripProviderOptions(part.output ?? part.result ?? null) });
   }
-  flushText();
+  flush();
   return out;
 }
 
-/** Returns true for an OpenCode tool-media attachment user message. */
-function isToolMediaMessage(msg: any): boolean {
-  if (!msg || msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length < 2) return false;
-  const first = msg.content[0];
-  if (!first || first.type !== "text" || typeof first.text !== "string") return false;
-  if (!first.text.trim().startsWith("Attached media from tool result:")) return false;
-  return msg.content.slice(1).every((part: any) => part?.type === "file");
-}
+const isToolMediaMessage = (msg: any) =>
+  msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
+  typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
 
-function groupHash(role: HistoryCheckpoint["role"], members: readonly unknown[]): string {
-  const sorted = [...members].sort((a, b) => {
-    const left = canonicalJson(a);
-    const right = canonicalJson(b);
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
-  return sha256Hex({ role, members: sorted });
-}
+const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string =>
+  sha256Hex({ role, members: [...members].sort((a, b) => { const l = canonicalJson(a), r = canonicalJson(b); return l < r ? -1 : l > r ? 1 : 0; }) });
+
+const isSkippedHistoryMsg = (msg: any) =>
+  !msg || typeof msg !== "object" || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg);
 
 /** Fingerprints a prompt into ordered history groups, using prefix checkpoints to preserve user boundaries. */
 export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly HistoryCheckpoint[] = []): HistoryGroup[] {
-  interface MutableGroup {
-    hash: string;
-    role: HistoryCheckpoint["role"];
-    start: number;
-    end: number;
-    members: unknown[][];
-  }
-  const groups: MutableGroup[] = [];
-  const isSkipped = (msg: any): boolean =>
-    !msg ||
-    typeof msg !== "object" ||
-    msg.role === "system" ||
-    (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") ||
-    isLocalStatusMessage(msg);
-  let i = 0;
-  while (i < prompt.length) {
-    const msg = prompt[i] as any;
-    if (isSkipped(msg)) {
-      i++;
-      continue;
-    }
+  const groups: Array<{ hash: string; role: HistoryCheckpoint["role"]; start: number; end: number; members: unknown[][] }> = [];
+  for (let i = 0; i < prompt.length;) {
+    const msg = prompt[i];
+    if (isSkippedHistoryMsg(msg)) { i++; continue; }
     const parts = visibleMessageParts(msg);
-    if (parts.length === 0) {
-      i++;
-      continue;
-    }
+    if (parts.length === 0) { i++; continue; }
     const role = msg.role as HistoryCheckpoint["role"];
     if (role === "user" && isToolMediaMessage(msg) && groups.length > 0 && groups[groups.length - 1].role === "tool") {
-      const group = groups[groups.length - 1];
-      group.members.push(parts.filter((part: any) => part?.type === "file"));
-      group.end = i + 1;
-      group.hash = groupHash(group.role, group.members);
-      i++;
+      const g = groups[groups.length - 1];
+      g.members.push(parts.filter((p: any) => p?.type === "file"));
+      g.end = ++i;
+      g.hash = groupHash(g.role, g.members);
       continue;
     }
     if (role === "user") {
-      const start = i;
-      const members: unknown[][] = [];
-      let end = i + 1;
-      let hash = "";
+      const start = i, members: unknown[][] = [];
+      let end = i + 1, hash = "";
       while (i < prompt.length) {
-        const current = prompt[i] as any;
-        if (isSkipped(current)) {
-          i++;
-          continue;
-        }
-        if (current.role !== "user") break;
-        if (members.length > 0 && isToolMediaMessage(current)) break;
-        const currentParts = visibleMessageParts(current);
-        if (currentParts.length === 0) {
-          i++;
-          continue;
-        }
-        members.push(currentParts);
-        end = i + 1;
-        i++;
+        const cur = prompt[i];
+        if (isSkippedHistoryMsg(cur)) { i++; continue; }
+        if (cur.role !== "user" || (members.length > 0 && isToolMediaMessage(cur))) break;
+        const cp = visibleMessageParts(cur);
+        if (cp.length === 0) { i++; continue; }
+        members.push(cp);
+        end = ++i;
         hash = groupHash("user", members);
-        const expected = prefix[groups.length];
-        if (expected && expected.role === "user" && expected.hash === hash) break;
+        const exp = prefix[groups.length];
+        if (exp?.role === "user" && exp.hash === hash) break;
       }
       groups.push({ hash: hash || groupHash("user", members), role: "user", start, end, members });
       continue;
     }
-    groups.push({ hash: groupHash(role, [parts]), role, start: i, end: i + 1, members: [parts] });
-    i++;
+    groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });
   }
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
 export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
+export interface PersistedHistoryWindow { readonly checkpoints: readonly HistoryCheckpoint[]; readonly prefixCount: number; readonly prefixDigest: string; readonly prefixMessages: number; }
 
-/** Bounded history sync state: recent checkpoint entries plus a summary of the dropped prefix groups. */
-export interface PersistedHistoryWindow {
-  readonly checkpoints: readonly HistoryCheckpoint[];
-  readonly prefixCount: number;
-  readonly prefixDigest: string;
-  readonly prefixMessages: number;
-}
-
-interface EligiblePromptMessage {
-  readonly index: number;
-  readonly hash: string;
-}
-
-function collectEligiblePromptMessages(prompt: readonly any[], end?: number): EligiblePromptMessage[] {
-  const limit = Math.min(
-    prompt.length,
-    typeof end === "number" && Number.isFinite(end) ? Math.max(0, Math.trunc(end)) : prompt.length,
-  );
-  const out: EligiblePromptMessage[] = [];
-  for (let i = 0; i < limit; i += 1) {
-    const msg = prompt[i] as any;
-    if (!msg || typeof msg !== "object") continue;
-    if (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") continue;
-    if (isLocalStatusMessage(msg)) continue;
+function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Array<{ index: number; hash: string }> {
+  const limit = Math.min(prompt.length, typeof end === "number" && Number.isFinite(end) ? Math.max(0, Math.trunc(end)) : prompt.length);
+  const out: Array<{ index: number; hash: string }> = [];
+  for (let i = 0; i < limit; i++) {
+    const msg = prompt[i];
+    if (isSkippedHistoryMsg(msg)) continue;
     const parts = visibleMessageParts(msg);
-    if (parts.length === 0) continue;
-    out.push({ index: i, hash: groupHash(msg.role, [parts]) });
+    if (parts.length > 0) out.push({ index: i, hash: groupHash(msg.role, [parts]) });
   }
   return out;
 }
 
-/**
- * Builds the bounded checkpoint window stored for a prompt: the most recent `maxEntries`
- * groups plus the dropped prefix count, an eligible-message digest, and message count.
- * The digest covers messages rather than groups so it stays verifiable after a reload.
- */
-export function buildHistoryCheckpointWindow(
-  prompt: readonly any[],
-  options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number },
-): PersistedHistoryWindow {
-  const groups = fingerprintPromptGroups(prompt, options?.savedPrefix ?? []);
-  const checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
+export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number }): PersistedHistoryWindow {
+  const groups = fingerprintPromptGroups(prompt, options?.savedPrefix ?? []), checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
   const maxEntries = Math.max(1, Math.trunc(options?.maxEntries ?? HISTORY_CHECKPOINT_MAX_PERSISTED));
-  if (checkpoints.length <= maxEntries) {
-    return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
-  }
-  const prefixCount = checkpoints.length - maxEntries;
-  const prefixEnd = groups[prefixCount - 1].end;
-  const prefixMessages = collectEligiblePromptMessages(prompt, prefixEnd);
-  return {
-    checkpoints: checkpoints.slice(prefixCount),
-    prefixCount,
-    prefixDigest: sha256Hex({ messages: prefixMessages.map((entry) => entry.hash) }),
-    prefixMessages: prefixMessages.length,
-  };
+  if (checkpoints.length <= maxEntries) return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
+  const prefixCount = checkpoints.length - maxEntries, prefixMsgs = collectEligiblePromptMessages(prompt, groups[prefixCount - 1].end);
+  return { checkpoints: checkpoints.slice(prefixCount), prefixCount, prefixDigest: sha256Hex({ messages: prefixMsgs.map((e) => e.hash) }), prefixMessages: prefixMsgs.length };
 }
 
-/** Adds each `tool-call` to `pending` and removes each matching `tool-result` from the same message slice. */
 function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): void {
-  for (const msg of messages) {
-    if (!Array.isArray(msg?.content)) continue;
-    for (const part of msg.content) {
-      if (part?.type === "tool-call" && typeof part.toolCallId === "string") pending.add(part.toolCallId);
-      else if (part?.type === "tool-result" && typeof part.toolCallId === "string") pending.delete(part.toolCallId);
-    }
+  for (const m of messages) for (const p of Array.isArray(m?.content) ? m.content : []) {
+    if (p?.type === "tool-call" && typeof p.toolCallId === "string") pending.add(p.toolCallId);
+    else if (p?.type === "tool-result" && typeof p.toolCallId === "string") pending.delete(p.toolCallId);
   }
 }
-
-/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
-function hasUnmatchedToolCall(messages: readonly any[]): boolean {
-  const pending = new Set<string>();
-  applyToolCallBalance(pending, messages);
-  return pending.size > 0;
-}
-
-const hasToolCallPart = (msg: any): boolean =>
-  Array.isArray(msg?.content) && msg.content.some((part: any) => part?.type === "tool-call");
+const hasUnmatchedToolCall = (msgs: readonly any[]) => { const p = new Set<string>(); applyToolCallBalance(p, msgs); return p.size > 0; };
 
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
 export function decideHistorySync(
   priorPrompt: readonly any[],
   saved: readonly HistoryCheckpoint[],
-  options?: {
-    readonly interrupted?: boolean;
-    readonly prefixCount?: number;
-    readonly prefixDigest?: string;
-    readonly prefixMessages?: number;
-  },
+  options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
-  const prefixCount =
-    typeof options?.prefixCount === "number" && Number.isFinite(options.prefixCount) && options.prefixCount > 0
-      ? Math.trunc(options.prefixCount)
-      : 0;
-  const prefixMessages =
-    typeof options?.prefixMessages === "number" && Number.isFinite(options.prefixMessages) && options.prefixMessages > 0
-      ? Math.trunc(options.prefixMessages)
-      : 0;
-  const summarizedPrefix = prefixCount > 0;
+  const posInt = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
+  const summarized = posInt(options?.prefixCount) > 0, prefixMessages = posInt(options?.prefixMessages);
   let groupOffset = 0;
-  if (summarizedPrefix) {
+  if (summarized) {
     const digest = typeof options?.prefixDigest === "string" ? options.prefixDigest.trim() : "";
-    if (!digest || prefixMessages <= 0) return { kind: "changed" };
-    const eligible = collectEligiblePromptMessages(priorPrompt);
-    if (eligible.length < prefixMessages) return { kind: "changed" };
-    const prefixHashes = eligible.slice(0, prefixMessages).map((entry) => entry.hash);
-    if (sha256Hex({ messages: prefixHashes }) !== digest) return { kind: "changed" };
+    const eligible = digest && prefixMessages > 0 ? collectEligiblePromptMessages(priorPrompt) : [];
+    if (!digest || prefixMessages <= 0 || eligible.length < prefixMessages || sha256Hex({ messages: eligible.slice(0, prefixMessages).map((e) => e.hash) }) !== digest) return { kind: "changed" };
     groupOffset = eligible[prefixMessages]?.index ?? priorPrompt.length;
   }
-  const scopedPrompt = summarizedPrefix ? priorPrompt.slice(groupOffset) : priorPrompt;
-  const priorGroups = fingerprintPromptGroups(scopedPrompt, summarizedPrefix ? [] : saved);
-  if (priorGroups.length < saved.length) return { kind: "changed" };
-  for (let idx = 0; idx < saved.length; idx++) {
-    if (priorGroups[idx].hash !== saved[idx].hash || priorGroups[idx].role !== saved[idx].role) return { kind: "changed" };
-  }
-  const matchedEnd = groupOffset + (priorGroups[saved.length - 1]?.end ?? 0);
+  const scoped = summarized ? priorPrompt.slice(groupOffset) : priorPrompt;
+  const groups = fingerprintPromptGroups(scoped, summarized ? [] : saved);
+  if (groups.length < saved.length || saved.some((c, i) => groups[i].hash !== c.hash || groups[i].role !== c.role)) return { kind: "changed" };
+  const matchedEnd = groupOffset + (groups[saved.length - 1]?.end ?? 0);
   if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
-  const interrupted = options?.interrupted === true;
   let idx = saved.length;
-  while (idx < priorGroups.length && priorGroups[idx].role === "assistant") {
-    const slice = scopedPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);
-    const nonLocal = slice.filter((msg: any) => !isLocalStatusMessage(msg));
-    if (interrupted) {
-      if (nonLocal.some(hasToolCallPart)) return { kind: "changed" };
-      idx++;
-      continue;
-    }
-    if (!nonLocal.every((msg: any) => hasAcpMarker(msg))) break;
+  while (idx < groups.length && groups[idx].role === "assistant") {
+    const nonLocal = scoped.slice(groups[idx].start, groups[idx].end).filter((m: any) => !isLocalStatusMessage(m));
+    if (options?.interrupted) { if (nonLocal.some((m: any) => Array.isArray(m?.content) && m.content.some((p: any) => p?.type === "tool-call"))) return { kind: "changed" }; }
+    else if (!nonLocal.every((m: any) => hasAcpMarker(m))) break;
     idx++;
   }
-  if (idx >= priorGroups.length) {
-    return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
-  }
-  const deltaStart = groupOffset + priorGroups[idx].start;
-  // A catch-up delta may not begin at a tool-result whose tool-call stays in the matched prefix:
-  // the pair would be split across the checkpoint boundary.
-  if (deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart))) return { kind: "changed" };
-  return { kind: "catch-up", deltaStart };
+  if (idx >= groups.length) return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
+  const deltaStart = groupOffset + groups[idx].start;
+  return deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart)) ? { kind: "changed" } : { kind: "catch-up", deltaStart };
 }
 
-/** A matched checkpoint boundary whose prefix closes every tool-call with its tool-result. */
-export interface SafeSyncBoundary {
-  /** Prompt index just past the last group covered by the boundary. */
-  readonly start: number;
-  /** Number of leading checkpoint groups the boundary covers. */
-  readonly matchedGroups: number;
-  /** Matched checkpoint prefix up to and including `matchedGroups`. */
-  readonly history: readonly HistoryCheckpoint[];
-}
+export interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: number; readonly history: readonly HistoryCheckpoint[]; }
 
-/**
- * Finds the latest checkpoint boundary whose matched prefix closes every tool pair.
- *
- * @param prompt Messages in the order sent upstream.
- * @param saved Checkpoint prefix that `prompt` is matched against.
- * @param options `includeFinalUserGroup` keeps the final user group inside the boundary; window
- *   validation uses it because the stored group is the turn that was actually sent.
- * @returns The latest safe boundary, or `undefined` when no group matches or no prefix is closed.
- */
-export function findSafeSyncBoundary(
-  prompt: readonly any[],
-  saved: readonly HistoryCheckpoint[],
-  options?: { readonly includeFinalUserGroup?: boolean },
-): SafeSyncBoundary | undefined {
+export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly HistoryCheckpoint[], options?: { readonly includeFinalUserGroup?: boolean }): SafeSyncBoundary | undefined {
   if (!Array.isArray(saved) || saved.length === 0) return undefined;
-  const groups = fingerprintPromptGroups(prompt, saved);
-  const pending = new Set<string>();
+  const groups = fingerprintPromptGroups(prompt, saved), pending = new Set<string>();
   let found: SafeSyncBoundary | undefined;
   for (let i = 0; i < groups.length; i++) {
-    const group = groups[i];
-    // Undo can resubmit identical input; keep the current user group for the new turn.
-    if (options?.includeFinalUserGroup !== true && i === groups.length - 1 && group.role === "user") break;
-    const checkpoint = saved[i];
-    if (!checkpoint || checkpoint.hash !== group.hash || checkpoint.role !== group.role) break;
-    applyToolCallBalance(pending, prompt.slice(group.start, group.end));
-    if (pending.size === 0) {
-      found = { start: group.end, matchedGroups: i + 1, history: saved.slice(0, i + 1) };
-    }
+    const g = groups[i], cp = saved[i];
+    if (options?.includeFinalUserGroup !== true && i === groups.length - 1 && g.role === "user") break;
+    if (!cp || cp.hash !== g.hash || cp.role !== g.role) break;
+    applyToolCallBalance(pending, prompt.slice(g.start, g.end));
+    if (pending.size === 0) found = { start: g.end, matchedGroups: i + 1, history: saved.slice(0, i + 1) };
   }
   return found;
 }
 
-/**
- * Caps a rebuilt checkpoint window at its last closed tool boundary.
- *
- * A revert, branch, or changed history can leave a prompt that ends between a `tool-call` and its
- * `tool-result`; persisting that prefix reports a split pair on every later turn.
- *
- * @param prompt Messages of the rebuilt turn.
- * @param window Window built from the same prompt; returned unchanged when every tool pair closes.
- * @param options `savedPrefix` preserves user group boundaries from the previous checkpoint set.
- * @returns A window covering only the groups up to the last closed tool pair.
- */
-export function capHistoryWindowAtToolBoundary(
-  prompt: readonly any[],
-  window: PersistedHistoryWindow,
-  options?: { readonly savedPrefix?: readonly HistoryCheckpoint[] },
-): PersistedHistoryWindow {
-  const savedPrefix = options?.savedPrefix ?? [];
-  const groups = fingerprintPromptGroups(prompt, savedPrefix);
+export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: PersistedHistoryWindow, options?: { readonly savedPrefix?: readonly HistoryCheckpoint[] }): PersistedHistoryWindow {
+  const savedPrefix = options?.savedPrefix ?? [], groups = fingerprintPromptGroups(prompt, savedPrefix);
   if (groups.length === 0) return window;
-  const safe = findSafeSyncBoundary(
-    prompt,
-    groups.map(({ hash, role }) => ({ hash, role })),
-    { includeFinalUserGroup: true },
-  );
+  const safe = findSafeSyncBoundary(prompt, groups.map(({ hash, role }) => ({ hash, role })), { includeFinalUserGroup: true });
   if (!safe || safe.matchedGroups >= groups.length) return window;
   if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix });
 }
 
-function formatHandoffToolResult(part: any): string {
-  const name = String(part?.toolName ?? part?.name ?? "tool");
-  const detail = summarizeToolResultValue(toolResultPayload(part), 1200).trim();
-  const label = `[${toolResultStatus(part)}] tool \`${name}\``;
-  return detail ? `${label}: ${detail}` : label;
-}
-
-function extractPlainTextFromHandoffMessage(msg: any): string {
-  if (!msg || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg)) return "";
-  if (typeof msg.content === "string") return scrubSecrets(msg.content).trim();
-  if (!Array.isArray(msg.content)) return "";
-  const chunks: string[] = [];
-  for (const part of msg.content) {
-    if (part?.type === "text" && typeof part.text === "string" && part.text) chunks.push(part.text);
-    else if (part?.type === "tool-result") chunks.push(formatHandoffToolResult(part));
-    else if (msg.role === "user" && part?.type === "file") chunks.push(`[Attached file: ${String(part.filename ?? "file")}]`);
-  }
-  return scrubSecrets(chunks.join("\n")).trim();
-}
-
-function truncateHandoffEntry(text: string, maxLen: number): string {
+const truncateHandoff = (text: string, maxLen: number) => {
   if (maxLen <= 0) return "";
   if (text.length <= maxLen) return text;
-  const suffix = "... [truncated]";
-  return maxLen <= suffix.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - suffix.length)}${suffix}`;
+  const suf = "... [truncated]";
+  return maxLen <= suf.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - suf.length)}${suf}`;
+};
+const stringifyCompact = (v: unknown, maxLen = 2000) => {
+  const raw = typeof v === "string" ? v : JSON.stringify(v) ?? String(v);
+  return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
+};
+function summarizeToolResultValue(result: any, maxLen = 6000): string {
+  if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);
+  if (result.type === "content" && Array.isArray(result.value)) {
+    const txt = result.value.map((x: any) => (x?.type === "text" ? String(x.text ?? "") : `[file ${x?.mime ?? ""} ${x?.name ?? ""}]`)).join("\n");
+    return txt.length <= maxLen ? txt : `${txt.slice(0, maxLen)}\n... [truncated ${txt.length - maxLen} chars]`;
+  }
+  return stringifyCompact("value" in result ? result.value : result, maxLen);
 }
 
-function fitTailEntries(entries: readonly string[], startBound: number, budget: number): { tail: string[]; omitted: boolean } {
+function fitTailEntries(entries: readonly string[], start: number, budget: number) {
   const tail: string[] = [];
-  let tailLen = 0;
-  let firstIdx = entries.length;
-  for (let i = entries.length - 1; i >= startBound; i--) {
-    const addLen = (tail.length > 0 ? 1 : 0) + entries[i].length;
-    if (tailLen + addLen <= budget) {
-      tail.unshift(entries[i]);
-      tailLen += addLen;
-      firstIdx = i;
-    } else {
-      if (tail.length === 0) {
-        tail.unshift(truncateHandoffEntry(entries[i], budget));
-        firstIdx = i;
-      }
-      break;
-    }
+  let len = 0, first = entries.length;
+  for (let i = entries.length - 1; i >= start; i--) {
+    const add = (tail.length > 0 ? 1 : 0) + entries[i].length;
+    if (len + add <= budget) { tail.unshift(entries[i]); len += add; first = i; }
+    else { if (tail.length === 0) { tail.unshift(truncateHandoff(entries[i], budget)); first = i; } break; }
   }
-  return { tail, omitted: firstIdx > startBound };
+  return { tail, omitted: first > start };
 }
 
 /** Formats prior user and assistant text turns into a capped plain-text ACP handoff block. */
-export function buildPlainTextHandoffBlock(
-  messages: readonly any[],
-  options: { readonly mode: "delta" | "full"; readonly maxChars?: number },
-): AcpContentBlock | undefined {
-  const entries = messages
-    .map((m) => {
-      const text = extractPlainTextFromHandoffMessage(m);
-      const role = m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant";
-      return text ? `[${role}]: ${text}` : "";
-    })
-    .filter(Boolean);
+export function buildPlainTextHandoffBlock(messages: readonly any[], options: { readonly mode: "delta" | "full"; readonly maxChars?: number }): AcpContentBlock | undefined {
+  const entries = messages.map((m) => {
+    if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool") || isLocalStatusMessage(m)) return "";
+    let text = "";
+    if (typeof m.content === "string") text = scrubSecrets(m.content).trim();
+    else if (Array.isArray(m.content)) {
+      text = scrubSecrets(m.content.flatMap((p: any) =>
+        p?.type === "text" && typeof p.text === "string" && p.text ? [p.text]
+          : p?.type === "tool-result" ? [`[${toolResultStatus(p)}] tool \`${String(p?.toolName ?? p?.name ?? "tool")}\`${summarizeToolResultValue(toolResultPayload(p), 1200).trim() ? `: ${summarizeToolResultValue(toolResultPayload(p), 1200).trim()}` : ""}`]
+            : m.role === "user" && p?.type === "file" ? [`[Attached file: ${String(p.filename ?? "file")}]`] : []
+      ).join("\n")).trim();
+    }
+    return text ? `[${m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant"}]: ${text}` : "";
+  }).filter(Boolean);
   if (entries.length === 0) return undefined;
 
   const isDelta = options.mode === "delta";
@@ -1000,31 +542,21 @@ export function buildPlainTextHandoffBlock(
     ? "[Context from external-provider turns since your last Antigravity reply (plain text only)]"
     : "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
   const footer = isDelta ? "[End external-provider context]" : "[End conversation handoff]";
-  const maxChars = Math.max(header.length + footer.length + 32, Math.floor(options.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS));
-  const bodyBudget = maxChars - (header.length + footer.length + 2);
+  const budget = Math.max(header.length + footer.length + 32, Math.floor(options.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS)) - (header.length + footer.length + 2);
   const fullBody = entries.join("\n");
-
   let body: string;
-  if (fullBody.length <= bodyBudget) {
-    body = fullBody;
-  } else if (entries.length === 1) {
-    body = truncateHandoffEntry(entries[0], bodyBudget);
-  } else if (isDelta) {
-    const marker = "[... earlier external turns omitted to stay within handoff budget ...]";
-    const tailBudget = bodyBudget - marker.length - 1;
-    if (tailBudget <= 20) body = truncateHandoffEntry(entries[entries.length - 1], bodyBudget);
+  if (fullBody.length <= budget) body = fullBody;
+  else if (entries.length === 1) body = truncateHandoff(entries[0], budget);
+  else {
+    const marker = isDelta
+      ? "[... earlier external turns omitted to stay within handoff budget ...]"
+      : "[... earlier turns omitted to stay within handoff budget ...]";
+    const head = isDelta ? "" : truncateHandoff(entries[0], Math.max(1, Math.floor(budget * 0.25)));
+    const tb = budget - (isDelta ? marker.length + 1 : head.length + marker.length + 2);
+    if (tb <= 20) body = truncateHandoff(entries[entries.length - 1], budget);
     else {
-      const { tail, omitted } = fitTailEntries(entries, 0, tailBudget);
-      body = (omitted ? [marker, ...tail] : tail).join("\n");
-    }
-  } else {
-    const marker = "[... earlier turns omitted to stay within handoff budget ...]";
-    const head = truncateHandoffEntry(entries[0], Math.max(1, Math.floor(bodyBudget * 0.25)));
-    const tailBudget = bodyBudget - head.length - marker.length - 2;
-    if (tailBudget <= 20) body = truncateHandoffEntry(entries[entries.length - 1], bodyBudget);
-    else {
-      const { tail, omitted } = fitTailEntries(entries, 1, tailBudget);
-      body = (omitted ? [head, marker, ...tail] : [head, ...tail]).join("\n");
+      const { tail, omitted } = fitTailEntries(entries, isDelta ? 0 : 1, tb);
+      body = (isDelta ? (omitted ? [marker, ...tail] : tail) : (omitted ? [head, marker, ...tail] : [head, ...tail])).join("\n");
     }
   }
   return { type: "text", text: `${header}\n${body}\n${footer}` };
@@ -1036,171 +568,99 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
     const prev = out[out.length - 1];
     if (part?.type === "text" && prev?.type === "text" && !part.providerMetadata && !prev.providerMetadata) {
       out[out.length - 1] = { ...prev, text: `${prev.text}\n${part.text}` };
-    } else {
-      out.push(part);
-    }
+    } else out.push(part);
   }
   return out;
 }
 
-function stringifyCompact(value: unknown, maxLen = 2000): string {
-  const raw = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
-  return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
-}
-
-function summarizeToolResultValue(result: any, maxLen = 6000): string {
-  if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);
-  if (result.type === "content" && Array.isArray(result.value)) {
-    const text = result.value
-      .map((item: any) => (item?.type === "text" ? String(item.text ?? "") : `[file ${item?.mime ?? ""} ${item?.name ?? ""}]`))
-      .join("\n");
-    return text.length <= maxLen ? text : `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`;
+function rewriteMsgContents(messages: any[], transform: (msg: any) => any[] | undefined): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!Array.isArray(msg?.content)) continue;
+    const next = transform(msg);
+    if (next) messages[i] = { ...msg, content: next };
   }
-  return stringifyCompact("value" in result ? result.value : result, maxLen);
 }
 
 /** Rewrites compaction, effort, and provider media ref parts before OpenCode serializes history for ACP. */
 export function sanitizeForAcpModel(messages: any[]): void {
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!Array.isArray(msg?.content)) continue;
+  rewriteMsgContents(messages, (msg) => {
     let changed = false;
-    const nextContent: any[] = [];
-    for (const part of msg.content) {
-      if (!part || typeof part !== "object") {
-        nextContent.push(part);
-      } else if (part.type === "compaction") {
+    const next: any[] = [];
+    for (const p of msg.content) {
+      if (p?.type === "compaction") {
         changed = true;
-        const local = part.provider === ACP_PROVIDER_ID || isLocalStatusMeta(msg);
-        nextContent.push({
-          type: "text",
-          text: part.text ? `[Prior conversation summary]\n${String(part.text)}` : "[Prior conversation checkpoint]",
-          ...(local ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } : {}),
-        });
-      } else if (part.type === "effort") {
+        const local = p.provider === ACP_PROVIDER_ID || isLocalStatusMeta(msg);
+        next.push({ type: "text", text: p.text ? `[Prior conversation summary]\n${String(p.text)}` : "[Prior conversation checkpoint]", ...(local ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } : {}) });
+      } else if (p?.type === "effort") changed = true;
+      else if (p?.type === "media" && p.media?.source?.type === "ref") {
         changed = true;
-      } else if (part.type === "media" && part.media?.source?.type === "ref") {
-        changed = true;
-        nextContent.push({ type: "text", text: `[Provider media ref ${String(part.media.source.provider ?? "")}:${String(part.media.source.id ?? "")}]` });
-      } else {
-        nextContent.push(part);
-      }
+        next.push({ type: "text", text: `[Provider media ref ${String(p.media.source.provider ?? "")}:${String(p.media.source.id ?? "")}]` });
+      } else next.push(p);
     }
-    if (changed) {
-      const merged = mergeAdjacentTextParts(nextContent);
-      messages[i] = msg.role === "assistant" && merged.length === 0 ? { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] } : { ...msg, content: merged };
-    }
-  }
+    if (!changed) return undefined;
+    const merged = mergeAdjacentTextParts(next);
+    return msg.role === "assistant" && merged.length === 0 ? [{ type: "text", text: "[Prior assistant step]" }] : merged;
+  });
 }
 
 /** Rewrites Antigravity providerExecuted tool parts into plain text when switching to a non-ACP model. */
 export function sanitizeForNonAcpModel(messages: any[]): void {
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+  rewriteMsgContents(messages, (msg) => {
+    if (msg.role !== "assistant") return undefined;
     const msgIsAcp = hasAcpMeta(msg) || msg.content.some(hasAcpMeta);
-    const embeddedResultIds = new Set<string>();
-    for (const p of msg.content) {
-      if (p?.type === "tool-result" && typeof p.toolCallId === "string") embeddedResultIds.add(p.toolCallId);
-    }
-    const rewrittenCallIds = new Set<string>();
+    const embeddedIds = new Set<string>(msg.content.flatMap((p: any) => (p?.type === "tool-result" && typeof p.toolCallId === "string" ? [p.toolCallId] : [])));
+    const rewrittenIds = new Set<string>();
     let changed = false;
-    const nextContent: any[] = [];
-    for (const part of msg.content) {
-      if (!part || typeof part !== "object") {
-        nextContent.push(part);
-        continue;
-      }
-      const toolName = String(part.toolName ?? part.name ?? "tool");
-      const callId = typeof part.toolCallId === "string" ? part.toolCallId : undefined;
-      const isAcpToolCall =
-        part.type === "tool-call" &&
-        (part.providerExecuted === true || Boolean(callId && embeddedResultIds.has(callId))) &&
-        (hasAcpMeta(part) || msgIsAcp || toolName.startsWith("acp_") || Boolean(callId && embeddedResultIds.has(callId)));
-      const isAcpToolResult =
-        part.type === "tool-result" &&
-        (hasAcpMeta(part) || msgIsAcp || toolName.startsWith("acp_") || Boolean(callId && rewrittenCallIds.has(callId)) || part.providerExecuted === true || embeddedResultIds.size > 0);
-      if (isAcpToolCall) {
+    const next = msg.content.map((p: any) => {
+      if (!p || typeof p !== "object") return p;
+      const name = String(p.toolName ?? p.name ?? "tool"), callId = typeof p.toolCallId === "string" ? p.toolCallId : undefined;
+      if (p.type === "tool-call" && (p.providerExecuted === true || Boolean(callId && embeddedIds.has(callId))) && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && embeddedIds.has(callId)))) {
         changed = true;
-        if (callId) rewrittenCallIds.add(callId);
-        nextContent.push({
-          type: "text",
-          text: scrubSecrets(`[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input ?? part.args, 1200)}]`),
-        });
-      } else if (isAcpToolResult) {
-        changed = true;
-        nextContent.push({
-          type: "text",
-          text: scrubSecrets(
-            `[Antigravity tool \`${toolName}\` ${toolResultStatus(part)}: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`,
-          ),
-        });
-      } else {
-        nextContent.push(part);
+        if (callId) rewrittenIds.add(callId);
+        return { type: "text", text: scrubSecrets(`[Antigravity tool call \`${name}\`: ${stringifyCompact(p.input ?? p.args, 1200)}]`) };
       }
-    }
-    if (changed) {
-      const merged = mergeAdjacentTextParts(nextContent);
-      messages[i] = merged.length > 0 ? { ...msg, content: merged } : { ...msg, content: [{ type: "text", text: "[Antigravity turn completed]" }] };
-    }
-  }
+      if (p.type === "tool-result" && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && rewrittenIds.has(callId)) || p.providerExecuted === true || embeddedIds.size > 0)) {
+        changed = true;
+        return { type: "text", text: scrubSecrets(`[Antigravity tool \`${name}\` ${toolResultStatus(p)}: ${summarizeToolResultValue(toolResultPayload(p))}]`) };
+      }
+      return p;
+    });
+    if (!changed) return undefined;
+    const merged = mergeAdjacentTextParts(next);
+    return merged.length > 0 ? merged : [{ type: "text", text: "[Antigravity turn completed]" }];
+  });
 }
 
-/** Extracts a concise candidate string from an OpenCode `<conversation>` title-regeneration block. */
 function extractConversationTitleSource(body: string): string {
-  const normalized = body.replace(/\r\n?/g, "\n").trim();
-  if (!normalized) return "";
-  const origMatch = /(?:^|\n)\s*Original request:\s*([\s\S]*?)(?=\n\s*Recent conversation:|$)/i.exec(normalized);
-  if (origMatch) {
-    const orig = origMatch[1].replace(/\s+/g, " ").trim();
-    if (orig) return orig;
-  }
-  const recentMatch = /(?:^|\n)\s*Recent conversation:\s*([\s\S]*)$/i.exec(normalized);
-  const recentBody = recentMatch ? recentMatch[1] : normalized;
-  const userTurnMatch = /(?:^|\n)\s*User:\s*([^\n]+)/i.exec(recentBody);
-  if (userTurnMatch) {
-    const firstUser = userTurnMatch[1].replace(/\s+/g, " ").trim();
-    if (firstUser) return firstUser;
-  }
-  return recentBody.replace(/^(?:User|Assistant):\s*/i, "").replace(/\s+/g, " ").trim();
+  const norm = body.replace(/\r\n?/g, "\n").trim();
+  if (!norm) return "";
+  const orig = /(?:^|\n)\s*Original request:\s*([\s\S]*?)(?=\n\s*Recent conversation:|$)/i.exec(norm)?.[1].replace(/\s+/g, " ").trim();
+  if (orig) return orig;
+  const recent = /(?:^|\n)\s*Recent conversation:\s*([\s\S]*)$/i.exec(norm)?.[1] ?? norm;
+  const user = /(?:^|\n)\s*User:\s*([^\n]+)/i.exec(recent)?.[1].replace(/\s+/g, " ").trim();
+  return user || recent.replace(/^(?:User|Assistant):\s*/i, "").replace(/\s+/g, " ").trim();
 }
 
 /** Derives a short session title locally from the first user message or `<conversation>` prompt without calling `agy`. */
 export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user") continue;
-    let text =
-      typeof msg.content === "string"
-        ? msg.content
-        : Array.isArray(msg.content)
-          ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ")
-          : "";
+    let text = typeof msg.content === "string" ? msg.content
+      : Array.isArray(msg.content) ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ") : "";
     if (!text) continue;
-    const msgIdx = text.search(/<message>/i);
-    const convIdx = text.search(/<conversation>/i);
-    const isConversationPrompt =
-      /^\s*Here is the conversation so far:/i.test(text) ||
-      (convIdx !== -1 && !/^\s*Here is the first message of the conversation:/i.test(text) && (msgIdx === -1 || convIdx < msgIdx));
-    if (isConversationPrompt) {
-      const wrappedConv = /<conversation>([\s\S]*?)<\/conversation>/i.exec(text);
-      const convBody = wrappedConv
-        ? wrappedConv[1]
-        : text.replace(/^\s*Here is the conversation so far:\s*(?:<conversation>\s*)?/i, "").replace(/<\/conversation>\s*$/i, "");
-      text = extractConversationTitleSource(convBody);
+    const msgIdx = text.search(/<message>/i), convIdx = text.search(/<conversation>/i);
+    if (/^\s*Here is the conversation so far:/i.test(text) || (convIdx !== -1 && !/^\s*Here is the first message of the conversation:/i.test(text) && (msgIdx === -1 || convIdx < msgIdx))) {
+      const wrapped = /<conversation>([\s\S]*?)<\/conversation>/i.exec(text)?.[1];
+      text = extractConversationTitleSource(wrapped ?? text.replace(/^\s*Here is the conversation so far:\s*(?:<conversation>\s*)?/i, "").replace(/<\/conversation>\s*$/i, ""));
     } else {
-      const wrapped = /<message>([\s\S]*?)<\/message>/i.exec(text);
-      text = wrapped
-        ? wrapped[1]
-        : text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
+      text = /<message>([\s\S]*?)<\/message>/i.exec(text)?.[1] ?? text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
     }
     text = text.replace(/\s+/g, " ").trim();
-    if (text) {
-      if (text.length <= 60) return text;
-      const slice = text.slice(0, 57);
-      const lastSpace = slice.lastIndexOf(" ");
-      const head = (lastSpace >= 24 ? slice.slice(0, lastSpace) : slice).replace(/[\s,.;:!?-]+$/, "");
-      return `${head || slice.trimEnd()}...`;
-    }
+    if (!text) continue;
+    if (text.length <= 60) return text;
+    const slice = text.slice(0, 57), lastSpace = slice.lastIndexOf(" ");
+    return `${(lastSpace >= 24 ? slice.slice(0, lastSpace) : slice).replace(/[\s,.;:!?-]+$/, "") || slice.trimEnd()}...`;
   }
   return undefined;
 }
