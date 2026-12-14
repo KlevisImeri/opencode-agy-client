@@ -3357,6 +3357,97 @@ describe("history checkpoint interrupted state", () => {
     });
   });
 
+  test("interrupted ACP turn after a completed tool call continues on the existing ACP session", async () => {
+    await withTempDir("agy-interrupt-completed-tool-", async (directory) => {
+      const sid = "ses_int_completed_tool";
+      const historyKey = `opencode-agy-client:history:${sid}`;
+      let promptStarted: () => void = () => {};
+      const waitPromptStarted = new Promise<void>((resolve) => {
+        promptStarted = resolve;
+      });
+
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          if (callIndex === 1) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc_done",
+              name: "read",
+              title: "Read README.md",
+              rawInput: { path: "README.md" },
+            });
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc_done",
+              status: "completed",
+              rawOutput: "readme contents",
+            });
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Partial streamed text after tool" },
+            });
+            promptStarted();
+            return await new Promise((resolve) => {
+              registerCancel(() => resolve({ stopReason: "cancelled" }));
+            });
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Continued on same session" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const user1 = { role: "user", content: [{ type: "text", text: "Read the readme" }] };
+        const turn1 = await model.doStream({
+          prompt: [user1],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const drain1 = harness.drainStream(turn1.stream);
+        await waitPromptStarted;
+        await harness.bridge.handleInterrupt(sid, "Interrupted by user");
+        await drain1;
+
+        const savedAfterCancel = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+        expect(savedAfterCancel).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: true,
+        });
+        expect(harness.newSessionIds).toHaveLength(1);
+
+        const assistantWithCompletedTool = {
+          role: "assistant",
+          providerMetadata: { "agy-client": { acp: true } },
+          content: [
+            { type: "tool-call", toolCallId: "tc_done", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "tc_done", toolName: "read", output: { type: "json", value: "readme contents" } },
+            { type: "text", text: "Partial streamed text after tool" },
+          ],
+        };
+        const user2 = { role: "user", content: [{ type: "text", text: "Continue after interrupt" }] };
+        const turn2 = await model.doStream({
+          prompt: [user1, assistantWithCompletedTool, user2],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(1);
+        const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
+        expect(secondBlocksText).toContain("Continue after interrupt");
+        expect(secondBlocksText).not.toContain("Partial streamed text after tool");
+        expect(secondBlocksText).not.toContain("Context from external-provider turns");
+        expect(secondBlocksText).not.toContain("Conversation handoff");
+        const savedAfterComplete = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+        expect(savedAfterComplete.interrupted).toBe(false);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("interrupted turn with tool-call resets ACP, API errors do not persist interrupted, reset clears state, and fork preserves checkpoints", async () => {
     await withTempDir("agy-interrupt-guards-", async (directory) => {
       // 1) Interrupted turn with tool-call triggers reset instead of skipping.

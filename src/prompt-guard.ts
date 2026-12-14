@@ -432,6 +432,31 @@ function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): v
 }
 const hasUnmatchedToolCall = (msgs: readonly any[]) => { const p = new Set<string>(); applyToolCallBalance(p, msgs); return p.size > 0; };
 
+function isSyntheticAbortedToolResult(part: any): boolean {
+  const raw = part?.output ?? part?.result;
+  const val = raw && typeof raw === "object" && "value" in raw ? raw.value : raw;
+  return Boolean(
+    (val && typeof val === "object" && (val.status === "cancelled" || val.status === "unknown")) ||
+    (typeof val === "string" && (val.includes("Tool call cancelled before completion.") || val.includes("ACP did not report a final status for this tool call.")))
+  );
+}
+
+function hasUnsafeInterruptedToolCalls(messages: readonly any[]): boolean {
+  for (const m of messages) {
+    if (!Array.isArray(m?.content) || !m.content.some((p: any) => p?.type === "tool-call")) continue;
+    if (!hasAcpMarker(m)) return true;
+    const results = new Map<string, any>();
+    for (const p of m.content) if (p?.type === "tool-result" && typeof p.toolCallId === "string" && p.toolCallId) results.set(p.toolCallId, p);
+    for (const tc of m.content) {
+      if (tc?.type !== "tool-call") continue;
+      if (typeof tc.toolCallId !== "string" || !tc.toolCallId) return true;
+      const tr = results.get(tc.toolCallId);
+      if (!tr || isSyntheticAbortedToolResult(tr)) return true;
+    }
+  }
+  return false;
+}
+
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
 export function decideHistorySync(
   priorPrompt: readonly any[],
@@ -456,7 +481,7 @@ export function decideHistorySync(
   let idx = saved.length;
   while (idx < groups.length && groups[idx].role === "assistant") {
     const nonLocal = scoped.slice(groups[idx].start, groups[idx].end).filter((m: any) => !isLocalStatusMessage(m));
-    if (options?.interrupted) { if (nonLocal.some((m: any) => Array.isArray(m?.content) && m.content.some((p: any) => p?.type === "tool-call"))) return { kind: "changed" }; }
+    if (options?.interrupted) { if (hasUnsafeInterruptedToolCalls(nonLocal)) return { kind: "changed" }; }
     else if (!nonLocal.every((m: any) => hasAcpMarker(m))) break;
     idx++;
   }

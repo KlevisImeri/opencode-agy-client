@@ -289,6 +289,78 @@ describe("decideHistorySync interrupted turn handling", () => {
       decideHistorySync([...prefixWithUnmatchedTool, partialAssistantNoMarker], savedWithUnmatched, { interrupted: true }),
     ).toEqual({ kind: "changed" });
   });
+
+  test("continues interrupted ACP turns whose inline tool calls all completed and resets on synthetic aborts", () => {
+    const acpAssistantWith = (content: any[]) => ({
+      role: "assistant",
+      providerMetadata: { "agy-client": { acp: true } },
+      content,
+    });
+    const completedPlain = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_plain", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      { type: "tool-result", toolCallId: "tc_plain", toolName: "read", output: { status: "completed", ok: true } },
+    ]);
+    const completedWrapped = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_wrapped", toolName: "subagent", input: {}, providerExecuted: true },
+      { type: "tool-result", toolCallId: "tc_wrapped", toolName: "subagent", output: { type: "json", value: { sessionID: "ses_child" } } },
+    ]);
+
+    expect(decideHistorySync([user1, completedPlain], savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "continue",
+    });
+    expect(decideHistorySync([user1, completedWrapped], savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "continue",
+    });
+    expect(
+      decideHistorySync(
+        [
+          user1,
+          completedPlain,
+          { role: "user", content: [{ type: "text", text: "external question" }] },
+          { role: "assistant", content: [{ type: "text", text: "external model reply" }] },
+        ],
+        savedAfterUser1,
+        { interrupted: true },
+      ),
+    ).toEqual({ kind: "catch-up", deltaStart: 2 });
+
+    const cancelledWrapped = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_cancel", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      {
+        type: "tool-result",
+        toolCallId: "tc_cancel",
+        toolName: "read",
+        output: { type: "json", value: { status: "cancelled", message: "Tool call cancelled before completion." } },
+      },
+    ]);
+    const unknownWrapped = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_unknown", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      {
+        type: "tool-result",
+        toolCallId: "tc_unknown",
+        toolName: "read",
+        output: {
+          type: "json",
+          value: { status: "unknown", message: "ACP did not report a final status for this tool call." },
+        },
+      },
+    ]);
+    const mixedCompletedAndCancelled = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_ok", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      { type: "tool-call", toolCallId: "tc_cancel", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      { type: "tool-result", toolCallId: "tc_ok", toolName: "read", output: { status: "completed", ok: true } },
+      { type: "tool-result", toolCallId: "tc_cancel", toolName: "read", output: { status: "cancelled" } },
+    ]);
+    const mixedCompletedAndUnmatched = acpAssistantWith([
+      { type: "tool-call", toolCallId: "tc_ok", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      { type: "tool-call", toolCallId: "tc_missing", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+      { type: "tool-result", toolCallId: "tc_ok", toolName: "read", output: { status: "completed", ok: true } },
+    ]);
+
+    for (const message of [cancelledWrapped, unknownWrapped, mixedCompletedAndCancelled, mixedCompletedAndUnmatched]) {
+      expect(decideHistorySync([user1, message], savedAfterUser1, { interrupted: true })).toEqual({ kind: "changed" });
+    }
+  });
 });
 
 const acpAssistant = (content: any[]) => ({
@@ -1448,6 +1520,7 @@ const interruptedHistoryCase = gen
       "external-after-partial",
       "partial-with-unmatched-tool-call",
       "partial-with-matched-acp-tool",
+      "partial-with-completed-acp-tool",
       "partial-with-separate-tool-result",
       "unmatched-tool-in-prefix",
       "mutated-prefix",
@@ -1544,6 +1617,21 @@ propTest(
       return;
     }
 
+    if (scenario === "partial-with-completed-acp-tool") {
+      const acpPartialWithCompletedTool = {
+        role: "assistant",
+        providerMetadata: { "agy-client": { acp: true } },
+        content: [
+          { type: "tool-call", toolCallId: "tc_4", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+          { type: "tool-result", toolCallId: "tc_4", toolName: "read", output: { status: "completed", ok: true } },
+        ],
+      };
+      expect(decideHistorySync([...prefix, acpPartialWithCompletedTool], saved, { interrupted: true })).toEqual({
+        kind: "continue",
+      });
+      return;
+    }
+
     if (scenario === "partial-with-separate-tool-result") {
       const prior = [
         ...prefix,
@@ -1565,5 +1653,6 @@ propTest(
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply before cancel"], scenario: "trailing-text-only" }])
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "external-after-partial" }])
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "partial-with-unmatched-tool-call" }])
+    .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "partial-with-completed-acp-tool" }])
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "unmatched-tool-in-prefix" }]),
 );
