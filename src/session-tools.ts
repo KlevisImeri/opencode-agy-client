@@ -84,7 +84,7 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   if (lower === "mcp_opencode-worktree_worktree_remove") return "worktree remove";
   if (lower === "mcp_opencode-worktree_session_move") return "session move";
   if (lower === "exit_plan_mode") return "plan handoff";
-  if (isCodeModeToolName(trimmed)) return "execute";
+  if (isCodeModeToolName(trimmed)) return "code mode";
   const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
   if (mappedBuiltin) return mappedBuiltin;
   if (lower.startsWith("mcp_")) {
