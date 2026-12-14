@@ -14,19 +14,18 @@ import {
   applyMcpServerMode,
   buildComposerPillView,
   buildMcpServerRows,
-  buildQuotaRequestKey,
   combineAbortSignals,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
+  isSameGuiQuotaRequest,
   isSameGuiServerConnection,
-  parseQuotaRequestKey,
   parseQuotaResponse,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
   quotaLevelToPillTone,
-  resolveGuiOptions,
+  resolveGuiQuotaRequest,
   resolveGuiRpcTarget,
   resolveGuiServerConnection,
   resolveGuiSessionDirectory,
@@ -70,26 +69,6 @@ const NOW_MS = Date.parse("2026-12-12T04:15:00.000Z");
 const BRAND_ICON = "opencode-agy-client:antigravity" as IconName;
 
 describe("GUI pure helpers", () => {
-  test("resolveGuiOptions normalizes defaults and boolean flags", () => {
-    expect(resolveGuiOptions(undefined)).toEqual({ enabled: true, commands: true, quotaPill: true });
-    expect(resolveGuiOptions({ gui: false })).toEqual({ enabled: false, commands: false, quotaPill: false });
-    expect(resolveGuiOptions({ gui: { enabled: false, commands: true, quotaPill: true } })).toEqual({
-      enabled: false,
-      commands: false,
-      quotaPill: false,
-    });
-    expect(resolveGuiOptions({ gui: { commands: false } })).toEqual({
-      enabled: true,
-      commands: false,
-      quotaPill: true,
-    });
-    expect(resolveGuiOptions({ gui: { quotaPill: false } })).toEqual({
-      enabled: true,
-      commands: true,
-      quotaPill: false,
-    });
-  });
-
   test("resolveGuiSessionDirectory prefers location.directory over session.directory", () => {
     expect(
       resolveGuiSessionDirectory({
@@ -168,15 +147,23 @@ describe("GUI pure helpers", () => {
     expect(home.options).toBeUndefined();
   });
 
-  test("buildQuotaRequestKey and parseQuotaRequestKey round-trip Windows paths and gate by provider", () => {
-    expect(buildQuotaRequestKey("anthropic", "sidecar", "D:\\repo", 0)).toBeUndefined();
-    const key = buildQuotaRequestKey(GUI_PROVIDER_ID, "sidecar", "C:\\Users\\dev\\proj", 3);
-    expect(typeof key).toBe("string");
-    expect(parseQuotaRequestKey(key!)).toEqual({
+  test("resolveGuiQuotaRequest trims Windows paths and compares field by field", () => {
+    const request = resolveGuiQuotaRequest("  sidecar  ", "C:\\Users\\dev\\proj  ", 3);
+    expect(request).toEqual({
       serverId: "sidecar",
       directory: "C:\\Users\\dev\\proj",
       refreshTick: 3,
     });
+    const defaulted = resolveGuiQuotaRequest(undefined, "   ", 0);
+    expect(defaulted).toEqual({ serverId: "default", refreshTick: 0 });
+
+    expect(isSameGuiQuotaRequest(request!, { ...request! })).toBe(true);
+    expect(isSameGuiQuotaRequest(request!, { ...request!, refreshTick: 4 })).toBe(false);
+    expect(isSameGuiQuotaRequest(request!, { ...request!, directory: "D:\\other" })).toBe(false);
+    expect(isSameGuiQuotaRequest(request!, { serverId: "remote", directory: request!.directory, refreshTick: 3 })).toBe(
+      false,
+    );
+    expect(isSameGuiQuotaRequest(defaulted!, { serverId: "default", refreshTick: 0 })).toBe(true);
   });
 
   test("selectServerQuotaEntries isolates servers and prefers newer timestamps across fetched, manual, and pushed", () => {
@@ -1533,7 +1520,9 @@ describe("GUI entrypoint bundle and runtime contract", () => {
           updateClientCalls.push({ method: "update", input });
         },
       },
-      rpc: () => ({}),
+      rpc: () => ({
+        updateSettings: async () => ({}),
+      }),
     };
 
     const updateCtx = {
@@ -1542,6 +1531,11 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       client: updateClientCalls ? updatePluginClient : sidecarClient,
       sessions: { current: () => undefined, list: () => [] },
       screen: { current: () => undefined },
+      servers: {
+        list: () => ["update-server"],
+        get: (id: string) =>
+          id === "update-server" ? { id: "update-server", connected: true, client: updatePluginClient } : undefined,
+      },
       stores: {
         updatePrefs: {
           get value() {
@@ -1964,6 +1958,7 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     };
 
     const rpcLog: Array<{ method: string; input: any }> = [];
+    const confirmCalls: any[] = [];
     let failNextUpdate: unknown = undefined;
 
     const mockClient = {
@@ -2131,7 +2126,10 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       },
       ui,
       dialogs: {
-        confirm: async () => true,
+        confirm: async (options: unknown) => {
+          confirmCalls.push(options);
+          return true;
+        },
         alert: async () => {},
         open: () => ({ close: () => {} }),
       },
@@ -2357,11 +2355,18 @@ describe("GUI entrypoint bundle and runtime contract", () => {
       variant: "error",
     });
 
-    // Reset all overrides calls resetSettings({}) after confirm
+    // Reset all overrides calls resetSettings({}) after a danger-marked confirmation
     const resetRow = findRow("Reset", "Reset Antigravity settings");
     resetRow.children.onClick();
     await Promise.resolve();
     await Promise.resolve();
+    expect(confirmCalls.at(-1)).toEqual({
+      title: "Reset Antigravity settings?",
+      description: "This clears all saved settings and reverts to built-in defaults.",
+      confirm: "Reset all settings",
+      cancel: "Cancel",
+      danger: true,
+    });
     expect(rpcLog.some((c) => c.method === "resetSettings")).toBe(true);
     expect(findRow("Quota Bridge", "Quota bridge port").description).toContain("Automatic localhost port");
     expect(
@@ -2744,105 +2749,4 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     if (typeof harness.cleanup === "function") harness.cleanup();
   });
 
-  test("runStatus alert fallback shows the full markdown body when ctx.ui.Markdown is absent", async () => {
-    const bundle = loadGuiTestBundle();
-    const data = makeGuiTestDataStream();
-    const snapshot = makeGuiTestSettingsSnapshot(true);
-    const client = {
-      plugin: {
-        list: async () => ({ data: [] }),
-        check: async () => ({ data: [] }),
-        update: async () => {},
-      },
-      rpc: () => ({
-        getSettings: async () => structuredClone(snapshot),
-        status: async () => ({
-          summary: "Summary only",
-          markdown: "## Full status\n- detail: known",
-          block: { kind: "none" },
-        }),
-        quota: async () => ({ text: "quota", entries: [] }),
-      }),
-    };
-    const session = {
-      id: "ses_status_1",
-      key: "status-srv\nses_status_1",
-      directory: "D:\\status\\repo",
-      location: { directory: "D:\\status\\repo" },
-      server: { id: "status-srv", connected: true, client, data },
-    };
-    const harness = createGuiTestHarness({
-      bundle,
-      client,
-      data,
-      session,
-      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
-      ui: {
-        Dialog: (props: any) => ({ kind: "Dialog", title: props.title }),
-        Button: (props: any) => ({ kind: "Button", children: props.children }),
-      },
-    });
-
-    await harness.commands[0].run();
-
-    expect(harness.openedDialogs).toHaveLength(0);
-    expect(harness.alerts).toEqual([
-      { title: "Antigravity Status", description: "## Full status\n- detail: known" },
-    ]);
-
-    harness.abort.abort();
-    if (typeof harness.cleanup === "function") harness.cleanup();
-  });
-
-  test("SettingsPage render returns a degraded-host notice instead of undefined", async () => {
-    const bundle = loadGuiTestBundle();
-    const data = makeGuiTestDataStream();
-    const snapshot = makeGuiTestSettingsSnapshot(true);
-    const client = {
-      plugin: {
-        list: async () => ({ data: [] }),
-        check: async () => ({ data: [] }),
-        update: async () => {},
-      },
-      rpc: () => ({
-        getSettings: async () => structuredClone(snapshot),
-      }),
-    };
-    const session = {
-      id: "ses_legacy_1",
-      key: "legacy-srv\nses_legacy_1",
-      directory: "D:\\legacy\\repo",
-      location: { directory: "D:\\legacy\\repo" },
-      server: { id: "legacy-srv", connected: true, client, data },
-    };
-    const harness = createGuiTestHarness({
-      bundle,
-      client,
-      data,
-      session,
-      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
-    });
-    const notice = "Antigravity settings require a newer OpenCode Desktop version.";
-    const page = harness.settingsPages[0];
-    const mockMarkdown = (props: any) => ({ kind: "Markdown", text: props.text });
-
-    // No host Settings primitives at all: plain text notice instead of undefined.
-    harness.ctx.ui = undefined;
-    expect(page.render({})).toBe(notice);
-
-    // Markdown available but no Settings layout primitives: render the notice through Markdown.
-    harness.ctx.ui = { Markdown: mockMarkdown };
-    expect(page.render({})).toEqual({ kind: "Markdown", text: notice });
-
-    // Missing only SettingsRow also degrades cleanly.
-    harness.ctx.ui = {
-      Markdown: mockMarkdown,
-      SettingsLayout: (props: any) => ({ kind: "SettingsLayout", title: props.title }),
-      SettingsSection: (props: any) => ({ kind: "SettingsSection", title: props.title }),
-    };
-    expect(page.render({})).toEqual({ kind: "Markdown", text: notice });
-
-    harness.abort.abort();
-    if (typeof harness.cleanup === "function") harness.cleanup();
-  });
 });

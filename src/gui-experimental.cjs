@@ -1569,23 +1569,17 @@ function resolveGuiRpcTarget(session, fallbackClient, signal) {
     ...options ? { options } : {}
   };
 }
-var KEY_SEP = "\x00";
-function buildQuotaRequestKey(providerID, serverId, directory, refreshTick) {
-  if (providerID !== GUI_PROVIDER_ID)
-    return;
+function resolveGuiQuotaRequest(serverId, directory, refreshTick) {
   const server = typeof serverId === "string" && serverId.trim() !== "" ? serverId.trim() : "default";
   const dir = typeof directory === "string" ? directory.trim() : "";
-  return `${server}${KEY_SEP}${dir}${KEY_SEP}${refreshTick}`;
-}
-function parseQuotaRequestKey(key) {
-  const [serverId = "default", rawDir = "", rawTick = "0"] = key.split(KEY_SEP);
-  const directory = rawDir.trim() || undefined;
-  const parsedTick = Number(rawTick);
   return {
-    serverId: serverId || "default",
-    ...directory ? { directory } : {},
-    refreshTick: Number.isFinite(parsedTick) ? parsedTick : 0
+    serverId: server,
+    ...dir ? { directory: dir } : {},
+    refreshTick
   };
+}
+function isSameGuiQuotaRequest(previous, next) {
+  return previous.serverId === next.serverId && previous.directory === next.directory && previous.refreshTick === next.refreshTick;
 }
 function selectServerQuotaEntries(serverId, fetched, manual, ...extra) {
   const candidates = [fetched, manual, ...extra].filter((snapshot) => snapshot !== undefined && snapshot.serverId === serverId);
@@ -2035,8 +2029,7 @@ var gui_default = import_gui.Plugin.define({
         portDraft: ""
       }
     });
-    const fallbackUpdatePrefs = { autoCheck: true, lastCheckedAt: 0 };
-    const updatePrefsStore = ctx.stores?.updatePrefs;
+    const updatePrefs = () => ctx.stores.updatePrefs.value;
     let autoCheckOverride;
     let updateStatus = "idle";
     let autoUpdateTimer;
@@ -2047,26 +2040,20 @@ var gui_default = import_gui.Plugin.define({
       });
     }
     function getUpdatePrefs() {
-      const value = updatePrefsStore?.value;
+      const value = updatePrefs();
       return {
-        autoCheck: autoCheckOverride ?? (typeof value?.autoCheck === "boolean" ? value.autoCheck : fallbackUpdatePrefs.autoCheck),
-        lastCheckedAt: typeof value?.lastCheckedAt === "number" && Number.isFinite(value.lastCheckedAt) ? value.lastCheckedAt : fallbackUpdatePrefs.lastCheckedAt
+        autoCheck: autoCheckOverride ?? value.autoCheck,
+        lastCheckedAt: value.lastCheckedAt
       };
     }
     function setUpdatePrefs(patch) {
-      if (typeof patch.autoCheck === "boolean") {
+      if (typeof patch.autoCheck === "boolean")
         autoCheckOverride = patch.autoCheck;
-        fallbackUpdatePrefs.autoCheck = patch.autoCheck;
-      }
-      if (typeof patch.lastCheckedAt === "number")
-        fallbackUpdatePrefs.lastCheckedAt = patch.lastCheckedAt;
       if (patch.autoCheck === false && autoUpdateTimer !== undefined) {
         clearTimeout(autoUpdateTimer);
         autoUpdateTimer = undefined;
       }
-      if (!updatePrefsStore)
-        return;
-      updatePrefsStore.update((draft) => {
+      ctx.stores.updatePrefs.update((draft) => {
         if (typeof patch.autoCheck === "boolean")
           draft.autoCheck = patch.autoCheck;
         if (typeof patch.lastCheckedAt === "number")
@@ -2236,9 +2223,6 @@ var gui_default = import_gui.Plugin.define({
     async function fetchSettings(conn, options) {
       const combinedSignal = combineAbortSignals(ctx.signal, options?.signal);
       const target = resolveSettingsTarget(conn, combinedSignal);
-      const rpc = target.client.rpc(AgyRpc);
-      if (typeof rpc?.getSettings !== "function")
-        return;
       if (!options?.silent) {
         updateGuiState((draft) => {
           draft.settingsLoading = true;
@@ -2246,7 +2230,7 @@ var gui_default = import_gui.Plugin.define({
         });
       }
       try {
-        const raw = await rpc.getSettings({}, target.options);
+        const raw = await target.client.rpc(AgyRpc).getSettings({}, target.options);
         if (combinedSignal?.aborted || ctx.signal.aborted)
           return;
         const parsed = parseSettingsSnapshot(raw);
@@ -2278,29 +2262,28 @@ var gui_default = import_gui.Plugin.define({
         }
       }
     }
-    async function mutateSettings(patch, options) {
+    async function commitSettings(request) {
       if (ctx.signal.aborted || guiState.settingsSaving)
         return false;
+      if ("reset" in request) {
+        const confirmed = await ctx.dialogs.confirm({
+          title: "Reset Antigravity settings?",
+          description: "This clears all saved settings and reverts to built-in defaults.",
+          confirm: "Reset all settings",
+          cancel: "Cancel",
+          danger: true
+        });
+        if (ctx.signal.aborted || !confirmed)
+          return false;
+      }
       const target = resolveSettingsTarget(undefined, ctx.signal);
       const rpc = target.client.rpc(AgyRpc);
-      if (typeof rpc?.updateSettings !== "function") {
-        const message = "This server does not support Antigravity settings updates.";
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        ctx.toast.show({
-          title: "Antigravity Settings",
-          description: message,
-          variant: "error"
-        });
-        return false;
-      }
       updateGuiState((draft) => {
         draft.settingsSaving = true;
         draft.settingsError = undefined;
       });
       try {
-        const raw = await rpc.updateSettings(patch, target.options);
+        const raw = "reset" in request ? await rpc.resetSettings({}, target.options) : await rpc.updateSettings(request.patch, target.options);
         if (ctx.signal.aborted)
           return false;
         const parsed = parseSettingsChangedEvent(raw);
@@ -2309,91 +2292,28 @@ var gui_default = import_gui.Plugin.define({
         }
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
-          clearTokenDraft: options?.clearTokenDraft,
-          clearPortDraft: options?.clearPortDraft
+          clearTokenDraft: "reset" in request ? true : request.clearTokenDraft,
+          clearPortDraft: "reset" in request ? true : request.clearPortDraft
         });
-        if (parsed.requiresRefresh) {
+        if ("reset" in request) {
+          ctx.toast.show({
+            title: "Antigravity Settings Reset",
+            description: parsed.requiresRefresh ? "Saved settings cleared. Run /agy-refresh in active sessions to apply bridge and MCP changes." : "All saved settings were reset.",
+            variant: "success"
+          });
+        } else if (parsed.requiresRefresh) {
           ctx.toast.show({
             title: "Antigravity Settings",
             description: "Saved. Changes apply to new ACP sessions — run /agy-refresh in active sessions.",
             variant: "default"
           });
-        } else if (options?.successMessage) {
+        } else if (request.successMessage) {
           ctx.toast.show({
             title: "Antigravity Settings",
-            description: options.successMessage,
+            description: request.successMessage,
             variant: "success"
           });
         }
-        return true;
-      } catch (err) {
-        if (ctx.signal.aborted)
-          return false;
-        const message = formatSettingsError(err);
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        ctx.toast.show({
-          title: "Antigravity Settings",
-          description: message,
-          variant: "error"
-        });
-        return false;
-      } finally {
-        if (!ctx.signal.aborted) {
-          updateGuiState((draft) => {
-            draft.settingsSaving = false;
-          });
-        }
-      }
-    }
-    async function resetAllSettings() {
-      if (ctx.signal.aborted || guiState.settingsSaving)
-        return false;
-      const confirmed = await ctx.dialogs.confirm({
-        title: "Reset Antigravity settings?",
-        description: "This clears all saved settings and reverts to built-in defaults.",
-        confirm: "Reset all settings",
-        cancel: "Cancel"
-      });
-      if (ctx.signal.aborted || !confirmed)
-        return false;
-      const target = resolveSettingsTarget(undefined, ctx.signal);
-      const rpc = target.client.rpc(AgyRpc);
-      if (typeof rpc?.resetSettings !== "function") {
-        const message = "This server does not support resetting Antigravity settings.";
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        ctx.toast.show({
-          title: "Antigravity Settings",
-          description: message,
-          variant: "error"
-        });
-        return false;
-      }
-      updateGuiState((draft) => {
-        draft.settingsSaving = true;
-        draft.settingsError = undefined;
-      });
-      try {
-        const raw = await rpc.resetSettings({}, target.options);
-        if (ctx.signal.aborted)
-          return false;
-        const parsed = parseSettingsChangedEvent(raw);
-        if (!parsed) {
-          throw new Error("Received an invalid settings response from the Antigravity server.");
-        }
-        applySettingsSnapshot(parsed, {
-          requiresRefresh: parsed.requiresRefresh,
-          clearTokenDraft: true,
-          clearPortDraft: true
-        });
-        ctx.toast.show({
-          title: "Antigravity Settings Reset",
-          description: parsed.requiresRefresh ? "Saved settings cleared. Run /agy-refresh in active sessions to apply bridge and MCP changes." : "All saved settings were reset.",
-          variant: "success"
-        });
         return true;
       } catch (err) {
         if (ctx.signal.aborted)
@@ -2425,10 +2345,18 @@ var gui_default = import_gui.Plugin.define({
         });
         return;
       }
-      await mutateSettings({ quotaBridge: { token: validation.token } }, { clearTokenDraft: true, successMessage: "Quota bridge token saved." });
+      await commitSettings({
+        patch: { quotaBridge: { token: validation.token } },
+        clearTokenDraft: true,
+        successMessage: "Quota bridge token saved."
+      });
     }
     async function clearQuotaBridgeToken() {
-      await mutateSettings({ quotaBridge: { token: null } }, { clearTokenDraft: true, successMessage: "Quota bridge token cleared." });
+      await commitSettings({
+        patch: { quotaBridge: { token: null } },
+        clearTokenDraft: true,
+        successMessage: "Quota bridge token cleared."
+      });
     }
     async function saveQuotaBridgePort() {
       const validation = validateQuotaBridgePortInput(currentPortDraft());
@@ -2439,14 +2367,13 @@ var gui_default = import_gui.Plugin.define({
         });
         return;
       }
-      await mutateSettings({ quotaBridge: { port: validation.port } }, {
+      await commitSettings({
+        patch: { quotaBridge: { port: validation.port } },
         clearPortDraft: true,
         successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved."
       });
     }
     async function copyToClipboard(text, title) {
-      if (typeof ctx.system?.copy !== "function")
-        return;
       try {
         await ctx.system.copy(text);
         if (ctx.signal.aborted)
@@ -2466,11 +2393,8 @@ var gui_default = import_gui.Plugin.define({
         });
       }
     }
-    function openScrollableModal(options) {
+    function openModal(options) {
       const ui = ctx.ui;
-      if (typeof ctx.dialogs?.open !== "function" || !ui?.Dialog || !ui?.Button) {
-        return false;
-      }
       ctx.dialogs.open((dialog) => import_solid_js.createComponent(ui.Dialog, {
         title: options.title,
         size: options.size,
@@ -2478,27 +2402,24 @@ var gui_default = import_gui.Plugin.define({
           return options.renderBody();
         },
         get footer() {
-          const buttons = [];
-          if (typeof ctx.system?.copy === "function") {
-            buttons.push(import_solid_js.createComponent(ui.Button, {
+          return [
+            import_solid_js.createComponent(ui.Button, {
               variant: "neutral",
               icon: "copy",
               onClick: () => {
                 copyToClipboard(options.copyText, options.title);
               },
               children: "Copy"
-            }));
-          }
-          buttons.push(import_solid_js.createComponent(ui.Button, {
-            variant: "contrast",
-            autofocus: true,
-            onClick: () => dialog.close(),
-            children: "Close"
-          }));
-          return buttons;
+            }),
+            import_solid_js.createComponent(ui.Button, {
+              variant: "contrast",
+              autofocus: true,
+              onClick: () => dialog.close(),
+              children: "Close"
+            })
+          ];
         }
       }));
-      return true;
     }
     async function runStatus(verbose = false, targetSession) {
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
@@ -2515,18 +2436,12 @@ var gui_default = import_gui.Plugin.define({
           applyServerBlock(target.serverId, res.block);
         }
         const markdown = res.markdown ?? res.summary;
-        const opened = Boolean(ctx.ui?.Markdown) && openScrollableModal({
+        openModal({
           title,
           size: verbose ? "x-large" : "large",
           copyText: markdown,
           renderBody: () => import_solid_js.createComponent(ctx.ui.Markdown, { text: markdown })
         });
-        if (!opened) {
-          await ctx.dialogs.alert({
-            title,
-            description: markdown
-          });
-        }
       } catch (err) {
         if (ctx.signal.aborted)
           return;
@@ -2551,18 +2466,12 @@ var gui_default = import_gui.Plugin.define({
           applyServerQuota(target.serverId, res.entries, now, "manual");
         }
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
-        const opened = Boolean(ctx.ui?.Code) && openScrollableModal({
+        openModal({
           title,
           size: "large",
           copyText: formatted,
           renderBody: () => import_solid_js.createComponent(ctx.ui.Code, { content: formatted, language: "text" })
         });
-        if (!opened) {
-          await ctx.dialogs.alert({
-            title,
-            description: formatted
-          });
-        }
       } catch (err) {
         if (ctx.signal.aborted)
           return;
@@ -2696,16 +2605,13 @@ var gui_default = import_gui.Plugin.define({
         variant: "default"
       });
       const target = resolveSettingsTarget(undefined, ctx.signal);
-      const rpc = target.client.rpc(AgyRpc);
-      if (typeof rpc?.updateSettings === "function") {
-        rpc.updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
-          if (ctx.signal.aborted)
-            return;
-          const parsed = parseSettingsChangedEvent(raw);
-          if (parsed)
-            applySettingsSnapshot(parsed);
-        }).catch(() => {});
-      }
+      target.client.rpc(AgyRpc).updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
+        if (ctx.signal.aborted)
+          return;
+        const parsed = parseSettingsChangedEvent(raw);
+        if (parsed)
+          applySettingsSnapshot(parsed);
+      }).catch(() => {});
     }
     import_gui.createKeyed(() => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client), (conn) => {
       stopSettingsSubscription();
@@ -2772,77 +2678,74 @@ var gui_default = import_gui.Plugin.define({
         stopSettingsSubscription();
       }
     });
-    ctx.add(import_gui.Command, {
-      id: "status",
-      title: "Antigravity: Show status",
-      description: "Show Antigravity ACP bridge and session status",
-      keywords: "antigravity agy acp status",
-      group: "Antigravity",
-      section: "session",
-      get enabled() {
-        return isCommandsEnabled();
+    const commandTable = [
+      {
+        id: "status",
+        title: "Antigravity: Show status",
+        description: "Show Antigravity ACP bridge and session status",
+        keywords: "antigravity agy acp status",
+        section: "session",
+        run: () => runStatus(false)
       },
-      run: () => runStatus(false)
-    });
-    ctx.add(import_gui.Command, {
-      id: "status.verbose",
-      title: "Antigravity: Show verbose status",
-      description: "Show detailed Antigravity ACP diagnostics and session state",
-      keywords: "antigravity agy acp status verbose diagnostics",
-      group: "Antigravity",
-      section: "session",
-      get enabled() {
-        return isCommandsEnabled();
+      {
+        id: "status.verbose",
+        title: "Antigravity: Show verbose status",
+        description: "Show detailed Antigravity ACP diagnostics and session state",
+        keywords: "antigravity agy acp status verbose diagnostics",
+        section: "session",
+        run: () => runStatus(true)
       },
-      run: () => runStatus(true)
-    });
-    ctx.add(import_gui.Command, {
-      id: "quota",
-      title: "Antigravity: Show quota",
-      description: "Fetch and display remaining Antigravity model quota",
-      keywords: "antigravity agy quota usage limits",
-      group: "Antigravity",
-      section: "model",
-      get enabled() {
-        return isCommandsEnabled();
+      {
+        id: "quota",
+        title: "Antigravity: Show quota",
+        description: "Fetch and display remaining Antigravity model quota",
+        keywords: "antigravity agy quota usage limits",
+        section: "model",
+        run: () => runQuota()
       },
-      run: () => runQuota()
-    });
-    ctx.add(import_gui.Command, {
-      id: "refresh",
-      title: "Antigravity: Refresh ACP session",
-      description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
-      keywords: "antigravity agy acp refresh reset restart",
-      group: "Antigravity",
-      section: "session",
-      get enabled() {
-        return isCommandsEnabled();
+      {
+        id: "refresh",
+        title: "Antigravity: Refresh ACP session",
+        description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
+        keywords: "antigravity agy acp refresh reset restart",
+        section: "session",
+        run: () => runRefresh()
       },
-      run: () => runRefresh()
-    });
-    ctx.add(import_gui.Command, {
-      id: "update.check",
-      title: "Antigravity: Check for updates",
-      description: "Check for opencode-agy-client updates and install if available",
-      keywords: "antigravity agy update upgrade version check",
-      group: "Antigravity",
-      section: "general",
-      get enabled() {
-        return isCommandsEnabled();
+      {
+        id: "update.check",
+        title: "Antigravity: Check for updates",
+        description: "Check for opencode-agy-client updates and install if available",
+        keywords: "antigravity agy update upgrade version check",
+        section: "general",
+        run: () => runCheckForUpdates({ manual: true })
       },
-      run: () => runCheckForUpdates({ manual: true })
-    });
-    ctx.add(import_gui.Command, () => ({
-      id: "update.auto",
-      title: getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
-      description: "Toggle automatic 24-hour update checks for opencode-agy-client",
-      keywords: "antigravity agy update auto check toggle",
-      group: "Antigravity",
-      section: "general",
-      enabled: isCommandsEnabled(),
-      run: () => toggleAutoUpdateCheck()
-    }));
-    const quotaFetch = import_gui.createLatest(() => {
+      {
+        id: "update.auto",
+        title: () => getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
+        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+        keywords: "antigravity agy update auto check toggle",
+        section: "general",
+        run: () => toggleAutoUpdateCheck()
+      }
+    ];
+    for (const command of commandTable) {
+      ctx.add(import_gui.Command, {
+        id: command.id,
+        get title() {
+          return typeof command.title === "function" ? command.title() : command.title;
+        },
+        description: command.description,
+        keywords: command.keywords,
+        group: "Antigravity",
+        section: command.section,
+        get enabled() {
+          return isCommandsEnabled();
+        },
+        run: command.run
+      });
+    }
+    let lastQuotaRequest;
+    function currentQuotaRequest() {
       if (!isQuotaPillEnabled())
         return;
       const session = activeAgySession();
@@ -2851,43 +2754,43 @@ var gui_default = import_gui.Plugin.define({
         return;
       if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now()))
         return;
-      const tick = typeof guiState.refreshTick === "number" ? guiState.refreshTick : 0;
-      return buildQuotaRequestKey(GUI_PROVIDER_ID, conn.serverId, resolveGuiSessionDirectory(session), tick);
-    }, async (key, signal) => {
-      if (typeof key !== "string")
-        return;
-      const parsed = parseQuotaRequestKey(key);
-      const liveServer = ctx.servers.get(parsed.serverId);
+      const next = resolveGuiQuotaRequest(conn.serverId, resolveGuiSessionDirectory(session), guiState.refreshTick);
+      if (lastQuotaRequest && isSameGuiQuotaRequest(lastQuotaRequest, next))
+        return lastQuotaRequest;
+      lastQuotaRequest = next;
+      return next;
+    }
+    const quotaFetch = import_gui.createLatest(currentQuotaRequest, async (request, signal) => {
+      const liveServer = ctx.servers.get(request.serverId);
       if (liveServer && liveServer.connected !== true)
         return;
       const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
       const combinedSignal = combineAbortSignals(ctx.signal, signal);
-      const options = parsed.directory || combinedSignal ? {
-        ...parsed.directory ? { location: { directory: parsed.directory } } : {},
+      const options = request.directory || combinedSignal ? {
+        ...request.directory ? { location: { directory: request.directory } } : {},
         ...combinedSignal ? { signal: combinedSignal } : {}
       } : undefined;
       const seq = quotaSeq.next();
       try {
-        const raw = await serverClient.rpc(AgyRpc).quota({}, options);
+        const res = parseQuotaResponse(await serverClient.rpc(AgyRpc).quota({}, options));
         if (combinedSignal?.aborted || !quotaSeq.isLatest(seq))
           return;
-        const res = parseQuotaResponse(raw);
         const now = Date.now();
-        lastQuotaFetchByServer.set(parsed.serverId, now);
+        lastQuotaFetchByServer.set(request.serverId, now);
         updateGuiState((draft) => {
           draft.blocks ??= {};
           draft.alerts ??= {};
-          delete draft.blocks[parsed.serverId];
-          delete draft.alerts[parsed.serverId];
+          delete draft.blocks[request.serverId];
+          delete draft.alerts[request.serverId];
         });
         return {
-          serverId: parsed.serverId,
+          serverId: request.serverId,
           entries: res.entries.map((entry) => ({ ...entry })),
           updatedAt: now
         };
       } catch (err) {
         if (!combinedSignal?.aborted && quotaSeq.isLatest(seq)) {
-          applyServerError(parsed.serverId, err);
+          applyServerError(request.serverId, err);
         }
         throw err;
       }
@@ -3052,10 +2955,6 @@ var gui_default = import_gui.Plugin.define({
       entries: AGY_SETTINGS_SEARCH_ENTRIES,
       render() {
         const ui = ctx.ui;
-        if (!ui?.SettingsLayout || !ui?.SettingsSection || !ui?.SettingsRow) {
-          const notice = "Antigravity settings require a newer OpenCode Desktop version.";
-          return ui?.Markdown ? import_solid_js.createComponent(ui.Markdown, { text: notice }) : notice;
-        }
         if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
           fetchSettings(undefined, { silent: false });
         }
@@ -3104,7 +3003,7 @@ var gui_default = import_gui.Plugin.define({
                 return guiState.settingsSaving || countSettingsOverrides(guiState.settingsSnapshot?.overrides) === 0;
               },
               onClick: () => {
-                resetAllSettings();
+                commitSettings({ reset: true });
               },
               children: "Reset all"
             })
@@ -3140,7 +3039,7 @@ var gui_default = import_gui.Plugin.define({
                     title: "Loading Antigravity settings…",
                     description: "Loading Antigravity settings and available MCP servers.",
                     get children() {
-                      return ui.Loader ? import_solid_js.createComponent(ui.Loader, { size: "small" }) : undefined;
+                      return import_solid_js.createComponent(ui.Loader, { size: "small" });
                     }
                   });
                 }
@@ -3209,7 +3108,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.gui.quotaPill,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ gui: { quotaPill: checked } });
+                          commitSettings({ patch: { gui: { quotaPill: checked } } });
                         }
                       });
                     }
@@ -3225,7 +3124,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.gui.commands,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ gui: { commands: checked } });
+                          commitSettings({ patch: { gui: { commands: checked } } });
                         }
                       });
                     }
@@ -3241,8 +3140,8 @@ var gui_default = import_gui.Plugin.define({
                         value: quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
                         disabled: guiState.settingsSaving,
                         onChange: (nextValue) => {
-                          mutateSettings({
-                            tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) }
+                          commitSettings({
+                            patch: { tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) } }
                           });
                         }
                       });
@@ -3259,7 +3158,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.tui.sidebar,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ tui: { sidebar: checked } });
+                          commitSettings({ patch: { tui: { sidebar: checked } } });
                         }
                       });
                     }
@@ -3275,7 +3174,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.tui.commands,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ tui: { commands: checked } });
+                          commitSettings({ patch: { tui: { commands: checked } } });
                         }
                       });
                     }
@@ -3298,7 +3197,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.updates.autoCheck,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ updates: { autoCheck: checked } });
+                          commitSettings({ patch: { updates: { autoCheck: checked } } });
                         }
                       });
                     }
@@ -3339,7 +3238,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.codeMode.enabled,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ codeMode: { enabled: checked } });
+                          commitSettings({ patch: { codeMode: { enabled: checked } } });
                         }
                       });
                     }
@@ -3355,7 +3254,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.skills,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ skills: checked });
+                          commitSettings({ patch: { skills: checked } });
                         }
                       });
                     }
@@ -3371,7 +3270,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.worktrees,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ worktrees: checked });
+                          commitSettings({ patch: { worktrees: checked } });
                         }
                       });
                     }
@@ -3387,7 +3286,7 @@ var gui_default = import_gui.Plugin.define({
                         value: effective.authMethod,
                         disabled: guiState.settingsSaving,
                         onChange: (nextAuth) => {
-                          mutateSettings({ authMethod: nextAuth });
+                          commitSettings({ patch: { authMethod: nextAuth } });
                         }
                       });
                     }
@@ -3414,10 +3313,12 @@ var gui_default = import_gui.Plugin.define({
                   }),
                   ...codeModeRows.map((row) => renderMcpServerRow(row, "codeMode", (serverName, mode) => {
                     const updated = applyMcpServerMode(effective.codeMode.mcpAllow, effective.codeMode.mcpDeny, serverName, mode);
-                    mutateSettings({
-                      codeMode: {
-                        mcpAllow: updated.allow,
-                        mcpDeny: updated.deny
+                    commitSettings({
+                      patch: {
+                        codeMode: {
+                          mcpAllow: updated.allow,
+                          mcpDeny: updated.deny
+                        }
                       }
                     });
                   }))
@@ -3440,7 +3341,7 @@ var gui_default = import_gui.Plugin.define({
                         checked: effective.mcpForward.enabled,
                         disabled: guiState.settingsSaving,
                         onChange: (checked) => {
-                          mutateSettings({ mcpForward: { enabled: checked } });
+                          commitSettings({ patch: { mcpForward: { enabled: checked } } });
                         }
                       });
                     }
@@ -3455,10 +3356,12 @@ var gui_default = import_gui.Plugin.define({
                   for (const row of mcpForwardRows) {
                     rows.push(renderMcpServerRow(row, "mcpForward", (serverName, mode) => {
                       const updated = applyMcpServerMode(effective.mcpForward.allow, effective.mcpForward.deny, serverName, mode);
-                      mutateSettings({
-                        mcpForward: {
-                          allow: updated.allow,
-                          deny: updated.deny
+                      commitSettings({
+                        patch: {
+                          mcpForward: {
+                            allow: updated.allow,
+                            deny: updated.deny
+                          }
                         }
                       });
                     }));
@@ -3486,7 +3389,8 @@ var gui_default = import_gui.Plugin.define({
                           return guiState.settingsSaving;
                         },
                         onChange: (checked) => {
-                          mutateSettings({ quotaBridge: { enabled: checked } }, {
+                          commitSettings({
+                            patch: { quotaBridge: { enabled: checked } },
                             successMessage: checked ? "Local quota bridge enabled." : "Local quota bridge disabled."
                           });
                         }
@@ -3630,7 +3534,7 @@ var gui_default = import_gui.Plugin.define({
                       icon: "reset",
                       disabled: guiState.settingsSaving || overrideCount === 0,
                       onClick: () => {
-                        resetAllSettings();
+                        commitSettings({ reset: true });
                       },
                       children: "Reset all settings"
                     });
