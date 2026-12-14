@@ -1,7 +1,7 @@
 import { createComponent, createElement, effect, insert, setProp } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createMemo, createRoot, createSignal } from "solid-js";
-import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot } from "./rpc.js";
+import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
   applySettingsToTuiOptions,
   areUtilityCommandsEnabled,
@@ -52,6 +52,70 @@ import {
 const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const AUTO_UPDATE_DELAY_MS = 1500;
+
+type ToastVariant = "info" | "success" | "warning" | "error";
+
+type EffectiveSettings = AgySettingsSnapshot["effective"];
+
+type BooleanToggleSpec = {
+  readonly current: (effective: EffectiveSettings) => boolean;
+  readonly patch: (next: boolean) => AgyUpdateSettingsInput;
+};
+
+const BOOLEAN_TOGGLES: Partial<Record<SettingsRowId, BooleanToggleSpec>> = {
+  "tui.sidebar": { current: (effective) => effective.tui.sidebar, patch: (next) => ({ tui: { sidebar: next } }) },
+  "tui.commands": { current: (effective) => effective.tui.commands, patch: (next) => ({ tui: { commands: next } }) },
+  "gui.quotaPill": { current: (effective) => effective.gui.quotaPill, patch: (next) => ({ gui: { quotaPill: next } }) },
+  "gui.commands": { current: (effective) => effective.gui.commands, patch: (next) => ({ gui: { commands: next } }) },
+  "updates.autoCheck": {
+    current: (effective) => effective.updates.autoCheck,
+    patch: (next) => ({ updates: { autoCheck: next } }),
+  },
+  "codeMode.enabled": {
+    current: (effective) => effective.codeMode.enabled,
+    patch: (next) => ({ codeMode: { enabled: next } }),
+  },
+  skills: { current: (effective) => effective.skills, patch: (next) => ({ skills: next }) },
+  worktrees: { current: (effective) => effective.worktrees, patch: (next) => ({ worktrees: next }) },
+  "quotaBridge.enabled": {
+    current: (effective) => effective.quotaBridge.enabled,
+    patch: (next) => ({ quotaBridge: { enabled: next } }),
+  },
+  "mcpForward.enabled": {
+    current: (effective) => effective.mcpForward.enabled,
+    patch: (next) => ({ mcpForward: { enabled: next } }),
+  },
+};
+
+const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
+  "codeMode.mcpAllow": "codeModeAllow",
+  "codeMode.mcpDeny": "codeModeDeny",
+  "mcpForward.allow": "mcpForwardAllow",
+  "mcpForward.deny": "mcpForwardDeny",
+};
+
+type McpListMetaEntry = {
+  readonly title: string;
+  readonly mode: "codeMode" | "mcpForward";
+  readonly section: "codeMode" | "mcpForward";
+  readonly key: "mcpAllow" | "mcpDeny" | "allow" | "deny";
+};
+
+const MCP_LIST_META: Record<AgyMcpListKind, McpListMetaEntry> = {
+  codeModeAllow: { title: "Code Mode: Allowed MCP servers", mode: "codeMode", section: "codeMode", key: "mcpAllow" },
+  codeModeDeny: { title: "Code Mode: Denied MCP servers", mode: "codeMode", section: "codeMode", key: "mcpDeny" },
+  mcpForwardAllow: { title: "MCP Forward: Allowed servers", mode: "mcpForward", section: "mcpForward", key: "allow" },
+  mcpForwardDeny: { title: "MCP Forward: Denied servers", mode: "mcpForward", section: "mcpForward", key: "deny" },
+};
+
+type SettingsResumeState = {
+  readonly selectedRowId?: SettingsRowId;
+  readonly mcpView?: AgyMcpListKind;
+  readonly error?: string;
+  readonly notice?: string;
+  readonly filter?: string;
+  readonly scrollTop?: number;
+};
 
 const MARKDOWN_SYNTAX_STYLES: Record<string, Record<string, boolean>> = {
   "markup.heading": { bold: true },
@@ -219,6 +283,10 @@ export default Plugin.define({
       return isBlockActive(quotaState.block, Date.now());
     }
 
+    function quotaPollingActive(): boolean {
+      return isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID && !isQuotaPollingPaused();
+    }
+
     function currentBadge(): QuotaBadgeView | undefined {
       if (!isQuotaIndicatorVisible()) return undefined;
       const model = context.ui.model.current();
@@ -299,15 +367,36 @@ export default Plugin.define({
       return location?.directory ? { location: { directory: location.directory } } : undefined;
     }
 
-    function quotaColor(level: QuotaBadgeLevel) {
-      const text = context.theme.text;
-      if (level === "low") return text.feedback?.error?.base ?? text.muted ?? text.base;
-      if (level === "warn") return text.feedback?.warning?.base ?? text.muted ?? text.base;
-      return text.feedback?.info?.base ?? text.feedback?.success?.base ?? text.base;
+    function baseText() {
+      return context.theme.text.base;
     }
 
     function mutedColor() {
-      return context.theme.text.muted ?? context.theme.text.base;
+      return context.theme.text.muted;
+    }
+
+    function focusedText() {
+      return context.theme.text.action.primary.focused;
+    }
+
+    function focusedBackground() {
+      return context.theme.background.action.primary.focused;
+    }
+
+    function quotaColor(level: QuotaBadgeLevel) {
+      const feedback = context.theme.text.feedback;
+      if (level === "low") return feedback.error.base;
+      if (level === "warn") return feedback.warning.base;
+      return feedback.info.base;
+    }
+
+    function toast(title: string | undefined, message: string, variant: ToastVariant, duration?: number): void {
+      context.ui.toast.show({
+        ...(title !== undefined ? { title } : {}),
+        message,
+        variant,
+        ...(duration !== undefined ? { duration } : {}),
+      });
     }
 
     function showTextDialog(
@@ -351,7 +440,7 @@ export default Plugin.define({
         setProp(header, "justifyContent", "space-between");
 
         const titleEl = createElement("text");
-        effect(() => setProp(titleEl, "fg", context.theme.text.base));
+        effect(() => setProp(titleEl, "fg", baseText()));
         insert(titleEl, title);
 
         const escEl = createElement("text");
@@ -408,16 +497,10 @@ export default Plugin.define({
         setProp(okBtn, "paddingLeft", 3);
         setProp(okBtn, "paddingRight", 3);
         setProp(okBtn, "onMouseUp", close);
-        effect(() =>
-          setProp(
-            okBtn,
-            "backgroundColor",
-            context.theme.background?.action?.primary?.focused ?? context.theme.text.feedback?.info?.base,
-          ),
-        );
+        effect(() => setProp(okBtn, "backgroundColor", focusedBackground()));
 
         const okText = createElement("text");
-        effect(() => setProp(okText, "fg", context.theme.text?.action?.primary?.focused ?? context.theme.text.base));
+        effect(() => setProp(okText, "fg", focusedText()));
         insert(okText, "ok");
         insert(okBtn, okText);
 
@@ -452,11 +535,7 @@ export default Plugin.define({
           { markdown: true },
         );
       } catch (err) {
-        context.ui.toast.show({
-          title,
-          message: formatRpcError(err),
-          variant: "error",
-        });
+        toast(title, formatRpcError(err), "error");
       }
     }
 
@@ -470,11 +549,7 @@ export default Plugin.define({
           lastRefreshedAt = Date.now();
           applyQuotaError(err);
         }
-        context.ui.toast.show({
-          title: "Antigravity Quota",
-          message: formatRpcError(err),
-          variant: "error",
-        });
+        toast("Antigravity Quota", formatRpcError(err), "error");
         return;
       }
       if (quotaSeq.isLatest(seq)) {
@@ -489,21 +564,19 @@ export default Plugin.define({
     async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
       if (!sessionID) {
-        context.ui.toast.show({
-          message: "Open a session first to refresh its Antigravity ACP session.",
-          variant: "warning",
-        });
+        toast(undefined, "Open a session first to refresh its Antigravity ACP session.", "warning");
         return;
       }
       try {
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         setRequiresRefresh(false);
-        context.ui.toast.show({
-          message: "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
-          variant: "success",
-        });
+        toast(
+          undefined,
+          "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
+          "success",
+        );
       } catch (err) {
-        context.ui.toast.show({ message: formatRpcError(err), variant: "error" });
+        toast(undefined, formatRpcError(err), "error");
       }
     }
 
@@ -535,19 +608,15 @@ export default Plugin.define({
             }).catch(() => undefined);
           },
           showInfo: (message) => {
-            context.ui.toast.show({
-              title: "Antigravity Updates",
-              message,
-              variant: "info",
-            });
+            toast("Antigravity Updates", message, "info");
           },
           showAutoUpdateAvailable: (version) => {
-            context.ui.toast.show({
-              title: "Antigravity Update Available",
-              message: `${formatUpdateAvailableMessage(version)} Run "Antigravity: Check for updates" to install.`,
-              variant: "info",
-              duration: 8000,
-            });
+            toast(
+              "Antigravity Update Available",
+              `${formatUpdateAvailableMessage(version)} Run "Antigravity: Check for updates" to install.`,
+              "info",
+              8000,
+            );
           },
           confirmInstall: async (version) => {
             const confirmed = await context.ui.dialog.confirm({
@@ -561,25 +630,17 @@ export default Plugin.define({
             return confirmed === true;
           },
           showUpdating: () => {
-            context.ui.toast.show({
-              title: "Antigravity Update",
-              message: "Updating opencode-agy-client...",
-              variant: "info",
-            });
+            toast("Antigravity Update", "Updating opencode-agy-client...", "info");
           },
           showUpdated: () => {
-            context.ui.toast.show({
-              title: "Antigravity Update",
-              message: "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.",
-              variant: "success",
-            });
+            toast(
+              "Antigravity Update",
+              "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.",
+              "success",
+            );
           },
           showError: (message) => {
-            context.ui.toast.show({
-              title: "Antigravity Updates",
-              message,
-              variant: "error",
-            });
+            toast("Antigravity Updates", message, "error");
           },
         },
         options,
@@ -593,21 +654,15 @@ export default Plugin.define({
         .catch(() => undefined);
       if (disposed) return;
       if (!res) {
-        context.ui.toast.show({
-          title: "Antigravity Updates",
-          message: "Could not change automatic update checks.",
-          variant: "error",
-        });
+        toast("Antigravity Updates", "Could not change automatic update checks.", "error");
         return;
       }
       applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-      context.ui.toast.show({
-        title: "Antigravity Updates",
-        message: next
-          ? "Automatic update checks enabled (checks every 24h)."
-          : "Automatic update checks disabled.",
-        variant: "info",
-      });
+      toast(
+        "Antigravity Updates",
+        next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.",
+        "info",
+      );
     }
 
     function mcpListMeta(kind: AgyMcpListKind): {
@@ -616,46 +671,16 @@ export default Plugin.define({
       readonly getList: (snap: AgySettingsSnapshot) => readonly string[];
       readonly buildUpdate: (next: readonly string[]) => Record<string, unknown>;
     } {
-      switch (kind) {
-        case "codeModeAllow":
-          return {
-            title: "Code Mode: Allowed MCP servers",
-            mode: "codeMode",
-            getList: (snap) => snap.effective.codeMode.mcpAllow,
-            buildUpdate: (next) => ({ codeMode: { mcpAllow: next } }),
-          };
-        case "codeModeDeny":
-          return {
-            title: "Code Mode: Denied MCP servers",
-            mode: "codeMode",
-            getList: (snap) => snap.effective.codeMode.mcpDeny,
-            buildUpdate: (next) => ({ codeMode: { mcpDeny: next } }),
-          };
-        case "mcpForwardAllow":
-          return {
-            title: "MCP Forward: Allowed servers",
-            mode: "mcpForward",
-            getList: (snap) => snap.effective.mcpForward.allow,
-            buildUpdate: (next) => ({ mcpForward: { allow: next } }),
-          };
-        case "mcpForwardDeny":
-          return {
-            title: "MCP Forward: Denied servers",
-            mode: "mcpForward",
-            getList: (snap) => snap.effective.mcpForward.deny,
-            buildUpdate: (next) => ({ mcpForward: { deny: next } }),
-          };
-      }
+      const meta = MCP_LIST_META[kind];
+      return {
+        title: meta.title,
+        mode: meta.mode,
+        getList: (snap) => (snap.effective[meta.section] as unknown as Record<string, readonly string[]>)[meta.key]!,
+        buildUpdate: (next) => ({ [meta.section]: { [meta.key]: next } }),
+      };
     }
 
-    async function openSettingsDialog(resume?: {
-      readonly selectedRowId?: SettingsRowId;
-      readonly mcpView?: AgyMcpListKind;
-      readonly error?: string;
-      readonly notice?: string;
-      readonly filter?: string;
-      readonly scrollTop?: number;
-    }): Promise<void> {
+    async function openSettingsDialog(resume?: SettingsResumeState): Promise<void> {
       if (disposed) return;
       const rpcOpts = currentRpcOptions();
       try {
@@ -664,11 +689,7 @@ export default Plugin.define({
         applySettingsSnapshot(fresh);
       } catch (err) {
         if (disposed) return;
-        context.ui.toast.show({
-          title: "Antigravity Settings",
-          message: formatSettingsError(err),
-          variant: "error",
-        });
+        toast("Antigravity Settings", formatSettingsError(err), "error");
         return;
       }
 
@@ -743,12 +764,7 @@ export default Plugin.define({
           return typeof el?.scrollTop === "number" ? el.scrollTop : 0;
         }
 
-        function resumeContext(): {
-          readonly filter: string;
-          readonly scrollTop: number;
-          readonly selectedRowId?: SettingsRowId;
-          readonly mcpView?: AgyMcpListKind;
-        } {
+        function resumeContext(): SettingsResumeState {
           const row = selectedMainRow();
           const mcpKind = activeMcpView();
           return {
@@ -759,22 +775,48 @@ export default Plugin.define({
           };
         }
 
-        async function promptFilterText(): Promise<void> {
+        type SettingsDialogRequest =
+          | { readonly kind: "prompt"; readonly options: Parameters<typeof context.ui.dialog.prompt>[0] }
+          | { readonly kind: "confirm"; readonly options: Parameters<typeof context.ui.dialog.confirm>[0] };
+
+        async function runSettingsDialog(
+          request: SettingsDialogRequest,
+          onCancel: (resumeState: SettingsResumeState) => void,
+          onSubmit: (result: string | boolean, resumeState: SettingsResumeState) => Promise<void> | void,
+        ): Promise<void> {
           const resumeState = resumeContext();
           close();
-          const raw = await context.ui.dialog.prompt({
-            title: "Filter Antigravity Settings",
-            description:
-              "Type part of a setting name or value. Leave empty to show every setting. Press Esc to cancel.",
-            placeholder: "For example: quota, MCP, token",
-            value: filterText(),
-          });
+          const result =
+            request.kind === "prompt"
+              ? await context.ui.dialog.prompt(request.options)
+              : await context.ui.dialog.confirm(request.options);
           if (!isCurrentGeneration()) return;
-          if (raw === undefined) {
-            void openSettingsDialog(resumeState);
+          if (result === undefined || result === false) {
+            onCancel(resumeState);
             return;
           }
-          void openSettingsDialog({ ...resumeState, filter: raw });
+          await onSubmit(result, resumeState);
+        }
+
+        async function promptFilterText(): Promise<void> {
+          await runSettingsDialog(
+            {
+              kind: "prompt",
+              options: {
+                title: "Filter Antigravity Settings",
+                description:
+                  "Type part of a setting name or value. Leave empty to show every setting. Press Esc to cancel.",
+                placeholder: "For example: quota, MCP, token",
+                value: filterText(),
+              },
+            },
+            (resumeState) => {
+              void openSettingsDialog(resumeState);
+            },
+            (raw, resumeState) => {
+              void openSettingsDialog({ ...resumeState, filter: raw as string });
+            },
+          );
         }
 
         function moveSelection(delta: number): void {
@@ -818,120 +860,124 @@ export default Plugin.define({
         }
 
         async function promptAndSaveQuotaToken(): Promise<void> {
-          const resumeState = resumeContext();
-          close();
-          const raw = await context.ui.dialog.prompt({
-            title: "Set Quota Bridge Token",
-            description:
-              "Enter a token with at least 32 characters. Leave empty or press Esc to cancel. The raw token is never displayed after saving.",
-            placeholder: "Minimum 32 characters",
+          const tokenResume = (resumeState: SettingsResumeState): SettingsResumeState => ({
+            ...resumeState,
+            selectedRowId: "quotaBridge.token",
           });
-          if (!isCurrentGeneration()) return;
-          if (raw === undefined || raw.trim() === "") {
-            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.token" });
-            return;
-          }
-          const validated = validateQuotaBridgeTokenInput(raw);
-          if (!validated.ok) {
-            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.token", error: validated.message });
-            return;
-          }
-          try {
-            const res = await rpc.updateSettings({ quotaBridge: { token: validated.token } }, currentRpcOptions());
-            if (disposed) return;
-            applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-            void openSettingsDialog({
-              ...resumeState,
-              selectedRowId: "quotaBridge.token",
-              notice: "Quota bridge token saved.",
-            });
-          } catch (err) {
-            if (!disposed) {
-              void openSettingsDialog({
-                ...resumeState,
-                selectedRowId: "quotaBridge.token",
-                error: formatSettingsError(err),
-              });
-            }
-          }
+          await runSettingsDialog(
+            {
+              kind: "prompt",
+              options: {
+                title: "Set Quota Bridge Token",
+                description:
+                  "Enter a token with at least 32 characters. Leave empty or press Esc to cancel. The raw token is never displayed after saving.",
+                placeholder: "Minimum 32 characters",
+              },
+            },
+            (resumeState) => {
+              void openSettingsDialog(tokenResume(resumeState));
+            },
+            async (raw, resumeState) => {
+              if ((raw as string).trim() === "") {
+                void openSettingsDialog(tokenResume(resumeState));
+                return;
+              }
+              const validated = validateQuotaBridgeTokenInput(raw as string);
+              if (!validated.ok) {
+                void openSettingsDialog({ ...tokenResume(resumeState), error: validated.message });
+                return;
+              }
+              try {
+                const res = await rpc.updateSettings({ quotaBridge: { token: validated.token } }, currentRpcOptions());
+                if (disposed) return;
+                applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+                void openSettingsDialog({ ...tokenResume(resumeState), notice: "Quota bridge token saved." });
+              } catch (err) {
+                if (!disposed) {
+                  void openSettingsDialog({ ...tokenResume(resumeState), error: formatSettingsError(err) });
+                }
+              }
+            },
+          );
         }
 
         async function promptAndSaveQuotaBridgePort(): Promise<void> {
-          const resumeState = resumeContext();
-          close();
-          const raw = await context.ui.dialog.prompt({
-            title: "Set Quota Bridge Port",
-            description:
-              "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic localhost port.",
-            placeholder: "1-65535, or 0 for Auto",
+          const portResume = (resumeState: SettingsResumeState): SettingsResumeState => ({
+            ...resumeState,
+            selectedRowId: "quotaBridge.port",
           });
-          if (!isCurrentGeneration()) return;
-          if (raw === undefined) {
-            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.port" });
-            return;
-          }
-          const validated = validateQuotaBridgePortInput(raw);
-          if (!validated.ok) {
-            void openSettingsDialog({ ...resumeState, selectedRowId: "quotaBridge.port", error: validated.message });
-            return;
-          }
-          try {
-            const res = await rpc.updateSettings({ quotaBridge: { port: validated.port } }, currentRpcOptions());
-            if (disposed) return;
-            applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-            void openSettingsDialog({
-              ...resumeState,
-              selectedRowId: "quotaBridge.port",
-              notice: validated.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
-            });
-          } catch (err) {
-            if (!disposed) {
-              void openSettingsDialog({
-                ...resumeState,
-                selectedRowId: "quotaBridge.port",
-                error: formatSettingsError(err),
-              });
-            }
-          }
+          await runSettingsDialog(
+            {
+              kind: "prompt",
+              options: {
+                title: "Set Quota Bridge Port",
+                description:
+                  "Enter an integer from 1 to 65535. Leave empty or enter 0 to use an automatic localhost port.",
+                placeholder: "1-65535, or 0 for Auto",
+              },
+            },
+            (resumeState) => {
+              void openSettingsDialog(portResume(resumeState));
+            },
+            async (raw, resumeState) => {
+              const validated = validateQuotaBridgePortInput(raw as string);
+              if (!validated.ok) {
+                void openSettingsDialog({ ...portResume(resumeState), error: validated.message });
+                return;
+              }
+              try {
+                const res = await rpc.updateSettings({ quotaBridge: { port: validated.port } }, currentRpcOptions());
+                if (disposed) return;
+                applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+                void openSettingsDialog({
+                  ...portResume(resumeState),
+                  notice: validated.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
+                });
+              } catch (err) {
+                if (!disposed) {
+                  void openSettingsDialog({ ...portResume(resumeState), error: formatSettingsError(err) });
+                }
+              }
+            },
+          );
         }
 
         async function confirmAndResetOverrides(): Promise<void> {
-          const resumeState = resumeContext();
-          close();
-          const confirmed = await context.ui.dialog.confirm({
-            title: "Reset Antigravity Settings",
-            message: "Reset all saved settings back to built-in defaults?",
-            label: {
-              confirm: "Reset all settings",
-              cancel: "Cancel",
-            },
+          const resetResume = (resumeState: SettingsResumeState): SettingsResumeState => ({
+            ...resumeState,
+            selectedRowId: "reset.all",
           });
-          if (!isCurrentGeneration()) return;
-          if (confirmed !== true) {
-            void openSettingsDialog({ ...resumeState, selectedRowId: "reset.all" });
-            return;
-          }
-          try {
-            const res = await rpc.resetSettings({}, currentRpcOptions());
-            if (disposed) return;
-            applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-            void openSettingsDialog({
-              ...resumeState,
-              selectedRowId: "reset.all",
-              notice:
-                res.changedKeys.length > 0
-                  ? "All saved settings were reset."
-                  : "No saved settings were active.",
-            });
-          } catch (err) {
-            if (!disposed) {
-              void openSettingsDialog({
-                ...resumeState,
-                selectedRowId: "reset.all",
-                error: formatSettingsError(err),
-              });
-            }
-          }
+          await runSettingsDialog(
+            {
+              kind: "confirm",
+              options: {
+                title: "Reset Antigravity Settings",
+                message: "Reset all saved settings back to built-in defaults?",
+                label: {
+                  confirm: "Reset all settings",
+                  cancel: "Cancel",
+                },
+              },
+            },
+            (resumeState) => {
+              void openSettingsDialog(resetResume(resumeState));
+            },
+            async (_confirmed, resumeState) => {
+              try {
+                const res = await rpc.resetSettings({}, currentRpcOptions());
+                if (disposed) return;
+                applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+                void openSettingsDialog({
+                  ...resetResume(resumeState),
+                  notice: res.changedKeys.length > 0 ? "All saved settings were reset." : "No saved settings were active.",
+                });
+              } catch (err) {
+                if (!disposed) {
+                  void openSettingsDialog({ ...resetResume(resumeState), error: formatSettingsError(err) });
+                }
+              }
+            },
+          );
         }
 
         function activateMainRow(row: Extract<SettingsMenuItem, { kind: "row" }>, direction: 1 | -1 = 1): void {
@@ -939,6 +985,22 @@ export default Plugin.define({
           if (!snap || busy()) return;
           const eff = snap.effective;
           const optsForCall = currentRpcOptions();
+
+          const toggle = BOOLEAN_TOGGLES[row.id];
+          if (toggle) {
+            const next = !toggle.current(eff);
+            void runSettingsMutation(() => rpc.updateSettings(toggle.patch(next), optsForCall));
+            return;
+          }
+
+          const submenu = SUBMENU_KINDS[row.id];
+          if (submenu) {
+            setErrorText(undefined);
+            setNoticeText(undefined);
+            setActiveMcpView(submenu);
+            setMcpSelectedIndex(0);
+            return;
+          }
 
           switch (row.id) {
             case "tui.quotaIndicator":
@@ -949,49 +1011,14 @@ export default Plugin.define({
                 ),
               );
               return;
-            case "tui.sidebar":
-              void runSettingsMutation(() => rpc.updateSettings({ tui: { sidebar: !eff.tui.sidebar } }, optsForCall));
-              return;
-            case "tui.commands":
-              void runSettingsMutation(() => rpc.updateSettings({ tui: { commands: !eff.tui.commands } }, optsForCall));
-              return;
-            case "gui.quotaPill":
+            case "authMethod":
               void runSettingsMutation(() =>
-                rpc.updateSettings({ gui: { quotaPill: !eff.gui.quotaPill } }, optsForCall),
-              );
-              return;
-            case "gui.commands":
-              void runSettingsMutation(() => rpc.updateSettings({ gui: { commands: !eff.gui.commands } }, optsForCall));
-              return;
-            case "updates.autoCheck":
-              void runSettingsMutation(() =>
-                rpc.updateSettings({ updates: { autoCheck: !eff.updates.autoCheck } }, optsForCall),
+                rpc.updateSettings({ authMethod: cycleAuthMethod(eff.authMethod, direction) }, optsForCall),
               );
               return;
             case "updates.checkNow":
               close();
               void runCheckForUpdates({ manual: true });
-              return;
-            case "codeMode.enabled":
-              void runSettingsMutation(() =>
-                rpc.updateSettings({ codeMode: { enabled: !eff.codeMode.enabled } }, optsForCall),
-              );
-              return;
-            case "skills":
-              void runSettingsMutation(() => rpc.updateSettings({ skills: !eff.skills }, optsForCall));
-              return;
-            case "worktrees":
-              void runSettingsMutation(() => rpc.updateSettings({ worktrees: !eff.worktrees }, optsForCall));
-              return;
-            case "quotaBridge.enabled":
-              void runSettingsMutation(() =>
-                rpc.updateSettings({ quotaBridge: { enabled: !eff.quotaBridge.enabled } }, optsForCall),
-              );
-              return;
-            case "authMethod":
-              void runSettingsMutation(() =>
-                rpc.updateSettings({ authMethod: cycleAuthMethod(eff.authMethod, direction) }, optsForCall),
-              );
               return;
             case "quotaBridge.port":
               if (snap.quotaBridgePort.readOnly) {
@@ -1016,35 +1043,6 @@ export default Plugin.define({
                 () => rpc.updateSettings({ quotaBridge: { token: null } }, optsForCall),
                 "Quota bridge token cleared.",
               );
-              return;
-            case "codeMode.mcpAllow":
-              setErrorText(undefined);
-              setNoticeText(undefined);
-              setActiveMcpView("codeModeAllow");
-              setMcpSelectedIndex(0);
-              return;
-            case "codeMode.mcpDeny":
-              setErrorText(undefined);
-              setNoticeText(undefined);
-              setActiveMcpView("codeModeDeny");
-              setMcpSelectedIndex(0);
-              return;
-            case "mcpForward.enabled":
-              void runSettingsMutation(() =>
-                rpc.updateSettings({ mcpForward: { enabled: !eff.mcpForward.enabled } }, optsForCall),
-              );
-              return;
-            case "mcpForward.allow":
-              setErrorText(undefined);
-              setNoticeText(undefined);
-              setActiveMcpView("mcpForwardAllow");
-              setMcpSelectedIndex(0);
-              return;
-            case "mcpForward.deny":
-              setErrorText(undefined);
-              setNoticeText(undefined);
-              setActiveMcpView("mcpForwardDeny");
-              setMcpSelectedIndex(0);
               return;
             case "reset.all":
               void confirmAndResetOverrides();
@@ -1199,7 +1197,7 @@ export default Plugin.define({
         setProp(header, "justifyContent", "space-between");
 
         const titleEl = createElement("text");
-        effect(() => setProp(titleEl, "fg", context.theme.text.base));
+        effect(() => setProp(titleEl, "fg", baseText()));
         insert(titleEl, () => {
           const kind = activeMcpView();
           return kind ? `Antigravity Settings › ${mcpListMeta(kind).title}` : "Antigravity Settings";
@@ -1321,7 +1319,7 @@ export default Plugin.define({
                     setProp(secBox, "paddingTop", index() === 0 ? 0 : 1);
 
                     const secTitle = createElement("text");
-                    effect(() => setProp(secTitle, "fg", context.theme.text.base));
+                    effect(() => setProp(secTitle, "fg", baseText()));
                     insert(secTitle, item.title);
                     insert(secBox, secTitle);
 
@@ -1346,14 +1344,7 @@ export default Plugin.define({
                   });
                   effect(() => {
                     const isFocused = selectedIndex() === index();
-                    setProp(
-                      rowBox,
-                      "backgroundColor",
-                      isFocused
-                        ? (context.theme.background?.action?.primary?.focused ??
-                            context.theme.text.feedback?.info?.base)
-                        : undefined,
-                    );
+                    setProp(rowBox, "backgroundColor", isFocused ? focusedBackground() : undefined);
                   });
 
                   const leftEl = createElement("text");
@@ -1363,12 +1354,12 @@ export default Plugin.define({
                       leftEl,
                       "fg",
                       isFocused
-                        ? (context.theme.text?.action?.primary?.focused ?? context.theme.text.base)
+                        ? focusedText()
                         : item.danger
                           ? quotaColor("low")
                           : item.disabled
                             ? mutedColor()
-                            : context.theme.text.base,
+                            : baseText(),
                     );
                   });
                   insert(leftEl, () => {
@@ -1384,11 +1375,7 @@ export default Plugin.define({
                     setProp(
                       rightEl,
                       "fg",
-                      isFocused
-                        ? (context.theme.text?.action?.primary?.focused ?? context.theme.text.base)
-                        : item.danger
-                          ? quotaColor("low")
-                          : mutedColor(),
+                      isFocused ? focusedText() : item.danger ? quotaColor("low") : mutedColor(),
                     );
                   });
                   insert(rightEl, item.value);
@@ -1460,14 +1447,7 @@ export default Plugin.define({
                   });
                   effect(() => {
                     const isFocused = mcpSelectedIndex() === index();
-                    setProp(
-                      rowBox,
-                      "backgroundColor",
-                      isFocused
-                        ? (context.theme.background?.action?.primary?.focused ??
-                            context.theme.text.feedback?.info?.base)
-                        : undefined,
-                    );
+                    setProp(rowBox, "backgroundColor", isFocused ? focusedBackground() : undefined);
                   });
 
                   const leftEl = createElement("text");
@@ -1477,10 +1457,10 @@ export default Plugin.define({
                       leftEl,
                       "fg",
                       isFocused
-                        ? (context.theme.text?.action?.primary?.focused ?? context.theme.text.base)
+                        ? focusedText()
                         : srv.stale
                           ? quotaColor("warn")
-                          : context.theme.text.base,
+                          : baseText(),
                     );
                   });
                   insert(leftEl, () => {
@@ -1496,11 +1476,7 @@ export default Plugin.define({
                     setProp(
                       rightEl,
                       "fg",
-                      isFocused
-                        ? (context.theme.text?.action?.primary?.focused ?? context.theme.text.base)
-                        : srv.stale
-                          ? quotaColor("warn")
-                          : mutedColor(),
+                      isFocused ? focusedText() : srv.stale ? quotaColor("warn") : mutedColor(),
                     );
                   });
                   insert(rightEl, srv.detail);
@@ -1521,24 +1497,12 @@ export default Plugin.define({
             setProp(backRow, "onMouseUp", () => setActiveMcpView(undefined));
             effect(() => {
               const isFocused = mcpSelectedIndex() === mcpItems().length;
-              setProp(
-                backRow,
-                "backgroundColor",
-                isFocused
-                  ? (context.theme.background?.action?.primary?.focused ?? context.theme.text.feedback?.info?.base)
-                  : undefined,
-              );
+              setProp(backRow, "backgroundColor", isFocused ? focusedBackground() : undefined);
             });
             const backText = createElement("text");
             effect(() => {
               const isFocused = mcpSelectedIndex() === mcpItems().length;
-              setProp(
-                backText,
-                "fg",
-                isFocused
-                  ? (context.theme.text?.action?.primary?.focused ?? context.theme.text.base)
-                  : mutedColor(),
-              );
+              setProp(backText, "fg", isFocused ? focusedText() : mutedColor());
             });
             insert(backText, () => {
               const pointer = mcpSelectedIndex() === mcpItems().length ? "▸ " : "  ";
@@ -1600,16 +1564,10 @@ export default Plugin.define({
         setProp(closeBtn, "paddingLeft", 3);
         setProp(closeBtn, "paddingRight", 3);
         setProp(closeBtn, "onMouseUp", close);
-        effect(() =>
-          setProp(
-            closeBtn,
-            "backgroundColor",
-            context.theme.background?.action?.primary?.focused ?? context.theme.text.feedback?.info?.base,
-          ),
-        );
+        effect(() => setProp(closeBtn, "backgroundColor", focusedBackground()));
 
         const closeText = createElement("text");
-        effect(() => setProp(closeText, "fg", context.theme.text?.action?.primary?.focused ?? context.theme.text.base));
+        effect(() => setProp(closeText, "fg", focusedText()));
         insert(closeText, "close");
         insert(closeBtn, closeText);
 
@@ -1638,77 +1596,69 @@ export default Plugin.define({
       context.ui.dialog.set({ size: "xlarge", centered: true });
     }
 
-    context.keymap.layer(() => {
-      const current = tuiOpts();
-      const commands: Array<{
-        readonly id: string;
-        readonly title: string;
-        readonly group: string;
-        readonly palette: true;
-        readonly run: () => void | Promise<void>;
-      }> = [];
-      if (isSettingsCommandReachable(current)) {
-        commands.push({
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [
+        {
           id: "agy-client.settings",
           title: "Antigravity: Settings",
           group: "Antigravity",
           palette: true,
+          enabled: () => isSettingsCommandReachable(tuiOpts()),
           run: () => openSettingsDialog(),
-        });
-      }
-      if (areUtilityCommandsEnabled(current)) {
-        commands.push(
-          {
-            id: "agy-client.status",
-            title: "Antigravity: Show status",
-            group: "Antigravity",
-            palette: true,
-            run: () => runStatus(false),
-          },
-          {
-            id: "agy-client.status.verbose",
-            title: "Antigravity: Show verbose status",
-            group: "Antigravity",
-            palette: true,
-            run: () => runStatus(true),
-          },
-          {
-            id: "agy-client.quota",
-            title: "Antigravity: Show quota",
-            group: "Antigravity",
-            palette: true,
-            run: () => runQuota(),
-          },
-          {
-            id: "agy-client.refresh",
-            title: "Antigravity: Refresh ACP session",
-            group: "Antigravity",
-            palette: true,
-            run: runRefresh,
-          },
-          {
-            id: "agy-client.update.check",
-            title: "Antigravity: Check for updates",
-            group: "Antigravity",
-            palette: true,
-            run: () => runCheckForUpdates({ manual: true }),
-          },
-          {
-            id: "agy-client.update.auto",
-            title: autoUpdateCheckEnabled()
-              ? "Antigravity: Automatic update checks (On)"
-              : "Antigravity: Automatic update checks (Off)",
-            group: "Antigravity",
-            palette: true,
-            run: () => toggleAutoUpdateCheck(),
-          },
-        );
-      }
-      return {
-        mode: "global",
-        commands,
-      };
-    });
+        },
+        {
+          id: "agy-client.status",
+          title: "Antigravity: Show status",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: () => runStatus(false),
+        },
+        {
+          id: "agy-client.status.verbose",
+          title: "Antigravity: Show verbose status",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: () => runStatus(true),
+        },
+        {
+          id: "agy-client.quota",
+          title: "Antigravity: Show quota",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: () => runQuota(),
+        },
+        {
+          id: "agy-client.refresh",
+          title: "Antigravity: Refresh ACP session",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: runRefresh,
+        },
+        {
+          id: "agy-client.update.check",
+          title: "Antigravity: Check for updates",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: () => runCheckForUpdates({ manual: true }),
+        },
+        {
+          id: "agy-client.update.auto",
+          title: autoUpdateCheckEnabled()
+            ? "Antigravity: Automatic update checks (On)"
+            : "Antigravity: Automatic update checks (Off)",
+          group: "Antigravity",
+          palette: true,
+          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
+          run: () => toggleAutoUpdateCheck(),
+        },
+      ],
+    }));
 
     const cleanups: Array<() => void> = [
       () => {
@@ -1813,7 +1763,7 @@ export default Plugin.define({
               });
 
               const titleEl = createElement("text");
-              effect(() => setProp(titleEl, "fg", context.theme.text.base));
+              effect(() => setProp(titleEl, "fg", baseText()));
               insert(titleEl, () => view().title);
 
               const rowsWrap = createElement("box");
@@ -1936,11 +1886,7 @@ export default Plugin.define({
           const transition = formatBlockTransitionNotice(quotaState.block, block, Date.now());
           applyBlockState(block);
           if (transition) {
-            context.ui.toast.show({
-              title: transition.title,
-              message: transition.message,
-              variant: transition.transition === "blocked" ? "warning" : "success",
-            });
+            toast(transition.title, transition.message, transition.transition === "blocked" ? "warning" : "success");
           }
           if (block.kind === "none" && wasBlocked) {
             lastRefreshedAt = 0;
@@ -1960,11 +1906,7 @@ export default Plugin.define({
             draft.alert = undefined;
           });
           lastRefreshedAt = 0;
-          context.ui.toast.show({
-            title: "Antigravity",
-            message: SESSION_RESET_TOAST_MESSAGE,
-            variant: "info",
-          });
+          toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info");
         },
         onSettingsChanged: (event) => {
           applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh });
@@ -1980,12 +1922,7 @@ export default Plugin.define({
 
     const disposeModelWatch = createRoot((dispose) => {
       createEffect(() => {
-        if (
-          isQuotaSurfaceActive() &&
-          context.ui.model.current()?.providerID === PROVIDER_ID &&
-          !isQuotaPollingPaused() &&
-          (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_MS)
-        ) {
+        if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_MS)) {
           void refreshQuota();
         }
       });
@@ -1994,7 +1931,7 @@ export default Plugin.define({
     cleanups.push(disposeModelWatch);
 
     const timer = setInterval(() => {
-      if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID && !isQuotaPollingPaused()) {
+      if (quotaPollingActive()) {
         void refreshQuota();
       }
     }, QUOTA_REFRESH_MS);

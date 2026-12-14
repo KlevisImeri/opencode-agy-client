@@ -1491,199 +1491,111 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   const tokenView = formatQuotaBridgeTokenStatus(quotaBridgeToken);
   const portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
   const hasOverrides = hasAnySettingsOverride(overrides);
+  const row = (
+    id: SettingsRowId,
+    label: string,
+    value: string,
+    description: string,
+    extras: {
+      readonly overridden?: boolean;
+      readonly disabled?: boolean;
+      readonly danger?: boolean;
+      readonly cycleable?: boolean;
+      readonly submenu?: boolean;
+    } = {},
+  ): SettingsMenuItem => ({ kind: "row", id, label, value, description, ...extras });
 
   const items: SettingsMenuItem[] = [
     { kind: "section", title: "TUI", note: "Applies immediately" },
-    {
-      kind: "row",
-      id: "tui.quotaIndicator",
-      label: "Quota indicator",
-      value: formatQuotaIndicatorLabel(effective.tui.quotaIndicator),
-      description: "Prompt footer quota badge: Auto hides when opencode-quota is active, On always shows, Off hides.",
-      overridden: overrides.tui?.quotaIndicator !== undefined,
-      cycleable: true,
-    },
-    {
-      kind: "row",
-      id: "tui.sidebar",
-      label: "Sidebar quota panel",
-      value: formatBooleanLabel(effective.tui.sidebar),
-      description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
+    row(
+      "tui.quotaIndicator",
+      "Quota indicator",
+      formatQuotaIndicatorLabel(effective.tui.quotaIndicator),
+      "Prompt footer quota badge: Auto hides when opencode-quota is active, On always shows, Off hides.",
+      { overridden: overrides.tui?.quotaIndicator !== undefined, cycleable: true },
+    ),
+    row("tui.sidebar", "Sidebar quota panel", formatBooleanLabel(effective.tui.sidebar), "Show Antigravity quota groups and alerts in the TUI sidebar.", {
       overridden: overrides.tui?.sidebar !== undefined,
-    },
-    {
-      kind: "row",
-      id: "tui.commands",
-      label: "Command palette actions",
-      value: formatBooleanLabel(effective.tui.commands),
-      description: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable.",
+    }),
+    row("tui.commands", "Command palette actions", formatBooleanLabel(effective.tui.commands), "Show status, quota, refresh, and update commands in the palette. Settings stays reachable.", {
       overridden: overrides.tui?.commands !== undefined,
-    },
+    }),
 
     { kind: "section", title: "Desktop GUI", note: "Applies immediately in OpenCode Desktop" },
-    {
-      kind: "row",
-      id: "gui.quotaPill",
-      label: "Composer quota pill",
-      value: formatBooleanLabel(effective.gui.quotaPill),
-      description: "Show the Antigravity quota pill in the OpenCode Desktop composer.",
+    row("gui.quotaPill", "Composer quota pill", formatBooleanLabel(effective.gui.quotaPill), "Show the Antigravity quota pill in the OpenCode Desktop composer.", {
       overridden: overrides.gui?.quotaPill !== undefined,
-    },
-    {
-      kind: "row",
-      id: "gui.commands",
-      label: "Desktop palette actions",
-      value: formatBooleanLabel(effective.gui.commands),
-      description: "Register Antigravity actions in the OpenCode Desktop command palette.",
+    }),
+    row("gui.commands", "Desktop palette actions", formatBooleanLabel(effective.gui.commands), "Register Antigravity actions in the OpenCode Desktop command palette.", {
       overridden: overrides.gui?.commands !== undefined,
-    },
+    }),
 
     { kind: "section", title: "Updates" },
-    {
-      kind: "row",
-      id: "updates.autoCheck",
-      label: "Automatic update checks",
-      value: formatBooleanLabel(effective.updates.autoCheck),
-      description: "Check for new npm versions of opencode-agy-client every 24 hours.",
+    row("updates.autoCheck", "Automatic update checks", formatBooleanLabel(effective.updates.autoCheck), "Check for new npm versions of opencode-agy-client every 24 hours.", {
       overridden: overrides.updates?.autoCheck !== undefined,
-    },
-    {
-      kind: "row",
-      id: "updates.checkNow",
-      label: "Check for updates now",
-      value: "Run ▸",
-      description: "Manually check npm for a newer version of opencode-agy-client.",
-    },
+    }),
+    row("updates.checkNow", "Check for updates now", "Run ▸", "Manually check npm for a newer version of opencode-agy-client."),
 
     { kind: "section", title: "Bridge & Auth", note: "New ACP sessions (run /agy-refresh for active)" },
-    {
-      kind: "row",
-      id: "codeMode.enabled",
-      label: "Read-only Code Mode",
-      value: formatBooleanLabel(effective.codeMode.enabled),
-      description: "Expose the isolated read-only Code Mode MCP server to Antigravity sessions.",
+    row("codeMode.enabled", "Read-only Code Mode", formatBooleanLabel(effective.codeMode.enabled), "Expose the isolated read-only Code Mode MCP server to Antigravity sessions.", {
       overridden: overrides.codeMode?.enabled !== undefined,
-    },
-    {
-      kind: "row",
-      id: "skills",
-      label: "OpenCode skills bridge",
-      value: formatBooleanLabel(effective.skills),
-      description: "Expose read-only opencode-skill tools so Antigravity can load OpenCode skills.",
+    }),
+    row("skills", "OpenCode skills bridge", formatBooleanLabel(effective.skills), "Expose read-only opencode-skill tools so Antigravity can load OpenCode skills.", {
       overridden: overrides.skills !== undefined,
-    },
-    {
-      kind: "row",
-      id: "worktrees",
-      label: "OpenCode worktrees bridge",
-      value: formatBooleanLabel(effective.worktrees),
-      description: "Expose opencode-worktree tools for listing, creating, and moving session worktrees.",
+    }),
+    row("worktrees", "OpenCode worktrees bridge", formatBooleanLabel(effective.worktrees), "Expose opencode-worktree tools for listing, creating, and moving session worktrees.", {
       overridden: overrides.worktrees !== undefined,
-    },
-    {
-      kind: "row",
-      id: "authMethod",
-      label: "Fallback auth method",
-      value: formatAuthMethodLabel(effective.authMethod),
-      description: "Fallback ACP auth method when no explicit provider credential is set.",
+    }),
+    row("authMethod", "Fallback auth method", formatAuthMethodLabel(effective.authMethod), "Fallback ACP auth method when no explicit provider credential is set.", {
       overridden: overrides.authMethod !== undefined,
       cycleable: true,
-    },
-    {
-      kind: "row",
-      id: "quotaBridge.enabled",
-      label: "Quota HTTP bridge",
-      value: formatBooleanLabel(effective.quotaBridge.enabled),
-      description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).",
+    }),
+    row("quotaBridge.enabled", "Quota HTTP bridge", formatBooleanLabel(effective.quotaBridge.enabled), "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).", {
       overridden: overrides.quotaBridge?.enabled !== undefined,
-    },
-    {
-      kind: "row",
-      id: "quotaBridge.port",
-      label: "Quota Bridge port",
-      value: portView.valueText,
-      description: portView.description,
+    }),
+    row("quotaBridge.port", "Quota Bridge port", portView.valueText, portView.description, {
       overridden: overrides.quotaBridge?.port !== undefined,
       disabled: !portView.canEdit,
-    },
-    {
-      kind: "row",
-      id: "quotaBridge.token",
-      label: "Quota Bridge token",
-      value: tokenView.valueText,
-      description: tokenView.description,
+    }),
+    row("quotaBridge.token", "Quota Bridge token", tokenView.valueText, tokenView.description, {
       overridden: overrides.quotaBridge?.hasTokenOverride === true,
       disabled: !tokenView.canEdit,
-    },
+    }),
   ];
 
   if (tokenView.canClear) {
-    items.push({
-      kind: "row",
-      id: "quotaBridge.token.clear",
-      label: "Clear saved quota bridge token",
-      value: "Clear",
-      description: "Remove the saved token and use a temporary per-session token.",
-      danger: true,
-    });
+    items.push(
+      row("quotaBridge.token.clear", "Clear saved quota bridge token", "Clear", "Remove the saved token and use a temporary per-session token.", {
+        danger: true,
+      }),
+    );
   }
 
   items.push(
     { kind: "section", title: "MCP Servers", note: "New ACP sessions (run /agy-refresh for active)" },
-    {
-      kind: "row",
-      id: "codeMode.mcpAllow",
-      label: "Code Mode: Allowed MCP servers",
-      value: `${formatMcpListSummary(effective.codeMode.mcpAllow)} ▸`,
-      description: "Pick OpenCode MCP servers whose read-only tools are proxied into Code Mode.",
+    row("codeMode.mcpAllow", "Code Mode: Allowed MCP servers", `${formatMcpListSummary(effective.codeMode.mcpAllow)} ▸`, "Pick OpenCode MCP servers whose read-only tools are proxied into Code Mode.", {
       overridden: overrides.codeMode?.mcpAllow !== undefined,
       submenu: true,
-    },
-    {
-      kind: "row",
-      id: "codeMode.mcpDeny",
-      label: "Code Mode: Denied MCP servers",
-      value: `${formatMcpListSummary(effective.codeMode.mcpDeny)} ▸`,
-      description: "Exclude specific MCP servers from Code Mode proxying.",
+    }),
+    row("codeMode.mcpDeny", "Code Mode: Denied MCP servers", `${formatMcpListSummary(effective.codeMode.mcpDeny)} ▸`, "Exclude specific MCP servers from Code Mode proxying.", {
       overridden: overrides.codeMode?.mcpDeny !== undefined,
       submenu: true,
-    },
-    {
-      kind: "row",
-      id: "mcpForward.enabled",
-      label: "MCP forwarding to ACP",
-      value: formatBooleanLabel(effective.mcpForward.enabled),
-      description: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions.",
+    }),
+    row("mcpForward.enabled", "MCP forwarding to ACP", formatBooleanLabel(effective.mcpForward.enabled), "Forward allowlisted OpenCode MCP servers directly to agy acp sessions.", {
       overridden: overrides.mcpForward?.enabled !== undefined,
-    },
-    {
-      kind: "row",
-      id: "mcpForward.allow",
-      label: "MCP Forward: Allowed servers",
-      value: `${formatMcpListSummary(effective.mcpForward.allow)} ▸`,
-      description: "Pick OpenCode MCP servers to forward directly to Antigravity ACP sessions.",
+    }),
+    row("mcpForward.allow", "MCP Forward: Allowed servers", `${formatMcpListSummary(effective.mcpForward.allow)} ▸`, "Pick OpenCode MCP servers to forward directly to Antigravity ACP sessions.", {
       overridden: overrides.mcpForward?.allow !== undefined,
       submenu: true,
-    },
-    {
-      kind: "row",
-      id: "mcpForward.deny",
-      label: "MCP Forward: Denied servers",
-      value: `${formatMcpListSummary(effective.mcpForward.deny)} ▸`,
-      description: "Exclude specific MCP servers from ACP forwarding.",
+    }),
+    row("mcpForward.deny", "MCP Forward: Denied servers", `${formatMcpListSummary(effective.mcpForward.deny)} ▸`, "Exclude specific MCP servers from ACP forwarding.", {
       overridden: overrides.mcpForward?.deny !== undefined,
       submenu: true,
-    },
+    }),
 
     { kind: "section", title: "Reset" },
-    {
-      kind: "row",
-      id: "reset.all",
-      label: "Reset all settings",
-      value: hasOverrides ? "Reset" : "No saved settings",
-      description: "Reset all saved settings back to built-in defaults.",
+    row("reset.all", "Reset all settings", hasOverrides ? "Reset" : "No saved settings", "Reset all saved settings back to built-in defaults.", {
       danger: hasOverrides,
-    },
+    }),
   );
 
   return items;
