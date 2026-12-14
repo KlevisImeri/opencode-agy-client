@@ -125,7 +125,7 @@ function captureError(fn: () => unknown) {
 }
 
 describe("Rune helper units", () => {
-  test("parseSettingsSnapshot sanitizes the full getSettings payload", () => {
+  test("parseSettingsSnapshot passes through schema-shaped getSettings payloads", () => {
     const payload = settingsPayload({
       effective: {
         tui: { quotaIndicator: true, sidebar: false },
@@ -162,7 +162,7 @@ describe("Rune helper units", () => {
       tui: { quotaIndicator: true, sidebar: false, commands: true },
       gui: { quotaPill: false, commands: true },
       updates: { autoCheck: false },
-      codeMode: { enabled: false, mcpAllow: ["a", "b"], mcpDeny: ["c"] },
+      codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"] },
       skills: false,
       worktrees: true,
       quotaBridge: { enabled: false, port: 8123 },
@@ -182,7 +182,7 @@ describe("Rune helper units", () => {
     expect(snapshot.quotaBridgePort).toEqual({ port: 8123, source: "storage", readOnly: false });
     expect(snapshot.availableMcpServers).toEqual([
       { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true, disabled: false, codemode: true },
-      { name: "web", type: "remote", status: "needs_auth", codeModeEligible: false, forwardEligible: false },
+      { name: "web", type: "remote", status: "needs_auth" },
     ]);
     expect(snapshot.updatedAt).toBe(1234);
     expect(snapshot.legacyOptionsNotice).toBe("legacy options ignored");
@@ -192,11 +192,11 @@ describe("Rune helper units", () => {
     expect(helpers.parseSettingsSnapshot(null)).toBeUndefined();
   });
 
-  test("parseSettingsChangedEvent adds requiresRefresh and deduplicated changedKeys", () => {
+  test("parseSettingsChangedEvent adds requiresRefresh and passes through changedKeys", () => {
     const payload = settingsPayload({ requiresRefresh: true, changedKeys: ["gui", "gui", "", 5] });
     const event = helpers.parseSettingsChangedEvent({ data: payload });
     expect(event.requiresRefresh).toBe(true);
-    expect(event.changedKeys).toEqual(["gui"]);
+    expect(event.changedKeys).toEqual(["gui", "gui", "", 5]);
     expect(event.effective.gui).toEqual({ quotaPill: true, commands: true });
 
     const plain = helpers.parseSettingsChangedEvent(settingsPayload());

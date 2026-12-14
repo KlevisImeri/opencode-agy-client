@@ -19,6 +19,7 @@
     "install:rune": "node scripts/install-rune-plugin.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs",
     "build:gui": "node scripts/build-gui.mjs",
+    "build:rune": "node scripts/build-rune-helpers.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:gui": "tsc --noEmit --strict --skipLibCheck --target ES2023 --module NodeNext --moduleResolution NodeNext src/gui.ts src/gui-helpers.ts",
     "test": "bun test",

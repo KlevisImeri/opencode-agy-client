@@ -1,4 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc";
+import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID } from "./rpc-events.js";
+
+export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID };
 
 export type AgyBlockKind = "cooldown" | "tos_disabled" | "none";
 
@@ -7,15 +10,6 @@ export interface AgyBlockState {
   readonly untilMs?: number;
   readonly message?: string;
 }
-
-export const AGY_RPC_ID = "agy-client" as const;
-
-export const AGY_RPC_EVENT_TYPES = {
-  quotaUpdated: `rpc.${AGY_RPC_ID}.quota_updated`,
-  stateChanged: `rpc.${AGY_RPC_ID}.state_changed`,
-  sessionReset: `rpc.${AGY_RPC_ID}.session_reset`,
-  settingsChanged: `rpc.${AGY_RPC_ID}.settings_changed`,
-} as const;
 
 export type AgyAuthMethodSetting = "" | "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
 export type AgyQuotaIndicatorSetting = "auto" | boolean;

@@ -660,7 +660,7 @@ export interface GuiMcpServerRowModel {
   readonly description: string;
 }
 
-function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
+export function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
   const parts: string[] = [server.type, server.status];
   if (server.disabled === true) {
     parts.push("disabled in config");

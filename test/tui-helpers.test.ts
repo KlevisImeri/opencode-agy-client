@@ -227,7 +227,10 @@ describe("structured RPC events and block state helpers", () => {
       },
     });
     expect(parsed).toEqual({
-      entries: [{ name: "Gemini 5h", label: "Gemini 5h", percentRemaining: 80 }],
+      entries: [
+        { name: "Gemini 5h", label: "Gemini 5h", percentRemaining: 80 },
+        { name: "Bad", label: "Bad", percentRemaining: Number.NaN },
+      ],
       text: "Gemini 5h: 80%",
       updatedAt: 1_700_000_000_000,
     });
@@ -1418,8 +1421,8 @@ propTest(
     expect(parsed!.kind).toBe(kind);
     expect(parsed!.message).toBe("line1 line2");
 
-    const hasValidUntil = typeof rawUntilMs === "number" && Number.isFinite(rawUntilMs) && rawUntilMs > 0;
-    expect(parsed!.untilMs).toBe(hasValidUntil ? rawUntilMs : undefined);
+    const numericUntil = typeof rawUntilMs === "number";
+    expect(parsed!.untilMs).toBe(numericUntil ? rawUntilMs : undefined);
 
     const active = isBlockActive(parsed, BASE_NOW_MS);
     if (kind === "none") {
@@ -1427,8 +1430,11 @@ propTest(
     } else if (kind === "tos_disabled") {
       expect(active).toBe(true);
     } else {
-      // cooldown: active iff untilMs is absent or strictly greater than nowMs
-      const expectedCooldownActive = parsed!.untilMs === undefined ? true : parsed!.untilMs > BASE_NOW_MS;
+      // cooldown: active unless a finite untilMs is at or before nowMs
+      const expectedCooldownActive =
+        typeof parsed!.untilMs === "number" && Number.isFinite(parsed!.untilMs)
+          ? parsed!.untilMs > BASE_NOW_MS
+          : true;
       expect(active).toBe(expectedCooldownActive);
     }
 

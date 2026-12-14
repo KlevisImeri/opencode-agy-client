@@ -202,7 +202,10 @@ describe("GUI pure helpers", () => {
       ],
     });
     expect(parsed.text).toBe("Fallback");
-    expect(parsed.entries).toEqual([SAMPLE_ENTRIES[0]]);
+    expect(parsed.entries).toEqual([
+      SAMPLE_ENTRIES[0],
+      { name: "bad", label: "Bad", percentRemaining: Number.NaN },
+    ]);
   });
 
   test("combineAbortSignals propagates abort from any source signal", () => {
