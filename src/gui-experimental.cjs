@@ -660,6 +660,28 @@ function formatCompactCooldown(untilMs, nowMs = Date.now()) {
     return ` · ${Math.floor(totalMin / 60)}h${totalMin % 60}m`;
   return ` · ${totalMin}m`;
 }
+function isPluginSource(value) {
+  if (!isRecord(value))
+    return false;
+  switch (value.type) {
+    case "builtin":
+    case "sdk":
+      return true;
+    case "package":
+      return typeof value.target === "string";
+    case "local":
+      return typeof value.path === "string";
+    default:
+      return false;
+  }
+}
+function isPluginEntry(value) {
+  return isRecord(value) && isPluginSource(value.source);
+}
+function extractPluginList(plugins) {
+  const list = Array.isArray(plugins) ? plugins : isRecord(plugins) && Array.isArray(plugins.data) ? plugins.data : [];
+  return list.filter(isPluginEntry);
+}
 function formatBadgeReset(entry, roundedPct, nowMs) {
   if (roundedPct >= 100)
     return "";
@@ -887,7 +909,7 @@ function createQuotaSequenceGuard() {
   };
 }
 function subscribeServerReconnect(data, onReconnect) {
-  if (typeof data?.on !== "function")
+  if (!data)
     return () => {};
   let active = true;
   const dispose = data.on("server.connected", () => {
@@ -936,43 +958,23 @@ function subscribeAgyRpcEvents(data, handlers) {
     if (payload)
       handlers.onSettingsChanged(payload);
   };
-  if (typeof data.on === "function") {
-    if (handlers.onQuotaUpdated) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
-      if (typeof dispose === "function")
-        cleanups.push(dispose);
-    }
-    if (handlers.onStateChanged) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
-      if (typeof dispose === "function")
-        cleanups.push(dispose);
-    }
-    if (handlers.onSessionReset) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
-      if (typeof dispose === "function")
-        cleanups.push(dispose);
-    }
-    if (handlers.onSettingsChanged) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
-      if (typeof dispose === "function")
-        cleanups.push(dispose);
-    }
-  } else if (typeof data.listen === "function") {
-    const dispose = data.listen((entry) => {
-      if (!active)
-        return;
-      const details = entry?.details;
-      const type = typeof details?.type === "string" ? details.type : entry?.name;
-      if (type === AGY_RPC_EVENT_TYPES.quotaUpdated) {
-        handleQuotaEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
-        handleStateEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.sessionReset) {
-        handleSessionResetEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
-        handleSettingsEvent(details);
-      }
-    });
+  if (handlers.onQuotaUpdated) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
+    if (typeof dispose === "function")
+      cleanups.push(dispose);
+  }
+  if (handlers.onStateChanged) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
+    if (typeof dispose === "function")
+      cleanups.push(dispose);
+  }
+  if (handlers.onSessionReset) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
+    if (typeof dispose === "function")
+      cleanups.push(dispose);
+  }
+  if (handlers.onSettingsChanged) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
     if (typeof dispose === "function")
       cleanups.push(dispose);
   }
@@ -991,54 +993,48 @@ var AGY_PLUGIN_ID = "opencode-agy-client";
 var UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 var AGY_TARGET_PATTERN = /^opencode-agy-client(?:@|$)/i;
 var AGY_LOCAL_PATH_PATTERN = /(?:^|[\\/])opencode-agy-client$/i;
-function extractPluginList(plugins) {
-  if (Array.isArray(plugins))
-    return plugins;
-  if (isRecord(plugins) && Array.isArray(plugins.data))
-    return plugins.data;
-  return [];
-}
 function matchesAgyPluginEntry(entry) {
   if (entry.id === AGY_PLUGIN_ID)
     return true;
-  if (!isRecord(entry.source))
-    return false;
-  const target = typeof entry.source.target === "string" ? entry.source.target.trim() : "";
-  if (target && AGY_TARGET_PATTERN.test(target))
-    return true;
-  const localPath = typeof entry.source.path === "string" ? entry.source.path.trim().replace(/[\\/]+$/, "") : "";
-  return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+  switch (entry.source.type) {
+    case "package": {
+      const target = entry.source.target.trim();
+      return Boolean(target && AGY_TARGET_PATTERN.test(target));
+    }
+    case "local": {
+      const localPath = entry.source.path.trim().replace(/[\\/]+$/, "");
+      return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+    }
+    default:
+      return false;
+  }
 }
 function findAgyPluginInstall(plugins) {
   for (const item of extractPluginList(plugins)) {
-    if (!isRecord(item) || !matchesAgyPluginEntry(item))
+    if (!matchesAgyPluginEntry(item))
       continue;
-    const source = isRecord(item.source) ? item.source : undefined;
-    const sourceType = typeof source?.type === "string" && source.type.trim() ? source.type.trim() : undefined;
-    if (sourceType === "package") {
-      const target = typeof source?.target === "string" ? source.target.trim() : "";
+    const source = item.source;
+    if (source.type === "package") {
+      const target = source.target.trim();
       if (target) {
-        const version = typeof source?.version === "string" && source.version.trim() ? source.version.trim() : undefined;
+        const version = typeof source.version === "string" && source.version.trim() ? source.version.trim() : undefined;
         return {
           kind: "package",
           target,
           ...version ? { version } : {},
-          outdated: source?.outdated === true,
-          updating: source?.updating === true
+          outdated: source.outdated === true,
+          updating: source.updating === true
         };
       }
     }
-    if (sourceType === "local") {
-      const localPath = typeof source?.path === "string" && source.path.trim() ? source.path.trim() : undefined;
+    if (source.type === "local") {
+      const localPath = source.path.trim() ? source.path.trim() : undefined;
       return {
         kind: "local",
         ...localPath ? { path: localPath } : {}
       };
     }
-    return {
-      kind: "other",
-      ...sourceType ? { sourceType } : {}
-    };
+    return { kind: "other", sourceType: source.type };
   }
   return { kind: "not_found" };
 }
