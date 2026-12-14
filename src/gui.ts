@@ -12,22 +12,15 @@ import {
 } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { createComponent } from "solid-js";
-import {
-  AgyRpc,
-  type AgyAuthMethodSetting,
-  type AgyBlockState,
-  type AgySettingsSnapshot,
-  type AgyUpdateSettingsInput,
-} from "./rpc.js";
+import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
   AGY_COMMAND_DESCRIPTORS,
+  AGY_SETTINGS_CONTROL_ROWS,
   AGY_SETTINGS_PAGE_ID,
   AGY_SETTINGS_SEARCH_ENTRIES,
-  AUTH_METHOD_SELECT_OPTIONS,
   AUTO_UPDATE_COMMAND_TITLES,
   GUI_PROVIDER_ID,
   MCP_ACCESS_SELECT_OPTIONS,
-  TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
   applyMcpServerMode,
   buildComposerPillView,
   buildGuiRpcOptions,
@@ -39,23 +32,21 @@ import {
   isSameGuiServerConnection,
   parseQuotaResponse,
   parseStatusResponse,
-  quotaIndicatorToSelectValue,
   resolveGuiQuotaRequest,
   resolveGuiRpcTarget,
   resolveGuiServerConnection,
   resolveGuiSessionDirectory,
   resolveGuiSettingsServerConnection,
   selectServerQuotaEntries,
-  selectValueToQuotaIndicator,
-  type GuiMcpServerRowModel,
+  type AgySettingsControlSpec,
   type GuiQuotaRequest,
   type GuiQuotaSnapshot,
   type GuiServerConnection,
   type McpServerAccessMode,
-  type TuiQuotaIndicatorSelectValue,
 } from "./gui-helpers.js";
 import {
   QUOTA_REFRESH_INTERVAL_MS,
+  SESSION_RESET_TOAST_MESSAGE,
   countSettingsOverrides,
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
@@ -68,7 +59,6 @@ import {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   runAgyUpdateFlow,
-  SESSION_RESET_TOAST_MESSAGE,
   scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
@@ -94,7 +84,6 @@ const UpdatePrefsSchema = Schema.Struct({
   lastCheckedAt: Schema.Number,
 });
 
-/** One settings mutation: a patch of overrides, or a full reset to built-in defaults. */
 type SettingsCommit =
   | {
       readonly patch: AgyUpdateSettingsInput;
@@ -104,39 +93,7 @@ type SettingsCommit =
     }
   | { readonly reset: true };
 
-/** A settings value that is fixed for the render or recomputed on each read. */
 type DescriptionSource = string | (() => string);
-
-/** One Settings row with a Switch control for a boolean setting. */
-interface SwitchRowOptions {
-  readonly id: string;
-  readonly title: string;
-  readonly description: string;
-  readonly label: string;
-  readonly checked: () => boolean;
-  readonly disabled: () => boolean;
-  readonly onChange: (checked: boolean) => void;
-}
-
-/** One Settings row with a Select control for a string-valued setting. */
-interface SelectRowOptions<T extends string> {
-  readonly id: string;
-  readonly title: string;
-  readonly description: string;
-  readonly label: string;
-  readonly options: readonly UiSelectOption<T>[];
-  readonly value: () => T | undefined;
-  readonly disabled: () => boolean;
-  readonly onChange: (value: T) => void;
-}
-
-/** One Settings row that shows text, with optional trailing controls. */
-interface InfoRowOptions {
-  readonly id?: string;
-  readonly title: string;
-  readonly description?: DescriptionSource;
-  readonly children?: () => unknown;
-}
 
 interface GuiQuotaMemoryState {
   refreshTick: number;
@@ -146,10 +103,7 @@ interface GuiQuotaMemoryState {
   alerts: Record<string, string | undefined>;
   updateAvailable: boolean;
   updateStatus: PluginUpdateStatus;
-  effectiveGui: {
-    quotaPill: boolean;
-    commands: boolean;
-  };
+  effectiveGui: { quotaPill: boolean; commands: boolean };
   settingsSnapshot?: AgySettingsSnapshot;
   settingsLoading: boolean;
   settingsSaving: boolean;
@@ -160,18 +114,10 @@ interface GuiQuotaMemoryState {
 }
 
 export default Plugin.define({
-  icons: {
-    antigravity: AGY_ICON_SVG,
-  },
-  stores: {
-    updatePrefs: Store.global(UpdatePrefsSchema, {
-      autoCheck: true,
-      lastCheckedAt: 0,
-    }),
-  },
+  icons: { antigravity: AGY_ICON_SVG, },
+  stores: { updatePrefs: Store.global(UpdatePrefsSchema, { autoCheck: true, lastCheckedAt: 0 }) },
   setup(ctx) {
     const agyIcon = ctx.icons.antigravity;
-
     const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state-v2", {
       initial: {
         refreshTick: 0,
@@ -181,10 +127,7 @@ export default Plugin.define({
         alerts: {},
         updateAvailable: false,
         updateStatus: "idle",
-        effectiveGui: {
-          quotaPill: true,
-          commands: true,
-        },
+        effectiveGui: { quotaPill: true, commands: true },
         settingsSnapshot: undefined,
         settingsLoading: false,
         settingsSaving: false,
@@ -195,25 +138,23 @@ export default Plugin.define({
       },
     });
 
-    const updatePrefs = () => ctx.stores.updatePrefs.value;
     let autoCheckOverride: boolean | undefined;
     let updateStatus: PluginUpdateStatus = "idle";
     let cancelAutoUpdateCheck: (() => void) | undefined;
+    const lastQuotaFetchByServer = new Map<string, number>();
+    const lastClientByServer = new Map<string, unknown>();
+    const quotaSeq = createQuotaSequenceGuard();
+    let stopActiveSubscription: (() => void) | undefined;
+    let stopActiveSettingsSubscription: (() => void) | undefined;
+    let activeSettingsConnection: GuiServerConnection | undefined;
 
-    function setUpdateStatus(next: PluginUpdateStatus): void {
-      updateStatus = next;
-      updateGuiState((draft) => {
-        draft.updateStatus = next;
-      });
-    }
-
-    function getUpdatePrefs(): PluginUpdatePrefs {
-      const value = updatePrefs();
-      return {
-        autoCheck: autoCheckOverride ?? value.autoCheck,
-        lastCheckedAt: value.lastCheckedAt,
-      };
-    }
+    const currentPortDraft = () => (typeof guiState.portDraft === "string" ? guiState.portDraft : "");
+    const isCommandsEnabled = () => guiState.effectiveGui?.commands ?? true;
+    const isQuotaPillEnabled = () => guiState.effectiveGui?.quotaPill ?? true;
+    const getUpdatePrefs = (): PluginUpdatePrefs => ({
+      autoCheck: autoCheckOverride ?? ctx.stores.updatePrefs.value.autoCheck,
+      lastCheckedAt: ctx.stores.updatePrefs.value.lastCheckedAt,
+    });
 
     function setUpdatePrefs(patch: Partial<PluginUpdatePrefs>): void {
       if (typeof patch.autoCheck === "boolean") autoCheckOverride = patch.autoCheck;
@@ -228,31 +169,9 @@ export default Plugin.define({
       });
     }
 
-    function isCommandsEnabled(): boolean {
-      return guiState.effectiveGui?.commands ?? true;
-    }
-
-    function isQuotaPillEnabled(): boolean {
-      return guiState.effectiveGui?.quotaPill ?? true;
-    }
-
-    function currentPortDraft(): string {
-      const value = guiState.portDraft;
-      return typeof value === "string" ? value : "";
-    }
-
-    const lastQuotaFetchByServer = new Map<string, number>();
-    const lastClientByServer = new Map<string, unknown>();
-    const quotaSeq = createQuotaSequenceGuard();
-    let stopActiveSubscription: (() => void) | undefined;
-    let stopActiveSettingsSubscription: (() => void) | undefined;
-    let activeSettingsConnection: GuiServerConnection | undefined;
-
-    /** Maps a reset session id to the server that owns it, so per-server quota state clears correctly. */
     function serverIdForSessionID(sessionID: string | undefined): string | undefined {
       if (!sessionID) return undefined;
-      const match = ctx.sessions.list().find((entry) => entry.id === sessionID);
-      const id = match?.server?.id;
+      const id = ctx.sessions.list().find((e) => e.id === sessionID)?.server?.id;
       return typeof id === "string" && id.trim() !== "" ? id.trim() : undefined;
     }
 
@@ -260,30 +179,16 @@ export default Plugin.define({
       updateGuiState((draft) => {
         draft.blocks ??= {};
         draft.alerts ??= {};
-        if (transition.block.kind === "none") {
-          delete draft.blocks[serverId];
-        } else {
-          draft.blocks[serverId] = transition.block;
-        }
-        if (transition.alert === "") {
-          delete draft.alerts[serverId];
-        } else {
-          draft.alerts[serverId] = transition.alert;
-        }
+        if (transition.block.kind === "none") delete draft.blocks[serverId];
+        else draft.blocks[serverId] = transition.block;
+        if (transition.alert === "") delete draft.alerts[serverId];
+        else draft.alerts[serverId] = transition.alert;
       });
     }
 
-    /** Drops cached quota for one server after its ACP session resets, keeping an active latch. */
     function clearServerQuotaState(serverId: string): void {
       lastQuotaFetchByServer.delete(serverId);
-      // An active cooldown or ToS disable latch is identity-level, so a session reset keeps it.
-      applyBlockAlert(
-        serverId,
-        nextBlockAlertState(
-          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
-          { kind: "session_reset" },
-        ),
-      );
+      applyBlockAlert(serverId, nextBlockAlertState({ block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] }, { kind: "session_reset" }));
       updateGuiState((draft) => {
         draft.manualQuotas ??= {};
         draft.pushedQuotas ??= {};
@@ -292,51 +197,23 @@ export default Plugin.define({
       });
     }
 
-    function bumpRefreshTick(): void {
-      updateGuiState((draft) => {
-        draft.refreshTick += 1;
-      });
-    }
+    const bumpRefreshTick = () => updateGuiState((draft) => { draft.refreshTick += 1; });
 
-    function applyServerQuota(
-      serverId: string,
-      entries: readonly GuiQuotaSnapshot["entries"][number][],
-      updatedAt: number,
-      source: "manual" | "pushed",
-    ): void {
+    function applyServerQuota(serverId: string, entries: readonly GuiQuotaSnapshot["entries"][number][], updatedAt: number, source: "manual" | "pushed"): void {
       lastQuotaFetchByServer.set(serverId, updatedAt);
-      applyBlockAlert(
-        serverId,
-        nextBlockAlertState(
-          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
-          { kind: "quota_updated" },
-        ),
-      );
+      applyBlockAlert(serverId, nextBlockAlertState({ block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] }, { kind: "quota_updated" }));
       updateGuiState((draft) => {
         draft.manualQuotas ??= {};
         draft.pushedQuotas ??= {};
-        const snapshot: GuiQuotaSnapshot = {
-          serverId,
-          entries: entries.map((entry) => ({ ...entry })),
-          updatedAt,
-        };
-        if (source === "manual") {
-          draft.manualQuotas[serverId] = snapshot;
-        } else {
-          draft.pushedQuotas[serverId] = snapshot;
-        }
+        const snapshot: GuiQuotaSnapshot = { serverId, entries: entries.map((e) => ({ ...e })), updatedAt };
+        if (source === "manual") draft.manualQuotas[serverId] = snapshot;
+        else draft.pushedQuotas[serverId] = snapshot;
       });
     }
 
     function applyServerBlock(serverId: string, block: AgyBlockState): void {
       quotaSeq.invalidate();
-      applyBlockAlert(
-        serverId,
-        nextBlockAlertState(
-          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
-          { kind: "state_changed", block },
-        ),
-      );
+      applyBlockAlert(serverId, nextBlockAlertState({ block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] }, { kind: "state_changed", block }));
     }
 
     function applyServerError(serverId: string, err: unknown): void {
@@ -344,13 +221,9 @@ export default Plugin.define({
       updateGuiState((draft) => {
         draft.blocks ??= {};
         draft.alerts ??= {};
-        if (block.kind === "cooldown" || block.kind === "tos_disabled") {
-          draft.blocks[serverId] = block;
-          draft.alerts[serverId] = block.message;
-        } else {
-          delete draft.blocks[serverId];
-          draft.alerts[serverId] = block.message;
-        }
+        if (block.kind === "cooldown" || block.kind === "tos_disabled") draft.blocks[serverId] = block;
+        else delete draft.blocks[serverId];
+        draft.alerts[serverId] = block.message;
       });
     }
 
@@ -362,137 +235,68 @@ export default Plugin.define({
       updateGuiState((draft) => {
         draft.settingsSnapshot = snapshot;
         draft.settingsError = undefined;
-        draft.effectiveGui = {
-          quotaPill: snapshot.effective.gui.quotaPill,
-          commands: snapshot.effective.gui.commands,
-        };
-        if (options?.requiresRefresh) {
-          draft.settingsNeedsRefresh = true;
-        }
-        if (options?.clearTokenDraft) {
-          draft.tokenDraft = "";
-        }
-        if (options?.clearPortDraft) {
-          draft.portDraft = "";
-        }
+        draft.effectiveGui = { quotaPill: snapshot.effective.gui.quotaPill, commands: snapshot.effective.gui.commands };
+        if (options?.requiresRefresh) draft.settingsNeedsRefresh = true;
+        if (options?.clearTokenDraft) draft.tokenDraft = "";
+        if (options?.clearPortDraft) draft.portDraft = "";
       });
     }
 
-    function stopSubscription(): void {
-      const stop = stopActiveSubscription;
+    const callStop = (stop: (() => void) | undefined) => {
       if (!stop) return;
-      try {
-        stop();
-      } catch {
-        // Ignore teardown errors when switching servers or unloading.
-      }
-    }
+      try { stop(); } catch {}
+    };
 
-    function stopSettingsSubscription(): void {
-      const stop = stopActiveSettingsSubscription;
-      activeSettingsConnection = undefined;
-      if (!stop) return;
-      try {
-        stop();
-      } catch {
-        // Ignore teardown errors when switching servers or unloading.
-      }
-    }
-
-    /**
-     * Registers a reconnect-aware `createKeyed` server subscription and returns its stop function.
-     * Owns the per-connection AbortController, the plugin-signal abort listener, connection
-     * equality, teardown when the key goes away, and the stop handed to plugin unload.
-     */
     function keyedConnection(
       source: () => GuiServerConnection | undefined,
       start: (conn: GuiServerConnection, subController: AbortController) => () => void,
     ): () => void {
       let stopActive: (() => void) | undefined;
-      const stop = (): void => {
+      const stop = () => {
         const active = stopActive;
         stopActive = undefined;
-        if (!active) return;
-        try {
-          active();
-        } catch {
-          // Ignore teardown errors when switching servers or unloading.
-        }
+        callStop(active);
       };
-
       createKeyed(
         source,
         (conn: GuiServerConnection) => {
           const subController = new AbortController();
-          const onPluginAbort = () => subController.abort();
-          ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
+          const onAbort = () => subController.abort();
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
           const stopHandlers = start(conn, subController);
           stopActive = () => {
-            ctx.signal.removeEventListener("abort", onPluginAbort);
+            ctx.signal.removeEventListener("abort", onAbort);
             subController.abort();
             stopHandlers();
           };
         },
-        {
-          equals: isSameGuiServerConnection,
-          otherwise: stop,
-        },
+        { equals: isSameGuiServerConnection, otherwise: stop },
       );
-
       return stop;
     }
 
-    function resolveTarget(session?: MountedSession, signal?: AbortSignal) {
-      return resolveGuiRpcTarget(session ?? ctx.sessions.current(), ctx.client, signal);
-    }
+    const resolveTarget = (session?: MountedSession, signal?: AbortSignal) =>
+      resolveGuiRpcTarget(session ?? ctx.sessions.current(), ctx.client, signal);
 
     function resolveSettingsTarget(conn?: GuiServerConnection, signal?: AbortSignal) {
       const session = ctx.sessions.current();
-      const resolvedConn =
-        conn ?? activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
-      if (resolvedConn) {
-        const directory = resolveGuiSessionDirectory(session);
-        const options = buildGuiRpcOptions(directory, signal);
-        return {
-          client: resolvedConn.client,
-          serverId: resolvedConn.serverId,
-          ...(directory ? { directory } : {}),
-          ...(options ? { options } : {}),
-        };
-      }
-      return resolveTarget(session, signal);
+      const resolvedConn = conn ?? activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
+      if (!resolvedConn) return resolveTarget(session, signal);
+      const directory = resolveGuiSessionDirectory(session);
+      const options = buildGuiRpcOptions(directory, signal);
+      return { client: resolvedConn.client, serverId: resolvedConn.serverId, ...(directory ? { directory } : {}), ...(options ? { options } : {}) };
     }
 
-    function activeAgySession(): MountedSession | undefined {
-      const session = ctx.sessions.current();
-      const model = ctx.screen.current()?.composer.model();
-      if (!session || model?.providerID !== GUI_PROVIDER_ID) return undefined;
-      return session;
-    }
-
-    async function fetchSettings(
-      conn?: GuiServerConnection,
-      options?: { readonly silent?: boolean; readonly signal?: AbortSignal },
-    ): Promise<AgySettingsSnapshot | undefined> {
+    async function fetchSettings(conn?: GuiServerConnection, options?: { readonly silent?: boolean; readonly signal?: AbortSignal }): Promise<AgySettingsSnapshot | undefined> {
       const combinedSignal = combineAbortSignals(ctx.signal, options?.signal);
+      if (combinedSignal?.aborted) return undefined;
+      if (!options?.silent) updateGuiState((draft) => { draft.settingsLoading = true; draft.settingsError = undefined; });
       const target = resolveSettingsTarget(conn, combinedSignal);
-
-      if (!options?.silent) {
-        updateGuiState((draft) => {
-          draft.settingsLoading = true;
-          draft.settingsError = undefined;
-        });
-      }
       try {
-        const raw = await target.client.rpc(AgyRpc).getSettings({}, target.options);
+        const parsed = parseSettingsSnapshot(await target.client.rpc(AgyRpc).getSettings({}, target.options));
         if (combinedSignal?.aborted || ctx.signal.aborted) return undefined;
-        const parsed = parseSettingsSnapshot(raw);
         if (!parsed) {
-          if (!options?.silent) {
-            updateGuiState((draft) => {
-              draft.settingsError = "Received an invalid settings response from the Antigravity server.";
-            });
-          }
+          if (!options?.silent) updateGuiState((draft) => { draft.settingsError = "Received an invalid settings response from the Antigravity server."; });
           return undefined;
         }
         applySettingsSnapshot(parsed);
@@ -500,18 +304,12 @@ export default Plugin.define({
       } catch (err) {
         if (combinedSignal?.aborted || ctx.signal.aborted) return undefined;
         if (!options?.silent) {
-          const message = formatSettingsError(err);
-          updateGuiState((draft) => {
-            draft.settingsError = message;
-          });
+          const msg = formatSettingsError(err);
+          updateGuiState((draft) => { draft.settingsError = msg; });
         }
         return undefined;
       } finally {
-        if (!options?.silent && !ctx.signal.aborted) {
-          updateGuiState((draft) => {
-            draft.settingsLoading = false;
-          });
-        }
+        if (!options?.silent && !ctx.signal.aborted) updateGuiState((draft) => { draft.settingsLoading = false; });
       }
     }
 
@@ -527,23 +325,14 @@ export default Plugin.define({
         });
         if (ctx.signal.aborted || !confirmed) return false;
       }
-
       const target = resolveSettingsTarget(undefined, ctx.signal);
       const rpc = target.client.rpc(AgyRpc);
-      updateGuiState((draft) => {
-        draft.settingsSaving = true;
-        draft.settingsError = undefined;
-      });
+      updateGuiState((draft) => { draft.settingsSaving = true; draft.settingsError = undefined; });
       try {
-        const raw =
-          "reset" in request
-            ? await rpc.resetSettings({}, target.options)
-            : await rpc.updateSettings(request.patch, target.options);
+        const raw = "reset" in request ? await rpc.resetSettings({}, target.options) : await rpc.updateSettings(request.patch, target.options);
         if (ctx.signal.aborted) return false;
         const parsed = parseSettingsChangedEvent(raw);
-        if (!parsed) {
-          throw new Error("Received an invalid settings response from the Antigravity server.");
-        }
+        if (!parsed) throw new Error("Received an invalid settings response from the Antigravity server.");
         applySettingsSnapshot(parsed, {
           requiresRefresh: parsed.requiresRefresh,
           clearTokenDraft: "reset" in request ? true : request.clearTokenDraft,
@@ -564,123 +353,56 @@ export default Plugin.define({
             variant: "default",
           });
         } else if (request.successMessage) {
-          ctx.toast.show({
-            title: "Antigravity Settings",
-            description: request.successMessage,
-            variant: "success",
-          });
+          ctx.toast.show({ title: "Antigravity Settings", description: request.successMessage, variant: "success" });
         }
         return true;
       } catch (err) {
         if (ctx.signal.aborted) return false;
         const message = formatSettingsError(err);
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        ctx.toast.show({
-          title: "Antigravity Settings",
-          description: message,
-          variant: "error",
-        });
+        updateGuiState((draft) => { draft.settingsError = message; });
+        ctx.toast.show({ title: "Antigravity Settings", description: message, variant: "error" });
         return false;
       } finally {
-        if (!ctx.signal.aborted) {
-          updateGuiState((draft) => {
-            draft.settingsSaving = false;
-          });
-        }
+        if (!ctx.signal.aborted) updateGuiState((draft) => { draft.settingsSaving = false; });
       }
     }
 
     async function saveQuotaBridgeToken(): Promise<void> {
-      const validation = validateQuotaBridgeTokenInput(guiState.tokenDraft);
-      if ("message" in validation) {
-        const message = validation.message;
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        return;
-      }
-      await commitSettings({
-        patch: { quotaBridge: { token: validation.token } },
-        clearTokenDraft: true,
-        successMessage: "Quota bridge token saved.",
-      });
-    }
-
-    async function clearQuotaBridgeToken(): Promise<void> {
-      await commitSettings({
-        patch: { quotaBridge: { token: null } },
-        clearTokenDraft: true,
-        successMessage: "Quota bridge token cleared.",
-      });
+      const v = validateQuotaBridgeTokenInput(guiState.tokenDraft);
+      if (v.ok === false) { updateGuiState((d) => { d.settingsError = v.message; }); return; }
+      await commitSettings({ patch: { quotaBridge: { token: v.token } }, clearTokenDraft: true, successMessage: "Quota bridge token saved." });
     }
 
     async function saveQuotaBridgePort(): Promise<void> {
-      const validation = validateQuotaBridgePortInput(currentPortDraft());
-      if ("message" in validation) {
-        const message = validation.message;
-        updateGuiState((draft) => {
-          draft.settingsError = message;
-        });
-        return;
-      }
+      const v = validateQuotaBridgePortInput(currentPortDraft());
+      if (v.ok === false) { updateGuiState((d) => { d.settingsError = v.message; }); return; }
       await commitSettings({
-        patch: { quotaBridge: { port: validation.port } },
+        patch: { quotaBridge: { port: v.port } },
         clearPortDraft: true,
-        successMessage: validation.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
+        successMessage: v.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.",
       });
     }
 
     async function copyToClipboard(text: string, title: string): Promise<void> {
       try {
         await ctx.system.copy(text);
-        if (ctx.signal.aborted) return;
-        ctx.toast.show({
-          title,
-          description: "Copied to clipboard.",
-          variant: "success",
-        });
+        if (!ctx.signal.aborted) ctx.toast.show({ title, description: "Copied to clipboard.", variant: "success" });
       } catch (err) {
-        if (ctx.signal.aborted) return;
-        ctx.toast.show({
-          title,
-          description: formatRpcError(err),
-          variant: "error",
-        });
+        if (!ctx.signal.aborted) ctx.toast.show({ title, description: formatRpcError(err), variant: "error" });
       }
     }
 
-    function openModal(options: {
-      readonly title: string;
-      readonly size: "large" | "x-large";
-      readonly copyText: string;
-      readonly renderBody: () => unknown;
-    }): void {
+    function openModal(options: { readonly title: string; readonly size: "large" | "x-large"; readonly copyText: string; readonly renderBody: () => unknown }): void {
       const ui = ctx.ui;
       ctx.dialogs.open((dialog) =>
         createComponent(ui.Dialog, {
           title: options.title,
           size: options.size,
-          get children() {
-            return options.renderBody();
-          },
+          get children() { return options.renderBody(); },
           get footer() {
             return [
-              createComponent(ui.Button, {
-                variant: "neutral",
-                icon: "copy",
-                onClick: () => {
-                  void copyToClipboard(options.copyText, options.title);
-                },
-                children: "Copy",
-              }),
-              createComponent(ui.Button, {
-                variant: "contrast",
-                autofocus: true,
-                onClick: () => dialog.close(),
-                children: "Close",
-              }),
+              createComponent(ui.Button, { variant: "neutral", icon: "copy", onClick: () => { void copyToClipboard(options.copyText, options.title); }, children: "Copy" }),
+              createComponent(ui.Button, { variant: "contrast", autofocus: true, onClick: () => dialog.close(), children: "Close" }),
             ];
           },
         }),
@@ -691,32 +413,13 @@ export default Plugin.define({
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       const target = resolveTarget(targetSession, ctx.signal);
       try {
-        const raw = await target.client.rpc(AgyRpc).status(
-          {
-            ...(target.sessionID ? { sessionID: target.sessionID } : {}),
-            ...(verbose ? { verbose: true } : {}),
-          },
-          target.options,
-        );
+        const res = parseStatusResponse(await target.client.rpc(AgyRpc).status({ ...(target.sessionID ? { sessionID: target.sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, target.options));
         if (ctx.signal.aborted) return;
-        const res = parseStatusResponse(raw);
-        if (res.block) {
-          applyServerBlock(target.serverId, res.block);
-        }
+        if (res.block) applyServerBlock(target.serverId, res.block);
         const markdown = res.markdown ?? res.summary;
-        openModal({
-          title,
-          size: verbose ? "x-large" : "large",
-          copyText: markdown,
-          renderBody: () => createComponent(ctx.ui.Markdown, { text: markdown }),
-        });
+        openModal({ title, size: verbose ? "x-large" : "large", copyText: markdown, renderBody: () => createComponent(ctx.ui.Markdown, { text: markdown }) });
       } catch (err) {
-        if (ctx.signal.aborted) return;
-        ctx.toast.show({
-          title,
-          description: formatRpcError(err),
-          variant: "error",
-        });
+        if (!ctx.signal.aborted) ctx.toast.show({ title, description: formatRpcError(err), variant: "error" });
       }
     }
 
@@ -725,30 +428,15 @@ export default Plugin.define({
       const target = resolveTarget(targetSession, ctx.signal);
       const seq = quotaSeq.next();
       try {
-        const raw = await target.client.rpc(AgyRpc).quota({}, target.options);
+        const res = parseQuotaResponse(await target.client.rpc(AgyRpc).quota({}, target.options));
         if (ctx.signal.aborted) return;
-        const res = parseQuotaResponse(raw);
-        const now = Date.now();
-        if (quotaSeq.isLatest(seq)) {
-          applyServerQuota(target.serverId, res.entries, now, "manual");
-        }
+        if (quotaSeq.isLatest(seq)) applyServerQuota(target.serverId, res.entries, Date.now(), "manual");
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
-        openModal({
-          title,
-          size: "large",
-          copyText: formatted,
-          renderBody: () => createComponent(ctx.ui.Code, { content: formatted, language: "text" }),
-        });
+        openModal({ title, size: "large", copyText: formatted, renderBody: () => createComponent(ctx.ui.Code, { content: formatted, language: "text" }) });
       } catch (err) {
         if (ctx.signal.aborted) return;
-        if (quotaSeq.isLatest(seq)) {
-          applyServerError(target.serverId, err);
-        }
-        ctx.toast.show({
-          title,
-          description: formatRpcError(err),
-          variant: "error",
-        });
+        if (quotaSeq.isLatest(seq)) applyServerError(target.serverId, err);
+        ctx.toast.show({ title, description: formatRpcError(err), variant: "error" });
       }
     }
 
@@ -756,127 +444,69 @@ export default Plugin.define({
       const title = "Antigravity: Refresh ACP session";
       const target = resolveTarget(targetSession, ctx.signal);
       if (!target.sessionID) {
-        ctx.toast.show({
-          title,
-          description: "Open a session first to refresh its Antigravity ACP session.",
-          icon: "warning",
-          variant: "default",
-        });
+        ctx.toast.show({ title, description: "Open a session first to refresh its Antigravity ACP session.", icon: "warning", variant: "default" });
         return;
       }
       try {
         await target.client.rpc(AgyRpc).reset({ sessionID: target.sessionID }, target.options);
         if (ctx.signal.aborted) return;
-        updateGuiState((draft) => {
-          draft.settingsNeedsRefresh = false;
-        });
+        updateGuiState((draft) => { draft.settingsNeedsRefresh = false; });
         ctx.toast.show({
           title: "Antigravity ACP session refreshed",
-          description:
-            "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
+          description: "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
           variant: "success",
         });
       } catch (err) {
-        if (ctx.signal.aborted) return;
-        ctx.toast.show({
-          title,
-          description: formatRpcError(err),
-          variant: "error",
-        });
+        if (!ctx.signal.aborted) ctx.toast.show({ title, description: formatRpcError(err), variant: "error" });
       }
     }
 
-    async function runCheckForUpdates(options: {
-      readonly manual: boolean;
-      readonly session?: MountedSession;
-    }): Promise<void> {
+    async function runCheckForUpdates(options: { readonly manual: boolean; readonly session?: MountedSession }): Promise<void> {
       const target = resolveTarget(options.session, ctx.signal);
-      const locationInput = target.directory ? { location: { directory: target.directory } } : undefined;
-      const reqOptions = ctx.signal ? { signal: ctx.signal } : undefined;
-
+      const locInput = target.directory ? { location: { directory: target.directory } } : undefined;
+      const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined;
       await runAgyUpdateFlow(
         {
           isAborted: () => ctx.signal.aborted,
           getStatus: () => updateStatus,
-          setStatus: (status) => setUpdateStatus(status),
-          setUpdateAvailable: (available) => {
-            updateGuiState((draft) => {
-              draft.updateAvailable = available;
-            });
+          setStatus: (s) => {
+            updateStatus = s;
+            updateGuiState((draft) => { draft.updateStatus = s; });
           },
-          listPlugins: () => target.client.plugin.list(locationInput, reqOptions),
-          checkPlugin: (pluginTarget) =>
-            target.client.plugin.check(
-              {
-                ...(locationInput ?? {}),
-                target: pluginTarget,
-              },
-              reqOptions,
-            ),
-          updatePlugin: (pluginTarget) =>
-            target.client.plugin.update(
-              {
-                ...(locationInput ?? {}),
-                targets: [pluginTarget],
-              },
-              reqOptions,
-            ),
+          setUpdateAvailable: (a) => updateGuiState((draft) => { draft.updateAvailable = a; }),
+          listPlugins: () => target.client.plugin.list(locInput, reqOpts),
+          checkPlugin: (t) => target.client.plugin.check({ ...(locInput ?? {}), target: t }, reqOpts),
+          updatePlugin: (t) => target.client.plugin.update({ ...(locInput ?? {}), targets: [t] }, reqOpts),
           recordLastCheckedAt: (nowMs) => setUpdatePrefs({ lastCheckedAt: nowMs }),
-          showInfo: (description) => {
-            ctx.toast.show({
-              title: "Antigravity Updates",
-              description,
-              variant: "default",
-            });
-          },
-          showAutoUpdateAvailable: (version) => {
+          showInfo: (description) => ctx.toast.show({ title: "Antigravity Updates", description, variant: "default" }),
+          showAutoUpdateAvailable: (v) =>
             ctx.toast.show({
               title: "Antigravity Update Available",
-              description: formatUpdateAvailableMessage(version),
+              description: formatUpdateAvailableMessage(v),
               variant: "default",
               duration: 10_000,
-              actions: [
-                {
-                  label: "Install update",
-                  run: () => {
-                    void runCheckForUpdates({ manual: true, session: options.session });
-                  },
-                },
-              ],
-            });
-          },
-          confirmInstall: (version) =>
+              actions: [{ label: "Install update", run: () => { void runCheckForUpdates({ manual: true, session: options.session }); } }],
+            }),
+          confirmInstall: (v) =>
             ctx.dialogs.confirm({
               title: "Antigravity Update Available",
-              description: `${formatUpdateAvailableMessage(version)} OpenCode will download the update and reload the plugin.`,
+              description: `${formatUpdateAvailableMessage(v)} OpenCode will download the update and reload the plugin.`,
               confirm: "Install update",
               cancel: "Later",
             }),
           showUpdating: () => {
-            const loadingToast = ctx.toast.show({
-              title: "Updating opencode-agy-client",
-              description: "Downloading and installing update...",
-              variant: "loading",
-              persistent: true,
-            });
+            const loadingToast = ctx.toast.show({ title: "Updating opencode-agy-client", description: "Downloading and installing update...", variant: "loading", persistent: true });
             return () => loadingToast.dismiss();
           },
-          showUpdated: () => {
+          showUpdated: () =>
             ctx.toast.show({
               title: "Antigravity Updated",
               description: "opencode-agy-client updated. Reload or restart OpenCode Desktop if needed for GUI changes.",
               variant: "success",
-            });
-          },
-          showError: (description) => {
-            ctx.toast.show({
-              title: "Antigravity Updates",
-              description,
-              variant: "error",
-            });
-          },
+            }),
+          showError: (description) => ctx.toast.show({ title: "Antigravity Updates", description, variant: "error" }),
         },
-        { manual: options.manual },
+        options,
       );
     }
 
@@ -885,84 +515,53 @@ export default Plugin.define({
       setUpdatePrefs({ autoCheck: next });
       ctx.toast.show({
         title: "Antigravity Updates",
-        description: next
-          ? "Automatic update checks enabled (checks every 24h)."
-          : "Automatic update checks disabled.",
+        description: next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.",
         variant: "default",
       });
       const target = resolveSettingsTarget(undefined, ctx.signal);
-      void target.client
-        .rpc(AgyRpc)
-        .updateSettings({ updates: { autoCheck: next } }, target.options)
-        .then((raw) => {
-          if (ctx.signal.aborted) return;
-          const parsed = parseSettingsChangedEvent(raw);
-          if (parsed) applySettingsSnapshot(parsed);
-        })
-        .catch(() => {
-          // Local preference already updated; ignore server sync errors here.
-        });
+      void target.client.rpc(AgyRpc).updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
+        if (ctx.signal.aborted) return;
+        const parsed = parseSettingsChangedEvent(raw);
+        if (parsed) applySettingsSnapshot(parsed);
+      }).catch(() => undefined);
     }
 
-    // Reconnect-aware settings_changed, state_changed (block toasts), and session_reset listeners.
     stopActiveSettingsSubscription = keyedConnection(
       () => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client),
       (conn, subController) => {
-        stopSettingsSubscription();
+        callStop(stopActiveSettingsSubscription);
         activeSettingsConnection = conn;
-
-        const unsubscribeSettings = subscribeAgyRpcEvents(conn.data, {
+        const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
           onSettingsChanged: (event) => {
-            if (subController.signal.aborted) return;
-            applySettingsSnapshot(event, {
-              requiresRefresh: event.requiresRefresh,
-            });
+            if (!subController.signal.aborted) applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh });
           },
           onStateChanged: (block) => {
             if (subController.signal.aborted) return;
-            const transition = nextBlockAlertState(
-              { block: guiState.blocks?.[conn.serverId], alert: guiState.alerts?.[conn.serverId] },
-              { kind: "state_changed", block },
-            );
+            const transition = nextBlockAlertState({ block: guiState.blocks?.[conn.serverId], alert: guiState.alerts?.[conn.serverId] }, { kind: "state_changed", block });
             applyServerBlock(conn.serverId, block);
             if (transition.notice) {
               ctx.toast.show({
                 title: transition.notice.title,
                 description: transition.notice.message,
-                variant:
-                  transition.notice.transition === "blocked"
-                    ? block.kind === "tos_disabled"
-                      ? "error"
-                      : "default"
-                    : "success",
+                variant: transition.notice.transition === "blocked" ? (block.kind === "tos_disabled" ? "error" : "default") : "success",
               });
             }
-            if (transition.resumed && isQuotaPillEnabled()) {
-              bumpRefreshTick();
-            }
+            if (transition.resumed && isQuotaPillEnabled()) bumpRefreshTick();
           },
           onSessionReset: (payload) => {
             if (subController.signal.aborted) return;
             const resetServerId = serverIdForSessionID(payload.sessionID) ?? conn.serverId;
             clearServerQuotaState(resetServerId);
             if (resetServerId === conn.serverId) bumpRefreshTick();
-            ctx.toast.show({
-              title: "Antigravity",
-              description: SESSION_RESET_TOAST_MESSAGE,
-              variant: "default",
-            });
+            ctx.toast.show({ title: "Antigravity", description: SESSION_RESET_TOAST_MESSAGE, variant: "default" });
           },
         });
-
         const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
-          if (subController.signal.aborted) return;
-          void fetchSettings(conn, { silent: true, signal: subController.signal });
+          if (!subController.signal.aborted) void fetchSettings(conn, { silent: true, signal: subController.signal });
         });
-
         void fetchSettings(conn, { silent: true, signal: subController.signal });
-
         return () => {
-          unsubscribeSettings();
+          unsubscribeRpc();
           unsubscribeReconnect();
         };
       },
@@ -977,55 +576,43 @@ export default Plugin.define({
       "update.auto": () => toggleAutoUpdateCheck(),
     };
 
-    // Command palette actions stay reactive to live `gui.commands` settings_changed updates.
-    const commandTable: readonly Command[] = AGY_COMMAND_DESCRIPTORS.map((descriptor) => ({
-      id: descriptor.id,
-      get title() {
-        if (descriptor.id !== "update.auto") return descriptor.title;
-        return getUpdatePrefs().autoCheck ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off;
-      },
-      description: descriptor.description,
-      keywords: descriptor.keywords,
-      section: descriptor.section,
-      run: COMMAND_RUNNERS[descriptor.id]!,
-    }));
-
-    for (const command of commandTable) {
+    for (const d of AGY_COMMAND_DESCRIPTORS) {
       ctx.add(Command, {
-        ...command,
+        id: d.id,
         group: "Antigravity",
+        description: d.description,
+        keywords: d.keywords,
+        section: d.section,
         get title() {
-          return command.title;
+          return d.id === "update.auto" ? (getUpdatePrefs().autoCheck ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title;
         },
-        get enabled() {
-          return isCommandsEnabled();
-        },
+        get enabled() { return isCommandsEnabled(); },
+        run: COMMAND_RUNNERS[d.id]!,
       });
     }
 
-    // Quota fetching and ComposerPill react immediately to live `gui.quotaPill` toggles.
-    // `createLatest` keys by value identity, so an unchanged request keeps its previous object.
+    const activeAgySession = () => {
+      const s = ctx.sessions.current();
+      const model = ctx.screen.current()?.composer.model();
+      return s && model?.providerID === GUI_PROVIDER_ID ? s : undefined;
+    };
+
     let lastQuotaRequest: GuiQuotaRequest | undefined;
     function currentQuotaRequest(): GuiQuotaRequest | undefined {
       if (!isQuotaPillEnabled()) return undefined;
       const session = activeAgySession();
       const conn = resolveGuiServerConnection(session, ctx.servers, ctx.client);
-      if (!session || !conn) return undefined;
-      if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return undefined;
-      const next = resolveGuiQuotaRequest(
-        conn.serverId,
-        resolveGuiSessionDirectory(session),
-        guiState.refreshTick,
-      );
+      if (!session || !conn || isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return undefined;
+      const next = resolveGuiQuotaRequest(conn.serverId, resolveGuiSessionDirectory(session), guiState.refreshTick);
       if (lastQuotaRequest && isSameGuiQuotaRequest(lastQuotaRequest, next)) return lastQuotaRequest;
       lastQuotaRequest = next;
       return next;
     }
 
     const quotaFetch = createLatest(currentQuotaRequest, async (request, signal) => {
-      const liveServer = ctx.servers.get(request.serverId);
-      if (liveServer && liveServer.connected !== true) return undefined;
-      const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
+      const live = ctx.servers.get(request.serverId);
+      if (live && live.connected !== true) return undefined;
+      const serverClient = live?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
       const combinedSignal = combineAbortSignals(ctx.signal, signal);
       const options = buildGuiRpcOptions(request.directory, combinedSignal);
       const seq = quotaSeq.next();
@@ -1040,40 +627,25 @@ export default Plugin.define({
           delete draft.blocks[request.serverId];
           delete draft.alerts[request.serverId];
         });
-        return {
-          serverId: request.serverId,
-          entries: res.entries.map((entry) => ({ ...entry })),
-          updatedAt: now,
-        } satisfies GuiQuotaSnapshot;
+        return { serverId: request.serverId, entries: res.entries.map((e) => ({ ...e })), updatedAt: now } satisfies GuiQuotaSnapshot;
       } catch (err) {
-        if (!combinedSignal?.aborted && quotaSeq.isLatest(seq)) {
-          applyServerError(request.serverId, err);
-        }
+        if (!combinedSignal?.aborted && quotaSeq.isLatest(seq)) applyServerError(request.serverId, err);
         throw err;
       }
     });
 
     stopActiveSubscription = keyedConnection(
-      () => {
-        if (!isQuotaPillEnabled()) return undefined;
-        return resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client);
-      },
+      () => (isQuotaPillEnabled() ? resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client) : undefined),
       (conn, subController) => {
-        stopSubscription();
-
-        const syncServerAfterReconnect = (skipDebounce = false) => {
+        callStop(stopActiveSubscription);
+        const syncAfterReconnect = (skipDebounce = false) => {
           if (subController.signal.aborted) return;
-          if (!skipDebounce) {
-            const lastFetch = lastQuotaFetchByServer.get(conn.serverId) ?? 0;
-            if (lastFetch > 0 && Date.now() - lastFetch < RECONNECT_DEBOUNCE_MS) return;
-          }
+          const lastFetch = lastQuotaFetchByServer.get(conn.serverId) ?? 0;
+          if (!skipDebounce && lastFetch > 0 && Date.now() - lastFetch < RECONNECT_DEBOUNCE_MS) return;
           void (async () => {
-            const statusRaw = await conn.client
-              .rpc(AgyRpc)
-              .status({}, { signal: subController.signal })
-              .catch(() => undefined);
+            const raw = await conn.client.rpc(AgyRpc).status({}, { signal: subController.signal }).catch(() => undefined);
             if (subController.signal.aborted) return;
-            const block = parseStatusResponse(statusRaw).block;
+            const block = parseStatusResponse(raw).block;
             if (block) {
               applyServerBlock(conn.serverId, block);
               if (isBlockActive(block, Date.now())) return;
@@ -1081,34 +653,20 @@ export default Plugin.define({
             bumpRefreshTick();
           })();
         };
-
-        const previousClient = lastClientByServer.get(conn.serverId);
+        const prev = lastClientByServer.get(conn.serverId);
         lastClientByServer.set(conn.serverId, conn.client);
-        if (previousClient !== undefined && previousClient !== conn.client) {
-          // Controller replaced on restart while `connected` stayed true: sync block state and refetch.
-          syncServerAfterReconnect(true);
-        }
+        if (prev !== undefined && prev !== conn.client) syncAfterReconnect(true);
 
         const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
-          onQuotaUpdated: (payload) => {
-            if (subController.signal.aborted) return;
-            quotaSeq.next();
-            applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
-          },
+          onQuotaUpdated: (p) => { if (!subController.signal.aborted) { quotaSeq.next(); applyServerQuota(conn.serverId, p.entries, p.updatedAt, "pushed"); } },
         });
-
-        const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
-          syncServerAfterReconnect(false);
-        });
-
+        const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => syncAfterReconnect(false));
         const timer = setInterval(() => {
           if (subController.signal.aborted) return;
           const live = ctx.servers.get(conn.serverId);
           if (live && live.connected !== true) return;
-          if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return;
-          bumpRefreshTick();
+          if (!isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) bumpRefreshTick();
         }, QUOTA_REFRESH_INTERVAL_MS);
-
         return () => {
           clearInterval(timer);
           unsubscribeRpc();
@@ -1125,175 +683,36 @@ export default Plugin.define({
         if (model?.providerID !== GUI_PROVIDER_ID) return undefined;
         const session = input.session;
         const serverId = session.server.id;
-        const manual = guiState.manualQuotas?.[serverId];
-        const pushed = guiState.pushedQuotas?.[serverId];
-        const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual, pushed);
         const isActiveServer = activeAgySession()?.server.id === serverId;
         const now = Date.now();
         const block = guiState.blocks?.[serverId];
         const cooldownExpired = block?.kind === "cooldown" && !isBlockActive(block, now);
-        const storedAlert = cooldownExpired ? undefined : guiState.alerts?.[serverId];
         const liveError = isActiveServer && quotaFetch.error !== undefined ? formatRpcError(quotaFetch.error) : undefined;
-        const alert = storedAlert ?? liveError;
+        const alert = (cooldownExpired ? undefined : guiState.alerts?.[serverId]) ?? liveError;
         return buildComposerPillView({
           providerID: model.providerID,
           modelID: model.modelID,
-          entries,
-          loading: isActiveServer && quotaFetch.loading,
-          hasError: Boolean(alert) || (isActiveServer && quotaFetch.error !== undefined),
           idleIcon: agyIcon,
+          entries: selectServerQuotaEntries(serverId, quotaFetch.latest, guiState.manualQuotas?.[serverId], guiState.pushedQuotas?.[serverId]),
           ...(block ? { block } : {}),
           ...(alert ? { alert } : {}),
+          loading: isActiveServer && quotaFetch.loading,
+          hasError: Boolean(alert) || (isActiveServer && quotaFetch.error !== undefined),
           updateAvailable: Boolean(guiState.updateAvailable),
           nowMs: now,
           actions: {
-            showStatus: () => {
-              void runStatus(false, session);
-            },
-            showVerboseStatus: () => {
-              void runStatus(true, session);
-            },
-            showQuota: () => {
-              void runQuota(session);
-            },
-            refreshSession: () => {
-              void runRefresh(session);
-            },
-            checkForUpdates: () => {
-              void runCheckForUpdates({ manual: true, session });
-            },
+            showStatus: () => void runStatus(false, session),
+            showVerboseStatus: () => void runStatus(true, session),
+            showQuota: () => void runQuota(session),
+            refreshSession: () => void runRefresh(session),
+            checkForUpdates: () => void runCheckForUpdates({ manual: true, session }),
           },
         });
       },
     });
 
-    function rowDescription(description: DescriptionSource | undefined): string | undefined {
-      return typeof description === "function" ? description() : description;
-    }
+    const rowDescription = (desc: DescriptionSource) => (typeof desc === "function" ? desc() : desc);
 
-    function switchRow(options: SwitchRowOptions) {
-      const ui = ctx.ui;
-      return createComponent(ui.SettingsRow, {
-        id: options.id,
-        title: options.title,
-        get description() {
-          return rowDescription(options.description);
-        },
-        get children() {
-          return createComponent(ui.Switch, {
-            label: options.label,
-            hideLabel: true,
-            get checked() {
-              return options.checked();
-            },
-            get disabled() {
-              return options.disabled();
-            },
-            onChange: options.onChange,
-          });
-        },
-      });
-    }
-
-    function selectRow<T extends string>(options: SelectRowOptions<T>) {
-      const ui = ctx.ui;
-      return createComponent(ui.SettingsRow, {
-        id: options.id,
-        title: options.title,
-        get description() {
-          return rowDescription(options.description);
-        },
-        get children() {
-          return createComponent(ui.Select<T>, {
-            label: options.label,
-            options: options.options,
-            get value() {
-              return options.value();
-            },
-            get disabled() {
-              return options.disabled();
-            },
-            onChange: options.onChange,
-          });
-        },
-      });
-    }
-
-    function section(options: {
-      readonly title: string;
-      readonly footer?: string;
-      readonly children: () => unknown;
-    }) {
-      const ui = ctx.ui;
-      return createComponent(ui.SettingsSection, {
-        title: options.title,
-        ...(options.footer !== undefined ? { footer: options.footer } : {}),
-        get children() {
-          return options.children();
-        },
-      });
-    }
-
-    function infoRow(options: InfoRowOptions) {
-      const ui = ctx.ui;
-      const renderChildren = options.children;
-      return createComponent(ui.SettingsRow, {
-        ...(options.id !== undefined ? { id: options.id } : {}),
-        title: options.title,
-        ...(options.description !== undefined
-          ? {
-              get description() {
-                return rowDescription(options.description);
-              },
-            }
-          : {}),
-        ...(renderChildren
-          ? {
-              get children() {
-                return renderChildren();
-              },
-            }
-          : {}),
-      });
-    }
-
-    function renderMcpServerRow(
-      row: GuiMcpServerRowModel,
-      scope: "codeMode" | "mcpForward",
-      onChangeMode: (serverName: string, mode: McpServerAccessMode) => void,
-    ) {
-      const ui = ctx.ui;
-      const scopeLabel = scope === "codeMode" ? "Code Mode" : "ACP MCP forwarding";
-      return infoRow({
-        title: row.name,
-        description: row.description,
-        children: () => {
-          if (!row.available) {
-            return createComponent(ui.Button, {
-              variant: "ghost",
-              size: "small",
-              icon: "trash",
-              get disabled() {
-                return guiState.settingsSaving;
-              },
-              onClick: () => onChangeMode(row.name, "default"),
-              children: "Remove",
-            });
-          }
-          return createComponent(ui.Select<McpServerAccessMode>, {
-            label: `${row.name} (${scopeLabel})`,
-            options: MCP_ACCESS_SELECT_OPTIONS,
-            value: row.mode,
-            get disabled() {
-              return guiState.settingsSaving || (!row.eligible && row.mode === "default");
-            },
-            onChange: (nextMode) => onChangeMode(row.name, nextMode),
-          });
-        },
-      });
-    }
-
-    // Native Desktop SettingsPage ("Antigravity"), always reachable.
     ctx.add(SettingsPage, {
       id: AGY_SETTINGS_PAGE_ID,
       title: "Antigravity",
@@ -1301,615 +720,295 @@ export default Plugin.define({
       entries: AGY_SETTINGS_SEARCH_ENTRIES,
       render() {
         const ui = ctx.ui;
-        if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
-          void fetchSettings(undefined, { silent: false });
-        }
+        if (!guiState.settingsSnapshot && !guiState.settingsLoading) void fetchSettings(undefined, { silent: false });
 
-        const portValidationMessage = (): string => {
-          const draft = currentPortDraft();
-          if (!draft.trim()) return "";
-          const validation = validateQuotaBridgePortInput(draft);
-          return "message" in validation ? validation.message : "";
-        };
+        const section = (title: string, children: () => unknown) =>
+          createComponent(ui.SettingsSection, { title, get children() { return children(); } });
 
-        const tokenValidationMessage = (): string => {
-          const draft = guiState.tokenDraft;
-          if (!draft.trim()) return "";
-          const validation = validateQuotaBridgeTokenInput(draft);
-          return "message" in validation ? validation.message : "";
-        };
+        const infoRow = (opts: { id?: string; title: string; description?: DescriptionSource; children?: () => unknown }) =>
+          createComponent(ui.SettingsRow, {
+            ...(opts.id !== undefined ? { id: opts.id } : {}),
+            title: opts.title,
+            ...(opts.description !== undefined ? { get description() { return rowDescription(opts.description!); } } : {}),
+            ...(opts.children ? { get children() { return opts.children!(); } } : {}),
+          });
 
-        // Inline validation text under a Quota Bridge input; the SDK ships no plain text primitive.
-        const renderQuotaBridgeValidation = (message: () => string): unknown =>
-          createComponent(
-            (props: { message: () => string }) => {
-              const text = props.message().trim();
-              return text ? infoRow({ title: text }) : [];
+        const renderQuotaBridgeValidation = (message: () => string) =>
+          createComponent((props: { message: () => string }) => {
+            const text = props.message().trim();
+            return text ? infoRow({ title: text }) : [];
+          }, { message });
+
+        const controlRow = (spec: AgySettingsControlSpec, effective: AgySettingsSnapshot["effective"]) => {
+          if (spec.kind === "switch") {
+            return createComponent(ui.SettingsRow, {
+              id: spec.id,
+              title: spec.title,
+              get description() { return spec.description; },
+              get children() {
+                return createComponent(ui.Switch, {
+                  label: spec.title,
+                  hideLabel: true,
+                  get checked() { return Boolean(spec.read(effective)); },
+                  get disabled() { return guiState.settingsSaving; },
+                  onChange: (checked: boolean) => { void commitSettings({ patch: spec.patch(checked) }); },
+                });
+              },
+            });
+          }
+          return createComponent(ui.SettingsRow, {
+            id: spec.id,
+            title: spec.title,
+            get description() { return spec.description; },
+            get children() {
+              return createComponent(ui.Select<string>, {
+                label: spec.title,
+                options: (spec.options ?? []).map((o) => ({ value: o.value, label: o.label })) as readonly UiSelectOption<string>[],
+                get value() { return spec.readSelect?.(effective); },
+                get disabled() { return guiState.settingsSaving; },
+                onChange: (val: string) => { if (spec.patchSelect) void commitSettings({ patch: spec.patchSelect(val) }); },
+              });
             },
-            { message },
+          });
+        };
+
+        const renderMcpRows = (scope: "codeMode" | "mcpForward", snapshot: AgySettingsSnapshot) => {
+          const allow = scope === "codeMode" ? snapshot.effective.codeMode.mcpAllow : snapshot.effective.mcpForward.allow;
+          const deny = scope === "codeMode" ? snapshot.effective.codeMode.mcpDeny : snapshot.effective.mcpForward.deny;
+          const rows = buildMcpServerRows(snapshot.availableMcpServers, allow, deny, scope);
+          if (rows.length === 0) {
+            return [
+              infoRow({
+                title: "No OpenCode MCP servers detected",
+                description: scope === "codeMode"
+                  ? "Configure MCP servers in OpenCode to control Code Mode read-only proxying."
+                  : "Configure MCP servers in OpenCode to control ACP session forwarding.",
+              }),
+            ];
+          }
+          const scopeLabel = scope === "codeMode" ? "Code Mode" : "ACP Forward";
+          const commitMode = (name: string, mode: McpServerAccessMode) => {
+            const next = applyMcpServerMode(allow, deny, name, mode);
+            const patch: AgyUpdateSettingsInput = scope === "codeMode"
+              ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } }
+              : { mcpForward: { allow: next.allow, deny: next.deny } };
+            void commitSettings({ patch });
+          };
+          return rows.map((row) =>
+            infoRow({
+              title: row.name,
+              description: row.description,
+              children: () =>
+                !row.available
+                  ? createComponent(ui.Button, {
+                      variant: "ghost",
+                      size: "small",
+                      icon: "trash",
+                      get disabled() { return guiState.settingsSaving; },
+                      onClick: () => commitMode(row.name, "default"),
+                      children: "Remove",
+                    })
+                  : createComponent(ui.Select<McpServerAccessMode>, {
+                      label: `${row.name} (${scopeLabel})`,
+                      options: MCP_ACCESS_SELECT_OPTIONS,
+                      value: row.mode,
+                      get disabled() { return guiState.settingsSaving || (!row.eligible && row.mode === "default"); },
+                      onChange: (mode: McpServerAccessMode) => commitMode(row.name, mode),
+                    }),
+            }),
           );
+        };
 
         return createComponent(ui.SettingsLayout, {
           title: "Antigravity",
-          description:
-            "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings. Saved settings take precedence over built-in defaults.",
+          description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings. Saved settings take precedence over built-in defaults.",
           actions: [
             createComponent(ui.Button, {
               variant: "neutral",
               size: "small",
               icon: "refresh",
-              get busy() {
-                return guiState.settingsLoading;
-              },
-              get disabled() {
-                return guiState.settingsSaving;
-              },
-              onClick: () => {
-                void fetchSettings(undefined, { silent: false });
-              },
+              get busy() { return guiState.settingsLoading; },
+              get disabled() { return guiState.settingsSaving; },
+              onClick: () => { void fetchSettings(undefined, { silent: false }); },
               children: "Refresh",
             }),
             createComponent(ui.Button, {
               variant: "danger",
               size: "small",
               icon: "reset",
-              get disabled() {
-                return guiState.settingsSaving || countSettingsOverrides(guiState.settingsSnapshot?.overrides) === 0;
-              },
-              onClick: () => {
-                void commitSettings({ reset: true });
-              },
+              get disabled() { return guiState.settingsSaving || countSettingsOverrides(guiState.settingsSnapshot?.overrides) === 0; },
+              onClick: () => { void commitSettings({ reset: true }); },
               children: "Reset all",
             }),
           ],
           get children() {
             const snapshot = guiState.settingsSnapshot;
             if (!snapshot) {
-              if (guiState.settingsError) {
-                return section({
-                  title: "Status",
-                  children: () =>
-                    infoRow({
+              return section("Status", () =>
+                guiState.settingsError
+                  ? infoRow({
                       title: "Unable to load Antigravity settings",
                       description: guiState.settingsError,
-                      children: () =>
-                        createComponent(ui.Button, {
-                          variant: "neutral",
-                          icon: "refresh",
-                          onClick: () => {
-                            void fetchSettings(undefined, { silent: false });
-                          },
-                          children: "Retry",
-                        }),
+                      children: () => createComponent(ui.Button, { variant: "neutral", icon: "refresh", onClick: () => { void fetchSettings(undefined, { silent: false }); }, children: "Retry" }),
+                    })
+                  : infoRow({
+                      title: "Loading Antigravity settings…",
+                      description: "Loading Antigravity settings and available MCP servers.",
+                      children: () => createComponent(ui.Loader, { size: "small" }),
                     }),
-                });
-              }
-              return section({
-                title: "Status",
-                children: () =>
-                  infoRow({
-                    title: "Loading Antigravity settings…",
-                    description: "Loading Antigravity settings and available MCP servers.",
-                    children: () => createComponent(ui.Loader, { size: "small" }),
-                  }),
-              });
+              );
             }
 
-            const effective = snapshot.effective;
-            const overrides = snapshot.overrides;
-            const tokenInfo = snapshot.quotaBridgeToken;
-            const portInfo = snapshot.quotaBridgePort;
+            const { effective, overrides, quotaBridgeToken: tokenInfo, quotaBridgePort: portInfo } = snapshot;
             const overrideCount = countSettingsOverrides(overrides);
-            const codeModeRows = buildMcpServerRows(
-              snapshot.availableMcpServers,
-              effective.codeMode.mcpAllow,
-              effective.codeMode.mcpDeny,
-              "codeMode",
-            );
-            const mcpForwardRows = buildMcpServerRows(
-              snapshot.availableMcpServers,
-              effective.mcpForward.allow,
-              effective.mcpForward.deny,
-              "mcpForward",
-            );
-            const sections: unknown[] = [];
+            const controlsFor = (sec: AgySettingsControlSpec["section"]) =>
+              AGY_SETTINGS_CONTROL_ROWS.filter((c) => c.section === sec).map((c) => controlRow(c, effective));
+            const byId = (id: string) => {
+              const spec = AGY_SETTINGS_CONTROL_ROWS.find((c) => c.rowId === id)!;
+              return controlRow(spec, effective);
+            };
 
+            const portValidationMessage = () => {
+              const t = currentPortDraft().trim();
+              if (!t || portInfo.readOnly) return "";
+              const r = validateQuotaBridgePortInput(t);
+              return "message" in r ? r.message : "";
+            };
+            const tokenValidationMessage = () => {
+              const t = guiState.tokenDraft.trim();
+              if (!t || tokenInfo.readOnly) return "";
+              const r = validateQuotaBridgeTokenInput(guiState.tokenDraft);
+              return "message" in r ? r.message : "";
+            };
+
+            const sections: unknown[] = [];
             if (guiState.settingsError || guiState.settingsNeedsRefresh || snapshot.legacyOptionsNotice) {
               sections.push(
-                section({
-                  title: "Notice",
-                  children: () => {
-                    const noticeRows: unknown[] = [];
-                    if (snapshot.legacyOptionsNotice) {
-                      noticeRows.push(
-                        infoRow({
-                          title: "Old opencode.json(c) options",
-                          description: snapshot.legacyOptionsNotice,
-                        }),
-                      );
-                    }
-                    if (guiState.settingsError) {
-                      noticeRows.push(
-                        infoRow({
-                          title: "Settings error",
-                          description: guiState.settingsError,
-                        }),
-                      );
-                    }
-                    if (guiState.settingsNeedsRefresh) {
-                      const activeSession = ctx.sessions.current();
-                      noticeRows.push(
-                        infoRow({
-                          title: "Active ACP sessions need refresh",
-                          description:
-                            "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions.",
-                          children: () =>
-                            activeSession
-                              ? createComponent(ui.Button, {
-                                  variant: "contrast",
-                                  size: "small",
-                                  icon: "refresh",
-                                  onClick: () => {
-                                    void runRefresh(activeSession);
-                                  },
-                                  children: "Refresh active session",
-                                })
-                              : undefined,
-                        }),
-                      );
-                    }
-                    return noticeRows;
-                  },
+                section("Notice", () => {
+                  const rows: unknown[] = [];
+                  if (snapshot.legacyOptionsNotice) rows.push(infoRow({ title: "Old opencode.json(c) options", description: snapshot.legacyOptionsNotice }));
+                  if (guiState.settingsError) rows.push(infoRow({ title: "Settings error", description: guiState.settingsError }));
+                  if (guiState.settingsNeedsRefresh) {
+                    const active = ctx.sessions.current();
+                    rows.push(
+                      infoRow({
+                        title: "Active ACP sessions need refresh",
+                        description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions.",
+                        children: () => active ? createComponent(ui.Button, { variant: "contrast", size: "small", icon: "refresh", onClick: () => { void runRefresh(active); }, children: "Refresh active session" }) : undefined,
+                      }),
+                    );
+                  }
+                  return rows;
                 }),
               );
             }
 
-            // Section 1: Desktop & TUI
             sections.push(
-              section({
-                title: "Desktop & TUI",
-                footer: "UI changes apply immediately without restarting active sessions.",
-                children: () => [
-                  switchRow({
-                    id: "agy-gui-quota-pill",
-                    title: "Desktop quota pill",
-                    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
-                    label: "Desktop quota pill",
-                    checked: () => effective.gui.quotaPill,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { gui: { quotaPill: checked } } });
-                    },
-                  }),
-                  switchRow({
-                    id: "agy-gui-commands",
-                    title: "Desktop command palette actions",
-                    description:
-                      "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
-                    label: "Desktop command palette actions",
-                    checked: () => effective.gui.commands,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { gui: { commands: checked } } });
-                    },
-                  }),
-                  selectRow({
-                    id: "agy-tui-quota-indicator",
-                    title: "TUI quota badge",
-                    description:
-                      "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-                    label: "TUI quota badge",
-                    options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
-                    value: () => quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (nextValue) => {
-                      void commitSettings({
-                        patch: { tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) } },
-                      });
-                    },
-                  }),
-                  switchRow({
-                    id: "agy-tui-sidebar",
-                    title: "TUI sidebar quota panel",
-                    description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
-                    label: "TUI sidebar quota panel",
-                    checked: () => effective.tui.sidebar,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { tui: { sidebar: checked } } });
-                    },
-                  }),
-                  switchRow({
-                    id: "agy-tui-commands",
-                    title: "TUI command palette actions",
-                    description: "Register Antigravity commands in the TUI command palette.",
-                    label: "TUI command palette actions",
-                    checked: () => effective.tui.commands,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { tui: { commands: checked } } });
-                    },
-                  }),
-                ],
-              }),
-            );
-
-            // Section 2: Updates
-            sections.push(
-              section({
-                title: "Updates",
-                children: () => [
-                  switchRow({
-                    id: "agy-updates-auto-check",
-                    title: "Automatic update checks",
-                    description: "Check for opencode-agy-client npm package updates every 24 hours.",
-                    label: "Automatic update checks",
-                    checked: () => effective.updates.autoCheck,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { updates: { autoCheck: checked } } });
-                    },
-                  }),
+              section("Desktop & TUI", () => controlsFor("desktop-tui")),
+              section("Updates", () => [
+                ...controlsFor("updates"),
+                infoRow({
+                  id: "agy-updates-check-now",
+                  title: "Check for updates",
+                  description: () => updateStatus === "checking" ? "Checking npm for updates…" : updateStatus === "updating" ? "Installing opencode-agy-client update…" : "Check npm for a newer opencode-agy-client release.",
+                  children: () => createComponent(ui.Button, { variant: "neutral", size: "small", icon: "refresh", get disabled() { return guiState.updateStatus !== "idle"; }, onClick: () => { void runCheckForUpdates({ manual: true }); }, children: "Check now" }),
+                }),
+              ]),
+              section("Bridges & Authentication", () => controlsFor("bridges")),
+              section("Code Mode MCP Access", () => renderMcpRows("codeMode", snapshot)),
+              section("ACP MCP Forwarding", () => [byId("mcpForward.enabled"), ...renderMcpRows("mcpForward", snapshot)]),
+              section("Quota Bridge", () => {
+                const quotaBridgeFieldRows = (opts: {
+                  id: string;
+                  title: string;
+                  description: () => string;
+                  readOnly: boolean;
+                  readOnlyPlaceholder: string;
+                  placeholder: string;
+                  password?: boolean;
+                  getDraft: () => string;
+                  setDraft: (v: string) => void;
+                  validationMessage: () => string;
+                  canSave: () => boolean;
+                  onSave: () => void;
+                  onClear?: () => void;
+                }) => [
                   infoRow({
-                    id: "agy-updates-check-now",
-                    title: "Check for updates",
-                    description: () =>
-                      guiState.updateAvailable
-                        ? "An opencode-agy-client update is available to install."
-                        : "Check npm for a newer opencode-agy-client release and install if available.",
+                    id: opts.id,
+                    title: opts.title,
+                    description: opts.description,
                     children: () =>
-                      createComponent(ui.Button, {
-                        variant: guiState.updateAvailable ? "contrast" : "neutral",
-                        size: "small",
-                        icon: "download",
-                        busy: guiState.updateStatus !== "idle",
-                        onClick: () => {
-                          void runCheckForUpdates({ manual: true });
-                        },
-                        children: guiState.updateAvailable ? "Install update" : "Check for updates",
-                      }),
-                  }),
-                ],
-              }),
-            );
-
-            // Section 3: Bridges & Authentication
-            sections.push(
-              section({
-                title: "Bridges & Authentication",
-                footer: "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
-                children: () => [
-                  switchRow({
-                    id: "agy-bridge-code-mode",
-                    title: "Code Mode bridge",
-                    description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
-                    label: "Code Mode bridge",
-                    checked: () => effective.codeMode.enabled,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { codeMode: { enabled: checked } } });
-                    },
-                  }),
-                  switchRow({
-                    id: "agy-bridge-skills",
-                    title: "Skills bridge",
-                    description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
-                    label: "Skills bridge",
-                    checked: () => effective.skills,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { skills: checked } });
-                    },
-                  }),
-                  switchRow({
-                    id: "agy-bridge-worktrees",
-                    title: "Worktrees bridge",
-                    description: "Expose the opencode-worktree MCP server for git worktree management.",
-                    label: "Worktrees bridge",
-                    checked: () => effective.worktrees,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (checked) => {
-                      void commitSettings({ patch: { worktrees: checked } });
-                    },
-                  }),
-                  selectRow({
-                    id: "agy-bridge-auth-method",
-                    title: "Fallback authentication method",
-                    description:
-                      "Authentication method passed to agy acp when no explicit account login is configured.",
-                    label: "Fallback authentication method",
-                    options: AUTH_METHOD_SELECT_OPTIONS,
-                    value: () => effective.authMethod,
-                    disabled: () => guiState.settingsSaving,
-                    onChange: (nextAuth) => {
-                      void commitSettings({ patch: { authMethod: nextAuth } });
-                    },
-                  }),
-                ],
-              }),
-            );
-
-            // Section 4: Code Mode MCP Access
-            sections.push(
-              section({
-                title: "Code Mode MCP Access",
-                footer:
-                  "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
-                children: () => {
-                  if (codeModeRows.length === 0) {
-                    return infoRow({
-                      id: "agy-codemode-mcp",
-                      title: "No OpenCode MCP servers detected",
-                      description: "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode.",
-                    });
-                  }
-                  return [
-                    infoRow({
-                      id: "agy-codemode-mcp",
-                      title: "Code Mode MCP allowlist & denylist",
-                      description: "Select Allow, Deny, or Default for each OpenCode MCP server.",
-                    }),
-                    ...codeModeRows.map((row) =>
-                      renderMcpServerRow(row, "codeMode", (serverName, mode) => {
-                        const updated = applyMcpServerMode(
-                          effective.codeMode.mcpAllow,
-                          effective.codeMode.mcpDeny,
-                          serverName,
-                          mode,
-                        );
-                        void commitSettings({
-                          patch: {
-                            codeMode: {
-                              mcpAllow: updated.allow,
-                              mcpDeny: updated.deny,
-                            },
-                          },
-                        });
-                      }),
-                    ),
-                  ];
-                },
-              }),
-            );
-
-            // Section 5: ACP MCP Forwarding
-            sections.push(
-              section({
-                title: "ACP MCP Forwarding",
-                footer:
-                  "Forwarded MCP servers are passed directly to agy acp sessions. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
-                children: () => {
-                  const rows: unknown[] = [
-                    switchRow({
-                      id: "agy-mcp-forward-enabled",
-                      title: "Enable MCP forwarding",
-                      description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
-                      label: "Enable MCP forwarding",
-                      checked: () => effective.mcpForward.enabled,
-                      disabled: () => guiState.settingsSaving,
-                      onChange: (checked) => {
-                        void commitSettings({ patch: { mcpForward: { enabled: checked } } });
-                      },
-                    }),
-                  ];
-                  if (mcpForwardRows.length === 0) {
-                    rows.push(
-                      infoRow({
-                        title: "No OpenCode MCP servers detected",
-                        description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists.",
-                      }),
-                    );
-                  } else {
-                    for (const row of mcpForwardRows) {
-                      rows.push(
-                        renderMcpServerRow(row, "mcpForward", (serverName, mode) => {
-                          const updated = applyMcpServerMode(
-                            effective.mcpForward.allow,
-                            effective.mcpForward.deny,
-                            serverName,
-                            mode,
-                          );
-                          void commitSettings({
-                            patch: {
-                              mcpForward: {
-                                allow: updated.allow,
-                                deny: updated.deny,
-                              },
-                            },
-                          });
-                        }),
-                      );
-                    }
-                  }
-                  return rows;
-                },
-              }),
-            );
-
-            // Section 6: Quota Bridge
-            sections.push(
-              section({
-                title: "Quota Bridge",
-                footer: "Quota bridge changes apply immediately without restarting active sessions.",
-                children: () => {
-                  const canClearToken =
-                    !tokenInfo.readOnly &&
-                    (overrides.quotaBridge?.hasTokenOverride === true || tokenInfo.source === "storage");
-                  return [
-                    switchRow({
-                      id: "agy-quota-bridge-enabled",
-                      title: "Enable local quota bridge",
-                      description:
-                        "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
-                      label: "Enable local quota bridge",
-                      checked: () => effective.quotaBridge.enabled,
-                      disabled: () => guiState.settingsSaving,
-                      onChange: (checked) => {
-                        void commitSettings({
-                          patch: { quotaBridge: { enabled: checked } },
-                          successMessage: checked
-                            ? "Local quota bridge enabled."
-                            : "Local quota bridge disabled.",
-                        });
-                      },
-                    }),
-                    infoRow({
-                      id: "agy-quota-bridge-port",
-                      title: "Quota bridge port",
-                      description: () => formatQuotaBridgePortDescription(portInfo),
-                      children: () => {
-                        if (portInfo.readOnly) {
-                          return createComponent(ui.TextInput, {
-                            label: "Quota bridge port",
-                            value: "",
-                            placeholder:
-                              portInfo.port > 0
-                                ? String(portInfo.port)
-                                : "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT)",
-                            disabled: true,
-                            onInput: () => {},
-                          });
-                        }
-                        return [
-                          createComponent(ui.TextInput, {
-                            label: "Quota bridge port",
-                            get value() {
-                              return currentPortDraft();
-                            },
-                            placeholder: portInfo.port > 0 ? `${portInfo.port} (saved)` : "0 = Auto (OS-assigned)",
-                            get disabled() {
-                              return guiState.settingsSaving;
-                            },
-                            get invalid() {
-                              const trimmed = currentPortDraft().trim();
-                              return trimmed.length > 0 && !validateQuotaBridgePortInput(trimmed).ok;
-                            },
-                            onInput: (nextValue) => {
-                              updateGuiState((draft) => {
-                                draft.portDraft = nextValue;
-                              });
-                            },
-                            onSubmit: () => {
-                              void saveQuotaBridgePort();
-                            },
-                          }),
-                          createComponent(ui.Button, {
-                            variant: "contrast",
-                            size: "small",
-                            get disabled() {
-                              return guiState.settingsSaving || !validateQuotaBridgePortInput(currentPortDraft()).ok;
-                            },
-                            onClick: () => {
-                              void saveQuotaBridgePort();
-                            },
-                            children: "Save",
-                          }),
-                        ];
-                      },
-                    }),
-                    renderQuotaBridgeValidation(portValidationMessage),
-                    infoRow({
-                      id: "agy-quota-bridge-token",
-                      title: "Quota bridge access token",
-                      description: () => formatQuotaBridgeTokenDescription(tokenInfo),
-                      children: () => {
-                        if (tokenInfo.readOnly) {
-                          return createComponent(ui.TextInput, {
-                            label: "Quota bridge access token",
-                            type: "password",
-                            value: "",
-                            placeholder: tokenInfo.masked ?? "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
-                            disabled: true,
-                            onInput: () => {},
-                          });
-                        }
-                        const controls: unknown[] = [
-                          createComponent(ui.TextInput, {
-                            label: "Quota bridge access token",
-                            type: "password",
-                            get value() {
-                              return guiState.tokenDraft;
-                            },
-                            placeholder: "Enter new token (32+ chars)",
-                            get disabled() {
-                              return guiState.settingsSaving;
-                            },
-                            get invalid() {
-                              const trimmed = guiState.tokenDraft.trim();
-                              return trimmed.length > 0 && !validateQuotaBridgeTokenInput(trimmed).ok;
-                            },
-                            onInput: (nextValue) => {
-                              updateGuiState((draft) => {
-                                draft.tokenDraft = nextValue;
-                              });
-                            },
-                            onSubmit: () => {
-                              void saveQuotaBridgeToken();
-                            },
-                          }),
-                          createComponent(ui.Button, {
-                            variant: "contrast",
-                            size: "small",
-                            get disabled() {
-                              return guiState.settingsSaving || !validateQuotaBridgeTokenInput(guiState.tokenDraft).ok;
-                            },
-                            onClick: () => {
-                              void saveQuotaBridgeToken();
-                            },
-                            children: "Save",
-                          }),
-                        ];
-                        if (canClearToken) {
-                          controls.push(
-                            createComponent(ui.Button, {
-                              variant: "neutral",
-                              size: "small",
-                              get disabled() {
-                                return guiState.settingsSaving;
-                              },
-                              onClick: () => {
-                                void clearQuotaBridgeToken();
-                              },
-                              children: "Clear",
+                      opts.readOnly
+                        ? createComponent(ui.TextInput, { label: opts.title, ...(opts.password ? { type: "password" } : {}), value: "", placeholder: opts.readOnlyPlaceholder, disabled: true, onInput: () => {} })
+                        : [
+                            createComponent(ui.TextInput, {
+                              label: opts.title,
+                              ...(opts.password ? { type: "password" } : {}),
+                              get value() { return opts.getDraft(); },
+                              placeholder: opts.placeholder,
+                              get disabled() { return guiState.settingsSaving; },
+                              get invalid() { return Boolean(opts.validationMessage()); },
+                              onInput: opts.setDraft,
+                              onSubmit: opts.onSave,
                             }),
-                          );
-                        }
-                        return controls;
-                      },
-                    }),
-                    renderQuotaBridgeValidation(tokenValidationMessage),
-                  ];
-                },
-              }),
-            );
-
-            // Section 7: Reset
-            sections.push(
-              section({
-                title: "Reset",
-                children: () =>
-                  infoRow({
-                    id: "agy-settings-reset",
-                    title: "Reset Antigravity settings",
-                    description: () =>
-                      overrideCount > 0
-                        ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.`
-                        : "No saved settings; currently using built-in defaults.",
-                    children: () =>
-                      createComponent(ui.Button, {
-                        variant: "danger",
-                        size: "small",
-                        icon: "reset",
-                        disabled: guiState.settingsSaving || overrideCount === 0,
-                        onClick: () => {
-                          void commitSettings({ reset: true });
-                        },
-                        children: "Reset all settings",
-                      }),
+                            createComponent(ui.Button, {
+                              variant: "contrast",
+                              size: "small",
+                              get disabled() { return guiState.settingsSaving || !opts.canSave(); },
+                              onClick: opts.onSave,
+                              children: "Save",
+                            }),
+                            ...(opts.onClear
+                              ? [createComponent(ui.Button, { variant: "neutral", size: "small", get disabled() { return guiState.settingsSaving; }, onClick: opts.onClear, children: "Clear" })]
+                              : []),
+                          ],
                   }),
-              }),
-            );
+                  renderQuotaBridgeValidation(opts.validationMessage),
+                ];
 
+                return [
+                  byId("quotaBridge.enabled"),
+                  ...quotaBridgeFieldRows({
+                    id: "agy-quota-bridge-port",
+                    title: "Quota bridge port",
+                    description: () => formatQuotaBridgePortDescription(portInfo),
+                    readOnly: portInfo.readOnly,
+                    readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT)",
+                    placeholder: portInfo.port > 0 ? `${portInfo.port} (saved)` : "0 = Auto (OS-assigned)",
+                    getDraft: currentPortDraft,
+                    setDraft: (v) => updateGuiState((d) => { d.portDraft = v; }),
+                    validationMessage: portValidationMessage,
+                    canSave: () => validateQuotaBridgePortInput(currentPortDraft()).ok,
+                    onSave: () => { void saveQuotaBridgePort(); },
+                  }),
+                  ...quotaBridgeFieldRows({
+                    id: "agy-quota-bridge-token",
+                    title: "Quota bridge access token",
+                    description: () => formatQuotaBridgeTokenDescription(tokenInfo),
+                    readOnly: tokenInfo.readOnly,
+                    readOnlyPlaceholder: tokenInfo.masked ?? "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
+                    placeholder: "Enter new token (32+ chars)",
+                    password: true,
+                    getDraft: () => guiState.tokenDraft,
+                    setDraft: (v) => updateGuiState((d) => { d.tokenDraft = v; }),
+                    validationMessage: tokenValidationMessage,
+                    canSave: () => validateQuotaBridgeTokenInput(guiState.tokenDraft).ok,
+                    onSave: () => { void saveQuotaBridgeToken(); },
+                    ...(overrides.quotaBridge?.hasTokenOverride === true
+                      ? { onClear: () => { void commitSettings({ patch: { quotaBridge: { token: null } }, clearTokenDraft: true, successMessage: "Quota bridge token cleared." }); } }
+                      : {}),
+                  }),
+                ];
+              }),
+              section("Reset", () =>
+                infoRow({
+                  id: "agy-settings-reset",
+                  title: "Reset Antigravity settings",
+                  description: () => overrideCount > 0 ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved settings; currently using built-in defaults.",
+                  children: () => createComponent(ui.Button, { variant: "danger", size: "small", icon: "reset", disabled: guiState.settingsSaving || overrideCount === 0, onClick: () => { void commitSettings({ reset: true }); }, children: "Reset all settings" }),
+                }),
+              ),
+            );
             return sections;
           },
         });
@@ -1919,9 +1018,7 @@ export default Plugin.define({
     if (shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
       cancelAutoUpdateCheck = scheduleAutoUpdateCheck({
         shouldCheck: () => shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now()),
-        run: () => {
-          void runCheckForUpdates({ manual: false });
-        },
+        run: () => { void runCheckForUpdates({ manual: false }); },
         isDisposed: () => ctx.signal.aborted,
       });
     }
@@ -1931,12 +1028,10 @@ export default Plugin.define({
         cancelAutoUpdateCheck();
         cancelAutoUpdateCheck = undefined;
       }
-      updateGuiState((draft) => {
-        draft.tokenDraft = "";
-        draft.portDraft = "";
-      });
-      stopSettingsSubscription();
-      stopSubscription();
+      updateGuiState((draft) => { draft.tokenDraft = ""; draft.portDraft = ""; });
+      callStop(stopActiveSettingsSubscription);
+      activeSettingsConnection = undefined;
+      callStop(stopActiveSubscription);
     };
   },
 });
