@@ -2524,7 +2524,7 @@ var gui_default = import_gui.Plugin.define({
         if (!opened) {
           await ctx.dialogs.alert({
             title,
-            description: res.summary
+            description: markdown
           });
         }
       } catch (err) {
@@ -2721,6 +2721,25 @@ var gui_default = import_gui.Plugin.define({
             requiresRefresh: event.requiresRefresh
           });
         },
+        onStateChanged: (block) => {
+          if (subController.signal.aborted)
+            return;
+          const now = Date.now();
+          const previousBlock = guiState.blocks?.[conn.serverId];
+          const wasBlocked = isBlockActive(previousBlock, now);
+          const transition = formatBlockTransitionNotice(previousBlock, block, now);
+          applyServerBlock(conn.serverId, block);
+          if (transition) {
+            ctx.toast.show({
+              title: transition.title,
+              description: transition.message,
+              variant: transition.transition === "blocked" ? block.kind === "tos_disabled" ? "error" : "default" : "success"
+            });
+          }
+          if (wasBlocked && !isBlockActive(block, now) && isQuotaPillEnabled()) {
+            bumpRefreshTick();
+          }
+        },
         onSessionReset: (payload) => {
           if (subController.signal.aborted)
             return;
@@ -2916,24 +2935,6 @@ var gui_default = import_gui.Plugin.define({
             return;
           quotaSeq.next();
           applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
-        },
-        onStateChanged: (block) => {
-          if (subController.signal.aborted)
-            return;
-          const previousBlock = guiState.blocks?.[conn.serverId];
-          const wasBlocked = isBlockActive(previousBlock, Date.now());
-          const transition = formatBlockTransitionNotice(previousBlock, block, Date.now());
-          applyServerBlock(conn.serverId, block);
-          if (transition) {
-            ctx.toast.show({
-              title: transition.title,
-              description: transition.message,
-              variant: transition.transition === "blocked" ? "default" : "success"
-            });
-          }
-          if (block.kind === "none" && wasBlocked) {
-            bumpRefreshTick();
-          }
         }
       });
       const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
@@ -3052,7 +3053,8 @@ var gui_default = import_gui.Plugin.define({
       render() {
         const ui = ctx.ui;
         if (!ui?.SettingsLayout || !ui?.SettingsSection || !ui?.SettingsRow) {
-          return;
+          const notice = "Antigravity settings require a newer OpenCode Desktop version.";
+          return ui?.Markdown ? import_solid_js.createComponent(ui.Markdown, { text: notice }) : notice;
         }
         if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
           fetchSettings(undefined, { silent: false });
