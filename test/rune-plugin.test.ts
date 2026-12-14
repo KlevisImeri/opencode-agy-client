@@ -25,6 +25,12 @@ function readTomlString(text: string, key: string): string | null {
   return match === null ? null : match[1];
 }
 
+function readTomlArray(text: string, key: string): string[] | null {
+  const match = new RegExp(`^${key}[ \t]*=[ \t]*\\[([^\\]]*)\\]`, "m").exec(text);
+  if (match === null) return null;
+  return [...match[1].matchAll(/"([^"]*)"/g)].map((entry) => entry[1]);
+}
+
 function settingsSearchEntries(manifest: string) {
   return manifest
     .split("[[settings_search]]")
@@ -49,18 +55,17 @@ describe("Rune plugin manifest", () => {
     expect(readTomlString(manifest, "name")).toBe("Antigravity");
   });
 
-  test("declares every settings search entry from helpers.js", () => {
+  test("declares the schema hint and server-write capability", () => {
+    expect(manifest.split(/\r?\n/, 1)[0]).toBe("#:schema ../plugin.schema.json");
+    expect(readTomlArray(manifest, "capabilities")).toEqual(["server-write"]);
+  });
+
+  test("declares unique settings search entries for the settings page", () => {
     const entries = settingsSearchEntries(manifest);
     expect(entries).toHaveLength(18);
-    expect(entries).toEqual(
-      helpers.AGY_SETTINGS_SEARCH_ENTRIES.map((entry: any) => ({
-        id: entry.id,
-        page: "antigravity",
-        title: entry.title,
-        description: entry.description,
-        keywords: entry.keywords,
-      })),
-    );
+    expect(entries.filter((entry) => entry.page !== "antigravity")).toEqual([]);
+    expect(new Set(entries.map((entry) => entry.id)).size).toBe(18);
+    expect(entries[0].id).toBe("antigravity");
   });
 
   test("ships a currentColor icon without scripts or ids", () => {
@@ -334,19 +339,20 @@ describe("Rune helper units", () => {
     expect(helpers.AGY_RPC_EVENT_TYPES.sessionReset).toBe(helpers.SESSION_RESET_EVENT);
   });
 
-  test("formatBlockAlert prefers the block message and falls back per block kind", () => {
-    expect(helpers.formatBlockAlert({ kind: "cooldown", message: "  Antigravity cooldown active.\nRetry later.  " })).toBe(
-      "Antigravity cooldown active. Retry later.",
-    );
-    expect(helpers.formatBlockAlert({ kind: "tos_disabled" })).toBe(
-      "Antigravity access is disabled on this account for a Terms of Service violation.",
-    );
-    expect(helpers.formatBlockAlert({ kind: "cooldown" })).toBe("Antigravity cooldown active.");
-    expect(helpers.formatBlockAlert({ kind: "cooldown", untilMs: NOW + 90_000 }, NOW)).toBe(
-      "Antigravity cooldown active · 2m.",
-    );
-    expect(helpers.formatBlockAlert({ kind: "none" })).toBe("");
-    expect(helpers.formatBlockAlert(undefined)).toBe("");
+  test("findAgyPluginInfo unwraps { location, data } plugin list responses", () => {
+    const entry = { id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } };
+    expect(helpers.findAgyPluginInfo({ location: { directory: "C:\\ws" }, data: [entry] })).toEqual({
+      kind: "package",
+      target: "opencode-agy-client",
+      outdated: false,
+    });
+    expect(helpers.findAgyPluginInfo({ data: { location: { directory: "C:\\ws" }, data: [entry] } })).toEqual({
+      kind: "package",
+      target: "opencode-agy-client",
+      outdated: false,
+    });
+    expect(helpers.findAgyPluginInfo([entry])).toEqual({ kind: "package", target: "opencode-agy-client", outdated: false });
+    expect(helpers.findAgyPluginInfo(undefined)).toEqual({ kind: "not_found" });
   });
 
   test("formatBlockTransitionNotice reports only real block start and clear transitions", () => {
@@ -648,20 +654,17 @@ function rpcOutput(output: unknown) {
   return { ok: true, json: { output } };
 }
 
-async function flushMicrotasks(times = 12) {
+async function flushMicrotasks(times = 50) {
   for (let i = 0; i < times; i += 1) await Promise.resolve();
 }
 
 function createRuneHarness(
   options: {
     confirmResult?: boolean;
-    uiCode?: boolean;
     pluginList?: any[];
     checkedPluginList?: any[];
     copyThrows?: boolean;
-    toastShow?: boolean;
     updateResult?: boolean;
-    uiNative?: boolean;
   } = {},
 ) {
   const confirmResult = options.confirmResult !== false;
@@ -683,7 +686,7 @@ function createRuneHarness(
   const taskHandles: { cancelled: boolean; cancel: () => void }[] = [];
   const taskWaits: number[] = [];
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
-  const pluginCalls: string[] = [];
+  const requestCalls: { method: string; path: string; body: any }[] = [];
   const sessions: { routed: any; byId: Map<string, any> } = { routed: undefined, byId: new Map() };
   let disposingHandler: (() => void) | undefined;
   let connectedHandler: ((connected: boolean) => void) | undefined;
@@ -778,8 +781,21 @@ function createRuneHarness(
         const handler = rpcHandlers.get(method);
         return handler ? await handler(input, opts) : rpcOutput({});
       },
-      async RequestAsync() {
-        throw new Error("RequestAsync is unused when RpcAsync exists");
+      async RequestAsync(method: string, path: string, body: any) {
+        requestCalls.push({ method, path, body });
+        const location = { directory: "C:\\ws" };
+        if (method === "POST" && path.startsWith("/api/plugin/check")) {
+          return { ok: true, json: { location, data: options.checkedPluginList ?? [] } };
+        }
+        if (method === "POST" && path.startsWith("/api/plugin/update")) {
+          return options.updateResult === false
+            ? { ok: false, status: 500, json: {}, error: "" }
+            : { ok: true, json: { location } };
+        }
+        if (method === "GET" && path.startsWith("/api/plugin")) {
+          return { ok: true, json: { location, data: options.pluginList ?? [] } };
+        }
+        throw new Error(`unexpected RequestAsync ${method} ${path}`);
       },
       EncodeUri(value: string) {
         return encodeURIComponent(value);
@@ -825,41 +841,29 @@ function createRuneHarness(
         return storeApis.get(name);
       },
     },
-    Toast: options.toastShow === true
-      ? {
-          Success(...args: any[]) {
-            toasts.push({ level: "success", args });
+    Toast: {
+      Success(...args: any[]) {
+        toasts.push({ level: "success", args });
+      },
+      Error(...args: any[]) {
+        toasts.push({ level: "error", args });
+      },
+      Info(...args: any[]) {
+        toasts.push({ level: "info", args });
+      },
+      Show(spec: any) {
+        const handle = {
+          spec,
+          dismissed: false,
+          Dismiss() {
+            handle.dismissed = true;
           },
-          Error(...args: any[]) {
-            toasts.push({ level: "error", args });
-          },
-          Info(...args: any[]) {
-            toasts.push({ level: "info", args });
-          },
-          Show(spec: any) {
-            const handle = {
-              spec,
-              dismissed: false,
-              Dismiss() {
-                handle.dismissed = true;
-              },
-              Update(_next: any) {},
-            };
-            toastShows.push(handle);
-            return handle;
-          },
-        }
-      : {
-          Success(...args: any[]) {
-            toasts.push({ level: "success", args });
-          },
-          Error(...args: any[]) {
-            toasts.push({ level: "error", args });
-          },
-          Info(...args: any[]) {
-            toasts.push({ level: "info", args });
-          },
-        },
+          Update(_next: any) {},
+        };
+        toastShows.push(handle);
+        return handle;
+      },
+    },
     Dialog: {
       async ConfirmAsync(input: any) {
         confirmCalls.push(input);
@@ -885,20 +889,6 @@ function createRuneHarness(
         copied.push(text);
       },
     },
-    Plugins: {
-      async ListAsync(_directory: any) {
-        pluginCalls.push("list");
-        return options.pluginList ?? [];
-      },
-      async CheckUpdatesAsync(_target: any) {
-        pluginCalls.push("check");
-        return options.checkedPluginList ?? [];
-      },
-      async UpdateAsync(_targets: any) {
-        pluginCalls.push("update");
-        return options.updateResult !== false;
-      },
-    },
   };
 
   const ui: Record<string, any> = {
@@ -917,12 +907,11 @@ function createRuneHarness(
     code: (props: any) => makeNode("code", props),
     icon: (name: string, props: any = {}) => makeNode("icon", { ...props, name }),
     divider: (props: any) => makeNode("divider", props),
+    badge: (props: any) => makeNode("badge", props),
+    progressCircle: (props: any) => makeNode("progressCircle", props),
+    each: (items: any[], _key: (item: any, index: number) => string, _version: (item: any, index: number) => string, render: (item: any, index: number) => any) =>
+      items.map((item, index) => render(item, index)),
   };
-  if (options.uiCode === false) delete ui.code;
-  if (options.uiNative === true) {
-    ui.badge = (props: any) => makeNode("badge", props);
-    ui.progressCircle = (props: any) => makeNode("progressCircle", props);
-  }
 
   const view = {
     Handler: (fn: any) => fn,
@@ -979,7 +968,7 @@ function createRuneHarness(
     rpcHandlers,
     toasts,
     toastShows,
-    pluginCalls,
+    requestCalls,
     dialogOpens,
     confirmCalls,
     copied,
@@ -1050,12 +1039,45 @@ describe("Rune host runtime", () => {
     expect(page.id).toBe("antigravity");
     expect(page.title).toBe("Antigravity");
     expect(page.icon).toBe("antigravity");
-    expect(page.entries).toHaveLength(18);
+    expect(page.entries).toBeUndefined();
 
     const titles = collectNodes(page.render(harness.view))
       .filter((node) => node.type === "settingsList")
       .map((node) => node.props.title);
     expect(titles).toEqual(SECTION_TITLES);
+  });
+
+  test("settings rows use the manifest settings_search ids", async () => {
+    const harness = await bootWithSettings();
+    const manifestIds = settingsSearchEntries(readFileSync(path.join(runeDir, "plugin.toml"), "utf8"))
+      .filter((entry) => entry.id !== "antigravity")
+      .map((entry) => entry.id)
+      .sort();
+    const renderedIds = collectNodes(harness.settingsPages[0].render(harness.view))
+      .filter((node) => node.type === "settingsRow" && typeof node.props.id === "string")
+      .map((node) => node.props.id)
+      .sort();
+    expect(renderedIds).toEqual(manifestIds);
+  });
+
+  test("settings MCP rows render through ui.each for both scopes", async () => {
+    const harness = await bootWithSettings({
+      availableMcpServers: [
+        {
+          name: "fs",
+          type: "local",
+          status: "connected",
+          codeModeEligible: true,
+          forwardEligible: true,
+          disabled: false,
+          codemode: true,
+        },
+      ],
+    });
+    const rows = collectNodes(harness.settingsPages[0].render(harness.view)).filter(
+      (node) => node.type === "settingsRow" && typeof node.props.key === "string" && node.props.key.startsWith("agy-mcp-"),
+    );
+    expect(rows.map((node) => node.props.key)).toEqual(["agy-mcp-codeMode-fs", "agy-mcp-mcpForward-fs"]);
   });
 
   test("settings switches mutate through updateSettings", async () => {
@@ -1316,7 +1338,7 @@ describe("Rune host runtime", () => {
     expect(harness.copied).toEqual([]);
   });
 
-  test("the automatic update check names the command that installs the update", async () => {
+  test("the automatic update check requests the plugin list and update status", async () => {
     const harness = createRuneHarness({
       pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
       checkedPluginList: [
@@ -1335,13 +1357,18 @@ describe("Rune host runtime", () => {
     autoCheck.run();
     await flushMicrotasks();
 
-    expect(harness.toasts.at(-1)).toEqual({
-      level: "info",
-      args: [
-        "Antigravity Update Available",
-        "An update is available for opencode-agy-client (current: 9.9.9). Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
-      ],
+    expect(harness.requestCalls).toEqual([
+      { method: "GET", path: "/api/plugin", body: undefined },
+      { method: "POST", path: "/api/plugin/check", body: { target: "opencode-agy-client" } },
+    ]);
+    expect(harness.toastShows).toHaveLength(1);
+    expect(harness.toastShows[0].spec).toMatchObject({
+      title: "Antigravity Update Available",
+      description: "An update is available for opencode-agy-client (current: 9.9.9).",
+      variant: "default",
+      duration: 10,
     });
+    expect(harness.toastShows[0].spec.actions[0]).toMatchObject({ label: "Install update", variant: "primary" });
   });
 
   test("automatic update checks follow the effective setting and keep the stored preference in sync", async () => {
@@ -1369,7 +1396,7 @@ describe("Rune host runtime", () => {
     const autoCheckTask = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
     autoCheckTask.run();
     await flushMicrotasks();
-    expect(harness.pluginCalls).toEqual([]);
+    expect(harness.requestCalls).toEqual([]);
 
     harness.commands.find((command) => command.id === "update.auto").run();
     await flushMicrotasks();
@@ -1378,7 +1405,7 @@ describe("Rune host runtime", () => {
 
     autoCheckTask.run();
     await flushMicrotasks();
-    expect(harness.pluginCalls).toEqual(["list", "check"]);
+    expect(harness.requestCalls.map((call) => call.path)).toEqual(["/api/plugin", "/api/plugin/check"]);
 
     const pendingSnapshot = createRuneHarness();
     pendingSnapshot.rpcHandlers.set("getSettings", () => new Promise(() => {}));
@@ -1429,7 +1456,6 @@ describe("Rune host runtime", () => {
 
   test("the background update notice offers a clickable install action with a persistent loading toast", async () => {
     const harness = createRuneHarness({
-      toastShow: true,
       pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
       checkedPluginList: [
         {
@@ -1467,7 +1493,12 @@ describe("Rune host runtime", () => {
     });
     await flushMicrotasks();
 
-    expect(harness.pluginCalls).toEqual(["list", "check", "update"]);
+    expect(harness.requestCalls.map((call) => call.path)).toEqual([
+      "/api/plugin",
+      "/api/plugin/check",
+      "/api/plugin/update",
+    ]);
+    expect(harness.requestCalls[2].body).toEqual({ targets: ["opencode-agy-client"] });
     expect(harness.toastShows[1].dismissed).toBe(true);
     expect(harness.toasts.at(-1)).toEqual({
       level: "success",
@@ -1486,7 +1517,6 @@ describe("Rune host runtime", () => {
 
   test("a failed manual install reports an error and dismisses the loading toast", async () => {
     const harness = createRuneHarness({
-      toastShow: true,
       updateResult: false,
       pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
       checkedPluginList: [
@@ -1511,6 +1541,28 @@ describe("Rune host runtime", () => {
       level: "error",
       args: ["Antigravity Updates", "The update did not install. Check the server's plugin list and try again."],
     });
+  });
+
+  test("plugin update checks pass the routed session directory", async () => {
+    const harness = createRuneHarness({
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        { id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "1.0.0" } },
+      ],
+    });
+    harness.sessions.routed = { id: "s4", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s4", harness.sessions.routed);
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    harness.commands.find((command) => command.id === "update.check").run();
+    await flushMicrotasks();
+
+    expect(harness.requestCalls.map((call) => call.path)).toEqual([
+      "/api/plugin?location%5Bdirectory%5D=C%3A%5Cws",
+      "/api/plugin/check?location%5Bdirectory%5D=C%3A%5Cws",
+    ]);
   });
 
   test("Reset all confirms through the dialog and calls resetSettings", async () => {
@@ -1642,7 +1694,7 @@ describe("Rune host runtime", () => {
     expect(pill.renderMenu(harness.view, { sessionId: "s2" })).not.toBeNull();
   });
 
-  test("ComposerPill renderMenu renders quota and alert info rows with clickable action rows", async () => {
+  test("ComposerPill renderMenu renders quota and alert rows with clickable action rows", async () => {
     const harness = createRuneHarness();
     harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
     harness.rpcHandlers.set("quota", async () =>
@@ -1660,11 +1712,14 @@ describe("Rune host runtime", () => {
 
     const bucketRow = findByKey(menu, "agy-pill-row-bucket-0");
     expect(bucketRow.props).toMatchObject({ w: "full", align: "center", justify: "between", px: 8, py: 4 });
+    const circle = collectNodes(bucketRow).find((node) => node.type === "progressCircle");
+    expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "status-success" });
+    expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
     const bucketTexts = collectNodes(bucketRow).filter((node) => node.type === "text");
     expect(bucketTexts.map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "82%"]);
+    expect(bucketTexts[0].props).toMatchObject({ size: 11, truncate: true, grow: 1 });
     expect(bucketTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "status-success" });
-    const bucketIcon = collectNodes(bucketRow).find((node) => node.type === "icon");
-    expect(bucketIcon?.props).toMatchObject({ name: "status", size: 13, tone: "success" });
+    expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
 
     const menuTexts = collectNodes(menu)
       .filter((node) => node.type === "text")
@@ -1695,43 +1750,9 @@ describe("Rune host runtime", () => {
       untilMs: NOW + 45000,
       message: "Antigravity cooldown active.",
     });
-    const alertMenu = pill.renderMenu(harness.view, { sessionId: "s2" });
-    const alertRow = findByKey(alertMenu, "agy-pill-row-alert");
-    const alertTexts = collectNodes(alertRow).filter((node) => node.type === "text");
-    expect(alertTexts.map((node) => node.props.text)).toEqual(["Antigravity cooldown active.", "paused \u00b7 45s"]);
-    expect(alertTexts[1].props.color).toBe("status-warning");
-    const alertIcon = collectNodes(alertRow).find((node) => node.type === "icon");
-    expect(alertIcon?.props).toMatchObject({ name: "warning", tone: "warning" });
-  });
-
-  test("ComposerPill renderMenu uses native progress circles and alert badges when the host provides them", async () => {
-    const harness = createRuneHarness({ uiNative: true });
-    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
-    );
-    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
-    harness.sessions.byId.set("s2", harness.sessions.routed);
-    harness.boot();
-    await flushMicrotasks();
-
-    const pill = harness.composerPills[0];
-    const bucketRow = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-row-bucket-0");
-    const circle = collectNodes(bucketRow).find((node) => node.type === "progressCircle");
-    expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "status-success" });
-    expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
-    const bucketTexts = collectNodes(bucketRow).filter((node) => node.type === "text");
-    expect(bucketTexts.map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "82%"]);
-    expect(bucketTexts[0].props).toMatchObject({ size: 11, truncate: true, grow: 1 });
-    expect(bucketTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "status-success" });
-    expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
-
-    harness.emit("rpc.agy-client.state_changed", {
-      kind: "cooldown",
-      untilMs: NOW + 45000,
-      message: "Antigravity cooldown active.",
-    });
     const alertRow = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-row-alert");
+    const alertTexts = collectNodes(alertRow).filter((node) => node.type === "text");
+    expect(alertTexts.map((node) => node.props.text)).toEqual(["Antigravity cooldown active."]);
     const badge = collectNodes(alertRow).find((node) => node.type === "badge");
     expect(badge?.props).toEqual({ text: "paused · 45s" });
     expect(collectNodes(alertRow).some((node) => node.type === "progressCircle")).toBe(false);
@@ -1882,30 +1903,17 @@ describe("Rune host runtime", () => {
     findByKey(quotaTree, "agy-quota-dialog-copy").props.onPress();
     expect(harness.copied.at(-1)).toBe("Gemini  ████░░░░░░   40%");
     expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Copied Antigravity quota"] });
-
-    delete harness.ui.code;
-    const fallbackTree = quotaDialog.render(harness.view, { data: { text: "fallback text" } });
-    const fallbackText = collectNodes(fallbackTree).find((node) => node.type === "text");
-    expect(fallbackText?.props.text).toBe("fallback text");
   });
 
-  test("ctx.Disposing cancels task handles and disconnects signals", async () => {
+  test("ctx.Disposing cancels task handles without manual signal bookkeeping", async () => {
     const harness = await bootWithSettings();
     expect(harness.taskHandles).toHaveLength(2);
     expect(harness.taskWaits).toEqual([300]);
-    expect(harness.disconnected).toEqual([]);
 
     harness.dispose();
 
     expect(harness.taskHandles.every((handle) => handle.cancelled)).toBe(true);
-    expect(harness.disconnected).toEqual([
-      "rpc.agy-client.settings_changed",
-      "rpc.agy-client.quota_updated",
-      "rpc.agy-client.state_changed",
-      "rpc.agy-client.session_reset",
-      "connected",
-      "routed-changed",
-    ]);
+    expect(harness.disconnected).toEqual([]);
 
     const fires = harness.signalFires();
     harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
