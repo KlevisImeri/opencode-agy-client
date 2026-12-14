@@ -114,6 +114,7 @@ import {
   scrubUnknownValue,
   serializeCappedToolInput,
   stepsSignature,
+  toOpenCodeTodos,
   truncateToolOutput,
   unwrapLazyMcpToolCall,
   type NormalizedStep,
@@ -144,6 +145,7 @@ export {
   formatStatusPlain,
   mapAcpStopReason,
   normalizeToolDisplayName,
+  toOpenCodeTodos,
   toUpstreamApiCallError,
   unwrapLazyMcpToolCall,
   type AgyStatusSnapshot,
@@ -287,6 +289,9 @@ interface AgyBridgeOptions {
   readonly isWebsearchDisabled?: () => boolean;
   readonly refreshWebsearchDisabled?: () => Promise<boolean>;
   readonly needsWebsearchRefresh?: () => boolean;
+  readonly isTodoToolEnabled?: () => boolean;
+  readonly refreshTodoToolEnabled?: () => Promise<boolean>;
+  readonly needsTodoToolRefresh?: () => boolean;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
   readonly skills?: boolean;
@@ -4994,11 +4999,14 @@ export class AgySessionBridge {
     s.lastSteps = steps;
     s.lastStepsSignature = sig;
 
-    const callId = explicitCallId || `steps_${++turn.partSeq}`;
+    const useTodoWrite = this.bridgeOptions.isTodoToolEnabled?.() === true;
+    const callId = explicitCallId || `${useTodoWrite ? "todowrite" : "steps"}_${++turn.partSeq}`;
     const title = formatStepsTitle(steps);
     const checklist = formatStepsChecklist(steps);
+    const todos = useTodoWrite ? toOpenCodeTodos(steps) : undefined;
+    const toolName = useTodoWrite ? "todowrite" : "steps";
     const jsonInput = serializeCappedToolInput(
-      { summary: title, steps },
+      todos === undefined ? { description: title, steps } : { todos },
       { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS },
     );
     const acpMeta = { [ACP_PROVIDER_ID]: { acp: true } };
@@ -5006,15 +5014,15 @@ export class AgySessionBridge {
     turn.hasStreamedContent = true;
     this.closeOpenBlocks(turn);
     turn.trimNextTextLeadingNewlines = true;
-    this.emitPart(turn, { type: "tool-input-start", id: callId, toolName: "steps", providerExecuted: true, dynamic: true, title });
+    this.emitPart(turn, { type: "tool-input-start", id: callId, toolName, providerExecuted: true, dynamic: true, title });
     this.emitPart(turn, { type: "tool-input-delta", id: callId, delta: jsonInput });
     this.emitPart(turn, { type: "tool-input-end", id: callId });
-    this.emitPart(turn, { type: "tool-call", toolCallId: callId, toolName: "steps", input: jsonInput, providerExecuted: true, dynamic: true, providerMetadata: acpMeta });
+    this.emitPart(turn, { type: "tool-call", toolCallId: callId, toolName, input: jsonInput, providerExecuted: true, dynamic: true, providerMetadata: acpMeta });
     this.emitPart(turn, {
       type: "tool-result",
       toolCallId: callId,
-      toolName: "steps",
-      result: checklist,
+      toolName,
+      result: todos === undefined ? checklist : { todos },
       isError: false,
       dynamic: true,
       providerMetadata: acpMeta,
@@ -5421,6 +5429,9 @@ export class AgySessionBridge {
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
         if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) {
           await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
+        }
+        if (bridge.bridgeOptions.needsTodoToolRefresh?.() === true) {
+          await bridge.bridgeOptions.refreshTodoToolEnabled?.().catch(() => {});
         }
 
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;

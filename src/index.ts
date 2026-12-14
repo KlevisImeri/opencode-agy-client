@@ -280,6 +280,33 @@ export default Plugin.define({
       });
       return websearchProbePromise;
     };
+    let todoToolEnabled = false;
+    let todoToolProbedAfterSetup = false;
+    let todoToolProbePromise: Promise<boolean> | undefined;
+    const probeTodoToolEnabled = async (): Promise<boolean> => {
+      if (stopped) return todoToolEnabled;
+      if (todoToolProbePromise) return todoToolProbePromise;
+      todoToolProbePromise = (async () => {
+        const toolApi = (ctx as unknown as { readonly tool?: { readonly list?: () => unknown } }).tool;
+        if (typeof toolApi?.list !== "function") return todoToolEnabled;
+        const raw = await Promise.resolve(toolApi.list()).catch(() => undefined);
+        const data =
+          raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { readonly data?: unknown }).data : undefined;
+        const list = Array.isArray(raw) ? raw : Array.isArray(data) ? data : undefined;
+        if (list === undefined) return todoToolEnabled;
+        todoToolEnabled = list.some(
+          (entry) =>
+            entry !== null &&
+            typeof entry === "object" &&
+            ((entry as { readonly id?: unknown }).id === "todowrite" || (entry as { readonly name?: unknown }).name === "todowrite"),
+        );
+        if (setupComplete) todoToolProbedAfterSetup = true;
+        return todoToolEnabled;
+      })().finally(() => {
+        todoToolProbePromise = undefined;
+      });
+      return todoToolProbePromise;
+    };
     const extractProviderID = (model: unknown): string | undefined => {
       if (typeof model === "string") {
         const trimmed = model.trim();
@@ -375,6 +402,9 @@ export default Plugin.define({
       isWebsearchDisabled: () => websearchDisabled,
       refreshWebsearchDisabled: probeWebsearchDisabled,
       needsWebsearchRefresh: () => setupComplete && !websearchProbedAfterSetup,
+      isTodoToolEnabled: () => todoToolEnabled,
+      refreshTodoToolEnabled: probeTodoToolEnabled,
+      needsTodoToolRefresh: () => setupComplete && !todoToolProbedAfterSetup,
       subagentBroker,
       subagentWarning,
       resolveSessionProviderID,
@@ -393,6 +423,7 @@ export default Plugin.define({
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
     });
     await bridge.refreshCodeModeWebsearchState().catch(() => {});
+    await probeTodoToolEnabled().catch(() => {});
 
     let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined;
     let appliedQuotaBridgeExplicitToken: string | undefined;
@@ -1125,6 +1156,7 @@ export default Plugin.define({
                 await subagentBroker?.handleEvent(evt).catch(() => {});
                 if (evt.type === "config.updated") {
                   await bridge.refreshCodeModeWebsearchState().catch(() => {});
+                  await probeTodoToolEnabled().catch(() => {});
                 }
                 continue;
               }
