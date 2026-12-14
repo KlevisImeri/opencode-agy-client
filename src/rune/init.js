@@ -27,7 +27,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const Dialog = ctx.GetService("Dialog");
     const Layout = ctx.GetService("Layout");
     const System = ctx.GetService("System");
-    const Plugins = ctx.GetService("Plugins");
     const Popover = ctx.GetService("Popover");
 
     const changed = ctx.CreateSignal();
@@ -38,7 +37,6 @@ module.exports = plugin.defineWindow((ctx) => {
     let disposed = false;
     let lastLoadedPort = -1;
     const tasks = [];
-    const connections = [];
 
     const state = {
         snapshot: undefined,
@@ -96,19 +94,9 @@ module.exports = plugin.defineWindow((ctx) => {
         return snapshot.effective.gui.quotaPill !== false;
     }
 
-    /**
-     * Calls one `agy-client` RPC method and returns its unwrapped output.
-     * Uses `Server.RpcAsync` when the host has it, else the same route over `RequestAsync`.
-     */
+    /** Calls one `agy-client` RPC method and returns its unwrapped output. */
     async function callAgyRpc(method, input, directory) {
-        let response;
-        if (typeof Server.RpcAsync === "function") {
-            response = await Server.RpcAsync(RPC_ID, method, input || {}, directory ? { directory: directory } : undefined);
-        } else {
-            let requestPath = "/api/rpc/" + RPC_ID + "/" + method;
-            if (directory) requestPath += "?location%5Bdirectory%5D=" + Server.EncodeUri(directory);
-            response = await Server.RequestAsync("POST", requestPath, { input: input || {} });
-        }
+        const response = await Server.RpcAsync(RPC_ID, method, input || {}, directory ? { directory: directory } : undefined);
         if (disposed) return undefined;
         return helpers.unwrapRpcPayload(method, response);
     }
@@ -395,43 +383,82 @@ module.exports = plugin.defineWindow((ctx) => {
         updatePrefs.Set(next);
     }
 
+    function pluginLocation(directory) {
+        return directory ? "?location%5Bdirectory%5D=" + Server.EncodeUri(directory) : "";
+    }
+
+    function pluginResponseError(response, fallback) {
+        let message = "";
+        if (helpers.isRecord(response)) {
+            if (helpers.isRecord(response.json) && typeof response.json.message === "string") {
+                message = response.json.message;
+            }
+            if (message === "" && typeof response.text === "string") message = helpers.normalizeSingleLine(response.text);
+            if (message === "" && typeof response.error === "string") message = response.error;
+        }
+        const error = { type: "rpc.plugin", message: message !== "" ? message : fallback };
+        if (helpers.isRecord(response) && typeof response.status === "number") error.status = response.status;
+        return error;
+    }
+
+    async function requestPluginList(directory) {
+        const response = await Server.RequestAsync("GET", "/api/plugin" + pluginLocation(directory));
+        if (!response || response.ok !== true) {
+            throw pluginResponseError(response, "The server's plugin list could not be loaded.");
+        }
+        return helpers.extractPluginList(helpers.isRecord(response.json) ? response.json : undefined);
+    }
+
+    async function requestPluginCheck(target, directory) {
+        const response = await Server.RequestAsync("POST", "/api/plugin/check" + pluginLocation(directory), {
+            target: target,
+        });
+        if (!response || response.ok !== true) {
+            throw pluginResponseError(response, "The server could not check for plugin updates.");
+        }
+        return helpers.extractPluginList(helpers.isRecord(response.json) ? response.json : undefined);
+    }
+
+    async function requestPluginUpdate(target, directory) {
+        const response = await Server.RequestAsync("POST", "/api/plugin/update" + pluginLocation(directory), {
+            targets: [target],
+        });
+        if (!response || response.ok !== true) {
+            throw pluginResponseError(
+                response,
+                "The update did not install. Check the server's plugin list and try again.",
+            );
+        }
+    }
+
     async function installPluginUpdate(target) {
         if (disposed || state.updateStatus === "updating") return;
         setUpdateStatus("updating");
-        let loadingToast;
-        if (typeof Toast.Show === "function") {
-            loadingToast = Toast.Show({
-                title: "Updating opencode-agy-client",
-                description: "Downloading and installing update...",
-                variant: "loading",
-                persistent: true,
-            });
-        } else {
-            Toast.Info("Updating opencode-agy-client", "Downloading and installing update...");
-        }
+        const loadingToast = Toast.Show({
+            title: "Updating opencode-agy-client",
+            description: "Downloading and installing update...",
+            variant: "loading",
+            persistent: true,
+        });
         try {
-            const updated = await Plugins.UpdateAsync([target]);
+            await requestPluginUpdate(target, sessionDirectory(routedSession()));
             if (disposed) return;
-            if (updated === true) {
-                state.updateAvailable = false;
-                Toast.Success(
-                    "Antigravity Updated",
-                    "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
-                );
-            } else {
-                Toast.Error("Antigravity Updates", "The update did not install. Check the server's plugin list and try again.");
-            }
+            state.updateAvailable = false;
+            Toast.Success(
+                "Antigravity Updated",
+                "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
+            );
         } catch (err) {
             if (!disposed) Toast.Error("Antigravity Updates", helpers.formatRpcError(err));
         } finally {
-            if (loadingToast && typeof loadingToast.Dismiss === "function") loadingToast.Dismiss();
+            loadingToast.Dismiss();
             setUpdateStatus("idle");
         }
     }
 
     async function performUpdateCheck(manual) {
         const directory = sessionDirectory(routedSession());
-        const listed = await Plugins.ListAsync(directory);
+        const listed = await requestPluginList(directory);
         if (disposed) return;
         const install = helpers.findAgyPluginInfo(listed);
         if (install.kind === "not_found") {
@@ -452,7 +479,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
 
-        const checked = await Plugins.CheckUpdatesAsync(install.target);
+        const checked = await requestPluginCheck(install.target, directory);
         if (disposed) return;
         const checkedInfo = helpers.findAgyPluginInfo(checked);
         const current = checkedInfo.kind === "package" ? checkedInfo : install;
@@ -466,25 +493,21 @@ module.exports = plugin.defineWindow((ctx) => {
         }
 
         if (!manual) {
-            if (typeof Toast.Show === "function") {
-                Toast.Show({
-                    title: "Antigravity Update Available",
-                    description: helpers.formatUpdateAvailableMessage(current.version),
-                    variant: "default",
-                    duration: 10,
-                    actions: [
-                        {
-                            label: "Install update",
-                            variant: "primary",
-                            run: () => {
-                                void installPluginUpdate(current.target);
-                            },
+            Toast.Show({
+                title: "Antigravity Update Available",
+                description: helpers.formatUpdateAvailableMessage(current.version),
+                variant: "default",
+                duration: 10,
+                actions: [
+                    {
+                        label: "Install update",
+                        variant: "primary",
+                        run: () => {
+                            void installPluginUpdate(current.target);
                         },
-                    ],
-                });
-            } else {
-                Toast.Info("Antigravity Update Available", helpers.formatUpdateAvailableHintMessage(current.version));
-            }
+                    },
+                ],
+            });
             return;
         }
 
@@ -540,6 +563,159 @@ module.exports = plugin.defineWindow((ctx) => {
                 onToggle(event.checked === true);
             }),
         });
+    }
+
+    const TOGGLE_ROWS = [
+        {
+            section: "desktop-tui",
+            id: "agy-gui-quota-pill",
+            title: "Desktop quota pill",
+            description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
+            label: "Desktop quota pill",
+            read: (effective) => effective.gui.quotaPill,
+            patch: (next) => ({ gui: { quotaPill: next } }),
+        },
+        {
+            section: "desktop-tui",
+            id: "agy-gui-commands",
+            title: "Desktop command palette actions",
+            description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
+            label: "Desktop command palette actions",
+            read: (effective) => effective.gui.commands,
+            patch: (next) => ({ gui: { commands: next } }),
+        },
+        {
+            section: "desktop-tui",
+            id: "agy-tui-quota-indicator",
+            title: "TUI quota badge",
+            description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
+            label: "TUI quota badge",
+            options: helpers.TUI_QUOTA_INDICATOR_OPTIONS,
+            read: (effective) => helpers.quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
+            patch: (value) => ({ tui: { quotaIndicator: helpers.selectValueToQuotaIndicator(value) } }),
+        },
+        {
+            section: "desktop-tui",
+            id: "agy-tui-sidebar",
+            title: "TUI sidebar quota panel",
+            description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
+            label: "TUI sidebar quota panel",
+            read: (effective) => effective.tui.sidebar,
+            patch: (next) => ({ tui: { sidebar: next } }),
+        },
+        {
+            section: "desktop-tui",
+            id: "agy-tui-commands",
+            title: "TUI command palette actions",
+            description: "Register Antigravity commands in the TUI command palette.",
+            label: "TUI command palette actions",
+            read: (effective) => effective.tui.commands,
+            patch: (next) => ({ tui: { commands: next } }),
+        },
+        {
+            section: "updates",
+            id: "agy-updates-auto-check",
+            title: "Automatic update checks",
+            description: "Check for opencode-agy-client npm package updates every 24 hours.",
+            label: "Automatic update checks",
+            read: (effective) => effective.updates.autoCheck,
+            patch: (next) => ({ updates: { autoCheck: next } }),
+        },
+        {
+            section: "bridges",
+            id: "agy-bridge-code-mode",
+            title: "Code Mode bridge",
+            description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
+            label: "Code Mode bridge",
+            read: (effective) => effective.codeMode.enabled,
+            patch: (next) => ({ codeMode: { enabled: next } }),
+        },
+        {
+            section: "bridges",
+            id: "agy-bridge-skills",
+            title: "Skills bridge",
+            description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
+            label: "Skills bridge",
+            read: (effective) => effective.skills,
+            patch: (next) => ({ skills: next }),
+        },
+        {
+            section: "bridges",
+            id: "agy-bridge-worktrees",
+            title: "Worktrees bridge",
+            description: "Expose the opencode-worktree MCP server for git worktree management.",
+            label: "Worktrees bridge",
+            read: (effective) => effective.worktrees,
+            patch: (next) => ({ worktrees: next }),
+        },
+        {
+            section: "bridges",
+            id: "agy-bridge-auth-method",
+            title: "Fallback authentication method",
+            description: "Authentication method passed to agy acp when no explicit account login is configured.",
+            label: "Fallback authentication method",
+            options: helpers.AUTH_METHOD_OPTIONS,
+            read: (effective) => effective.authMethod,
+            patch: (value) => ({ authMethod: value }),
+        },
+        {
+            section: "mcp-forward",
+            id: "agy-mcp-forward-enabled",
+            title: "Enable MCP forwarding",
+            description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
+            label: "Enable MCP forwarding",
+            read: (effective) => effective.mcpForward.enabled,
+            patch: (next) => ({ mcpForward: { enabled: next } }),
+        },
+        {
+            section: "quota-bridge",
+            id: "agy-quota-bridge-enabled",
+            title: "Enable local quota bridge",
+            description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
+            label: "Enable local quota bridge",
+            read: (effective) => effective.quotaBridge.enabled,
+            patch: (next) => ({ quotaBridge: { enabled: next } }),
+            message: (next) => (next ? "Local quota bridge enabled." : "Local quota bridge disabled."),
+        },
+    ];
+
+    function renderToggleRows(view, section, effective) {
+        const rows = [];
+        for (let i = 0; i < TOGGLE_ROWS.length; i += 1) {
+            const row = TOGGLE_ROWS[i];
+            if (row.section !== section) continue;
+            const control =
+                row.options !== undefined
+                    ? ui.select({
+                          key: row.id + "-select",
+                          label: row.label,
+                          options: row.options,
+                          value: row.read(effective),
+                          disabled: state.saving,
+                          onChange: view.Handler((event) => {
+                              void mutateSettings(row.patch(event.value));
+                          }),
+                      })
+                    : renderSwitch(view, row.id + "-switch", row.label, row.read(effective), state.saving, (next) => {
+                          void mutateSettings(row.patch(next), row.message ? row.message(next) : undefined);
+                      });
+            rows.push(ui.settingsRow({ id: row.id, title: row.title, description: row.description }, control));
+        }
+        return rows;
+    }
+
+    function renderMcpRows(view, serverRows, scope, allow, deny, patch) {
+        return ui.each(
+            serverRows,
+            (row) => "agy-mcp-" + scope + "-" + row.name,
+            (row) =>
+                [row.name, row.mode, row.description, row.available, row.eligible, state.saving].join("|"),
+            (row) =>
+                renderMcpRow(view, row, scope, (serverName, mode) => {
+                    const updated = helpers.applyMcpServerMode(allow, deny, serverName, mode);
+                    void mutateSettings(patch(updated));
+                }),
+        );
     }
 
     function renderMcpRow(view, row, scope, onMode) {
@@ -622,92 +798,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderDesktopTuiSection(view) {
         const effective = state.snapshot.effective;
-        const saving = state.saving;
         return ui.col({ key: "agy-section-desktop-tui", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Desktop & TUI" }, [
-                ui.settingsRow(
-                    {
-                        id: "agy-gui-quota-pill",
-                        title: "Desktop quota pill",
-                        description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
-                    },
-                    renderSwitch(view, "agy-gui-quota-pill-switch", "Desktop quota pill", effective.gui.quotaPill, saving, (next) => {
-                        void mutateSettings({ gui: { quotaPill: next } });
-                    }),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-gui-commands",
-                        title: "Desktop command palette actions",
-                        description:
-                            "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-gui-commands-switch",
-                        "Desktop command palette actions",
-                        effective.gui.commands,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ gui: { commands: next } });
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-tui-quota-indicator",
-                        title: "TUI quota badge",
-                        description:
-                            "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-                    },
-                    ui.select({
-                        key: "agy-tui-quota-indicator-select",
-                        label: "TUI quota badge",
-                        options: helpers.TUI_QUOTA_INDICATOR_OPTIONS,
-                        value: helpers.quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
-                        disabled: saving,
-                        onChange: view.Handler((event) => {
-                            void mutateSettings({
-                                tui: { quotaIndicator: helpers.selectValueToQuotaIndicator(event.value) },
-                            });
-                        }),
-                    }),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-tui-sidebar",
-                        title: "TUI sidebar quota panel",
-                        description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-tui-sidebar-switch",
-                        "TUI sidebar quota panel",
-                        effective.tui.sidebar,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ tui: { sidebar: next } });
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-tui-commands",
-                        title: "TUI command palette actions",
-                        description: "Register Antigravity commands in the TUI command palette.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-tui-commands-switch",
-                        "TUI command palette actions",
-                        effective.tui.commands,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ tui: { commands: next } });
-                        },
-                    ),
-                ),
-            ]),
+            ui.settingsList({ title: "Desktop & TUI" }, renderToggleRows(view, "desktop-tui", effective)),
             ui.text("UI changes apply immediately without restarting active sessions.", {
                 size: 12,
                 color: "text-weak",
@@ -719,25 +811,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderUpdatesSection(view) {
         const effective = state.snapshot.effective;
-        const saving = state.saving;
-        return ui.settingsList({ key: "agy-section-updates", title: "Updates" }, [
-            ui.settingsRow(
-                {
-                    id: "agy-updates-auto-check",
-                    title: "Automatic update checks",
-                    description: "Check for opencode-agy-client npm package updates every 24 hours.",
-                },
-                renderSwitch(
-                    view,
-                    "agy-updates-auto-check-switch",
-                    "Automatic update checks",
-                    effective.updates.autoCheck,
-                    saving,
-                    (next) => {
-                        void mutateSettings({ updates: { autoCheck: next } });
-                    },
-                ),
-            ),
+        const rows = renderToggleRows(view, "updates", effective);
+        rows.push(
             ui.settingsRow(
                 {
                     id: "agy-updates-check-now",
@@ -753,89 +828,20 @@ module.exports = plugin.defineWindow((ctx) => {
                     variant: state.updateAvailable ? "contrast" : "neutral",
                     size: "small",
                     loading: state.updateStatus !== "idle",
-                    disabled: saving && state.updateStatus === "idle",
+                    disabled: state.saving && state.updateStatus === "idle",
                     onPress: view.Handler(() => {
                         void runCheckForUpdates(true);
                     }),
                 }),
             ),
-        ]);
+        );
+        return ui.settingsList({ key: "agy-section-updates", title: "Updates" }, rows);
     }
 
     function renderBridgesSection(view) {
         const effective = state.snapshot.effective;
-        const saving = state.saving;
         return ui.col({ key: "agy-section-bridges", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Bridges & Authentication" }, [
-                ui.settingsRow(
-                    {
-                        id: "agy-bridge-code-mode",
-                        title: "Code Mode bridge",
-                        description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-bridge-code-mode-switch",
-                        "Code Mode bridge",
-                        effective.codeMode.enabled,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ codeMode: { enabled: next } });
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-bridge-skills",
-                        title: "Skills bridge",
-                        description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-bridge-skills-switch",
-                        "Skills bridge",
-                        effective.skills,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ skills: next });
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-bridge-worktrees",
-                        title: "Worktrees bridge",
-                        description: "Expose the opencode-worktree MCP server for git worktree management.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-bridge-worktrees-switch",
-                        "Worktrees bridge",
-                        effective.worktrees,
-                        saving,
-                        (next) => {
-                            void mutateSettings({ worktrees: next });
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-bridge-auth-method",
-                        title: "Fallback authentication method",
-                        description: "Authentication method passed to agy acp when no explicit account login is configured.",
-                    },
-                    ui.select({
-                        key: "agy-bridge-auth-method-select",
-                        label: "Fallback authentication method",
-                        options: helpers.AUTH_METHOD_OPTIONS,
-                        value: effective.authMethod,
-                        disabled: saving,
-                        onChange: view.Handler((event) => {
-                            void mutateSettings({ authMethod: event.value });
-                        }),
-                    }),
-                ),
-            ]),
+            ui.settingsList({ title: "Bridges & Authentication" }, renderToggleRows(view, "bridges", effective)),
             ui.text(
                 "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
                 { size: 12, color: "text-weak", wrap: true, px: 2 },
@@ -846,42 +852,33 @@ module.exports = plugin.defineWindow((ctx) => {
     function renderCodeModeSection(view) {
         const snapshot = state.snapshot;
         const effective = snapshot.effective;
-        const rows = helpers.buildMcpServerRows(
+        const serverRows = helpers.buildMcpServerRows(
             snapshot.availableMcpServers,
             effective.codeMode.mcpAllow,
             effective.codeMode.mcpDeny,
             "codeMode",
         );
-        const listRows = [];
-        if (rows.length === 0) {
+        const listRows = [
+            ui.settingsRow({
+                id: "agy-codemode-mcp",
+                title: serverRows.length === 0 ? "No OpenCode MCP servers detected" : "Code Mode MCP allowlist & denylist",
+                description:
+                    serverRows.length === 0
+                        ? "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode."
+                        : "Select Allow, Deny, or Default for each OpenCode MCP server.",
+            }),
+        ];
+        if (serverRows.length > 0) {
             listRows.push(
-                ui.settingsRow({
-                    id: "agy-codemode-mcp",
-                    title: "No OpenCode MCP servers detected",
-                    description: "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode.",
-                }),
+                ...renderMcpRows(
+                    view,
+                    serverRows,
+                    "codeMode",
+                    effective.codeMode.mcpAllow,
+                    effective.codeMode.mcpDeny,
+                    (updated) => ({ codeMode: { mcpAllow: updated.allow, mcpDeny: updated.deny } }),
+                ),
             );
-        } else {
-            listRows.push(
-                ui.settingsRow({
-                    id: "agy-codemode-mcp",
-                    title: "Code Mode MCP allowlist & denylist",
-                    description: "Select Allow, Deny, or Default for each OpenCode MCP server.",
-                }),
-            );
-            for (let i = 0; i < rows.length; i += 1) {
-                listRows.push(
-                    renderMcpRow(view, rows[i], "codeMode", (serverName, mode) => {
-                        const updated = helpers.applyMcpServerMode(
-                            effective.codeMode.mcpAllow,
-                            effective.codeMode.mcpDeny,
-                            serverName,
-                            mode,
-                        );
-                        void mutateSettings({ codeMode: { mcpAllow: updated.allow, mcpDeny: updated.deny } });
-                    }),
-                );
-            }
         }
         return ui.col({ key: "agy-section-code-mode", w: "full", gap: 8 }, [
             ui.settingsList({ title: "Code Mode MCP Access" }, listRows),
@@ -892,32 +889,14 @@ module.exports = plugin.defineWindow((ctx) => {
     function renderForwardSection(view) {
         const snapshot = state.snapshot;
         const effective = snapshot.effective;
-        const rows = helpers.buildMcpServerRows(
+        const serverRows = helpers.buildMcpServerRows(
             snapshot.availableMcpServers,
             effective.mcpForward.allow,
             effective.mcpForward.deny,
             "mcpForward",
         );
-        const listRows = [
-            ui.settingsRow(
-                {
-                    id: "agy-mcp-forward-enabled",
-                    title: "Enable MCP forwarding",
-                    description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
-                },
-                renderSwitch(
-                    view,
-                    "agy-mcp-forward-enabled-switch",
-                    "Enable MCP forwarding",
-                    effective.mcpForward.enabled,
-                    state.saving,
-                    (next) => {
-                        void mutateSettings({ mcpForward: { enabled: next } });
-                    },
-                ),
-            ),
-        ];
-        if (rows.length === 0) {
+        const listRows = renderToggleRows(view, "mcp-forward", effective);
+        if (serverRows.length === 0) {
             listRows.push(
                 ui.settingsRow({
                     key: "agy-mcp-forward-empty",
@@ -926,19 +905,16 @@ module.exports = plugin.defineWindow((ctx) => {
                 }),
             );
         } else {
-            for (let i = 0; i < rows.length; i += 1) {
-                listRows.push(
-                    renderMcpRow(view, rows[i], "mcpForward", (serverName, mode) => {
-                        const updated = helpers.applyMcpServerMode(
-                            effective.mcpForward.allow,
-                            effective.mcpForward.deny,
-                            serverName,
-                            mode,
-                        );
-                        void mutateSettings({ mcpForward: { allow: updated.allow, deny: updated.deny } });
-                    }),
-                );
-            }
+            listRows.push(
+                ...renderMcpRows(
+                    view,
+                    serverRows,
+                    "mcpForward",
+                    effective.mcpForward.allow,
+                    effective.mcpForward.deny,
+                    (updated) => ({ mcpForward: { allow: updated.allow, deny: updated.deny } }),
+                ),
+            );
         }
         return ui.col({ key: "agy-section-forward", w: "full", gap: 8 }, [
             ui.settingsList({ title: "ACP MCP Forwarding" }, listRows),
@@ -1060,46 +1036,27 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderQuotaBridgeSection(view) {
         const snapshot = state.snapshot;
-        const effective = snapshot.effective;
+        const rows = renderToggleRows(view, "quota-bridge", snapshot.effective);
+        rows.push(
+            ui.settingsRow(
+                {
+                    id: "agy-quota-bridge-port",
+                    title: "Quota bridge port",
+                    description: helpers.describeQuotaBridgePort(snapshot.quotaBridgePort),
+                },
+                renderPortControl(view),
+            ),
+            ui.settingsRow(
+                {
+                    id: "agy-quota-bridge-token",
+                    title: "Quota bridge access token",
+                    description: helpers.describeQuotaBridgeToken(snapshot.quotaBridgeToken),
+                },
+                renderTokenControl(view),
+            ),
+        );
         return ui.col({ key: "agy-section-quota-bridge", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Quota Bridge" }, [
-                ui.settingsRow(
-                    {
-                        id: "agy-quota-bridge-enabled",
-                        title: "Enable local quota bridge",
-                        description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
-                    },
-                    renderSwitch(
-                        view,
-                        "agy-quota-bridge-enabled-switch",
-                        "Enable local quota bridge",
-                        effective.quotaBridge.enabled,
-                        state.saving,
-                        (next) => {
-                            void mutateSettings(
-                                { quotaBridge: { enabled: next } },
-                                next ? "Local quota bridge enabled." : "Local quota bridge disabled.",
-                            );
-                        },
-                    ),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-quota-bridge-port",
-                        title: "Quota bridge port",
-                        description: helpers.describeQuotaBridgePort(snapshot.quotaBridgePort),
-                    },
-                    renderPortControl(view),
-                ),
-                ui.settingsRow(
-                    {
-                        id: "agy-quota-bridge-token",
-                        title: "Quota bridge access token",
-                        description: helpers.describeQuotaBridgeToken(snapshot.quotaBridgeToken),
-                    },
-                    renderTokenControl(view),
-                ),
-            ]),
+            ui.settingsList({ title: "Quota Bridge" }, rows),
             ui.text("Quota bridge changes apply immediately without restarting active sessions.", {
                 size: 12,
                 color: "text-weak",
@@ -1222,7 +1179,6 @@ module.exports = plugin.defineWindow((ctx) => {
         title: "Antigravity",
         description: "Antigravity bridges, MCP access, and local quota bridge",
         icon: "antigravity",
-        entries: helpers.AGY_SETTINGS_SEARCH_ENTRIES,
         render: renderSettingsPage,
         renderActions: renderSettingsActions,
     });
@@ -1264,7 +1220,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderPillInfoRow(row) {
         const children =
-            typeof row.percent === "number" && typeof ui.progressCircle === "function"
+            typeof row.percent === "number"
                 ? [
                       ui.progressCircle({
                           percentage: row.percent,
@@ -1276,7 +1232,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   ]
                 : pillRowLead(row, 11);
         if (row.detail !== undefined) {
-            if (row.id === "alert" && typeof row.detail === "string" && row.detail !== "" && typeof ui.badge === "function") {
+            if (row.id === "alert" && typeof row.detail === "string" && row.detail !== "") {
                 children.push(ui.badge({ text: row.detail }));
             } else {
                 children.push(ui.text(row.detail, { size: 11, tabular: true, color: pillDetailColor(row.tone) }));
@@ -1306,7 +1262,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 cursor: "pointer",
                 hover: "surface-hover",
                 onPress: view.Handler(() => {
-                    if (Popover && typeof Popover.Close === "function") Popover.Close();
+                    Popover.Close();
                     row.run();
                 }),
             },
@@ -1378,77 +1334,65 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    ctx.AddCommand({
-        id: "status",
-        title: "Antigravity: Show status",
-        description: "Show Antigravity ACP bridge and session status",
-        keywords: "antigravity agy acp status",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void runStatus(false);
+    const COMMAND_ROWS = [
+        {
+            id: "status",
+            title: "Antigravity: Show status",
+            description: "Show Antigravity ACP bridge and session status",
+            keywords: "antigravity agy acp status",
+            run: () => runStatus(false),
         },
-    });
+        {
+            id: "status.verbose",
+            title: "Antigravity: Show verbose status",
+            description: "Show detailed Antigravity ACP diagnostics and session state",
+            keywords: "antigravity agy acp status verbose diagnostics",
+            run: () => runStatus(true),
+        },
+        {
+            id: "quota",
+            title: "Antigravity: Show quota",
+            description: "Fetch and display remaining Antigravity model quota",
+            keywords: "antigravity agy quota usage limits",
+            run: () => runQuota(),
+        },
+        {
+            id: "refresh",
+            title: "Antigravity: Refresh ACP session",
+            description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
+            keywords: "antigravity agy acp refresh reset restart",
+            run: () => runRefresh(),
+        },
+        {
+            id: "update.check",
+            title: "Antigravity: Check for updates",
+            description: "Check for opencode-agy-client updates and install if available",
+            keywords: "antigravity agy update upgrade version check",
+            run: () => runCheckForUpdates(true),
+        },
+        {
+            id: "update.auto",
+            title: "Antigravity: Toggle automatic update checks",
+            description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+            keywords: "antigravity agy update auto check toggle",
+            run: () => toggleAutoUpdateCheck(),
+        },
+    ];
 
-    ctx.AddCommand({
-        id: "status.verbose",
-        title: "Antigravity: Show verbose status",
-        description: "Show detailed Antigravity ACP diagnostics and session state",
-        keywords: "antigravity agy acp status verbose diagnostics",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void runStatus(true);
-        },
-    });
-
-    ctx.AddCommand({
-        id: "quota",
-        title: "Antigravity: Show quota",
-        description: "Fetch and display remaining Antigravity model quota",
-        keywords: "antigravity agy quota usage limits",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void runQuota();
-        },
-    });
-
-    ctx.AddCommand({
-        id: "refresh",
-        title: "Antigravity: Refresh ACP session",
-        description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
-        keywords: "antigravity agy acp refresh reset restart",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void runRefresh();
-        },
-    });
-
-    ctx.AddCommand({
-        id: "update.check",
-        title: "Antigravity: Check for updates",
-        description: "Check for opencode-agy-client updates and install if available",
-        keywords: "antigravity agy update upgrade version check",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void runCheckForUpdates(true);
-        },
-    });
-
-    ctx.AddCommand({
-        id: "update.auto",
-        title: "Antigravity: Toggle automatic update checks",
-        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
-        keywords: "antigravity agy update auto check toggle",
-        group: "Antigravity",
-        enabled: () => isCommandsEnabled(),
-        run: () => {
-            void toggleAutoUpdateCheck();
-        },
-    });
+    for (let i = 0; i < COMMAND_ROWS.length; i += 1) {
+        const row = COMMAND_ROWS[i];
+        ctx.AddCommand({
+            id: row.id,
+            title: row.title,
+            description: row.description,
+            keywords: row.keywords,
+            group: "Antigravity",
+            enabled: () => isCommandsEnabled(),
+            run: () => {
+                void row.run();
+            },
+        });
+    }
 
     function copyDialogText(text, title) {
         try {
@@ -1524,10 +1468,7 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (view, props) => {
             const data = helpers.isRecord(props.data) ? props.data : {};
             const text = typeof data.text === "string" ? data.text : "";
-            const body =
-                typeof ui.code === "function"
-                    ? ui.code({ content: text, language: "text", wrap: true })
-                    : ui.text(text, { size: 12, lineHeight: 18, mono: true, wrap: true, selectable: true });
+            const body = ui.code({ content: text, language: "text", wrap: true });
             return ui.col({ key: "agy-quota-dialog", w: "full", h: "full", gap: 12 }, [
                 ui.dialogHeader({ title: "Antigravity Quota", description: "Remaining Antigravity model quota" }),
                 ui.col({ key: "agy-quota-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 4 }, [
@@ -1558,95 +1499,83 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    connections.push(
-        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.settingsChanged).Connect((event) => {
-            if (disposed) return;
-            const parsed = helpers.parseSettingsChangedEvent(event.data);
-            if (!parsed) return;
-            applySnapshot(parsed);
-            fire();
-        }),
-    );
+    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.settingsChanged).Connect((event) => {
+        if (disposed) return;
+        const parsed = helpers.parseSettingsChangedEvent(event.data);
+        if (!parsed) return;
+        applySnapshot(parsed);
+        fire();
+    });
 
-    connections.push(
-        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.quotaUpdated).Connect((event) => {
-            if (disposed) return;
-            const payload = helpers.isRecord(event.data) ? event.data : undefined;
-            if (!payload || !Array.isArray(payload.entries)) return;
-            const updatedAt =
-                typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
-                    ? payload.updatedAt
-                    : System.Now();
-            applyQuota(
-                state.quotaSessionId,
-                helpers.parseQuotaEntries(payload.entries),
-                typeof payload.text === "string" ? payload.text : "",
-                updatedAt,
-            );
-        }),
-    );
+    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.quotaUpdated).Connect((event) => {
+        if (disposed) return;
+        const payload = helpers.isRecord(event.data) ? event.data : undefined;
+        if (!payload || !Array.isArray(payload.entries)) return;
+        const updatedAt =
+            typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
+                ? payload.updatedAt
+                : System.Now();
+        applyQuota(
+            state.quotaSessionId,
+            helpers.parseQuotaEntries(payload.entries),
+            typeof payload.text === "string" ? payload.text : "",
+            updatedAt,
+        );
+    });
 
-    connections.push(
-        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.stateChanged).Connect((event) => {
-            if (disposed) return;
-            const now = System.Now();
-            const nextBlock = helpers.parseBlockState(event.data);
-            if (!nextBlock) return;
-            const prevBlock = state.block;
-            applyBlock(nextBlock);
-            const notice = helpers.formatBlockTransitionNotice(prevBlock, nextBlock, now);
-            if (!notice) return;
-            if (notice.transition === "blocked") {
-                if (nextBlock.kind === "tos_disabled") Toast.Error(notice.title, notice.message);
-                else Toast.Info(notice.title, notice.message);
-                return;
-            }
-            Toast.Success(notice.title, notice.message);
-            void refreshQuota(true);
-        }),
-    );
+    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.stateChanged).Connect((event) => {
+        if (disposed) return;
+        const now = System.Now();
+        const nextBlock = helpers.parseBlockState(event.data);
+        if (!nextBlock) return;
+        const prevBlock = state.block;
+        applyBlock(nextBlock);
+        const notice = helpers.formatBlockTransitionNotice(prevBlock, nextBlock, now);
+        if (!notice) return;
+        if (notice.transition === "blocked") {
+            if (nextBlock.kind === "tos_disabled") Toast.Error(notice.title, notice.message);
+            else Toast.Info(notice.title, notice.message);
+            return;
+        }
+        Toast.Success(notice.title, notice.message);
+        void refreshQuota(true);
+    });
 
-    connections.push(
-        Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.sessionReset).Connect((event) => {
-            if (disposed) return;
-            const payload = helpers.isRecord(event.data) ? event.data : {};
-            const resetSessionId = typeof payload.sessionID === "string" ? payload.sessionID.trim() : "";
-            const session = routedSession();
-            const routedId = session ? session.id : "";
-            const targetsRouted = resetSessionId === "" || resetSessionId === routedId;
-            const targetsCached = resetSessionId !== "" && resetSessionId === state.quotaSessionId;
-            if (!targetsRouted && !targetsCached) return;
-            const blocked = helpers.isBlockActive(state.block, System.Now());
-            state.quotaEntries = [];
-            state.quotaText = "";
-            state.quotaUpdatedAt = 0;
-            state.quotaLoading = false;
-            if (!blocked) state.alert = "";
-            fire();
-            Toast.Info("Antigravity", "ACP session reset.");
-            if (session && targetsRouted && !blocked) void refreshQuota(true);
-        }),
-    );
+    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.sessionReset).Connect((event) => {
+        if (disposed) return;
+        const payload = helpers.isRecord(event.data) ? event.data : {};
+        const resetSessionId = typeof payload.sessionID === "string" ? payload.sessionID.trim() : "";
+        const session = routedSession();
+        const routedId = session ? session.id : "";
+        const targetsRouted = resetSessionId === "" || resetSessionId === routedId;
+        const targetsCached = resetSessionId !== "" && resetSessionId === state.quotaSessionId;
+        if (!targetsRouted && !targetsCached) return;
+        const blocked = helpers.isBlockActive(state.block, System.Now());
+        state.quotaEntries = [];
+        state.quotaText = "";
+        state.quotaUpdatedAt = 0;
+        state.quotaLoading = false;
+        if (!blocked) state.alert = "";
+        fire();
+        Toast.Info("Antigravity", "ACP session reset.");
+        if (session && targetsRouted && !blocked) void refreshQuota(true);
+    });
 
-    connections.push(
-        Server.Connected.Connect((connected) => {
-            const wasConnected = state.connected;
-            state.connected = connected === true;
-            fire();
-            if (!wasConnected && state.connected && !disposed) {
-                void loadSettings();
-                if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(true);
-            }
-        }),
-    );
+    Server.Connected.Connect((connected) => {
+        const wasConnected = state.connected;
+        state.connected = connected === true;
+        fire();
+        if (!wasConnected && state.connected && !disposed) {
+            void loadSettings();
+            if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(true);
+        }
+    });
 
-    connections.push(
-        Sessions.RoutedChanged.Connect(() => {
-            if (disposed) return;
-            fire();
-            void refreshQuota(false);
-        }),
-    );
+    Sessions.RoutedChanged.Connect(() => {
+        if (disposed) return;
+        fire();
+        void refreshQuota(false);
+    });
 
     void loadSettings();
     void refreshQuota(false);
@@ -1680,15 +1609,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.Disposing.Connect(() => {
         disposed = true;
-        for (let i = 0; i < tasks.length; i += 1) {
-            const handle = tasks[i];
-            if (handle && typeof handle.cancel === "function") handle.cancel();
-        }
+        for (let i = 0; i < tasks.length; i += 1) tasks[i].cancel();
         tasks.length = 0;
-        for (let i = 0; i < connections.length; i += 1) {
-            const connection = connections[i];
-            if (connection && typeof connection.Disconnect === "function") connection.Disconnect();
-        }
-        connections.length = 0;
     });
 });
