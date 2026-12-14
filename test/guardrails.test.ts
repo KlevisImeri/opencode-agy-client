@@ -814,7 +814,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         }).effectiveName,
       ).toBe("mcp_custom_deadbeef_query");
 
-      expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("execute");
+      expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("code mode");
       expect(normalizeToolDisplayName("mcp_opencode-subagent_ddd60268_run")).toBe("subagent");
       expect(normalizeToolDisplayName("mcp_opencode-subagent_40ef021d_cancel")).toBe("subagent cancel");
       expect(normalizeToolDisplayName("mcp_opencode-skill_9a5aebfa_load")).toBe("skill");
@@ -837,7 +837,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
             title: "mcp_code_f5437ac6_execute",
             rawInput: { code: "return await tools.read({ path: 'README.md' });" },
           } as any,
-          "execute",
+          "code mode",
           true,
         ),
       ).toBe("read");
@@ -6495,11 +6495,11 @@ propTest(
     }),
     ({ hex8, validCodeMode, hashedCodeMode, nonCodeMode, worktreePair, builtinPair }) => {
       expect(isCodeModeToolName(validCodeMode)).toBe(true);
-      expect(normalizeToolDisplayName(validCodeMode)).toBe("execute");
+      expect(normalizeToolDisplayName(validCodeMode)).toBe("code mode");
 
       const hashedCm = `${hashedCodeMode}_${hex8}_execute`;
       expect(isCodeModeToolName(hashedCm)).toBe(true);
-      expect(normalizeToolDisplayName(hashedCm)).toBe("execute");
+      expect(normalizeToolDisplayName(hashedCm)).toBe("code mode");
 
       expect(isCodeModeToolName(nonCodeMode)).toBe(false);
 
