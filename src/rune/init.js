@@ -133,12 +133,16 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
-    function applySnapshot(snapshot) {
-        state.snapshot = snapshot;
-        syncAutoCheckPref(snapshot);
-        state.settingsError = "";
-        if (snapshot && snapshot.requiresRefresh !== undefined) state.needsRefresh = snapshot.requiresRefresh === true;
+    function commitSnapshot(result) {
+        state.snapshot = result;
+        syncAutoCheckPref(result);
+        if (result.requiresRefresh !== undefined) state.needsRefresh = result.requiresRefresh === true;
         applySnapshotDrafts();
+    }
+
+    function applySnapshot(snapshot) {
+        state.settingsError = "";
+        commitSnapshot(snapshot);
     }
 
     function applySnapshotDrafts() {
@@ -172,21 +176,14 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
-    async function mutateSettings(patch, successMessage) {
-        if (disposed || state.saving) return false;
+    async function saveSettings(method, input, successMessage) {
         state.saving = true;
-        state.settingsError = "";
         fire();
         let saved = false;
         try {
-            const result = helpers.parseSettingsChangedEvent(await callAgyRpc("updateSettings", patch, undefined));
+            const result = helpers.parseSettingsChangedEvent(await callAgyRpc(method, input, undefined));
             if (disposed) return false;
-            if (result) {
-                state.snapshot = result;
-                syncAutoCheckPref(result);
-                state.needsRefresh = result.requiresRefresh === true;
-                applySnapshotDrafts();
-            }
+            if (result) commitSnapshot(result);
             if (successMessage) Toast.Success("Antigravity", successMessage);
             saved = true;
         } catch (err) {
@@ -197,6 +194,12 @@ module.exports = plugin.defineWindow((ctx) => {
         state.saving = false;
         fire();
         return saved;
+    }
+
+    async function mutateSettings(patch, successMessage) {
+        if (disposed || state.saving) return false;
+        state.settingsError = "";
+        return saveSettings("updateSettings", patch, successMessage);
     }
 
     async function saveQuotaBridgePort() {
@@ -246,25 +249,7 @@ module.exports = plugin.defineWindow((ctx) => {
             destructive: true,
         });
         if (!confirmed || disposed) return;
-        state.saving = true;
-        fire();
-        try {
-            const result = helpers.parseSettingsChangedEvent(await callAgyRpc("resetSettings", {}, undefined));
-            if (disposed) return;
-            if (result) {
-                state.snapshot = result;
-                syncAutoCheckPref(result);
-                state.needsRefresh = result.requiresRefresh === true;
-                applySnapshotDrafts();
-            }
-            Toast.Success("Antigravity", "Settings reset to defaults.");
-        } catch (err) {
-            if (disposed) return;
-            state.settingsError = helpers.formatSettingsError(err);
-            Toast.Error("Antigravity", state.settingsError);
-        }
-        state.saving = false;
-        fire();
+        await saveSettings("resetSettings", {}, "Settings reset to defaults.");
     }
 
     async function runStatus(verbose) {
@@ -401,34 +386,12 @@ module.exports = plugin.defineWindow((ctx) => {
         return error;
     }
 
-    async function requestPluginList(directory) {
-        const response = await Server.RequestAsync("GET", "/api/plugin" + pluginLocation(directory));
+    async function requestPlugin(path, body, fallback) {
+        const response = await Server.RequestAsync(body === undefined ? "GET" : "POST", path, body);
         if (!response || response.ok !== true) {
-            throw pluginResponseError(response, "The server's plugin list could not be loaded.");
+            throw pluginResponseError(response, fallback);
         }
         return helpers.extractPluginList(helpers.isRecord(response.json) ? response.json : undefined);
-    }
-
-    async function requestPluginCheck(target, directory) {
-        const response = await Server.RequestAsync("POST", "/api/plugin/check" + pluginLocation(directory), {
-            target: target,
-        });
-        if (!response || response.ok !== true) {
-            throw pluginResponseError(response, "The server could not check for plugin updates.");
-        }
-        return helpers.extractPluginList(helpers.isRecord(response.json) ? response.json : undefined);
-    }
-
-    async function requestPluginUpdate(target, directory) {
-        const response = await Server.RequestAsync("POST", "/api/plugin/update" + pluginLocation(directory), {
-            targets: [target],
-        });
-        if (!response || response.ok !== true) {
-            throw pluginResponseError(
-                response,
-                "The update did not install. Check the server's plugin list and try again.",
-            );
-        }
     }
 
     async function installPluginUpdate(target) {
@@ -441,7 +404,8 @@ module.exports = plugin.defineWindow((ctx) => {
             persistent: true,
         });
         try {
-            await requestPluginUpdate(target, sessionDirectory(routedSession()));
+            const directory = sessionDirectory(routedSession());
+            await requestPlugin("/api/plugin/update" + pluginLocation(directory), { targets: [target] }, "The update did not install. Check the server's plugin list and try again.");
             if (disposed) return;
             state.updateAvailable = false;
             Toast.Success(
@@ -458,7 +422,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function performUpdateCheck(manual) {
         const directory = sessionDirectory(routedSession());
-        const listed = await requestPluginList(directory);
+        const listed = await requestPlugin("/api/plugin" + pluginLocation(directory), undefined, "The server's plugin list could not be loaded.");
         if (disposed) return;
         const install = helpers.findAgyPluginInfo(listed);
         if (install.kind === "not_found") {
@@ -479,7 +443,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
 
-        const checked = await requestPluginCheck(install.target, directory);
+        const checked = await requestPlugin("/api/plugin/check" + pluginLocation(directory), { target: install.target }, "The server could not check for plugin updates.");
         if (disposed) return;
         const checkedInfo = helpers.findAgyPluginInfo(checked);
         const current = checkedInfo.kind === "package" ? checkedInfo : install;
@@ -553,15 +517,15 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
-    function renderSwitch(view, key, label, checked, disabled, onToggle) {
+    function renderSwitch(key, label, checked, disabled, onToggle) {
         return ui.switch({
             key: key,
             label: label,
             checked: checked,
             disabled: disabled,
-            onChange: view.Handler((event) => {
+            onChange: (event) => {
                 onToggle(event.checked === true);
-            }),
+            },
         });
     }
 
@@ -571,7 +535,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-gui-quota-pill",
             title: "Desktop quota pill",
             description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
-            label: "Desktop quota pill",
             read: (effective) => effective.gui.quotaPill,
             patch: (next) => ({ gui: { quotaPill: next } }),
         },
@@ -580,7 +543,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-gui-commands",
             title: "Desktop command palette actions",
             description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
-            label: "Desktop command palette actions",
             read: (effective) => effective.gui.commands,
             patch: (next) => ({ gui: { commands: next } }),
         },
@@ -589,7 +551,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-tui-quota-indicator",
             title: "TUI quota badge",
             description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-            label: "TUI quota badge",
             options: helpers.TUI_QUOTA_INDICATOR_OPTIONS,
             read: (effective) => helpers.quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
             patch: (value) => ({ tui: { quotaIndicator: helpers.selectValueToQuotaIndicator(value) } }),
@@ -599,7 +560,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-tui-sidebar",
             title: "TUI sidebar quota panel",
             description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
-            label: "TUI sidebar quota panel",
             read: (effective) => effective.tui.sidebar,
             patch: (next) => ({ tui: { sidebar: next } }),
         },
@@ -608,7 +568,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-tui-commands",
             title: "TUI command palette actions",
             description: "Register Antigravity commands in the TUI command palette.",
-            label: "TUI command palette actions",
             read: (effective) => effective.tui.commands,
             patch: (next) => ({ tui: { commands: next } }),
         },
@@ -617,7 +576,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-updates-auto-check",
             title: "Automatic update checks",
             description: "Check for opencode-agy-client npm package updates every 24 hours.",
-            label: "Automatic update checks",
             read: (effective) => effective.updates.autoCheck,
             patch: (next) => ({ updates: { autoCheck: next } }),
         },
@@ -626,7 +584,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-bridge-code-mode",
             title: "Code Mode bridge",
             description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
-            label: "Code Mode bridge",
             read: (effective) => effective.codeMode.enabled,
             patch: (next) => ({ codeMode: { enabled: next } }),
         },
@@ -635,7 +592,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-bridge-skills",
             title: "Skills bridge",
             description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
-            label: "Skills bridge",
             read: (effective) => effective.skills,
             patch: (next) => ({ skills: next }),
         },
@@ -644,7 +600,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-bridge-worktrees",
             title: "Worktrees bridge",
             description: "Expose the opencode-worktree MCP server for git worktree management.",
-            label: "Worktrees bridge",
             read: (effective) => effective.worktrees,
             patch: (next) => ({ worktrees: next }),
         },
@@ -653,7 +608,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-bridge-auth-method",
             title: "Fallback authentication method",
             description: "Authentication method passed to agy acp when no explicit account login is configured.",
-            label: "Fallback authentication method",
             options: helpers.AUTH_METHOD_OPTIONS,
             read: (effective) => effective.authMethod,
             patch: (value) => ({ authMethod: value }),
@@ -663,7 +617,6 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-mcp-forward-enabled",
             title: "Enable MCP forwarding",
             description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
-            label: "Enable MCP forwarding",
             read: (effective) => effective.mcpForward.enabled,
             patch: (next) => ({ mcpForward: { enabled: next } }),
         },
@@ -672,14 +625,13 @@ module.exports = plugin.defineWindow((ctx) => {
             id: "agy-quota-bridge-enabled",
             title: "Enable local quota bridge",
             description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
-            label: "Enable local quota bridge",
             read: (effective) => effective.quotaBridge.enabled,
             patch: (next) => ({ quotaBridge: { enabled: next } }),
             message: (next) => (next ? "Local quota bridge enabled." : "Local quota bridge disabled."),
         },
     ];
 
-    function renderToggleRows(view, section, effective) {
+    function renderToggleRows(section, effective) {
         const rows = [];
         for (let i = 0; i < TOGGLE_ROWS.length; i += 1) {
             const row = TOGGLE_ROWS[i];
@@ -688,15 +640,15 @@ module.exports = plugin.defineWindow((ctx) => {
                 row.options !== undefined
                     ? ui.select({
                           key: row.id + "-select",
-                          label: row.label,
+                          label: row.title,
                           options: row.options,
                           value: row.read(effective),
                           disabled: state.saving,
-                          onChange: view.Handler((event) => {
+                          onChange: (event) => {
                               void mutateSettings(row.patch(event.value));
-                          }),
+                          },
                       })
-                    : renderSwitch(view, row.id + "-switch", row.label, row.read(effective), state.saving, (next) => {
+                    : renderSwitch(row.id + "-switch", row.title, row.read(effective), state.saving, (next) => {
                           void mutateSettings(row.patch(next), row.message ? row.message(next) : undefined);
                       });
             rows.push(ui.settingsRow({ id: row.id, title: row.title, description: row.description }, control));
@@ -704,21 +656,29 @@ module.exports = plugin.defineWindow((ctx) => {
         return rows;
     }
 
-    function renderMcpRows(view, serverRows, scope, allow, deny, patch) {
+    function renderSection(key, title, rows, footer) {
+        if (footer === undefined) return ui.settingsList({ key: key, title: title }, rows);
+        return ui.col({ key: key, w: "full", gap: 8 }, [
+            ui.settingsList({ title: title }, rows),
+            ui.text(footer, { size: 12, color: "text-weak", wrap: true, px: 2 }),
+        ]);
+    }
+
+    function renderMcpRows(serverRows, scope, allow, deny, patch) {
         return ui.each(
             serverRows,
             (row) => "agy-mcp-" + scope + "-" + row.name,
             (row) =>
                 [row.name, row.mode, row.description, row.available, row.eligible, state.saving].join("|"),
             (row) =>
-                renderMcpRow(view, row, scope, (serverName, mode) => {
+                renderMcpRow(row, scope, (serverName, mode) => {
                     const updated = helpers.applyMcpServerMode(allow, deny, serverName, mode);
                     void mutateSettings(patch(updated));
                 }),
         );
     }
 
-    function renderMcpRow(view, row, scope, onMode) {
+    function renderMcpRow(row, scope, onMode) {
         const scopeLabel = scope === "codeMode" ? "Code Mode" : "ACP MCP forwarding";
         const rowKey = "agy-mcp-" + scope + "-" + row.name;
         if (!row.available) {
@@ -729,9 +689,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 variant: "ghost",
                 size: "small",
                 disabled: state.saving,
-                onPress: view.Handler(() => {
+                onPress: () => {
                     onMode(row.name, "default");
-                }),
+                },
             }));
         }
         return ui.settingsRow({ key: rowKey, title: row.name, description: row.description }, ui.select({
@@ -740,13 +700,26 @@ module.exports = plugin.defineWindow((ctx) => {
             options: helpers.MCP_ACCESS_SELECT_OPTIONS,
             value: row.mode,
             disabled: state.saving || (!row.eligible && row.mode === "default"),
-            onChange: view.Handler((event) => {
+            onChange: (event) => {
                 onMode(row.name, event.value);
-            }),
+            },
         }));
     }
 
-    function renderNoticeSection(view) {
+    function renderMcpSection(options) {
+        const snapshot = state.snapshot;
+        const lists = options.lists(snapshot.effective);
+        const serverRows = helpers.buildMcpServerRows(snapshot.availableMcpServers, lists.allow, lists.deny, options.scope);
+        const rows = options.leadingRows(serverRows);
+        if (serverRows.length === 0) {
+            if (options.emptyRow !== undefined) rows.push(options.emptyRow());
+        } else {
+            rows.push(...renderMcpRows(serverRows, options.scope, lists.allow, lists.deny, options.patch));
+        }
+        return renderSection(options.key, options.title, rows, options.footer);
+    }
+
+    function renderNoticeSection() {
         const snapshot = state.snapshot;
         const rows = [];
         if (snapshot && snapshot.legacyOptionsNotice) {
@@ -784,34 +757,31 @@ module.exports = plugin.defineWindow((ctx) => {
                               icon: "refresh",
                               variant: "contrast",
                               size: "small",
-                              onPress: view.Handler(() => {
+                              onPress: () => {
                                   void runRefresh();
-                              }),
+                              },
                           })
                         : undefined,
                 ),
             );
         }
         if (rows.length === 0) return undefined;
-        return ui.settingsList({ key: "agy-notice", title: "Notice" }, rows);
+        return renderSection("agy-notice", "Notice", rows);
     }
 
-    function renderDesktopTuiSection(view) {
+    function renderDesktopTuiSection() {
         const effective = state.snapshot.effective;
-        return ui.col({ key: "agy-section-desktop-tui", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Desktop & TUI" }, renderToggleRows(view, "desktop-tui", effective)),
-            ui.text("UI changes apply immediately without restarting active sessions.", {
-                size: 12,
-                color: "text-weak",
-                wrap: true,
-                px: 2,
-            }),
-        ]);
+        return renderSection(
+            "agy-section-desktop-tui",
+            "Desktop & TUI",
+            renderToggleRows("desktop-tui", effective),
+            "UI changes apply immediately without restarting active sessions.",
+        );
     }
 
-    function renderUpdatesSection(view) {
+    function renderUpdatesSection() {
         const effective = state.snapshot.effective;
-        const rows = renderToggleRows(view, "updates", effective);
+        const rows = renderToggleRows("updates", effective);
         rows.push(
             ui.settingsRow(
                 {
@@ -829,104 +799,72 @@ module.exports = plugin.defineWindow((ctx) => {
                     size: "small",
                     loading: state.updateStatus !== "idle",
                     disabled: state.saving && state.updateStatus === "idle",
-                    onPress: view.Handler(() => {
+                    onPress: () => {
                         void runCheckForUpdates(true);
-                    }),
+                    },
                 }),
             ),
         );
-        return ui.settingsList({ key: "agy-section-updates", title: "Updates" }, rows);
+        return renderSection("agy-section-updates", "Updates", rows);
     }
 
-    function renderBridgesSection(view) {
+    function renderBridgesSection() {
         const effective = state.snapshot.effective;
-        return ui.col({ key: "agy-section-bridges", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Bridges & Authentication" }, renderToggleRows(view, "bridges", effective)),
-            ui.text(
-                "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
-                { size: 12, color: "text-weak", wrap: true, px: 2 },
-            ),
-        ]);
+        return renderSection(
+            "agy-section-bridges",
+            "Bridges & Authentication",
+            renderToggleRows("bridges", effective),
+            "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
+        );
     }
 
-    function renderCodeModeSection(view) {
-        const snapshot = state.snapshot;
-        const effective = snapshot.effective;
-        const serverRows = helpers.buildMcpServerRows(
-            snapshot.availableMcpServers,
-            effective.codeMode.mcpAllow,
-            effective.codeMode.mcpDeny,
-            "codeMode",
-        );
-        const listRows = [
-            ui.settingsRow({
-                id: "agy-codemode-mcp",
-                title: serverRows.length === 0 ? "No OpenCode MCP servers detected" : "Code Mode MCP allowlist & denylist",
-                description:
-                    serverRows.length === 0
-                        ? "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode."
-                        : "Select Allow, Deny, or Default for each OpenCode MCP server.",
-            }),
-        ];
-        if (serverRows.length > 0) {
-            listRows.push(
-                ...renderMcpRows(
-                    view,
-                    serverRows,
-                    "codeMode",
-                    effective.codeMode.mcpAllow,
-                    effective.codeMode.mcpDeny,
-                    (updated) => ({ codeMode: { mcpAllow: updated.allow, mcpDeny: updated.deny } }),
-                ),
-            );
-        }
-        return ui.col({ key: "agy-section-code-mode", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Code Mode MCP Access" }, listRows),
-            ui.text(CODE_MODE_FOOTER, { size: 12, color: "text-weak", wrap: true, px: 2 }),
-        ]);
+    function renderCodeModeSection() {
+        return renderMcpSection({
+            key: "agy-section-code-mode",
+            title: "Code Mode MCP Access",
+            footer: CODE_MODE_FOOTER,
+            scope: "codeMode",
+            lists: (effective) => ({ allow: effective.codeMode.mcpAllow, deny: effective.codeMode.mcpDeny }),
+            patch: (updated) => ({ codeMode: { mcpAllow: updated.allow, mcpDeny: updated.deny } }),
+            leadingRows: (serverRows) => [
+                ui.settingsRow({
+                    id: "agy-codemode-mcp",
+                    title:
+                        serverRows.length === 0
+                            ? "No OpenCode MCP servers detected"
+                            : "Code Mode MCP allowlist & denylist",
+                    description:
+                        serverRows.length === 0
+                            ? "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode."
+                            : "Select Allow, Deny, or Default for each OpenCode MCP server.",
+                }),
+            ],
+        });
     }
 
-    function renderForwardSection(view) {
-        const snapshot = state.snapshot;
-        const effective = snapshot.effective;
-        const serverRows = helpers.buildMcpServerRows(
-            snapshot.availableMcpServers,
-            effective.mcpForward.allow,
-            effective.mcpForward.deny,
-            "mcpForward",
-        );
-        const listRows = renderToggleRows(view, "mcp-forward", effective);
-        if (serverRows.length === 0) {
-            listRows.push(
+    function renderForwardSection() {
+        return renderMcpSection({
+            key: "agy-section-forward",
+            title: "ACP MCP Forwarding",
+            footer: FORWARD_FOOTER,
+            scope: "mcpForward",
+            lists: (effective) => ({ allow: effective.mcpForward.allow, deny: effective.mcpForward.deny }),
+            patch: (updated) => ({ mcpForward: { allow: updated.allow, deny: updated.deny } }),
+            leadingRows: () => renderToggleRows("mcp-forward", state.snapshot.effective),
+            emptyRow: () =>
                 ui.settingsRow({
                     key: "agy-mcp-forward-empty",
                     title: "No OpenCode MCP servers detected",
                     description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists.",
                 }),
-            );
-        } else {
-            listRows.push(
-                ...renderMcpRows(
-                    view,
-                    serverRows,
-                    "mcpForward",
-                    effective.mcpForward.allow,
-                    effective.mcpForward.deny,
-                    (updated) => ({ mcpForward: { allow: updated.allow, deny: updated.deny } }),
-                ),
-            );
-        }
-        return ui.col({ key: "agy-section-forward", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "ACP MCP Forwarding" }, listRows),
-            ui.text(FORWARD_FOOTER, { size: 12, color: "text-weak", wrap: true, px: 2 }),
-        ]);
+        });
     }
 
     function renderValidationText(message) {
         return ui.text(message, { size: 12, color: "status-danger", wrap: true });
     }
 
-    function renderPortControl(view) {
+    function renderPortControl() {
         const portInfo = state.snapshot.quotaBridgePort;
         if (portInfo.readOnly) {
             return ui.field({
@@ -948,9 +886,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 invalid: invalid,
                 disabled: state.saving,
                 placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto (OS-assigned)",
-                onSubmit: view.Handler(() => {
+                onSubmit: () => {
                     void saveQuotaBridgePort();
-                }),
+                },
             }),
             ui.button({
                 key: "agy-quota-bridge-port-save",
@@ -958,9 +896,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 variant: "contrast",
                 size: "small",
                 disabled: state.saving || !portCheck.ok,
-                onPress: view.Handler(() => {
+                onPress: () => {
                     void saveQuotaBridgePort();
-                }),
+                },
             }),
         ]);
         if (!invalid) return controls;
@@ -970,7 +908,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
-    function renderTokenControl(view) {
+    function renderTokenControl() {
         const tokenInfo = state.snapshot.quotaBridgeToken;
         const overrides = state.snapshot.overrides;
         if (tokenInfo.readOnly) {
@@ -997,9 +935,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 invalid: invalid,
                 disabled: state.saving,
                 placeholder: "Enter new token (32+ chars)",
-                onSubmit: view.Handler(() => {
+                onSubmit: () => {
                     void saveQuotaBridgeToken();
-                }),
+                },
             }),
             ui.button({
                 key: "agy-quota-bridge-token-save",
@@ -1007,9 +945,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 variant: "contrast",
                 size: "small",
                 disabled: state.saving || !tokenCheck.ok,
-                onPress: view.Handler(() => {
+                onPress: () => {
                     void saveQuotaBridgeToken();
-                }),
+                },
             }),
         ];
         if (canClear) {
@@ -1020,9 +958,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     variant: "neutral",
                     size: "small",
                     disabled: state.saving,
-                    onPress: view.Handler(() => {
+                    onPress: () => {
                         void clearQuotaBridgeToken();
-                    }),
+                    },
                 }),
             );
         }
@@ -1034,9 +972,9 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
-    function renderQuotaBridgeSection(view) {
+    function renderQuotaBridgeSection() {
         const snapshot = state.snapshot;
-        const rows = renderToggleRows(view, "quota-bridge", snapshot.effective);
+        const rows = renderToggleRows("quota-bridge", snapshot.effective);
         rows.push(
             ui.settingsRow(
                 {
@@ -1044,7 +982,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     title: "Quota bridge port",
                     description: helpers.describeQuotaBridgePort(snapshot.quotaBridgePort),
                 },
-                renderPortControl(view),
+                renderPortControl(),
             ),
             ui.settingsRow(
                 {
@@ -1052,23 +990,20 @@ module.exports = plugin.defineWindow((ctx) => {
                     title: "Quota bridge access token",
                     description: helpers.describeQuotaBridgeToken(snapshot.quotaBridgeToken),
                 },
-                renderTokenControl(view),
+                renderTokenControl(),
             ),
         );
-        return ui.col({ key: "agy-section-quota-bridge", w: "full", gap: 8 }, [
-            ui.settingsList({ title: "Quota Bridge" }, rows),
-            ui.text("Quota bridge changes apply immediately without restarting active sessions.", {
-                size: 12,
-                color: "text-weak",
-                wrap: true,
-                px: 2,
-            }),
-        ]);
+        return renderSection(
+            "agy-section-quota-bridge",
+            "Quota Bridge",
+            rows,
+            "Quota bridge changes apply immediately without restarting active sessions.",
+        );
     }
 
-    function renderResetSection(view) {
+    function renderResetSection() {
         const overrideCount = helpers.countSettingsOverrides(state.snapshot.overrides);
-        return ui.settingsList({ key: "agy-section-reset", title: "Reset" }, [
+        return renderSection("agy-section-reset", "Reset", [
             ui.settingsRow(
                 {
                     id: "agy-settings-reset",
@@ -1089,28 +1024,16 @@ module.exports = plugin.defineWindow((ctx) => {
                     variant: "danger",
                     size: "small",
                     disabled: state.saving || overrideCount === 0,
-                    onPress: view.Handler(() => {
+                    onPress: () => {
                         void resetAllSettings();
-                    }),
+                    },
                 }),
             ),
         ]);
     }
 
     function settingsVersion() {
-        const snapshot = state.snapshot;
-        return [
-            changed.Version(),
-            state.loading ? "loading" : "loaded",
-            state.saving ? "saving" : "idle",
-            state.settingsError,
-            state.needsRefresh ? "refresh" : "steady",
-            snapshot ? String(snapshot.updatedAt) : "none",
-            String(portEditor.Version()),
-            String(tokenEditor.Version()),
-            state.updateStatus,
-            state.updateAvailable ? "update" : "current",
-        ].join("|");
+        return [changed.Version(), String(portEditor.Version()), String(tokenEditor.Version())].join("|");
     }
 
     function renderSettingsPage(view) {
@@ -1134,23 +1057,23 @@ module.exports = plugin.defineWindow((ctx) => {
                         icon: "refresh",
                         variant: "neutral",
                         size: "small",
-                        onPress: view.Handler(() => {
+                        onPress: () => {
                             void loadSettings();
-                        }),
+                        },
                     }),
                 ]);
             }
 
             const sections = [];
-            const notice = renderNoticeSection(view);
+            const notice = renderNoticeSection();
             if (notice) sections.push(notice);
-            sections.push(renderDesktopTuiSection(view));
-            sections.push(renderUpdatesSection(view));
-            sections.push(renderBridgesSection(view));
-            sections.push(renderCodeModeSection(view));
-            sections.push(renderForwardSection(view));
-            sections.push(renderQuotaBridgeSection(view));
-            sections.push(renderResetSection(view));
+            sections.push(renderDesktopTuiSection());
+            sections.push(renderUpdatesSection());
+            sections.push(renderBridgesSection());
+            sections.push(renderCodeModeSection());
+            sections.push(renderForwardSection());
+            sections.push(renderQuotaBridgeSection());
+            sections.push(renderResetSection());
 
             return ui.col({ key: "agy-settings-sections", w: "full", gap: 22, pb: 24 }, sections);
         });
@@ -1166,9 +1089,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     variant: "neutral",
                     size: "small",
                     disabled: state.saving,
-                    onPress: view.Handler(() => {
+                    onPress: () => {
                         void loadSettings();
-                    }),
+                    },
                 }),
             ]);
         });
@@ -1244,7 +1167,7 @@ module.exports = plugin.defineWindow((ctx) => {
         );
     }
 
-    function renderPillActionRow(view, row) {
+    function renderPillActionRow(row) {
         const children = pillRowLead(row, 12);
         if (row.detail !== undefined) {
             children.push(ui.text(row.detail, { size: 11, color: pillDetailColor(row.tone) }));
@@ -1261,10 +1184,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 radius: 6,
                 cursor: "pointer",
                 hover: "surface-hover",
-                onPress: view.Handler(() => {
+                onPress: () => {
                     Popover.Close();
                     row.run();
-                }),
+                },
             },
             children,
         );
@@ -1328,7 +1251,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (infoRows.length > 0 && actionRows.length > 0) {
                     children.push(ui.divider({ key: "agy-pill-divider", mx: 6, my: 4 }));
                 }
-                for (const row of actionRows) children.push(renderPillActionRow(view, row));
+                for (const row of actionRows) children.push(renderPillActionRow(row));
                 return ui.col({ key: "agy-pill-menu", w: "full", gap: 1, pad: 6 }, children);
             });
         },
@@ -1388,9 +1311,7 @@ module.exports = plugin.defineWindow((ctx) => {
             keywords: row.keywords,
             group: "Antigravity",
             enabled: () => isCommandsEnabled(),
-            run: () => {
-                void row.run();
-            },
+            run: row.run,
         });
     }
 
@@ -1404,47 +1325,60 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast.Info(title);
     }
 
-    function renderStatusDialog(view, props) {
+    function renderTextDialog(options) {
+        const bodyProps = {
+            key: options.keyPrefix + "-dialog-body",
+            w: "full",
+            grow: 1,
+            minH: 0,
+            scrollY: true,
+            px: 16,
+            py: 4,
+        };
+        if (options.bodyGap !== undefined) bodyProps.gap = options.bodyGap;
+        return ui.col({ key: options.keyPrefix + "-dialog", w: "full", h: "full", gap: 12 }, [
+            ui.dialogHeader({ title: options.heading, description: options.description }),
+            ui.col(bodyProps, [options.body]),
+            ui.row(
+                { key: options.keyPrefix + "-dialog-actions", w: "full", gap: 8, justify: "end", px: 16, pt: 4, pb: 16 },
+                [
+                    ui.button({
+                        key: options.keyPrefix + "-dialog-copy",
+                        text: "Copy",
+                        icon: "copy",
+                        variant: "neutral",
+                        size: "small",
+                        onPress: () => {
+                            copyDialogText(options.copyText, options.copyTitle);
+                        },
+                    }),
+                    ui.button({
+                        key: options.keyPrefix + "-dialog-close",
+                        text: "Close",
+                        variant: "contrast",
+                        size: "small",
+                        onPress: () => {
+                            Dialog.Close();
+                        },
+                    }),
+                ],
+            ),
+        ]);
+    }
+
+    function renderStatusDialog(_view, props) {
         const data = helpers.isRecord(props.data) ? props.data : {};
         const markdown = typeof data.markdown === "string" ? data.markdown : "";
         const heading = typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Status";
-        return ui.col({ key: "agy-status-dialog", w: "full", h: "full", gap: 12 }, [
-            ui.dialogHeader({ title: heading, description: "Antigravity ACP bridge and session status" }),
-            ui.col(
-                {
-                    key: "agy-status-dialog-body",
-                    w: "full",
-                    grow: 1,
-                    minH: 0,
-                    scrollY: true,
-                    gap: 8,
-                    px: 16,
-                    py: 4,
-                },
-                [ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true })],
-            ),
-            ui.row({ key: "agy-status-dialog-actions", w: "full", gap: 8, justify: "end", px: 16, pt: 4, pb: 16 }, [
-                ui.button({
-                    key: "agy-status-dialog-copy",
-                    text: "Copy",
-                    icon: "copy",
-                    variant: "neutral",
-                    size: "small",
-                    onPress: view.Handler(() => {
-                        copyDialogText(markdown, "Copied Antigravity status");
-                    }),
-                }),
-                ui.button({
-                    key: "agy-status-dialog-close",
-                    text: "Close",
-                    variant: "contrast",
-                    size: "small",
-                    onPress: view.Handler(() => {
-                        Dialog.Close();
-                    }),
-                }),
-            ]),
-        ]);
+        return renderTextDialog({
+            keyPrefix: "agy-status",
+            heading: heading,
+            description: "Antigravity ACP bridge and session status",
+            body: ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true }),
+            bodyGap: 8,
+            copyText: markdown,
+            copyTitle: "Copied Antigravity status",
+        });
     }
 
     ctx.AddDialog({
@@ -1461,42 +1395,24 @@ module.exports = plugin.defineWindow((ctx) => {
         render: renderStatusDialog,
     });
 
+    function renderQuotaDialog(_view, props) {
+        const data = helpers.isRecord(props.data) ? props.data : {};
+        const text = typeof data.text === "string" ? data.text : "";
+        return renderTextDialog({
+            keyPrefix: "agy-quota",
+            heading: "Antigravity Quota",
+            description: "Remaining Antigravity model quota",
+            body: ui.code({ content: text, language: "text", wrap: true }),
+            copyText: text,
+            copyTitle: "Copied Antigravity quota",
+        });
+    }
+
     ctx.AddDialog({
         id: "quota",
         title: "Antigravity Quota",
         size: "large",
-        render: (view, props) => {
-            const data = helpers.isRecord(props.data) ? props.data : {};
-            const text = typeof data.text === "string" ? data.text : "";
-            const body = ui.code({ content: text, language: "text", wrap: true });
-            return ui.col({ key: "agy-quota-dialog", w: "full", h: "full", gap: 12 }, [
-                ui.dialogHeader({ title: "Antigravity Quota", description: "Remaining Antigravity model quota" }),
-                ui.col({ key: "agy-quota-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 4 }, [
-                    body,
-                ]),
-                ui.row({ key: "agy-quota-dialog-actions", w: "full", gap: 8, justify: "end", px: 16, pt: 4, pb: 16 }, [
-                    ui.button({
-                        key: "agy-quota-dialog-copy",
-                        text: "Copy",
-                        icon: "copy",
-                        variant: "neutral",
-                        size: "small",
-                        onPress: view.Handler(() => {
-                            copyDialogText(text, "Copied Antigravity quota");
-                        }),
-                    }),
-                    ui.button({
-                        key: "agy-quota-dialog-close",
-                        text: "Close",
-                        variant: "contrast",
-                        size: "small",
-                        onPress: view.Handler(() => {
-                            Dialog.Close();
-                        }),
-                    }),
-                ]),
-            ]);
-        },
+        render: renderQuotaDialog,
     });
 
     Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.settingsChanged).Connect((event) => {
