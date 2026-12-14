@@ -773,75 +773,78 @@ function buildComposerPillView(input) {
     tone = undefined;
     quotaDetail = undefined;
   }
-  const rows = [];
-  if (sidebarAlert) {
-    const alertTone = sidebarAlert.level === "low" ? "danger" : "warning";
-    const alertIcon = sidebarAlert.level === "low" ? "circle-exclamation" : "warning";
-    const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
-    rows.push({
+  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
+  const alertRows = sidebarAlert ? [
+    {
       id: "alert",
       label: sidebarAlert.text,
-      icon: alertIcon,
-      tone: alertTone,
+      icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning",
+      tone: sidebarAlert.level === "low" ? "danger" : "warning",
       ...alertDetail ? { detail: alertDetail } : {}
-    });
-  }
-  if (Array.isArray(input.entries)) {
-    for (let i = 0;i < input.entries.length; i += 1) {
-      const entry = input.entries[i];
-      if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
-        continue;
-      }
-      const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
-      const level = quotaLevel(pct);
-      const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
-      rows.push({
+    }
+  ] : [];
+  const bucketRows = Array.isArray(input.entries) ? input.entries.flatMap((entry, i) => {
+    if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
+      return [];
+    }
+    const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
+    const level = quotaLevel(pct);
+    const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
+    return [
+      {
         id: `bucket-${i}`,
         label: bucketLabel,
         icon: quotaLevelToPillIcon(level),
         tone: quotaLevelToPillTone(level),
         detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`
-      });
-    }
-  }
-  rows.push({
-    id: "status",
-    label: "Show status",
-    icon: "info",
-    run: input.actions.showStatus
-  }, {
-    id: "status-verbose",
-    label: "Show verbose status",
-    icon: "code-lines",
-    run: input.actions.showVerboseStatus
-  }, {
-    id: "quota",
-    label: "Show quota",
-    icon: "speed-test",
-    ...quotaDetail ? { detail: quotaDetail } : {},
-    ...tone ? { tone } : {},
-    run: input.actions.showQuota
-  }, {
-    id: "refresh",
-    label: "Refresh ACP session",
-    icon: "refresh",
-    run: input.actions.refreshSession
-  });
-  if (input.actions.checkForUpdates) {
-    rows.push(input.updateAvailable ? {
-      id: "update",
-      label: "Update available",
-      detail: "Install",
-      icon: "download",
-      tone: "success",
-      run: input.actions.checkForUpdates
-    } : {
-      id: "update",
-      label: "Check for updates",
-      icon: "download",
-      run: input.actions.checkForUpdates
-    });
-  }
+      }
+    ];
+  }) : [];
+  const rows = [
+    ...alertRows,
+    ...bucketRows,
+    {
+      id: "status",
+      label: "Show status",
+      icon: "info",
+      run: input.actions.showStatus
+    },
+    {
+      id: "status-verbose",
+      label: "Show verbose status",
+      icon: "code-lines",
+      run: input.actions.showVerboseStatus
+    },
+    {
+      id: "quota",
+      label: "Show quota",
+      icon: "speed-test",
+      ...quotaDetail ? { detail: quotaDetail } : {},
+      ...tone ? { tone } : {},
+      run: input.actions.showQuota
+    },
+    {
+      id: "refresh",
+      label: "Refresh ACP session",
+      icon: "refresh",
+      run: input.actions.refreshSession
+    },
+    ...input.actions.checkForUpdates ? [
+      input.updateAvailable ? {
+        id: "update",
+        label: "Update available",
+        detail: "Install",
+        icon: "download",
+        tone: "success",
+        run: input.actions.checkForUpdates
+      } : {
+        id: "update",
+        label: "Check for updates",
+        icon: "download",
+        run: input.actions.checkForUpdates
+      }
+    ] : []
+  ];
   return {
     label,
     icon,
@@ -868,6 +871,27 @@ var MCP_ACCESS_SELECT_OPTIONS = [
   { value: "allow", label: "Allow" },
   { value: "deny", label: "Deny" }
 ];
+var AGY_SETTINGS_SEARCH_TABLE = [
+  [AGY_SETTINGS_PAGE_ID, "Antigravity", "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings", "antigravity agy acp plugin settings"],
+  ["agy-gui-quota-pill", "Desktop quota pill", "Show the Antigravity quota and status pill above the composer in OpenCode Desktop", "antigravity agy gui desktop quota pill composer badge"],
+  ["agy-gui-commands", "Desktop command palette actions", "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette", "antigravity agy gui desktop commands palette"],
+  ["agy-tui-quota-indicator", "TUI quota badge", "Control the Antigravity quota badge in the TUI prompt footer", "antigravity agy tui quota indicator footer badge auto"],
+  ["agy-tui-sidebar", "TUI sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar", "antigravity agy tui sidebar quota panel"],
+  ["agy-tui-commands", "TUI command palette actions", "Register Antigravity commands in the TUI command palette", "antigravity agy tui commands palette"],
+  ["agy-updates-auto-check", "Automatic update checks", "Check for opencode-agy-client npm package updates every 24 hours", "antigravity agy updates auto check 24h npm"],
+  ["agy-updates-check-now", "Check for updates", "Check npm for a newer opencode-agy-client release and install if available", "antigravity agy update upgrade version check now"],
+  ["agy-bridge-code-mode", "Code Mode bridge", "Expose the read-only Code Mode MCP server to Antigravity sessions", "antigravity agy bridge codemode code mode mcp"],
+  ["agy-bridge-skills", "Skills bridge", "Expose the read-only opencode-skill MCP server for OpenCode skills", "antigravity agy bridge skills opencode-skill mcp"],
+  ["agy-bridge-worktrees", "Worktrees bridge", "Expose the opencode-worktree MCP server for git worktree management", "antigravity agy bridge worktrees git opencode-worktree mcp"],
+  ["agy-bridge-auth-method", "Fallback authentication method", "Authentication method passed to agy acp when no explicit account login is configured", "antigravity agy auth authentication oauth gemini-api-key agent-platform"],
+  ["agy-codemode-mcp", "Code Mode MCP access", "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode", "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"],
+  ["agy-mcp-forward-enabled", "Enable MCP forwarding", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions", "antigravity agy mcpForward mcp forwarding allow deny acp"],
+  ["agy-quota-bridge-enabled", "Enable local quota bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota", "antigravity agy quotaBridge quota bridge http opencode-quota"],
+  ["agy-quota-bridge-token", "Quota bridge access token", "Manage the optional fixed access token for the local quota bridge", "antigravity agy quotaBridge token secret bearer auth"],
+  ["agy-quota-bridge-port", "Quota bridge port", "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port", "antigravity agy quotaBridge port localhost http fixed auto"],
+  ["agy-settings-reset", "Reset Antigravity settings", "Clear saved settings and revert to defaults", "antigravity agy reset defaults saved clear"]
+];
+var AGY_SETTINGS_SEARCH_ENTRIES = AGY_SETTINGS_SEARCH_TABLE.map(([id, title, description, keywords]) => ({ id, title, description, keywords }));
 function quotaIndicatorToSelectValue(value) {
   if (value === true)
     return "true";
