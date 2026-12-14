@@ -379,11 +379,11 @@ export async function resolveAgentSystem(agentApi: AgentSystemApi | undefined, a
 
 const asNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const pickNum = (r: Record<string, unknown> | undefined, ...keys: string[]) => keys.map((k) => asNum(r?.[k])).find((v) => v !== undefined);
-function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: number) {
+export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: number) {
   const r = raw as Record<string, unknown> | undefined;
   const rawInput = pickNum(r, "inputTokens", "input_tokens"), rawOutput = pickNum(r, "outputTokens", "output_tokens");
   const rawTotal = pickNum(r, "totalTokens", "total_tokens"), rawCR = pickNum(r, "cachedReadTokens", "cached_read_tokens"), rawCW = pickNum(r, "cachedWriteTokens", "cached_write_tokens");
-  const reasoning = pickNum(r, "thoughtTokens", "thought_tokens", "thinkingTokens", "thinking_tokens");
+  const rawReasoning = pickNum(r, "thoughtTokens", "thought_tokens", "thinkingTokens", "thinking_tokens");
   let inputTotal = rawInput ?? (rawTotal !== undefined && rawOutput !== undefined ? Math.max(0, rawTotal - rawOutput) : undefined);
   let cacheRead = rawCR, cacheWrite = rawCW, noCache: number | undefined;
   const cachedSum = (cacheRead ?? 0) + (cacheWrite ?? 0);
@@ -394,18 +394,65 @@ function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: number) 
     cacheWrite = rawCW !== undefined ? Math.min(rawCW, Math.max(0, inputTotal - (cacheRead ?? 0))) : undefined;
     noCache = Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0));
   }
-  const ctxUsed = typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0 ? Math.round(activeContextUsed) : undefined;
-  if (ctxUsed !== undefined) {
-    const prev = inputTotal; inputTotal = ctxUsed;
-    if (prev !== undefined && prev > 0 && (cacheRead !== undefined || cacheWrite !== undefined)) {
-      const scale = ctxUsed / prev;
-      cacheRead = cacheRead !== undefined ? Math.min(ctxUsed, Math.round(cacheRead * scale)) : undefined;
-      cacheWrite = cacheWrite !== undefined ? Math.min(Math.max(0, ctxUsed - (cacheRead ?? 0)), Math.round(cacheWrite * scale)) : undefined;
-      noCache = Math.max(0, ctxUsed - (cacheRead ?? 0) - (cacheWrite ?? 0));
-    } else { cacheRead = cacheWrite = undefined; noCache = ctxUsed; }
+  const rawInputTotal = inputTotal;
+  let reasoning = rawReasoning;
+  let outputTotal: number | undefined, text: number | undefined;
+  if (rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning) {
+    outputTotal = rawOutput + reasoning; text = rawOutput;
+  } else if (rawOutput !== undefined) {
+    outputTotal = rawOutput; text = Math.max(0, outputTotal - (reasoning ?? 0));
+  } else if (reasoning !== undefined) {
+    outputTotal = reasoning; text = 0;
+  } else {
+    outputTotal = undefined; text = undefined;
   }
-  const outputTotal = rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning ? rawOutput + reasoning : rawOutput;
-  const text = rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning ? rawOutput : outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined;
+  const rawOutputTotal = outputTotal;
+  const ctxUsed = typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0 ? Math.round(activeContextUsed) : undefined;
+  const scaleCachesInto = (total: number, rawBase: number) => {
+    if (cacheRead !== undefined || cacheWrite !== undefined) {
+      const scale = total / rawBase;
+      cacheRead = cacheRead !== undefined ? Math.min(total, Math.round(cacheRead * scale)) : undefined;
+      cacheWrite = cacheWrite !== undefined ? Math.min(Math.max(0, total - (cacheRead ?? 0)), Math.round(cacheWrite * scale)) : undefined;
+      noCache = Math.max(0, total - (cacheRead ?? 0) - (cacheWrite ?? 0));
+    } else {
+      cacheRead = cacheWrite = undefined;
+      noCache = total;
+    }
+  };
+  if (ctxUsed !== undefined) {
+    if (rawInputTotal !== undefined && rawInputTotal > 0 && rawOutputTotal !== undefined && rawOutputTotal > 0) {
+      const scale = ctxUsed / (rawInputTotal + rawOutputTotal);
+      outputTotal = Math.min(ctxUsed, Math.round(rawOutputTotal * scale));
+      inputTotal = ctxUsed - outputTotal;
+      scaleCachesInto(inputTotal, rawInputTotal);
+      if (reasoning !== undefined) {
+        reasoning = Math.min(outputTotal, Math.round(reasoning * (outputTotal / rawOutputTotal)));
+        text = Math.max(0, outputTotal - reasoning);
+      } else {
+        text = outputTotal;
+      }
+    } else if (rawInputTotal !== undefined && rawInputTotal > 0) {
+      inputTotal = ctxUsed;
+      scaleCachesInto(ctxUsed, rawInputTotal);
+    } else if (rawOutputTotal !== undefined && rawOutputTotal > 0) {
+      if (rawOutputTotal <= ctxUsed) {
+        inputTotal = ctxUsed - rawOutputTotal;
+        noCache = inputTotal;
+        cacheRead = cacheWrite = undefined;
+      } else {
+        inputTotal = ctxUsed;
+        noCache = ctxUsed;
+        cacheRead = cacheWrite = undefined;
+        outputTotal = 0;
+        text = 0;
+        reasoning = reasoning !== undefined ? 0 : undefined;
+      }
+    } else {
+      inputTotal = ctxUsed;
+      noCache = ctxUsed;
+      cacheRead = cacheWrite = undefined;
+    }
+  }
   return { inputTokens: { total: inputTotal, noCache, cacheRead, cacheWrite }, outputTokens: { total: outputTotal, text, reasoning } };
 }
 
