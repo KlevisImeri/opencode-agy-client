@@ -160,6 +160,32 @@ function formatBlockAlert(block, nowMs) {
   return "";
 }
 
+/**
+ * Describes a cooldown/ToS block start or clear for one toast per transition, or returns
+ * undefined when the active-block state did not change.
+ */
+function formatBlockTransitionNotice(previous, next, nowMs) {
+  var now = typeof nowMs === "number" ? nowMs : Date.now();
+  var wasBlocked = isBlockActive(previous, now);
+  var isBlocked = isBlockActive(next, now);
+  if (wasBlocked === isBlocked) return undefined;
+  if (isBlocked) {
+    return {
+      transition: "blocked",
+      title: "Antigravity paused",
+      message:
+        next && next.kind === "tos_disabled"
+          ? "Antigravity access is disabled on this account for a Terms of Service violation."
+          : "Antigravity quota is paused for a cooldown.",
+    };
+  }
+  return {
+    transition: "unblocked",
+    title: "Antigravity resumed",
+    message: "Antigravity quota requests are running again.",
+  };
+}
+
 /** Extracts a single-line message from an RPC failure of any shape. */
 function formatRpcError(err) {
   var message = "";
@@ -397,6 +423,7 @@ function buildComposerPillView(input) {
         label: bucketLabel !== "" ? bucketLabel : "Quota",
         icon: quotaLevelToPillIcon(level),
         tone: quotaLevelToPillTone(level),
+        percent: pct,
         detail: pct + "%" + formatBadgeReset(entry, pct, nowMs),
         kind: "info",
       });
@@ -1289,6 +1316,7 @@ module.exports = {
   shouldRunAutoUpdateCheck: shouldRunAutoUpdateCheck,
   findAgyPluginInfo: findAgyPluginInfo,
   formatBlockAlert: formatBlockAlert,
+  formatBlockTransitionNotice: formatBlockTransitionNotice,
   formatUpdateAvailableMessage: formatUpdateAvailableMessage,
   formatUpdateAvailableHintMessage: formatUpdateAvailableHintMessage,
   formatUpToDateMessage: formatUpToDateMessage,

@@ -147,6 +147,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function applySnapshot(snapshot) {
         state.snapshot = snapshot;
+        syncAutoCheckPref(snapshot);
         state.settingsError = "";
         if (snapshot && snapshot.requiresRefresh !== undefined) state.needsRefresh = snapshot.requiresRefresh === true;
         applySnapshotDrafts();
@@ -194,6 +195,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (disposed) return false;
             if (result) {
                 state.snapshot = result;
+                syncAutoCheckPref(result);
                 state.needsRefresh = result.requiresRefresh === true;
                 applySnapshotDrafts();
             }
@@ -263,6 +265,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (disposed) return;
             if (result) {
                 state.snapshot = result;
+                syncAutoCheckPref(result);
                 state.needsRefresh = result.requiresRefresh === true;
                 applySnapshotDrafts();
             }
@@ -371,6 +374,18 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
+    function syncAutoCheckPref(snapshot) {
+        if (!snapshot || !snapshot.effective || !snapshot.effective.updates) return;
+        const nextAutoCheck = snapshot.effective.updates.autoCheck !== false;
+        const prefs = updatePrefs.Get();
+        if (!prefs || prefs.autoCheck !== nextAutoCheck) {
+            updatePrefs.Set({
+                autoCheck: nextAutoCheck,
+                lastCheckedAt: prefs && typeof prefs.lastCheckedAt === "number" ? prefs.lastCheckedAt : 0,
+            });
+        }
+    }
+
     function recordLastCheckedAt(nowMs) {
         const prefs = updatePrefs.Get();
         const next = {
@@ -378,6 +393,40 @@ module.exports = plugin.defineWindow((ctx) => {
             lastCheckedAt: nowMs,
         };
         updatePrefs.Set(next);
+    }
+
+    async function installPluginUpdate(target) {
+        if (disposed || state.updateStatus === "updating") return;
+        setUpdateStatus("updating");
+        let loadingToast;
+        if (typeof Toast.Show === "function") {
+            loadingToast = Toast.Show({
+                title: "Updating opencode-agy-client",
+                description: "Downloading and installing update...",
+                variant: "loading",
+                persistent: true,
+            });
+        } else {
+            Toast.Info("Updating opencode-agy-client", "Downloading and installing update...");
+        }
+        try {
+            const updated = await Plugins.UpdateAsync([target]);
+            if (disposed) return;
+            if (updated === true) {
+                state.updateAvailable = false;
+                Toast.Success(
+                    "Antigravity Updated",
+                    "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
+                );
+            } else {
+                Toast.Error("Antigravity Updates", "The update did not install. Check the server's plugin list and try again.");
+            }
+        } catch (err) {
+            if (!disposed) Toast.Error("Antigravity Updates", helpers.formatRpcError(err));
+        } finally {
+            if (loadingToast && typeof loadingToast.Dismiss === "function") loadingToast.Dismiss();
+            setUpdateStatus("idle");
+        }
     }
 
     async function performUpdateCheck(manual) {
@@ -417,7 +466,25 @@ module.exports = plugin.defineWindow((ctx) => {
         }
 
         if (!manual) {
-            Toast.Info("Antigravity Update Available", helpers.formatUpdateAvailableHintMessage(current.version));
+            if (typeof Toast.Show === "function") {
+                Toast.Show({
+                    title: "Antigravity Update Available",
+                    description: helpers.formatUpdateAvailableMessage(current.version),
+                    variant: "default",
+                    duration: 10,
+                    actions: [
+                        {
+                            label: "Install update",
+                            variant: "primary",
+                            run: () => {
+                                void installPluginUpdate(current.target);
+                            },
+                        },
+                    ],
+                });
+            } else {
+                Toast.Info("Antigravity Update Available", helpers.formatUpdateAvailableHintMessage(current.version));
+            }
             return;
         }
 
@@ -431,19 +498,7 @@ module.exports = plugin.defineWindow((ctx) => {
         });
         if (!confirmed || disposed) return;
 
-        setUpdateStatus("updating");
-        Toast.Info("Updating opencode-agy-client", "Downloading and installing update...");
-        const updated = await Plugins.UpdateAsync([current.target]);
-        if (disposed) return;
-        if (updated === true) {
-            state.updateAvailable = false;
-            Toast.Success(
-                "Antigravity Updated",
-                "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
-            );
-        } else {
-            Toast.Error("Antigravity Updates", "The update did not install. Check the server's plugin list and try again.");
-        }
+        await installPluginUpdate(current.target);
     }
 
     async function runCheckForUpdates(manual) {
@@ -457,12 +512,21 @@ module.exports = plugin.defineWindow((ctx) => {
         setUpdateStatus("idle");
     }
 
-    function toggleAutoUpdateCheck() {
+    async function toggleAutoUpdateCheck() {
         const prefs = updatePrefs.Get();
-        const enabled = !(prefs && prefs.autoCheck === false);
-        const next = { autoCheck: !enabled, lastCheckedAt: prefs ? prefs.lastCheckedAt : 0 };
-        updatePrefs.Set(next);
-        Toast.Info("Antigravity", next.autoCheck ? "Automatic update checks are on." : "Automatic update checks are off.");
+        const currentEnabled = state.snapshot
+            ? state.snapshot.effective.updates.autoCheck !== false
+            : !(prefs && prefs.autoCheck === false);
+        const nextEnabled = !currentEnabled;
+        if (state.snapshot) {
+            await mutateSettings(
+                { updates: { autoCheck: nextEnabled } },
+                nextEnabled ? "Automatic update checks are on." : "Automatic update checks are off.",
+            );
+            return;
+        }
+        updatePrefs.Set({ autoCheck: nextEnabled, lastCheckedAt: prefs ? prefs.lastCheckedAt : 0 });
+        Toast.Info("Antigravity", nextEnabled ? "Automatic update checks are on." : "Automatic update checks are off.");
         fire();
     }
 
@@ -1137,7 +1201,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderSettingsActions(view) {
         return view.Memo("agy-settings-actions", settingsVersion(), () => {
-            const overrideCount = helpers.countSettingsOverrides(state.snapshot ? state.snapshot.overrides : undefined);
             return ui.row({ key: "agy-settings-actions-row", gap: 8, align: "center" }, [
                 ui.button({
                     key: "agy-settings-refresh",
@@ -1148,17 +1211,6 @@ module.exports = plugin.defineWindow((ctx) => {
                     disabled: state.saving,
                     onPress: view.Handler(() => {
                         void loadSettings();
-                    }),
-                }),
-                ui.button({
-                    key: "agy-settings-reset-all",
-                    text: "Reset all",
-                    icon: "reset",
-                    variant: "danger",
-                    size: "small",
-                    disabled: state.saving || overrideCount === 0,
-                    onPress: view.Handler(() => {
-                        void resetAllSettings();
                     }),
                 }),
             ]);
@@ -1211,9 +1263,24 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function renderPillInfoRow(row) {
-        const children = pillRowLead(row, 11);
+        const children =
+            typeof row.percent === "number" && typeof ui.progressCircle === "function"
+                ? [
+                      ui.progressCircle({
+                          percentage: row.percent,
+                          size: 14,
+                          track: "border-weak",
+                          progress: pillDetailColor(row.tone),
+                      }),
+                      ui.text(row.label, { size: 11, truncate: true, grow: 1 }),
+                  ]
+                : pillRowLead(row, 11);
         if (row.detail !== undefined) {
-            children.push(ui.text(row.detail, { size: 11, tabular: true, color: pillDetailColor(row.tone) }));
+            if (row.id === "alert" && typeof row.detail === "string" && row.detail !== "" && typeof ui.badge === "function") {
+                children.push(ui.badge({ text: row.detail }));
+            } else {
+                children.push(ui.text(row.detail, { size: 11, tabular: true, color: pillDetailColor(row.tone) }));
+            }
         }
         return ui.row(
             { key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4 },
@@ -1237,7 +1304,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 py: 5,
                 radius: 6,
                 cursor: "pointer",
-                hover: "surface-raised-base-hover",
+                hover: "surface-hover",
                 onPress: view.Handler(() => {
                     if (Popover && typeof Popover.Close === "function") Popover.Close();
                     row.run();
@@ -1379,7 +1446,7 @@ module.exports = plugin.defineWindow((ctx) => {
         group: "Antigravity",
         enabled: () => isCommandsEnabled(),
         run: () => {
-            toggleAutoUpdateCheck();
+            void toggleAutoUpdateCheck();
         },
     });
 
@@ -1523,19 +1590,18 @@ module.exports = plugin.defineWindow((ctx) => {
         Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.stateChanged).Connect((event) => {
             if (disposed) return;
             const now = System.Now();
-            const wasBlocked = helpers.isBlockActive(state.block, now);
             const nextBlock = helpers.parseBlockState(event.data);
             if (!nextBlock) return;
+            const prevBlock = state.block;
             applyBlock(nextBlock);
-            const isBlocked = helpers.isBlockActive(nextBlock, now);
-            if (wasBlocked === isBlocked) return;
-            if (isBlocked) {
-                const alert = helpers.formatBlockAlert(nextBlock, now);
-                if (nextBlock.kind === "tos_disabled") Toast.Error("Antigravity", alert);
-                else Toast.Info("Antigravity", alert);
+            const notice = helpers.formatBlockTransitionNotice(prevBlock, nextBlock, now);
+            if (!notice) return;
+            if (notice.transition === "blocked") {
+                if (nextBlock.kind === "tos_disabled") Toast.Error(notice.title, notice.message);
+                else Toast.Info(notice.title, notice.message);
                 return;
             }
-            Toast.Info("Antigravity", "Antigravity block cleared. Refreshing quota.");
+            Toast.Success(notice.title, notice.message);
             void refreshQuota(true);
         }),
     );
@@ -1564,8 +1630,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
     connections.push(
         Server.Connected.Connect((connected) => {
+            const wasConnected = state.connected;
             state.connected = connected === true;
             fire();
+            if (!wasConnected && state.connected && !disposed) {
+                void loadSettings();
+                if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(true);
+            }
         }),
     );
 
@@ -1595,7 +1666,14 @@ module.exports = plugin.defineWindow((ctx) => {
     trackTask(
         task.delay(AUTO_UPDATE_DELAY_SECONDS, () => {
             if (disposed) return;
-            if (!helpers.shouldRunAutoUpdateCheck(updatePrefs.Get(), System.Now(), helpers.UPDATE_CHECK_INTERVAL_MS)) return;
+            const prefs = updatePrefs.Get();
+            const effectivePrefs = state.snapshot
+                ? {
+                      autoCheck: state.snapshot.effective.updates.autoCheck !== false,
+                      lastCheckedAt: prefs ? prefs.lastCheckedAt : 0,
+                  }
+                : prefs;
+            if (!helpers.shouldRunAutoUpdateCheck(effectivePrefs, System.Now(), helpers.UPDATE_CHECK_INTERVAL_MS)) return;
             void runCheckForUpdates(false);
         }),
     );
