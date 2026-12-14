@@ -1454,6 +1454,217 @@ describe("Rune host runtime", () => {
     expect(quotaCalls()).toBe(baselineQuota + 1);
   });
 
+  test("a transient unavailable RPC on reconnect retries without error toasts and self-heals", async () => {
+    const harness = createRuneHarness();
+    let transient = false;
+    const transientError = { type: "rpc.plugin", message: "RPC is unavailable: agy-client" };
+    harness.rpcHandlers.set("getSettings", async () => {
+      if (transient) throw transientError;
+      return rpcOutput(settingsPayload());
+    });
+    harness.rpcHandlers.set("quota", async () => {
+      if (transient) throw transientError;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const retryStart = harness.taskHandles.length;
+    transient = true;
+    harness.setConnected(false);
+    harness.setConnected(true);
+    await flushMicrotasks();
+
+    const retries = harness.taskHandles.slice(retryStart) as any[];
+    expect(retries).toHaveLength(2);
+    expect(retries.map((handle) => handle.seconds)).toEqual([1.5, 1.5]);
+    expect(harness.toasts).toEqual([]);
+
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-switch");
+    expect(
+      collectNodes(page.render(harness.view)).filter((node) => node.type === "settingsRow" && node.props.key === "agy-notice-error"),
+    ).toEqual([]);
+
+    let pill = harness.composerPills[0].show({ sessionId: "s2" });
+    expect(pill.label).toBe("AGY 82%");
+    expect(pill.rows.some((row: any) => row.id === "alert")).toBe(false);
+
+    transient = false;
+    const settingsBefore = harness.rpcCalls.filter((call) => call.method === "getSettings").length;
+    const quotaBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
+    for (const handle of retries) handle.run();
+    await flushMicrotasks();
+
+    expect(harness.rpcCalls.filter((call) => call.method === "getSettings")).toHaveLength(settingsBefore + 1);
+    expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(quotaBefore + 1);
+    expect(harness.toasts).toEqual([]);
+    pill = harness.composerPills[0].show({ sessionId: "s2" });
+    expect(pill.label).toBe("AGY 82%");
+    expect(pill.rows.some((row: any) => row.id === "alert")).toBe(false);
+  });
+
+  test("exhausted transient retries surface settings and pill errors without background toasts", async () => {
+    const harness = createRuneHarness();
+    let transient = false;
+    const transientError = { type: "rpc.plugin", message: "RPC is unavailable: agy-client" };
+    harness.rpcHandlers.set("getSettings", async () => {
+      if (transient) throw transientError;
+      return rpcOutput(settingsPayload());
+    });
+    harness.rpcHandlers.set("quota", async () => {
+      if (transient) throw transientError;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const settingsBefore = harness.rpcCalls.filter((call) => call.method === "getSettings").length;
+    const quotaBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
+    let retryCursor = harness.taskHandles.length;
+    transient = true;
+    harness.setConnected(false);
+    harness.setConnected(true);
+    await flushMicrotasks();
+
+    for (let round = 0; round < 2; round += 1) {
+      const pending = (harness.taskHandles as any[]).slice(retryCursor);
+      retryCursor = harness.taskHandles.length;
+      expect(pending).toHaveLength(2);
+      for (const handle of pending) handle.run();
+      await flushMicrotasks();
+    }
+    expect((harness.taskHandles as any[]).slice(retryCursor)).toHaveLength(0);
+    expect(harness.rpcCalls.filter((call) => call.method === "getSettings")).toHaveLength(settingsBefore + 3);
+    expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(quotaBefore + 3);
+    expect(harness.toasts).toEqual([]);
+
+    const errorRow = findByKey(harness.settingsPages[0].render(harness.view), "agy-notice-error");
+    expect(errorRow.props.description).toBe("RPC is unavailable: agy-client");
+    const pill = harness.composerPills[0].show({ sessionId: "s2" });
+    expect(pill.rows[0]).toMatchObject({
+      id: "alert",
+      label: "RPC is unavailable: agy-client",
+      tone: "danger",
+    });
+  });
+
+  test("disposing while RPC retries are pending cancels them and prevents further calls", async () => {
+    const harness = createRuneHarness();
+    let transient = false;
+    const transientError = { type: "rpc.plugin", message: "RPC is unavailable: agy-client" };
+    harness.rpcHandlers.set("getSettings", async () => {
+      if (transient) throw transientError;
+      return rpcOutput(settingsPayload());
+    });
+    harness.rpcHandlers.set("quota", async () => {
+      if (transient) throw transientError;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const retryStart = harness.taskHandles.length;
+    transient = true;
+    harness.setConnected(false);
+    harness.setConnected(true);
+    await flushMicrotasks();
+    const retries = harness.taskHandles.slice(retryStart) as any[];
+    expect(retries).toHaveLength(2);
+
+    harness.dispose();
+    expect(retries.every((handle) => handle.cancelled === true)).toBe(true);
+
+    const callsBefore = harness.rpcCalls.length;
+    for (const handle of retries) handle.run();
+    await flushMicrotasks();
+    expect(harness.rpcCalls.length).toBe(callsBefore);
+    expect(harness.toasts).toEqual([]);
+  });
+
+  test("an active block skips reconnect quota fetches and transient retries", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const count = (method: string) => harness.rpcCalls.filter((call) => call.method === method).length;
+    const settingsBefore = count("getSettings");
+    const quotaBefore = count("quota");
+    const handlesBefore = harness.taskHandles.length;
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "tos_disabled",
+      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+    });
+    harness.setConnected(false);
+    harness.setConnected(true);
+    await flushMicrotasks();
+
+    expect(count("getSettings")).toBe(settingsBefore + 1);
+    expect(count("quota")).toBe(quotaBefore);
+    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    const toastsAfterTos = harness.toasts.length;
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+
+    expect(count("quota")).toBe(quotaBefore);
+    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(harness.toasts).toHaveLength(toastsAfterTos);
+
+    const inflight = createRuneHarness();
+    const deferred: { reject?: (err: any) => void } = {};
+    inflight.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    inflight.rpcHandlers.set(
+      "quota",
+      () =>
+        new Promise((_resolve, reject) => {
+          deferred.reject = reject;
+        }),
+    );
+    inflight.sessions.routed = { id: "s3", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    inflight.sessions.byId.set("s3", inflight.sessions.routed);
+    inflight.boot();
+    await flushMicrotasks();
+    expect(deferred.reject).toBeDefined();
+
+    inflight.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    const inflightHandles = inflight.taskHandles.length;
+    deferred.reject?.({ type: "rpc.plugin", message: "RPC is unavailable: agy-client" });
+    await flushMicrotasks();
+    expect(inflight.taskHandles).toHaveLength(inflightHandles);
+  });
+
   test("the background update notice offers a clickable install action with a persistent loading toast", async () => {
     const harness = createRuneHarness({
       pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],

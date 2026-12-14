@@ -13,6 +13,8 @@ const helpers = require("./helpers.js");
 const RPC_ID = "agy-client";
 const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_SECONDS = helpers.QUOTA_REFRESH_INTERVAL_MS / 1000;
+const RPC_RETRY_DELAY_SECONDS = 1.5;
+const RPC_RETRY_MAX_ATTEMPTS = 2;
 const CODE_MODE_FOOTER =
     "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).";
 const FORWARD_FOOTER =
@@ -35,6 +37,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     let disposed = false;
     let lastLoadedPort = -1;
+    let settingsRetryHandle = null;
+    let quotaRetryHandle = null;
     const tasks = [];
 
     const state = {
@@ -62,6 +66,15 @@ module.exports = plugin.defineWindow((ctx) => {
     function trackTask(handle) {
         if (handle) tasks.push(handle);
         return handle;
+    }
+
+    function cancelRetry(handle) {
+        if (handle && typeof handle.cancel === "function") handle.cancel();
+        return null;
+    }
+
+    function isTransientRpcUnavailable(err) {
+        return helpers.extractRpcError(err).kind === "none" && /rpc is unavailable/i.test(helpers.formatRpcError(err));
     }
 
     function routedSession() {
@@ -152,7 +165,9 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    async function loadSettings() {
+    async function loadSettings(attempt) {
+        const retryAttempt = typeof attempt === "number" ? attempt : 0;
+        settingsRetryHandle = cancelRetry(settingsRetryHandle);
         state.loading = true;
         fire();
         try {
@@ -166,6 +181,15 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         } catch (err) {
             if (disposed) return;
+            if (!disposed && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS) {
+                settingsRetryHandle = task.delay(RPC_RETRY_DELAY_SECONDS, () => {
+                    settingsRetryHandle = null;
+                    if (!disposed) void loadSettings(retryAttempt + 1);
+                });
+                state.loading = false;
+                fire();
+                return;
+            }
             state.settingsError = helpers.formatSettingsError(err);
         }
         state.loading = false;
@@ -285,7 +309,9 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
-    async function refreshQuota(showErrors) {
+    async function refreshQuota(showErrors, attempt) {
+        const retryAttempt = typeof attempt === "number" ? attempt : 0;
+        quotaRetryHandle = cancelRetry(quotaRetryHandle);
         const session = routedSession();
         if (!session) return;
         if (helpers.isBlockActive(state.block, System.Now())) return;
@@ -298,6 +324,21 @@ module.exports = plugin.defineWindow((ctx) => {
             applyQuota(session.id, res.entries, res.text, System.Now());
         } catch (err) {
             if (disposed) return;
+            if (
+                !disposed &&
+                !showErrors &&
+                isTransientRpcUnavailable(err) &&
+                retryAttempt < RPC_RETRY_MAX_ATTEMPTS &&
+                !helpers.isBlockActive(state.block, System.Now())
+            ) {
+                quotaRetryHandle = task.delay(RPC_RETRY_DELAY_SECONDS, () => {
+                    quotaRetryHandle = null;
+                    if (!disposed && !helpers.isBlockActive(state.block, System.Now())) void refreshQuota(false, retryAttempt + 1);
+                });
+                state.quotaLoading = false;
+                fire();
+                return;
+            }
             const block = helpers.extractRpcError(err);
             if (block.kind !== "none") {
                 applyBlock(block);
@@ -1447,7 +1488,7 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
         if (!wasConnected && state.connected && !disposed) {
             void loadSettings();
-            if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(true);
+            if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(false);
         }
     });
 
@@ -1506,6 +1547,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.Disposing.Connect(() => {
         disposed = true;
+        settingsRetryHandle = cancelRetry(settingsRetryHandle);
+        quotaRetryHandle = cancelRetry(quotaRetryHandle);
         cancelAutoUpdateCheck();
         stopRpcEvents();
         for (let i = 0; i < tasks.length; i += 1) tasks[i].cancel();
