@@ -89,12 +89,19 @@ import {
 } from "./session-errors.js";
 import {
   PARENT_TRAVERSAL_RE,
+  PERMISSION_CONTINUE_PREFIX,
+  buildPermissionContinuationPrompt,
+  buildPermissionStopNotice,
   canonicalizePluginMcpToolName,
+  classifyPermissionAssertError,
   deriveSafeShellSavePattern,
   isCodeModeToolName,
   isUnsafeWorkspacePath,
   resolvePermissionDirectory,
   resolveWorktreeToolKind,
+  type ClassifiedPermissionRejection,
+  type PermissionRejectionKind,
+  type RecordedPermissionDenial,
 } from "./session-permissions.js";
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS,
@@ -137,7 +144,11 @@ import {
 } from "./session-status.js";
 
 export {
+  PERMISSION_CONTINUE_PREFIX,
   buildCodeModeInstructionBlock,
+  buildPermissionContinuationPrompt,
+  buildPermissionStopNotice,
+  classifyPermissionAssertError,
   createAcpApiCallError,
   deriveSafeShellSavePattern,
   deriveToolTitle,
@@ -149,6 +160,9 @@ export {
   toUpstreamApiCallError,
   unwrapLazyMcpToolCall,
   type AgyStatusSnapshot,
+  type ClassifiedPermissionRejection,
+  type PermissionRejectionKind,
+  type RecordedPermissionDenial,
 };
 
 interface BridgeStorage {
@@ -363,6 +377,8 @@ interface ActiveTurn {
   skipHistorySave?: boolean;
   promptResult?: AcpPromptResult;
   contextUsed?: number;
+  lastPermissionDenial?: RecordedPermissionDenial;
+  hasTextAfterLastPermissionDenial?: boolean;
 }
 
 interface BridgeSession {
@@ -420,6 +436,7 @@ interface BridgeSession {
   lastSteps?: readonly NormalizedStep[];
   lastStepsSignature?: string;
   permissionWaits?: PermissionWaitLogEntry[];
+  permissionAutoContinuesInUserTurn?: number;
 }
 
 type CooldownBucket = QuotaBucket | "global";
@@ -1132,6 +1149,12 @@ function isBatchFlushMarkerPrompt(prompt: readonly any[]): boolean {
   const trailing = extractTrailingUserMessages(prompt);
   if (trailing.length === 0) return false;
   return extractUserMessageText(trailing[trailing.length - 1]) === BATCH_FLUSH_MARKER;
+}
+
+function isPermissionContinuePrompt(prompt: readonly any[]): boolean {
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) return false;
+  return extractUserMessageText(trailing[trailing.length - 1]).startsWith(PERMISSION_CONTINUE_PREFIX);
 }
 
 function matchesPendingCommandPrompt(prompt: readonly any[], commandText: string): boolean {
@@ -3510,7 +3533,21 @@ export class AgySessionBridge {
       timer.unref?.();
       assertPromise.then(
         () => finish(allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "cancelled" }),
-        () => finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" }),
+        (err: unknown) => {
+          const classified = classifyPermissionAssertError(err);
+          if (s.activeTurn) {
+            s.activeTurn.lastPermissionDenial = {
+              kind: classified.kind,
+              action: mappedAction,
+              tool: scrubSecrets(displayName).slice(0, 120),
+              ...(resources[0] ? { resource: scrubSecrets(resources[0]).slice(0, 240) } : {}),
+              ...(s.agent ? { agent: s.agent } : {}),
+              ...(classified.message ? { message: classified.message } : {}),
+            };
+            s.activeTurn.hasTextAfterLastPermissionDenial = false;
+          }
+          finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
+        },
       );
     });
   }
@@ -3780,7 +3817,13 @@ export class AgySessionBridge {
       s.historyCheckpoints = undefined;
       s.historyInterrupted = undefined;
       s.historyPrefix = undefined;
-      await this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
+      s.injectedAgentInstructions = undefined;
+      s.injectedOpenCodeInstructionsHash = undefined;
+      await Promise.allSettled([
+        this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {}),
+        this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {}),
+        this.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {}),
+      ]);
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session." };
     } catch (err) {
       this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), {
@@ -3915,6 +3958,7 @@ export class AgySessionBridge {
         lastContextSize: undefined,
         lastSteps: undefined,
         lastStepsSignature: undefined,
+        permissionAutoContinuesInUserTurn: 0,
         lastError: null,
       });
     }
@@ -5085,6 +5129,7 @@ export class AgySessionBridge {
       }
       const appendUnknownModelKeyHint =
         kind === "agent_message_chunk" && !turn.hasStreamedContent && ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN.test(text);
+      if (kind === "agent_message_chunk" && text.trim().length > 0) turn.hasTextAfterLastPermissionDenial = true;
       turn.hasStreamedContent = true;
       if (kind === "agent_thought_chunk") {
         this.closeOpenBlocks(turn, "text");
@@ -5480,6 +5525,11 @@ export class AgySessionBridge {
           }
         }
 
+        const permissionContinueTurn = isPermissionContinuePrompt(effectivePrompt);
+        if (!permissionContinueTurn && !isBatchFlushMarkerPrompt(effectivePrompt)) {
+          s.permissionAutoContinuesInUserTurn = 0;
+        }
+
         const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim();
         const rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
         const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
@@ -5564,6 +5614,11 @@ export class AgySessionBridge {
         let historyRebuilt = false;
         if (s.revertStaged || historyDecision.kind === "changed") {
           const hadStagedRevert = Boolean(s.revertStaged);
+          // A synthetic permission continuation belongs to the same user turn, so its own history
+          // rebuild must not hand the turn a fresh auto-continue budget.
+          const carriedPermissionAutoContinues = permissionContinueTurn
+            ? s.permissionAutoContinuesInUserTurn
+            : undefined;
           historyRebuilt = true;
           s.revertStaged = false;
           if (hadStagedRevert) s.pendingRevertCommitAck = true;
@@ -5571,6 +5626,7 @@ export class AgySessionBridge {
             reason: hadStagedRevert ? "Session reverted" : "Session history changed",
             preserveRevertCommitAck: hadStagedRevert,
           });
+          if (permissionContinueTurn) s.permissionAutoContinuesInUserTurn = carriedPermissionAutoContinues;
           savedHistory = { checkpoints: [], interrupted: false };
           historyDecision = { kind: "untracked" };
         }
@@ -5900,7 +5956,45 @@ export class AgySessionBridge {
                   s.lastError = null;
                   const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn");
                   const mapped = mapAcpStopReason(rawFinish);
-                  bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
+                  const denial = turn.lastPermissionDenial;
+                  if (
+                    denial &&
+                    (denial.kind === "blocked" || denial.kind === "corrected") &&
+                    !turn.hasTextAfterLastPermissionDenial &&
+                    !turn.cancelled &&
+                    !turn.abortedOnApiError &&
+                    !bridge.disposed &&
+                    (mapped.unified === "stop" || rawFinish === "end_turn")
+                  ) {
+                    const synthetic = bridge.ctx.session?.synthetic;
+                    const canAutoContinue =
+                      !bridge.getGlobalBlockReason() &&
+                      !bridge.cooldownForModel(modelID) &&
+                      typeof synthetic === "function" &&
+                      (s.permissionAutoContinuesInUserTurn ?? 0) < 1;
+                    if (canAutoContinue) {
+                      s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
+                      bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
+                      void Promise.resolve()
+                        .then(() =>
+                          synthetic!.call(bridge.ctx.session, {
+                            sessionID,
+                            text: buildPermissionContinuationPrompt(denial),
+                            description:
+                              denial.kind === "corrected"
+                                ? "opencode-agy-client permission feedback"
+                                : "opencode-agy-client permission policy recovery",
+                            delivery: "queue",
+                            resume: true,
+                          }),
+                        )
+                        .catch(() => {});
+                    } else {
+                      bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
+                    }
+                  } else {
+                    bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
+                  }
                 } finally {
                   turn.releaseTurnSlot?.();
                   turn.releaseTurnSlot = undefined;

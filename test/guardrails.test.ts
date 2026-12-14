@@ -26,6 +26,7 @@ import {
 } from "../src/session-forms.js";
 import {
   canonicalizePluginMcpToolName,
+  classifyPermissionAssertError,
   isCodeModeToolName,
   resolveWorktreeToolKind,
 } from "../src/session-permissions.js";
@@ -7089,3 +7090,333 @@ propTest(
       ],
     ]),
 );
+
+describe("OpenCode v2 permission rejection continuation", () => {
+  function createPermissionBridge(options: {
+    readonly directory: string;
+    readonly rejection: unknown;
+    readonly syntheticCalls: any[];
+    readonly withSynthetic?: boolean;
+  }): AgySessionBridge {
+    const ctx = {
+      location: { directory: options.directory, project: { id: "proj_permission" } },
+      storage: createReloadTestStorage(),
+      permission: {
+        assert: async () => {
+          throw options.rejection;
+        },
+      },
+      provider: { reload: async () => {} },
+      session: {
+        get: async () => ({}),
+        ...(options.withSynthetic === false
+          ? {}
+          : {
+              synthetic: async (input: any) => {
+                options.syntheticCalls.push(input);
+              },
+            }),
+      },
+    } as any;
+    return new AgySessionBridge(ctx, options.directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+    } as any);
+  }
+
+  function installFakeAcpSession(
+    bridge: AgySessionBridge,
+    sessionID: string,
+    options: { readonly permissionRequest: boolean; readonly directory: string },
+  ) {
+    const state = { requests: 0, assistantText: undefined as string | undefined };
+    const fakeProc: any = {
+      alive: true,
+      isClosed: false,
+      supportsCloseSession: () => false,
+      stop: async () => {},
+      dispose: async () => {},
+      notifyCancel: () => {},
+      setModel: async () => ({}),
+      setConfigOption: async () => ({}),
+      prompt: async (_acpSessionId: string, _promptBlocks: any[]) => {
+        state.requests += 1;
+        const session = (bridge as any).getOrCreateSession(sessionID);
+        if (options.permissionRequest) {
+          await (bridge as any).handlePermissionRequest(session, {
+            sessionId: "acp_permission_1",
+            toolCall: {
+              toolCallId: "call_permission_1",
+              name: "edit",
+              kind: "edit",
+              title: "Edit src/app.ts",
+              locations: [{ path: path.join(options.directory, "src", "app.ts") }],
+              rawInput: {},
+            },
+            options: [
+              { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+              { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        }
+        if (state.assistantText) {
+          (bridge as any).handleAcpUpdate(session, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: state.assistantText },
+          });
+        }
+        return { stopReason: "end_turn" };
+      },
+    };
+    (bridge as any).ensureAcpSession = async (s: any) => {
+      s.proc = fakeProc;
+      s.acpSessionId = "acp_permission_1";
+      return { proc: fakeProc, acpSessionId: "acp_permission_1", sessionState: "live" as const };
+    };
+    (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
+    return {
+      requests: () => state.requests,
+      setAssistantText: (text: string | undefined) => {
+        state.assistantText = text;
+      },
+    };
+  }
+
+  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+
+  test("classifies Tool.Error wrapping Permission.BlockedError as blocked with the policy reason", () => {
+    const classified = classifyPermissionAssertError({
+      _tag: "Tool.Error",
+      message: "Permission denied: edit",
+      error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+    });
+    expect(classified.kind).toBe("blocked");
+    expect(classified.message).toBe("Permission denied: edit");
+  });
+
+  test("classifies Tool.Error wrapping Permission.CorrectedError as corrected with the feedback", () => {
+    const classified = classifyPermissionAssertError({
+      _tag: "Tool.Error",
+      message: "Use staging",
+      error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
+    });
+    expect(classified.kind).toBe("corrected");
+    expect(classified.message).toBe("Use staging");
+  });
+
+  test("classifies a direct Permission.DeclinedError as declined", () => {
+    expect(classifyPermissionAssertError({ _tag: "Permission.DeclinedError" })).toEqual({ kind: "declined" });
+  });
+
+  test("fails closed to declined for unknown errors", () => {
+    expect(classifyPermissionAssertError(new Error("boom"))).toEqual({ kind: "declined" });
+    expect(classifyPermissionAssertError(undefined)).toEqual({ kind: "declined" });
+  });
+
+  test("auto-continues once after a silent policy denial, stops with a notice at the per-turn cap, and resets for a new user turn", async () => {
+    await withTempDir("agy-perm-blocked-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        rejection: {
+          _tag: "Tool.Error",
+          message: "Permission denied: edit",
+          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+        },
+      });
+      try {
+        const sessionID = "ses_permission_blocked";
+        const harness = installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const firstPrompt = "Fix the failing test";
+
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg(firstPrompt)], headers } as any)).stream);
+        expect(harness.requests()).toBe(1);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toBe("");
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0].sessionID).toBe(sessionID);
+        expect(syntheticCalls[0].delivery).toBe("queue");
+        expect(syntheticCalls[0].resume).toBe(true);
+        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission policy recovery");
+        expect(syntheticCalls[0].text).toContain("[OpenCode permission notice]");
+        expect(syntheticCalls[0].text).toContain("denied edit");
+        expect(syntheticCalls[0].text).toContain("Permission denied: edit");
+
+        const r2 = await drainStream(
+          (await model.doStream({ prompt: [userMsg(firstPrompt), userMsg(syntheticCalls[0].text)], headers } as any)).stream,
+        );
+        expect(harness.requests()).toBe(2);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(r2.rawFinish).toBe("end_turn");
+        expect(r2.text).toContain("OpenCode's permission policy denied edit");
+        expect(r2.text).toContain("Send a follow-up message to continue or switch agents.");
+
+        const r3 = await drainStream(
+          (await model.doStream({
+            prompt: [userMsg(firstPrompt), userMsg(syntheticCalls[0].text), userMsg("Read the file instead")],
+            headers,
+          } as any)).stream,
+        );
+        expect(harness.requests()).toBe(3);
+        expect(syntheticCalls).toHaveLength(2);
+        expect(syntheticCalls[1].text).toContain("denied edit");
+        expect(r3.rawFinish).toBe("end_turn");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("auto-continues with the corrected feedback after a silent user correction", async () => {
+    await withTempDir("agy-perm-corrected-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        rejection: {
+          _tag: "Tool.Error",
+          message: "Use staging",
+          error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
+        },
+      });
+      try {
+        const sessionID = "ses_permission_corrected";
+        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toBe("");
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
+        expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");
+        expect(syntheticCalls[0].text).toContain("Use staging");
+        expect(syntheticCalls[0].text).toContain("without performing the rejected action");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("declined rejections stop silently without a synthetic continuation or fallback notice", async () => {
+    await withTempDir("agy-perm-declined-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        rejection: { _tag: "Permission.DeclinedError" },
+      });
+      try {
+        const sessionID = "ses_permission_declined";
+        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toBe("");
+        expect(syntheticCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("skips the synthetic continuation when the assistant emitted text after the denial", async () => {
+    await withTempDir("agy-perm-text-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        rejection: {
+          _tag: "Tool.Error",
+          message: "Permission denied: edit",
+          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+        },
+      });
+      try {
+        const sessionID = "ses_permission_text";
+        const harness = installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        harness.setAssistantText("Proceeding with a read-only check.");
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as any)).stream);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toContain("Proceeding with a read-only check.");
+        expect(syntheticCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("skips the synthetic continuation when ctx.session.synthetic is unavailable", async () => {
+    await withTempDir("agy-perm-nosynth-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        withSynthetic: false,
+        rejection: {
+          _tag: "Tool.Error",
+          message: "Permission denied: edit",
+          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+        },
+      });
+      try {
+        const sessionID = "ses_permission_nosynth";
+        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as any)).stream);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toContain("OpenCode's permission policy denied edit");
+        expect(syntheticCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("compactSession clears injected agent instructions and their storage keys", async () => {
+    await withTempDir("agy-perm-compact-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_permission_compact" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => ({}) },
+        } as any,
+        root,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false } as any,
+      );
+      try {
+        const sessionID = "ses_permission_compact";
+        installFakeAcpSession(bridge, sessionID, { permissionRequest: false, directory: root });
+        const s = (bridge as any).getOrCreateSession(sessionID);
+        s.acpSessionId = "acp_compact_1";
+        s.lastModelId = "gemini-4-neon";
+        s.availableCommands = new Set<string>(["compact"]);
+        s.injectedAgentInstructions = "build";
+        s.injectedOpenCodeInstructionsHash = "hash-before-compact";
+        await storage.set(`opencode-agy-client:agent:${sessionID}`, "build");
+        await storage.set(`opencode-agy-client:instructions:${sessionID}`, "hash-before-compact");
+
+        const result = await bridge.compactSession(sessionID);
+        expect(result.compacted).toBe(true);
+        expect(s.injectedAgentInstructions).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
+        expect(storage.data.has(`opencode-agy-client:agent:${sessionID}`)).toBe(false);
+        expect(storage.data.has(`opencode-agy-client:instructions:${sessionID}`)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

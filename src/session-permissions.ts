@@ -305,3 +305,146 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   if (!prefix || /[*?[\]]/.test(prefix)) return undefined;
   return `${prefix} *`;
 }
+
+export type PermissionRejectionKind = "blocked" | "corrected" | "declined";
+
+export interface ClassifiedPermissionRejection {
+  readonly kind: PermissionRejectionKind;
+  readonly message?: string;
+}
+
+export interface RecordedPermissionDenial {
+  readonly kind: PermissionRejectionKind;
+  readonly action: string;
+  readonly tool: string;
+  readonly resource?: string;
+  readonly agent?: string;
+  readonly message?: string;
+}
+
+export const PERMISSION_CONTINUE_PREFIX = "[OpenCode permission notice]";
+
+const PERMISSION_REJECTION_MAX_DEPTH = 3;
+const PERMISSION_REJECTION_MESSAGE_MAX = 500;
+
+interface PermissionErrorNode {
+  readonly record: Record<string, unknown>;
+  readonly depth: number;
+}
+
+/** Collects the rejection error and its nested `error` / `cause` payloads up to three levels deep. */
+function collectPermissionErrorNodes(
+  error: unknown,
+  depth = 0,
+  nodes: PermissionErrorNode[] = [],
+): PermissionErrorNode[] {
+  if (depth >= PERMISSION_REJECTION_MAX_DEPTH) return nodes;
+  if (!error || typeof error !== "object") return nodes;
+  const record = error as Record<string, unknown>;
+  if (nodes.some((node) => node.record === record)) return nodes;
+  nodes.push({ record, depth });
+  for (const key of ["error", "cause"] as const) {
+    const nested = record[key];
+    if (nested && typeof nested === "object") collectPermissionErrorNodes(nested, depth + 1, nodes);
+  }
+  return nodes;
+}
+
+/** Maps an OpenCode permission error tag (`_tag` or `name`) to a rejection kind. */
+function permissionKindForTag(record: Record<string, unknown>): PermissionRejectionKind | undefined {
+  for (const raw of [record._tag, record.name]) {
+    if (typeof raw !== "string") continue;
+    const tag = raw.trim().replace(/^.*\./, "");
+    if (tag === "BlockedError") return "blocked";
+    if (tag === "CorrectedError") return "corrected";
+    if (tag === "DeclinedError") return "declined";
+  }
+  return undefined;
+}
+
+function readPermissionErrorText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const scrubbed = scrubSecrets(value).trim();
+  if (!scrubbed) return "";
+  return scrubbed.length > PERMISSION_REJECTION_MESSAGE_MAX
+    ? scrubbed.slice(0, PERMISSION_REJECTION_MESSAGE_MAX)
+    : scrubbed;
+}
+
+/**
+ * Classifies a rejected `permission.assert()` outcome into a blocked, corrected, or declined rejection.
+ *
+ * Handles OpenCode v2 values such as `Tool.Error({ message, error: Permission.BlockedError })` and direct
+ * `Permission.BlockedError` / `Permission.CorrectedError` / `Permission.DeclinedError` values by their
+ * `_tag` or `name`, so the plugin never imports or matches core error classes with `instanceof`.
+ * Unknown errors fail closed to a declined rejection so they never trigger an automatic continuation.
+ */
+export function classifyPermissionAssertError(error: unknown): ClassifiedPermissionRejection {
+  const rootRecord =
+    error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
+  const outerMessage = readPermissionErrorText(rootRecord?.message);
+  for (const { record } of collectPermissionErrorNodes(error)) {
+    const kind = permissionKindForTag(record);
+    if (!kind) continue;
+    if (kind === "declined") return { kind: "declined" };
+    const candidates =
+      kind === "blocked"
+        ? [readPermissionErrorText(record.reason), readPermissionErrorText(record.message), outerMessage]
+        : [readPermissionErrorText(record.feedback), readPermissionErrorText(record.message), outerMessage];
+    const message = candidates.find((candidate) => candidate.length > 0);
+    return message ? { kind, message } : { kind };
+  }
+  return { kind: "declined" };
+}
+
+function permissionDenialLines(denial: RecordedPermissionDenial): {
+  readonly action: string;
+  readonly tool: string;
+  readonly target: string;
+  readonly agent: string;
+  readonly message: string;
+} {
+  return {
+    action: readPermissionErrorText(denial.action) || "the requested action",
+    tool: readPermissionErrorText(denial.tool) || "unknown",
+    target: denial.resource ? readPermissionErrorText(denial.resource) : "",
+    agent: denial.agent ? readPermissionErrorText(denial.agent) : "",
+    message: denial.message ? readPermissionErrorText(denial.message) : "",
+  };
+}
+
+/** Builds the synthetic continuation prompt that tells the model how to proceed after a rejection. */
+export function buildPermissionContinuationPrompt(denial: RecordedPermissionDenial): string {
+  const { action, tool, target, agent, message } = permissionDenialLines(denial);
+  const toolText = `tool ${tool}`;
+  const targetText = target ? `, target ${target}` : "";
+  const agentText = agent ? `, active agent ${agent}` : "";
+  if (denial.kind === "corrected") {
+    const feedbackText = message ? ` with feedback: ${message}` : " without feedback";
+    return [
+      PERMISSION_CONTINUE_PREFIX,
+      `The user rejected permission for action ${action} (${toolText}${targetText})${feedbackText}.`,
+      "Follow the user's feedback and continue the task without performing the rejected action.",
+    ].join(" ");
+  }
+  const reasonText = message ? ` with reason: ${message}` : "";
+  return [
+    PERMISSION_CONTINUE_PREFIX,
+    `OpenCode's permission policy denied ${action} (${toolText}${targetText}${agentText})${reasonText}.`,
+    "Do not repeat or circumvent the denied action.",
+    "Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.",
+  ].join(" ");
+}
+
+/** Builds the user-facing notice used when a silent rejection cannot auto-continue. */
+export function buildPermissionStopNotice(denial: RecordedPermissionDenial): string {
+  const { action, target, agent, message } = permissionDenialLines(denial);
+  const targetText = target ? ` (${target})` : "";
+  const agentText = agent ? ` Active agent: ${agent}.` : "";
+  const reasonText = message ? ` Reason: ${message}` : "";
+  const headline =
+    denial.kind === "corrected"
+      ? `The user rejected permission for ${action}${targetText}.`
+      : `OpenCode's permission policy denied ${action}${targetText}.`;
+  return `${headline}${reasonText} Antigravity stopped this turn.${agentText} Send a follow-up message to continue or switch agents.`;
+}
