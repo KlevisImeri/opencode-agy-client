@@ -193,6 +193,34 @@ export function formatStepsChecklist(steps: readonly NormalizedStep[]): string {
   return steps.map((s) => `${STEP_STATUS_GLYPH[s.status]} ${s.title}`).join("\n");
 }
 
+export type NormalizedTodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface NormalizedTodo {
+  readonly content: string;
+  readonly status: NormalizedTodoStatus;
+}
+
+const TODO_STATUS_BY_STEP_STATUS: Readonly<Record<NormalizedStepStatus, NormalizedTodoStatus>> = {
+  done: "completed",
+  in_progress: "in_progress",
+  pending: "pending",
+  skipped: "cancelled",
+  failed: "cancelled",
+};
+
+const FAILED_STEP_CONTENT_PREFIX = "[failed] ";
+
+/** Maps normalized ACP steps to OpenCode's `todowrite` `{ content, status }` item contract. */
+export function toOpenCodeTodos(steps: readonly NormalizedStep[]): NormalizedTodo[] {
+  return steps.map((step) => ({
+    content:
+      step.status === "failed" && !step.title.startsWith(FAILED_STEP_CONTENT_PREFIX)
+        ? `${FAILED_STEP_CONTENT_PREFIX}${step.title}`
+        : step.title,
+    status: TODO_STATUS_BY_STEP_STATUS[step.status],
+  }));
+}
+
 export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
   const raw = update.rawInput ?? update.args;
   const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;

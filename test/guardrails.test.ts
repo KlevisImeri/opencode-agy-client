@@ -29,7 +29,7 @@ import {
   isCodeModeToolName,
   resolveWorktreeToolKind,
 } from "../src/session-permissions.js";
-import { normalizeToolInput } from "../src/session-tools.js";
+import { normalizeToolInput, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
 import {
   AgySessionBridge,
   COOLDOWN_MAX_MS,
@@ -1576,6 +1576,169 @@ describe("ToS fail-stop hardening", () => {
     } finally {
       await handle.close();
     }
+  });
+});
+
+describe("OpenCode todowrite mapping", () => {
+  const STEPS: readonly NormalizedStep[] = [
+    { title: "Write tests", status: "done" },
+    { title: "Implement mapping", status: "in_progress" },
+    { title: "Review docs", status: "pending" },
+    { title: "Broken step", status: "failed" },
+  ];
+  const EXPECTED_CHECKLIST = "[x] Write tests\n[~] Implement mapping\n[ ] Review docs\n[!] Broken step";
+  const EXPECTED_STEPS_INPUT_STEPS = [
+    { title: "Write tests", status: "done" },
+    { title: "Implement mapping", status: "in_progress" },
+    { title: "Review docs", status: "pending" },
+    { title: "Broken step", status: "failed" },
+  ];
+  const EXPECTED_TODOS = [
+    { content: "Write tests", status: "completed" },
+    { content: "Implement mapping", status: "in_progress" },
+    { content: "Review docs", status: "pending" },
+    { content: "[failed] Broken step", status: "cancelled" },
+  ];
+  const STEP_UPDATE_KINDS = ["plan", "update_steps"] as const;
+
+  function buildStepsUpdate(kind: (typeof STEP_UPDATE_KINDS)[number]): any {
+    return kind === "plan"
+      ? { sessionUpdate: "plan", entries: STEPS.map((step) => ({ ...step })) }
+      : {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_steps_1",
+          name: "update_steps",
+          rawInput: { steps: STEPS.map((step) => ({ ...step })) },
+        };
+  }
+
+  function createStepsTestBridge(directory: string, todoToolEnabled: boolean): AgySessionBridge {
+    const ctx = {
+      location: { directory, project: { id: "proj_steps" } },
+      storage: createReloadTestStorage(),
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: { get: async () => ({}) },
+    } as any;
+    return new AgySessionBridge(ctx, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      isTodoToolEnabled: () => todoToolEnabled,
+      refreshTodoToolEnabled: async () => todoToolEnabled,
+      needsTodoToolRefresh: () => false,
+    });
+  }
+
+  function collectStepsParts(
+    bridge: AgySessionBridge,
+    sessionID: string,
+    kind: (typeof STEP_UPDATE_KINDS)[number],
+  ): any[] {
+    const session = (bridge as any).getOrCreateSession(sessionID);
+    const parts: any[] = [];
+    session.activeTurn = {
+      modelID: "gemini-4-neon",
+      controller: { enqueue: (part: any) => parts.push(part) },
+      partSeq: 0,
+      activeNativeTools: new Map(),
+      emittedStepCallIds: new Set(),
+      pendingStepCallIds: new Set(),
+      resolvedQuestionsByCallId: new Map(),
+      resolvedQuestionQueue: [],
+      hasStreamedContent: false,
+    };
+    (bridge as any).handleAcpUpdate(session, buildStepsUpdate(kind));
+    return parts;
+  }
+
+  test("toOpenCodeTodos maps every ACP step status and tags failed steps once", () => {
+    expect(toOpenCodeTodos(STEPS)).toEqual(EXPECTED_TODOS);
+    expect(
+      toOpenCodeTodos([
+        { title: "Optional cleanup", status: "skipped" },
+        { title: "[failed] Already tagged", status: "failed" },
+      ]),
+    ).toEqual([
+      { content: "Optional cleanup", status: "cancelled" },
+      { content: "[failed] Already tagged", status: "cancelled" },
+    ]);
+  });
+
+  test("emitStepsUpdate keeps the steps tool with a description subtitle when todowrite is unavailable", async () => {
+    await withTempDir("agy-steps-tool-", async (root) => {
+      const bridge = createStepsTestBridge(root, false);
+      try {
+        for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
+          const parts = collectStepsParts(bridge, `ses_steps_${index}`, kind);
+          expect(parts.map((part) => part.type)).toEqual([
+            "tool-input-start",
+            "tool-input-delta",
+            "tool-input-end",
+            "tool-call",
+            "tool-result",
+          ]);
+          const [start, delta, end, call, result] = parts;
+          const expectedCallId = kind === "plan" ? "steps_1" : "tc_steps_1";
+          expect(start.toolName).toBe("steps");
+          expect(start.id).toBe(expectedCallId);
+          expect(start.title).toBe("2/4 · Implement mapping");
+          expect(delta.id).toBe(expectedCallId);
+          expect(end.id).toBe(expectedCallId);
+          expect(call.toolName).toBe("steps");
+          expect(call.providerExecuted).toBe(true);
+          expect(call.dynamic).toBe(true);
+          expect(call.providerMetadata).toEqual({ "agy-client": { acp: true } });
+          expect(delta.delta).toBe(call.input);
+          const input = JSON.parse(call.input);
+          expect(input.description).toBe("2/4 · Implement mapping");
+          expect("summary" in input).toBe(false);
+          expect(input.steps).toEqual(EXPECTED_STEPS_INPUT_STEPS);
+          expect(result.toolName).toBe("steps");
+          expect(result.isError).toBe(false);
+          expect(result.result).toBe(EXPECTED_CHECKLIST);
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("emitStepsUpdate emits todowrite todos when the todowrite tool is available", async () => {
+    await withTempDir("agy-todowrite-tool-", async (root) => {
+      const bridge = createStepsTestBridge(root, true);
+      try {
+        for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
+          const parts = collectStepsParts(bridge, `ses_todos_${index}`, kind);
+          expect(parts.map((part) => part.type)).toEqual([
+            "tool-input-start",
+            "tool-input-delta",
+            "tool-input-end",
+            "tool-call",
+            "tool-result",
+          ]);
+          const [start, delta, , call, result] = parts;
+          const expectedCallId = kind === "plan" ? "todowrite_1" : "tc_steps_1";
+          expect(start.toolName).toBe("todowrite");
+          expect(start.id).toBe(expectedCallId);
+          expect(start.title).toBe("2/4 · Implement mapping");
+          expect(call.toolName).toBe("todowrite");
+          expect(call.providerExecuted).toBe(true);
+          expect(call.dynamic).toBe(true);
+          expect(call.providerMetadata).toEqual({ "agy-client": { acp: true } });
+          expect(delta.delta).toBe(call.input);
+          const input = JSON.parse(call.input);
+          expect(input).toEqual({ todos: EXPECTED_TODOS });
+          expect("description" in input).toBe(false);
+          expect(result.toolName).toBe("todowrite");
+          expect(result.isError).toBe(false);
+          expect(result.result).toEqual({ todos: EXPECTED_TODOS });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
   });
 });
 
