@@ -94,36 +94,15 @@ export interface AgyEffectiveSettings {
 }
 
 export interface AgySettingsOverrides {
-  readonly tui?: {
-    readonly quotaIndicator?: AgyQuotaIndicatorSetting;
-    readonly sidebar?: boolean;
-    readonly commands?: boolean;
-  };
-  readonly gui?: {
-    readonly quotaPill?: boolean;
-    readonly commands?: boolean;
-  };
-  readonly updates?: {
-    readonly autoCheck?: boolean;
-  };
-  readonly codeMode?: {
-    readonly enabled?: boolean;
-    readonly mcpAllow?: readonly string[];
-    readonly mcpDeny?: readonly string[];
-  };
+  readonly tui?: Partial<AgyTuiSettings>;
+  readonly gui?: Partial<AgyGuiSettings>;
+  readonly updates?: Partial<AgyUpdatesSettings>;
+  readonly codeMode?: Partial<AgyCodeModeSettings>;
   readonly skills?: boolean;
   readonly worktrees?: boolean;
-  readonly quotaBridge?: {
-    readonly enabled?: boolean;
-    readonly port?: number;
-    readonly hasTokenOverride?: boolean;
-  };
+  readonly quotaBridge?: Partial<AgyQuotaBridgeSettings> & { readonly hasTokenOverride?: boolean };
   readonly authMethod?: AgyAuthMethodSetting;
-  readonly mcpForward?: {
-    readonly enabled?: boolean;
-    readonly allow?: readonly string[];
-    readonly deny?: readonly string[];
-  };
+  readonly mcpForward?: Partial<AgyMcpForwardSettings>;
 }
 
 export interface AgyAvailableMcpServer {
@@ -147,23 +126,10 @@ export interface AgySettingsSnapshot {
 }
 
 export interface AgyUpdateSettingsInput {
-  readonly tui?: {
-    readonly quotaIndicator?: AgyQuotaIndicatorSetting;
-    readonly sidebar?: boolean;
-    readonly commands?: boolean;
-  };
-  readonly gui?: {
-    readonly quotaPill?: boolean;
-    readonly commands?: boolean;
-  };
-  readonly updates?: {
-    readonly autoCheck?: boolean;
-  };
-  readonly codeMode?: {
-    readonly enabled?: boolean;
-    readonly mcpAllow?: readonly string[];
-    readonly mcpDeny?: readonly string[];
-  };
+  readonly tui?: Partial<AgyTuiSettings>;
+  readonly gui?: Partial<AgyGuiSettings>;
+  readonly updates?: Partial<AgyUpdatesSettings>;
+  readonly codeMode?: Partial<AgyCodeModeSettings>;
   readonly skills?: boolean;
   readonly worktrees?: boolean;
   readonly quotaBridge?: {
@@ -172,11 +138,7 @@ export interface AgyUpdateSettingsInput {
     readonly token?: string | null;
   };
   readonly authMethod?: AgyAuthMethodSetting;
-  readonly mcpForward?: {
-    readonly enabled?: boolean;
-    readonly allow?: readonly string[];
-    readonly deny?: readonly string[];
-  };
+  readonly mcpForward?: Partial<AgyMcpForwardSettings>;
 }
 
 export interface AgyResetSettingsInput {
@@ -192,504 +154,210 @@ export interface AgySettingsChangedEvent extends AgySettingsSnapshot {
 export type AgyUpdateSettingsResult = AgySettingsChangedEvent;
 export type AgyResetSettingsResult = AgySettingsChangedEvent;
 
-const QUOTA_ENTRY_SCHEMA = {
-  type: "object",
-  properties: {
-    name: { type: "string" },
-    percentRemaining: { type: "number" },
-    label: { type: "string" },
-    resetTimeIso: { type: "string" },
-  },
-  required: ["name", "percentRemaining", "label"],
-  additionalProperties: false,
-} as const;
+const str = { type: "string" } as const;
+const num = { type: "number" } as const;
+const bool = { type: "boolean" } as const;
+const strArr = { type: "array", items: str } as const;
+const enu = <const T extends readonly string[]>(values: T) => ({ type: "string", enum: values }) as const;
+const obj = <const P extends Record<string, unknown>, const R extends readonly string[] | undefined = undefined>(
+  properties: P,
+  required?: R,
+) =>
+  (required
+    ? { type: "object", properties, required, additionalProperties: false }
+    : { type: "object", properties, additionalProperties: false }) as R extends readonly string[]
+    ? { readonly type: "object"; readonly properties: P; readonly required: R; readonly additionalProperties: false }
+    : { readonly type: "object"; readonly properties: P; readonly additionalProperties: false };
 
-const BLOCK_KIND_SCHEMA = {
-  type: "string",
-  enum: ["cooldown", "tos_disabled", "none"],
-} as const;
+const QUOTA_ENTRY_SCHEMA = obj(
+  { name: str, percentRemaining: num, label: str, resetTimeIso: str },
+  ["name", "percentRemaining", "label"],
+);
+const BLOCK_KIND_SCHEMA = enu(["cooldown", "tos_disabled", "none"]);
+const BLOCK_STATE_SCHEMA = obj({ kind: BLOCK_KIND_SCHEMA, untilMs: num, message: str }, ["kind"]);
+const QUOTA_INDICATOR_SCHEMA = { anyOf: [bool, enu(["auto"])] } as const;
+const QUOTA_BRIDGE_PORT_SCHEMA = { type: "number", minimum: 0, maximum: 65535 } as const;
+const AUTH_METHOD_SCHEMA = enu(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+const SETTINGS_SECTION_SCHEMA = enu([
+  "tui",
+  "gui",
+  "updates",
+  "codeMode",
+  "skills",
+  "worktrees",
+  "quotaBridge",
+  "authMethod",
+  "mcpForward",
+]);
 
-const BLOCK_STATE_SCHEMA = {
-  type: "object",
-  properties: {
-    kind: BLOCK_KIND_SCHEMA,
-    untilMs: { type: "number" },
-    message: { type: "string" },
-  },
-  required: ["kind"],
-  additionalProperties: false,
-} as const;
+const TUI_PROPS = { quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool, commands: bool } as const;
+const GUI_PROPS = { quotaPill: bool, commands: bool } as const;
+const UPDATES_PROPS = { autoCheck: bool } as const;
+const CODE_MODE_PROPS = { enabled: bool, mcpAllow: strArr, mcpDeny: strArr } as const;
+const QUOTA_BRIDGE_BASE_PROPS = { enabled: bool, port: QUOTA_BRIDGE_PORT_SCHEMA } as const;
+const MCP_FORWARD_PROPS = { enabled: bool, allow: strArr, deny: strArr } as const;
 
-const QUOTA_INDICATOR_SCHEMA = {
-  anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }],
-} as const;
-
-const QUOTA_BRIDGE_PORT_SCHEMA = {
-  type: "number",
-  minimum: 0,
-  maximum: 65535,
-} as const;
-
-const AUTH_METHOD_SCHEMA = {
-  type: "string",
-  enum: ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"],
-} as const;
-
-const STRING_ARRAY_SCHEMA = {
-  type: "array",
-  items: { type: "string" },
-} as const;
-
-const SETTINGS_SECTION_SCHEMA = {
-  type: "string",
-  enum: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
-} as const;
-
-const EFFECTIVE_SETTINGS_SCHEMA = {
-  type: "object",
-  properties: {
-    tui: {
-      type: "object",
-      properties: {
-        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
-        sidebar: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      required: ["quotaIndicator", "sidebar", "commands"],
-      additionalProperties: false,
-    },
-    gui: {
-      type: "object",
-      properties: {
-        quotaPill: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      required: ["quotaPill", "commands"],
-      additionalProperties: false,
-    },
-    updates: {
-      type: "object",
-      properties: {
-        autoCheck: { type: "boolean" },
-      },
-      required: ["autoCheck"],
-      additionalProperties: false,
-    },
-    codeMode: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        mcpAllow: STRING_ARRAY_SCHEMA,
-        mcpDeny: STRING_ARRAY_SCHEMA,
-      },
-      required: ["enabled", "mcpAllow", "mcpDeny"],
-      additionalProperties: false,
-    },
-    skills: { type: "boolean" },
-    worktrees: { type: "boolean" },
-    quotaBridge: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        port: QUOTA_BRIDGE_PORT_SCHEMA,
-      },
-      required: ["enabled", "port"],
-      additionalProperties: false,
-    },
+const EFFECTIVE_SETTINGS_SCHEMA = obj(
+  {
+    tui: obj(TUI_PROPS, ["quotaIndicator", "sidebar", "commands"]),
+    gui: obj(GUI_PROPS, ["quotaPill", "commands"]),
+    updates: obj(UPDATES_PROPS, ["autoCheck"]),
+    codeMode: obj(CODE_MODE_PROPS, ["enabled", "mcpAllow", "mcpDeny"]),
+    skills: bool,
+    worktrees: bool,
+    quotaBridge: obj(QUOTA_BRIDGE_BASE_PROPS, ["enabled", "port"]),
     authMethod: AUTH_METHOD_SCHEMA,
-    mcpForward: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        allow: STRING_ARRAY_SCHEMA,
-        deny: STRING_ARRAY_SCHEMA,
-      },
-      required: ["enabled", "allow", "deny"],
-      additionalProperties: false,
-    },
+    mcpForward: obj(MCP_FORWARD_PROPS, ["enabled", "allow", "deny"]),
   },
-  required: ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
-  additionalProperties: false,
-} as const;
+  ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
+);
 
-const SETTINGS_OVERRIDES_SCHEMA = {
-  type: "object",
-  properties: {
-    tui: {
-      type: "object",
-      properties: {
-        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
-        sidebar: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    gui: {
-      type: "object",
-      properties: {
-        quotaPill: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    updates: {
-      type: "object",
-      properties: {
-        autoCheck: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    codeMode: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        mcpAllow: STRING_ARRAY_SCHEMA,
-        mcpDeny: STRING_ARRAY_SCHEMA,
-      },
-      additionalProperties: false,
-    },
-    skills: { type: "boolean" },
-    worktrees: { type: "boolean" },
-    quotaBridge: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        port: QUOTA_BRIDGE_PORT_SCHEMA,
-        hasTokenOverride: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    authMethod: AUTH_METHOD_SCHEMA,
-    mcpForward: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        allow: STRING_ARRAY_SCHEMA,
-        deny: STRING_ARRAY_SCHEMA,
-      },
-      additionalProperties: false,
-    },
-  },
-  additionalProperties: false,
-} as const;
+const SETTINGS_OVERRIDES_SCHEMA = obj({
+  tui: obj(TUI_PROPS),
+  gui: obj(GUI_PROPS),
+  updates: obj(UPDATES_PROPS),
+  codeMode: obj(CODE_MODE_PROPS),
+  skills: bool,
+  worktrees: bool,
+  quotaBridge: obj({ ...QUOTA_BRIDGE_BASE_PROPS, hasTokenOverride: bool }),
+  authMethod: AUTH_METHOD_SCHEMA,
+  mcpForward: obj(MCP_FORWARD_PROPS),
+});
 
-const QUOTA_BRIDGE_TOKEN_INFO_SCHEMA = {
-  type: "object",
-  properties: {
-    configured: { type: "boolean" },
-    source: { type: "string", enum: ["env", "storage", "none"] },
-    readOnly: { type: "boolean" },
-    masked: { type: "string" },
-  },
-  required: ["configured", "source", "readOnly"],
-  additionalProperties: false,
-} as const;
-
-const QUOTA_BRIDGE_PORT_INFO_SCHEMA = {
-  type: "object",
-  properties: {
-    port: QUOTA_BRIDGE_PORT_SCHEMA,
-    source: { type: "string", enum: ["env", "storage", "default"] },
-    readOnly: { type: "boolean" },
-  },
-  required: ["port", "source", "readOnly"],
-  additionalProperties: false,
-} as const;
-
-const AVAILABLE_MCP_SERVER_SCHEMA = {
-  type: "object",
-  properties: {
-    name: { type: "string" },
-    type: { type: "string", enum: ["local", "remote", "unknown"] },
-    status: { type: "string", enum: ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] },
-    disabled: { type: "boolean" },
-    codemode: { type: "boolean" },
-    codeModeEligible: { type: "boolean" },
-    forwardEligible: { type: "boolean" },
-  },
-  required: ["name", "type", "status", "codeModeEligible", "forwardEligible"],
-  additionalProperties: false,
-} as const;
+const UPDATE_SETTINGS_INPUT_SCHEMA = obj({
+  tui: obj(TUI_PROPS),
+  gui: obj(GUI_PROPS),
+  updates: obj(UPDATES_PROPS),
+  codeMode: obj(CODE_MODE_PROPS),
+  skills: bool,
+  worktrees: bool,
+  quotaBridge: obj({
+    enabled: bool,
+    port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
+    token: { anyOf: [str, { type: "null" }] },
+  }),
+  authMethod: AUTH_METHOD_SCHEMA,
+  mcpForward: obj(MCP_FORWARD_PROPS),
+});
 
 const SETTINGS_SNAPSHOT_PROPERTIES = {
   effective: EFFECTIVE_SETTINGS_SCHEMA,
   overrides: SETTINGS_OVERRIDES_SCHEMA,
-  quotaBridgeToken: QUOTA_BRIDGE_TOKEN_INFO_SCHEMA,
-  quotaBridgePort: QUOTA_BRIDGE_PORT_INFO_SCHEMA,
-  legacyOptionsNotice: { type: "string" },
+  quotaBridgeToken: obj({ configured: bool, source: enu(["env", "storage", "none"]), readOnly: bool, masked: str }, [
+    "configured",
+    "source",
+    "readOnly",
+  ]),
+  quotaBridgePort: obj({ port: QUOTA_BRIDGE_PORT_SCHEMA, source: enu(["env", "storage", "default"]), readOnly: bool }, [
+    "port",
+    "source",
+    "readOnly",
+  ]),
+  legacyOptionsNotice: str,
   availableMcpServers: {
     type: "array",
-    items: AVAILABLE_MCP_SERVER_SCHEMA,
+    items: obj(
+      {
+        name: str,
+        type: enu(["local", "remote", "unknown"]),
+        status: enu(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]),
+        disabled: bool,
+        codemode: bool,
+        codeModeEligible: bool,
+        forwardEligible: bool,
+      },
+      ["name", "type", "status", "codeModeEligible", "forwardEligible"],
+    ),
   },
-  updatedAt: { type: "number" },
+  updatedAt: num,
 } as const;
 
-const SETTINGS_SNAPSHOT_SCHEMA = {
-  type: "object",
-  properties: SETTINGS_SNAPSHOT_PROPERTIES,
-  required: ["effective", "overrides", "quotaBridgeToken", "quotaBridgePort", "availableMcpServers", "updatedAt"],
-  additionalProperties: false,
-} as const;
+const SETTINGS_SNAPSHOT_REQUIRED = [
+  "effective",
+  "overrides",
+  "quotaBridgeToken",
+  "quotaBridgePort",
+  "availableMcpServers",
+  "updatedAt",
+] as const;
 
-const SETTINGS_MUTATION_RESULT_SCHEMA = {
-  type: "object",
-  properties: {
-    ...SETTINGS_SNAPSHOT_PROPERTIES,
-    requiresRefresh: { type: "boolean" },
-    changedKeys: STRING_ARRAY_SCHEMA,
+const SETTINGS_SNAPSHOT_SCHEMA = obj(SETTINGS_SNAPSHOT_PROPERTIES, SETTINGS_SNAPSHOT_REQUIRED);
+const SETTINGS_MUTATION_RESULT_SCHEMA = obj(
+  { ...SETTINGS_SNAPSHOT_PROPERTIES, requiresRefresh: bool, changedKeys: strArr },
+  [...SETTINGS_SNAPSHOT_REQUIRED, "requiresRefresh", "changedKeys"],
+);
+const SETTINGS_ERROR_SCHEMA = obj(
+  {
+    message: str,
+    code: enu([
+      "token_env_locked",
+      "invalid_token",
+      "port_env_locked",
+      "invalid_port",
+      "invalid_auth_method",
+      "invalid_input",
+      "storage_failed",
+    ]),
   },
-  required: [
-    "effective",
-    "overrides",
-    "quotaBridgeToken",
-    "quotaBridgePort",
-    "availableMcpServers",
-    "updatedAt",
-    "requiresRefresh",
-    "changedKeys",
-  ],
-  additionalProperties: false,
-} as const;
+  ["message"],
+);
 
-const SETTINGS_ERROR_SCHEMA = {
-  type: "object",
-  properties: {
-    message: { type: "string" },
-    code: {
-      type: "string",
-      enum: [
-        "token_env_locked",
-        "invalid_token",
-        "port_env_locked",
-        "invalid_port",
-        "invalid_auth_method",
-        "invalid_input",
-        "storage_failed",
-      ],
-    },
-  },
-  required: ["message"],
-  additionalProperties: false,
-} as const;
-
-const UPDATE_SETTINGS_INPUT_SCHEMA = {
-  type: "object",
-  properties: {
-    tui: {
-      type: "object",
-      properties: {
-        quotaIndicator: QUOTA_INDICATOR_SCHEMA,
-        sidebar: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    gui: {
-      type: "object",
-      properties: {
-        quotaPill: { type: "boolean" },
-        commands: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    updates: {
-      type: "object",
-      properties: {
-        autoCheck: { type: "boolean" },
-      },
-      additionalProperties: false,
-    },
-    codeMode: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        mcpAllow: STRING_ARRAY_SCHEMA,
-        mcpDeny: STRING_ARRAY_SCHEMA,
-      },
-      additionalProperties: false,
-    },
-    skills: { type: "boolean" },
-    worktrees: { type: "boolean" },
-    quotaBridge: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
-        token: { anyOf: [{ type: "string" }, { type: "null" }] },
-      },
-      additionalProperties: false,
-    },
-    authMethod: AUTH_METHOD_SCHEMA,
-    mcpForward: {
-      type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        allow: STRING_ARRAY_SCHEMA,
-        deny: STRING_ARRAY_SCHEMA,
-      },
-      additionalProperties: false,
-    },
-  },
-  additionalProperties: false,
-} as const;
-
-/**
- * Plugin RPC surface for `opencode-agy-client`.
- *
- * Schemas are plain JSON Schema so the definitions carry no extra runtime dependency.
- * `status` reports bridge state (including optional Markdown and block state), `quota`
- * reports `agy usage` data, `reset` drops one session's ACP process, and `getSettings` /
- * `updateSettings` / `resetSettings` read and mutate runtime settings overrides. Emitted
- * events push fresh quota snapshots, cooldown/ToS state transitions, session resets, and
- * settings updates to subscribers.
- */
+/** Plugin RPC surface for `opencode-agy-client`. */
 export const AgyRpc = Rpc.define({
   id: AGY_RPC_ID,
   methods: {
     status: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-          verbose: { type: "boolean" },
-        },
-        additionalProperties: false,
-      },
-      output: {
-        type: "object",
-        properties: {
-          summary: { type: "string" },
-          markdown: { type: "string" },
-          agyVersion: { type: "string" },
-          modelCount: { type: "number" },
-          activeSessionCount: { type: "number" },
-          apiKeyAuth: { type: "boolean" },
-          tui: {
-            type: "object",
-            properties: {
-              enabled: { type: "boolean" },
-              commands: { type: "boolean" },
-              quotaIndicator: QUOTA_INDICATOR_SCHEMA,
-              sidebar: { type: "boolean" },
-            },
-            required: ["enabled", "commands", "quotaIndicator"],
-            additionalProperties: false,
-          },
+      input: obj({ sessionID: str, verbose: bool }),
+      output: obj(
+        {
+          summary: str,
+          markdown: str,
+          agyVersion: str,
+          modelCount: num,
+          activeSessionCount: num,
+          apiKeyAuth: bool,
+          tui: obj({ enabled: bool, commands: bool, quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool }, [
+            "enabled",
+            "commands",
+            "quotaIndicator",
+          ]),
           block: BLOCK_STATE_SCHEMA,
         },
-        required: ["summary", "modelCount", "activeSessionCount", "apiKeyAuth"],
-        additionalProperties: false,
-      },
+        ["summary", "modelCount", "activeSessionCount", "apiKeyAuth"],
+      ),
     },
     quota: {
-      input: {
-        type: "object",
-        additionalProperties: false,
-      },
-      output: {
-        type: "object",
-        properties: {
-          text: { type: "string" },
-          entries: {
-            type: "array",
-            items: QUOTA_ENTRY_SCHEMA,
-          },
-        },
-        required: ["text", "entries"],
-        additionalProperties: false,
-      },
+      input: obj({}),
+      output: obj({ text: str, entries: { type: "array", items: QUOTA_ENTRY_SCHEMA } }, ["text", "entries"]),
       errors: {
-        quota_failed: {
-          type: "object",
-          properties: {
-            message: { type: "string" },
-            kind: BLOCK_KIND_SCHEMA,
-            untilMs: { type: "number" },
-          },
-          required: ["message"],
-          additionalProperties: false,
-        },
+        quota_failed: obj({ message: str, kind: BLOCK_KIND_SCHEMA, untilMs: num }, ["message"]),
       },
     },
     reset: {
-      input: {
-        type: "object",
-        properties: { sessionID: { type: "string" } },
-        required: ["sessionID"],
-        additionalProperties: false,
-      },
-      output: {
-        type: "object",
-        properties: {
-          reset: { type: "boolean" },
-          sessionID: { type: "string" },
-        },
-        required: ["reset", "sessionID"],
-        additionalProperties: false,
-      },
+      input: obj({ sessionID: str }, ["sessionID"]),
+      output: obj({ reset: bool, sessionID: str }, ["reset", "sessionID"]),
     },
-    getSettings: {
-      input: {
-        type: "object",
-        additionalProperties: false,
-      },
-      output: SETTINGS_SNAPSHOT_SCHEMA,
-    },
+    getSettings: { input: obj({}), output: SETTINGS_SNAPSHOT_SCHEMA },
     updateSettings: {
       input: UPDATE_SETTINGS_INPUT_SCHEMA,
       output: SETTINGS_MUTATION_RESULT_SCHEMA,
-      errors: {
-        settings_error: SETTINGS_ERROR_SCHEMA,
-      },
+      errors: { settings_error: SETTINGS_ERROR_SCHEMA },
     },
     resetSettings: {
-      input: {
-        type: "object",
-        properties: {
-          sections: {
-            type: "array",
-            items: SETTINGS_SECTION_SCHEMA,
-          },
-          keys: STRING_ARRAY_SCHEMA,
-        },
-        additionalProperties: false,
-      },
+      input: obj({ sections: { type: "array", items: SETTINGS_SECTION_SCHEMA }, keys: strArr }),
       output: SETTINGS_MUTATION_RESULT_SCHEMA,
-      errors: {
-        settings_error: SETTINGS_ERROR_SCHEMA,
-      },
+      errors: { settings_error: SETTINGS_ERROR_SCHEMA },
     },
   },
   events: {
     quota_updated: {
-      schema: {
-        type: "object",
-        properties: {
-          count: { type: "number" },
-          text: { type: "string" },
-          entries: {
-            type: "array",
-            items: QUOTA_ENTRY_SCHEMA,
-          },
-          updatedAt: { type: "number" },
-        },
-        required: ["count", "text", "entries", "updatedAt"],
-        additionalProperties: false,
-      },
+      schema: obj(
+        { count: num, text: str, entries: { type: "array", items: QUOTA_ENTRY_SCHEMA }, updatedAt: num },
+        ["count", "text", "entries", "updatedAt"],
+      ),
     },
-    state_changed: {
-      schema: BLOCK_STATE_SCHEMA,
-    },
-    session_reset: {
-      schema: {
-        type: "object",
-        properties: { sessionID: { type: "string" } },
-        required: ["sessionID"],
-        additionalProperties: false,
-      },
-    },
-    settings_changed: {
-      schema: SETTINGS_MUTATION_RESULT_SCHEMA,
-    },
+    state_changed: { schema: BLOCK_STATE_SCHEMA },
+    session_reset: { schema: obj({ sessionID: str }, ["sessionID"]) },
+    settings_changed: { schema: SETTINGS_MUTATION_RESULT_SCHEMA },
   },
 });
