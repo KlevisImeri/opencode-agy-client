@@ -1368,23 +1368,30 @@ function resolveGuiSessionDirectory(session) {
   }
   return;
 }
+function toGuiServerConnection(serverId, ref, fallbackClient) {
+  if (!ref || ref.connected !== true)
+    return;
+  return {
+    serverId,
+    connected: true,
+    client: ref.client ?? fallbackClient,
+    ...ref.data ? { data: ref.data } : {}
+  };
+}
 function resolveGuiServerConnection(session, servers, fallbackClient) {
   if (!session)
     return;
   const sessionServer = session.server;
   const rawId = typeof sessionServer?.id === "string" && sessionServer.id.trim() !== "" ? sessionServer.id.trim() : "";
   const liveServer = (rawId ? servers?.get(rawId) : undefined) ?? sessionServer;
-  if (!liveServer || liveServer.connected !== true)
+  if (!liveServer)
     return;
   const serverId = typeof liveServer.id === "string" && liveServer.id.trim() !== "" ? liveServer.id.trim() : rawId || "default";
-  const client = liveServer.client ?? sessionServer?.client ?? fallbackClient;
-  const data = liveServer.data ?? sessionServer?.data;
-  return {
-    serverId,
-    connected: true,
-    client,
-    ...data ? { data } : {}
-  };
+  return toGuiServerConnection(serverId, {
+    ...liveServer,
+    client: liveServer.client ?? sessionServer?.client,
+    data: liveServer.data ?? sessionServer?.data
+  }, fallbackClient);
 }
 function isSameGuiServerConnection(previous, next) {
   return previous.serverId === next.serverId && previous.connected === next.connected && previous.client === next.client && previous.data === next.data;
@@ -1403,15 +1410,20 @@ function combineAbortSignals(...signals) {
   }
   return active[0];
 }
+function buildGuiRpcOptions(directory, signal) {
+  if (!directory && !signal)
+    return;
+  return {
+    ...directory ? { location: { directory } } : {},
+    ...signal ? { signal } : {}
+  };
+}
 function resolveGuiRpcTarget(session, fallbackClient, signal) {
   const client = session?.server?.client ?? fallbackClient;
   const serverId = typeof session?.server?.id === "string" && session.server.id.trim() !== "" ? session.server.id.trim() : "default";
   const sessionID = typeof session?.id === "string" && session.id.trim() !== "" ? session.id.trim() : undefined;
   const directory = resolveGuiSessionDirectory(session);
-  const options = directory || signal ? {
-    ...directory ? { location: { directory } } : {},
-    ...signal ? { signal } : {}
-  } : undefined;
+  const options = buildGuiRpcOptions(directory, signal);
   return {
     client,
     serverId,
@@ -1493,75 +1505,78 @@ function buildComposerPillView(input) {
     tone = undefined;
     quotaDetail = undefined;
   }
-  const rows = [];
-  if (sidebarAlert) {
-    const alertTone = sidebarAlert.level === "low" ? "danger" : "warning";
-    const alertIcon = sidebarAlert.level === "low" ? "circle-exclamation" : "warning";
-    const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
-    rows.push({
+  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
+  const alertRows = sidebarAlert ? [
+    {
       id: "alert",
       label: sidebarAlert.text,
-      icon: alertIcon,
-      tone: alertTone,
+      icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning",
+      tone: sidebarAlert.level === "low" ? "danger" : "warning",
       ...alertDetail ? { detail: alertDetail } : {}
-    });
-  }
-  if (Array.isArray(input.entries)) {
-    for (let i = 0;i < input.entries.length; i += 1) {
-      const entry = input.entries[i];
-      if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
-        continue;
-      }
-      const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
-      const level = quotaLevel(pct);
-      const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
-      rows.push({
+    }
+  ] : [];
+  const bucketRows = Array.isArray(input.entries) ? input.entries.flatMap((entry, i) => {
+    if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
+      return [];
+    }
+    const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
+    const level = quotaLevel(pct);
+    const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
+    return [
+      {
         id: `bucket-${i}`,
         label: bucketLabel,
         icon: quotaLevelToPillIcon(level),
         tone: quotaLevelToPillTone(level),
         detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`
-      });
-    }
-  }
-  rows.push({
-    id: "status",
-    label: "Show status",
-    icon: "info",
-    run: input.actions.showStatus
-  }, {
-    id: "status-verbose",
-    label: "Show verbose status",
-    icon: "code-lines",
-    run: input.actions.showVerboseStatus
-  }, {
-    id: "quota",
-    label: "Show quota",
-    icon: "speed-test",
-    ...quotaDetail ? { detail: quotaDetail } : {},
-    ...tone ? { tone } : {},
-    run: input.actions.showQuota
-  }, {
-    id: "refresh",
-    label: "Refresh ACP session",
-    icon: "refresh",
-    run: input.actions.refreshSession
-  });
-  if (input.actions.checkForUpdates) {
-    rows.push(input.updateAvailable ? {
-      id: "update",
-      label: "Update available",
-      detail: "Install",
-      icon: "download",
-      tone: "success",
-      run: input.actions.checkForUpdates
-    } : {
-      id: "update",
-      label: "Check for updates",
-      icon: "download",
-      run: input.actions.checkForUpdates
-    });
-  }
+      }
+    ];
+  }) : [];
+  const rows = [
+    ...alertRows,
+    ...bucketRows,
+    {
+      id: "status",
+      label: "Show status",
+      icon: "info",
+      run: input.actions.showStatus
+    },
+    {
+      id: "status-verbose",
+      label: "Show verbose status",
+      icon: "code-lines",
+      run: input.actions.showVerboseStatus
+    },
+    {
+      id: "quota",
+      label: "Show quota",
+      icon: "speed-test",
+      ...quotaDetail ? { detail: quotaDetail } : {},
+      ...tone ? { tone } : {},
+      run: input.actions.showQuota
+    },
+    {
+      id: "refresh",
+      label: "Refresh ACP session",
+      icon: "refresh",
+      run: input.actions.refreshSession
+    },
+    ...input.actions.checkForUpdates ? [
+      input.updateAvailable ? {
+        id: "update",
+        label: "Update available",
+        detail: "Install",
+        icon: "download",
+        tone: "success",
+        run: input.actions.checkForUpdates
+      } : {
+        id: "update",
+        label: "Check for updates",
+        icon: "download",
+        run: input.actions.checkForUpdates
+      }
+    ] : []
+  ];
   return {
     label,
     icon,
@@ -1588,116 +1603,27 @@ var MCP_ACCESS_SELECT_OPTIONS = [
   { value: "allow", label: "Allow" },
   { value: "deny", label: "Deny" }
 ];
-var AGY_SETTINGS_SEARCH_ENTRIES = [
-  {
-    id: AGY_SETTINGS_PAGE_ID,
-    title: "Antigravity",
-    description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings",
-    keywords: "antigravity agy acp plugin settings"
-  },
-  {
-    id: "agy-gui-quota-pill",
-    title: "Desktop quota pill",
-    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop",
-    keywords: "antigravity agy gui desktop quota pill composer badge"
-  },
-  {
-    id: "agy-gui-commands",
-    title: "Desktop command palette actions",
-    description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette",
-    keywords: "antigravity agy gui desktop commands palette"
-  },
-  {
-    id: "agy-tui-quota-indicator",
-    title: "TUI quota badge",
-    description: "Control the Antigravity quota badge in the TUI prompt footer",
-    keywords: "antigravity agy tui quota indicator footer badge auto"
-  },
-  {
-    id: "agy-tui-sidebar",
-    title: "TUI sidebar quota panel",
-    description: "Show Antigravity quota groups and alerts in the TUI sidebar",
-    keywords: "antigravity agy tui sidebar quota panel"
-  },
-  {
-    id: "agy-tui-commands",
-    title: "TUI command palette actions",
-    description: "Register Antigravity commands in the TUI command palette",
-    keywords: "antigravity agy tui commands palette"
-  },
-  {
-    id: "agy-updates-auto-check",
-    title: "Automatic update checks",
-    description: "Check for opencode-agy-client npm package updates every 24 hours",
-    keywords: "antigravity agy updates auto check 24h npm"
-  },
-  {
-    id: "agy-updates-check-now",
-    title: "Check for updates",
-    description: "Check npm for a newer opencode-agy-client release and install if available",
-    keywords: "antigravity agy update upgrade version check now"
-  },
-  {
-    id: "agy-bridge-code-mode",
-    title: "Code Mode bridge",
-    description: "Expose the read-only Code Mode MCP server to Antigravity sessions",
-    keywords: "antigravity agy bridge codemode code mode mcp"
-  },
-  {
-    id: "agy-bridge-skills",
-    title: "Skills bridge",
-    description: "Expose the read-only opencode-skill MCP server for OpenCode skills",
-    keywords: "antigravity agy bridge skills opencode-skill mcp"
-  },
-  {
-    id: "agy-bridge-worktrees",
-    title: "Worktrees bridge",
-    description: "Expose the opencode-worktree MCP server for git worktree management",
-    keywords: "antigravity agy bridge worktrees git opencode-worktree mcp"
-  },
-  {
-    id: "agy-bridge-auth-method",
-    title: "Fallback authentication method",
-    description: "Authentication method passed to agy acp when no explicit account login is configured",
-    keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform"
-  },
-  {
-    id: "agy-codemode-mcp",
-    title: "Code Mode MCP access",
-    description: "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode",
-    keywords: "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"
-  },
-  {
-    id: "agy-mcp-forward-enabled",
-    title: "Enable MCP forwarding",
-    description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions",
-    keywords: "antigravity agy mcpForward mcp forwarding allow deny acp"
-  },
-  {
-    id: "agy-quota-bridge-enabled",
-    title: "Enable local quota bridge",
-    description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota",
-    keywords: "antigravity agy quotaBridge quota bridge http opencode-quota"
-  },
-  {
-    id: "agy-quota-bridge-token",
-    title: "Quota bridge access token",
-    description: "Manage the optional fixed access token for the local quota bridge",
-    keywords: "antigravity agy quotaBridge token secret bearer auth"
-  },
-  {
-    id: "agy-quota-bridge-port",
-    title: "Quota bridge port",
-    description: "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port",
-    keywords: "antigravity agy quotaBridge port localhost http fixed auto"
-  },
-  {
-    id: "agy-settings-reset",
-    title: "Reset Antigravity settings",
-    description: "Clear saved settings and revert to defaults",
-    keywords: "antigravity agy reset defaults saved clear"
-  }
+var AGY_SETTINGS_SEARCH_TABLE = [
+  [AGY_SETTINGS_PAGE_ID, "Antigravity", "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings", "antigravity agy acp plugin settings"],
+  ["agy-gui-quota-pill", "Desktop quota pill", "Show the Antigravity quota and status pill above the composer in OpenCode Desktop", "antigravity agy gui desktop quota pill composer badge"],
+  ["agy-gui-commands", "Desktop command palette actions", "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette", "antigravity agy gui desktop commands palette"],
+  ["agy-tui-quota-indicator", "TUI quota badge", "Control the Antigravity quota badge in the TUI prompt footer", "antigravity agy tui quota indicator footer badge auto"],
+  ["agy-tui-sidebar", "TUI sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar", "antigravity agy tui sidebar quota panel"],
+  ["agy-tui-commands", "TUI command palette actions", "Register Antigravity commands in the TUI command palette", "antigravity agy tui commands palette"],
+  ["agy-updates-auto-check", "Automatic update checks", "Check for opencode-agy-client npm package updates every 24 hours", "antigravity agy updates auto check 24h npm"],
+  ["agy-updates-check-now", "Check for updates", "Check npm for a newer opencode-agy-client release and install if available", "antigravity agy update upgrade version check now"],
+  ["agy-bridge-code-mode", "Code Mode bridge", "Expose the read-only Code Mode MCP server to Antigravity sessions", "antigravity agy bridge codemode code mode mcp"],
+  ["agy-bridge-skills", "Skills bridge", "Expose the read-only opencode-skill MCP server for OpenCode skills", "antigravity agy bridge skills opencode-skill mcp"],
+  ["agy-bridge-worktrees", "Worktrees bridge", "Expose the opencode-worktree MCP server for git worktree management", "antigravity agy bridge worktrees git opencode-worktree mcp"],
+  ["agy-bridge-auth-method", "Fallback authentication method", "Authentication method passed to agy acp when no explicit account login is configured", "antigravity agy auth authentication oauth gemini-api-key agent-platform"],
+  ["agy-codemode-mcp", "Code Mode MCP access", "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode", "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"],
+  ["agy-mcp-forward-enabled", "Enable MCP forwarding", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions", "antigravity agy mcpForward mcp forwarding allow deny acp"],
+  ["agy-quota-bridge-enabled", "Enable local quota bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota", "antigravity agy quotaBridge quota bridge http opencode-quota"],
+  ["agy-quota-bridge-token", "Quota bridge access token", "Manage the optional fixed access token for the local quota bridge", "antigravity agy quotaBridge token secret bearer auth"],
+  ["agy-quota-bridge-port", "Quota bridge port", "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port", "antigravity agy quotaBridge port localhost http fixed auto"],
+  ["agy-settings-reset", "Reset Antigravity settings", "Clear saved settings and revert to defaults", "antigravity agy reset defaults saved clear"]
 ];
+var AGY_SETTINGS_SEARCH_ENTRIES = AGY_SETTINGS_SEARCH_TABLE.map(([id, title, description, keywords]) => ({ id, title, description, keywords }));
 function quotaIndicatorToSelectValue(value) {
   if (value === true)
     return "true";
@@ -1729,25 +1655,19 @@ function resolveGuiSettingsServerConnection(session, servers, fallbackClient) {
   if (fromSession)
     return fromSession;
   const sidecar = servers?.get("sidecar");
-  if (sidecar && sidecar.connected === true) {
-    return {
-      serverId: typeof sidecar.id === "string" && sidecar.id.trim() ? sidecar.id.trim() : "sidecar",
-      connected: true,
-      client: sidecar.client ?? fallbackClient,
-      ...sidecar.data ? { data: sidecar.data } : {}
-    };
+  if (sidecar) {
+    const connection = toGuiServerConnection(typeof sidecar.id === "string" && sidecar.id.trim() ? sidecar.id.trim() : "sidecar", sidecar, fallbackClient);
+    if (connection)
+      return connection;
   }
   const ids = typeof servers?.list === "function" ? servers.list() : [];
   for (const id of ids) {
     const candidate = servers?.get(id);
-    if (!candidate || candidate.connected !== true)
+    if (!candidate)
       continue;
-    return {
-      serverId: typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : id,
-      connected: true,
-      client: candidate.client ?? fallbackClient,
-      ...candidate.data ? { data: candidate.data } : {}
-    };
+    const connection = toGuiServerConnection(typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : id, candidate, fallbackClient);
+    if (connection)
+      return connection;
   }
   return;
 }
@@ -2026,7 +1946,6 @@ var gui_default = import_gui.Plugin.define({
     }
     function stopSubscription() {
       const stop = stopActiveSubscription;
-      stopActiveSubscription = undefined;
       if (!stop)
         return;
       try {
@@ -2035,13 +1954,39 @@ var gui_default = import_gui.Plugin.define({
     }
     function stopSettingsSubscription() {
       const stop = stopActiveSettingsSubscription;
-      stopActiveSettingsSubscription = undefined;
       activeSettingsConnection = undefined;
       if (!stop)
         return;
       try {
         stop();
       } catch {}
+    }
+    function keyedConnection(source, start) {
+      let stopActive;
+      const stop = () => {
+        const active = stopActive;
+        stopActive = undefined;
+        if (!active)
+          return;
+        try {
+          active();
+        } catch {}
+      };
+      import_gui.createKeyed(source, (conn) => {
+        const subController = new AbortController;
+        const onPluginAbort = () => subController.abort();
+        ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
+        const stopHandlers = start(conn, subController);
+        stopActive = () => {
+          ctx.signal.removeEventListener("abort", onPluginAbort);
+          subController.abort();
+          stopHandlers();
+        };
+      }, {
+        equals: isSameGuiServerConnection,
+        otherwise: stop
+      });
+      return stop;
     }
     function resolveTarget(session, signal) {
       return resolveGuiRpcTarget(session ?? ctx.sessions.current(), ctx.client, signal);
@@ -2051,10 +1996,7 @@ var gui_default = import_gui.Plugin.define({
       const resolvedConn = conn ?? activeSettingsConnection ?? resolveGuiSettingsServerConnection(session, ctx.servers, ctx.client);
       if (resolvedConn) {
         const directory = resolveGuiSessionDirectory(session);
-        const options = directory || signal ? {
-          ...directory ? { location: { directory } } : {},
-          ...signal ? { signal } : {}
-        } : undefined;
+        const options = buildGuiRpcOptions(directory, signal);
         return {
           client: resolvedConn.client,
           serverId: resolvedConn.serverId,
@@ -2464,12 +2406,9 @@ var gui_default = import_gui.Plugin.define({
           applySettingsSnapshot(parsed);
       }).catch(() => {});
     }
-    import_gui.createKeyed(() => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client), (conn) => {
+    stopActiveSettingsSubscription = keyedConnection(() => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client), (conn, subController) => {
       stopSettingsSubscription();
       activeSettingsConnection = conn;
-      const subController = new AbortController;
-      const onPluginAbort = () => subController.abort();
-      ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
       const unsubscribeSettings = subscribeAgyRpcEvents(conn.data, {
         onSettingsChanged: (event) => {
           if (subController.signal.aborted)
@@ -2517,17 +2456,10 @@ var gui_default = import_gui.Plugin.define({
         fetchSettings(conn, { silent: true, signal: subController.signal });
       });
       fetchSettings(conn, { silent: true, signal: subController.signal });
-      stopActiveSettingsSubscription = () => {
-        ctx.signal.removeEventListener("abort", onPluginAbort);
-        subController.abort();
+      return () => {
         unsubscribeSettings();
         unsubscribeReconnect();
       };
-    }, {
-      equals: isSameGuiServerConnection,
-      otherwise: () => {
-        stopSettingsSubscription();
-      }
     });
     const commandTable = [
       {
@@ -2572,7 +2504,9 @@ var gui_default = import_gui.Plugin.define({
       },
       {
         id: "update.auto",
-        title: () => getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)",
+        get title() {
+          return getUpdatePrefs().autoCheck ? "Antigravity: Automatic update checks (On)" : "Antigravity: Automatic update checks (Off)";
+        },
         description: "Toggle automatic 24-hour update checks for opencode-agy-client",
         keywords: "antigravity agy update auto check toggle",
         section: "general",
@@ -2581,18 +2515,14 @@ var gui_default = import_gui.Plugin.define({
     ];
     for (const command of commandTable) {
       ctx.add(import_gui.Command, {
-        id: command.id,
-        get title() {
-          return typeof command.title === "function" ? command.title() : command.title;
-        },
-        description: command.description,
-        keywords: command.keywords,
+        ...command,
         group: "Antigravity",
-        section: command.section,
+        get title() {
+          return command.title;
+        },
         get enabled() {
           return isCommandsEnabled();
-        },
-        run: command.run
+        }
       });
     }
     let lastQuotaRequest;
@@ -2617,10 +2547,7 @@ var gui_default = import_gui.Plugin.define({
         return;
       const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
       const combinedSignal = combineAbortSignals(ctx.signal, signal);
-      const options = request.directory || combinedSignal ? {
-        ...request.directory ? { location: { directory: request.directory } } : {},
-        ...combinedSignal ? { signal: combinedSignal } : {}
-      } : undefined;
+      const options = buildGuiRpcOptions(request.directory, combinedSignal);
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await serverClient.rpc(AgyRpc).quota({}, options));
@@ -2646,15 +2573,12 @@ var gui_default = import_gui.Plugin.define({
         throw err;
       }
     });
-    import_gui.createKeyed(() => {
+    stopActiveSubscription = keyedConnection(() => {
       if (!isQuotaPillEnabled())
         return;
       return resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client);
-    }, (conn) => {
+    }, (conn, subController) => {
       stopSubscription();
-      const subController = new AbortController;
-      const onPluginAbort = () => subController.abort();
-      ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
       const syncServerAfterReconnect = (skipDebounce = false) => {
         if (subController.signal.aborted)
           return;
@@ -2704,18 +2628,11 @@ var gui_default = import_gui.Plugin.define({
           return;
         bumpRefreshTick();
       }, QUOTA_REFRESH_MS);
-      stopActiveSubscription = () => {
+      return () => {
         clearInterval(timer);
-        ctx.signal.removeEventListener("abort", onPluginAbort);
-        subController.abort();
         unsubscribeRpc();
         unsubscribeReconnect();
       };
-    }, {
-      equals: isSameGuiServerConnection,
-      otherwise: () => {
-        stopSubscription();
-      }
     });
     ctx.add(import_gui.ComposerPill, {
       id: "quota",
@@ -2768,13 +2685,90 @@ var gui_default = import_gui.Plugin.define({
         });
       }
     });
+    function rowDescription(description) {
+      return typeof description === "function" ? description() : description;
+    }
+    function switchRow(options) {
+      const ui = ctx.ui;
+      return import_solid_js.createComponent(ui.SettingsRow, {
+        id: options.id,
+        title: options.title,
+        get description() {
+          return rowDescription(options.description);
+        },
+        get children() {
+          return import_solid_js.createComponent(ui.Switch, {
+            label: options.label,
+            hideLabel: true,
+            get checked() {
+              return options.checked();
+            },
+            get disabled() {
+              return options.disabled();
+            },
+            onChange: options.onChange
+          });
+        }
+      });
+    }
+    function selectRow(options) {
+      const ui = ctx.ui;
+      return import_solid_js.createComponent(ui.SettingsRow, {
+        id: options.id,
+        title: options.title,
+        get description() {
+          return rowDescription(options.description);
+        },
+        get children() {
+          return import_solid_js.createComponent(ui.Select, {
+            label: options.label,
+            options: options.options,
+            get value() {
+              return options.value();
+            },
+            get disabled() {
+              return options.disabled();
+            },
+            onChange: options.onChange
+          });
+        }
+      });
+    }
+    function section(options) {
+      const ui = ctx.ui;
+      return import_solid_js.createComponent(ui.SettingsSection, {
+        title: options.title,
+        ...options.footer !== undefined ? { footer: options.footer } : {},
+        get children() {
+          return options.children();
+        }
+      });
+    }
+    function infoRow(options) {
+      const ui = ctx.ui;
+      const renderChildren = options.children;
+      return import_solid_js.createComponent(ui.SettingsRow, {
+        ...options.id !== undefined ? { id: options.id } : {},
+        title: options.title,
+        ...options.description !== undefined ? {
+          get description() {
+            return rowDescription(options.description);
+          }
+        } : {},
+        ...renderChildren ? {
+          get children() {
+            return renderChildren();
+          }
+        } : {}
+      });
+    }
     function renderMcpServerRow(row, scope, onChangeMode) {
       const ui = ctx.ui;
       const scopeLabel = scope === "codeMode" ? "Code Mode" : "ACP MCP forwarding";
-      return import_solid_js.createComponent(ui.SettingsRow, {
+      return infoRow({
         title: row.name,
         description: row.description,
-        get children() {
+        children: () => {
           if (!row.available) {
             return import_solid_js.createComponent(ui.Button, {
               variant: "ghost",
@@ -2825,7 +2819,7 @@ var gui_default = import_gui.Plugin.define({
         };
         const renderQuotaBridgeValidation = (message) => import_solid_js.createComponent((props) => {
           const text = props.message().trim();
-          return text ? import_solid_js.createComponent(ui.SettingsRow, { title: text }) : [];
+          return text ? infoRow({ title: text }) : [];
         }, { message });
         return import_solid_js.createComponent(ui.SettingsLayout, {
           title: "Antigravity",
@@ -2863,37 +2857,29 @@ var gui_default = import_gui.Plugin.define({
             const snapshot = guiState.settingsSnapshot;
             if (!snapshot) {
               if (guiState.settingsError) {
-                return import_solid_js.createComponent(ui.SettingsSection, {
+                return section({
                   title: "Status",
-                  get children() {
-                    return import_solid_js.createComponent(ui.SettingsRow, {
-                      title: "Unable to load Antigravity settings",
-                      description: guiState.settingsError,
-                      get children() {
-                        return import_solid_js.createComponent(ui.Button, {
-                          variant: "neutral",
-                          icon: "refresh",
-                          onClick: () => {
-                            fetchSettings(undefined, { silent: false });
-                          },
-                          children: "Retry"
-                        });
-                      }
-                    });
-                  }
+                  children: () => infoRow({
+                    title: "Unable to load Antigravity settings",
+                    description: guiState.settingsError,
+                    children: () => import_solid_js.createComponent(ui.Button, {
+                      variant: "neutral",
+                      icon: "refresh",
+                      onClick: () => {
+                        fetchSettings(undefined, { silent: false });
+                      },
+                      children: "Retry"
+                    })
+                  })
                 });
               }
-              return import_solid_js.createComponent(ui.SettingsSection, {
+              return section({
                 title: "Status",
-                get children() {
-                  return import_solid_js.createComponent(ui.SettingsRow, {
-                    title: "Loading Antigravity settings…",
-                    description: "Loading Antigravity settings and available MCP servers.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Loader, { size: "small" });
-                    }
-                  });
-                }
+                children: () => infoRow({
+                  title: "Loading Antigravity settings…",
+                  description: "Loading Antigravity settings and available MCP servers.",
+                  children: () => import_solid_js.createComponent(ui.Loader, { size: "small" })
+                })
               });
             }
             const effective = snapshot.effective;
@@ -2905,259 +2891,201 @@ var gui_default = import_gui.Plugin.define({
             const mcpForwardRows = buildMcpServerRows(snapshot.availableMcpServers, effective.mcpForward.allow, effective.mcpForward.deny, "mcpForward");
             const sections = [];
             if (guiState.settingsError || guiState.settingsNeedsRefresh || snapshot.legacyOptionsNotice) {
-              sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+              sections.push(section({
                 title: "Notice",
-                get children() {
+                children: () => {
                   const noticeRows = [];
                   if (snapshot.legacyOptionsNotice) {
-                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                    noticeRows.push(infoRow({
                       title: "Old opencode.json(c) options",
                       description: snapshot.legacyOptionsNotice
                     }));
                   }
                   if (guiState.settingsError) {
-                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                    noticeRows.push(infoRow({
                       title: "Settings error",
                       description: guiState.settingsError
                     }));
                   }
                   if (guiState.settingsNeedsRefresh) {
                     const activeSession = ctx.sessions.current();
-                    noticeRows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                    noticeRows.push(infoRow({
                       title: "Active ACP sessions need refresh",
                       description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions.",
-                      get children() {
-                        return activeSession ? import_solid_js.createComponent(ui.Button, {
-                          variant: "contrast",
-                          size: "small",
-                          icon: "refresh",
-                          onClick: () => {
-                            runRefresh(activeSession);
-                          },
-                          children: "Refresh active session"
-                        }) : undefined;
-                      }
+                      children: () => activeSession ? import_solid_js.createComponent(ui.Button, {
+                        variant: "contrast",
+                        size: "small",
+                        icon: "refresh",
+                        onClick: () => {
+                          runRefresh(activeSession);
+                        },
+                        children: "Refresh active session"
+                      }) : undefined
                     }));
                   }
                   return noticeRows;
                 }
               }));
             }
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Desktop & TUI",
               footer: "UI changes apply immediately without restarting active sessions.",
-              get children() {
-                return [
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-gui-quota-pill",
-                    title: "Desktop quota pill",
-                    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Desktop quota pill",
-                        hideLabel: true,
-                        checked: effective.gui.quotaPill,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { gui: { quotaPill: checked } } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-gui-commands",
-                    title: "Desktop command palette actions",
-                    description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Desktop command palette actions",
-                        hideLabel: true,
-                        checked: effective.gui.commands,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { gui: { commands: checked } } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-tui-quota-indicator",
-                    title: "TUI quota badge",
-                    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Select, {
-                        label: "TUI quota badge",
-                        options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
-                        value: quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
-                        disabled: guiState.settingsSaving,
-                        onChange: (nextValue) => {
-                          commitSettings({
-                            patch: { tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) } }
-                          });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-tui-sidebar",
-                    title: "TUI sidebar quota panel",
-                    description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "TUI sidebar quota panel",
-                        hideLabel: true,
-                        checked: effective.tui.sidebar,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { tui: { sidebar: checked } } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-tui-commands",
-                    title: "TUI command palette actions",
-                    description: "Register Antigravity commands in the TUI command palette.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "TUI command palette actions",
-                        hideLabel: true,
-                        checked: effective.tui.commands,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { tui: { commands: checked } } });
-                        }
-                      });
-                    }
-                  })
-                ];
-              }
+              children: () => [
+                switchRow({
+                  id: "agy-gui-quota-pill",
+                  title: "Desktop quota pill",
+                  description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.",
+                  label: "Desktop quota pill",
+                  checked: () => effective.gui.quotaPill,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { gui: { quotaPill: checked } } });
+                  }
+                }),
+                switchRow({
+                  id: "agy-gui-commands",
+                  title: "Desktop command palette actions",
+                  description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.",
+                  label: "Desktop command palette actions",
+                  checked: () => effective.gui.commands,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { gui: { commands: checked } } });
+                  }
+                }),
+                selectRow({
+                  id: "agy-tui-quota-indicator",
+                  title: "TUI quota badge",
+                  description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
+                  label: "TUI quota badge",
+                  options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
+                  value: () => quotaIndicatorToSelectValue(effective.tui.quotaIndicator),
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (nextValue) => {
+                    commitSettings({
+                      patch: { tui: { quotaIndicator: selectValueToQuotaIndicator(nextValue) } }
+                    });
+                  }
+                }),
+                switchRow({
+                  id: "agy-tui-sidebar",
+                  title: "TUI sidebar quota panel",
+                  description: "Show Antigravity quota groups and alerts in the TUI sidebar.",
+                  label: "TUI sidebar quota panel",
+                  checked: () => effective.tui.sidebar,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { tui: { sidebar: checked } } });
+                  }
+                }),
+                switchRow({
+                  id: "agy-tui-commands",
+                  title: "TUI command palette actions",
+                  description: "Register Antigravity commands in the TUI command palette.",
+                  label: "TUI command palette actions",
+                  checked: () => effective.tui.commands,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { tui: { commands: checked } } });
+                  }
+                })
+              ]
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Updates",
-              get children() {
-                return [
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-updates-auto-check",
-                    title: "Automatic update checks",
-                    description: "Check for opencode-agy-client npm package updates every 24 hours.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Automatic update checks",
-                        hideLabel: true,
-                        checked: effective.updates.autoCheck,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { updates: { autoCheck: checked } } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-updates-check-now",
-                    title: "Check for updates",
-                    description: guiState.updateAvailable ? "An opencode-agy-client update is available to install." : "Check npm for a newer opencode-agy-client release and install if available.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Button, {
-                        variant: guiState.updateAvailable ? "contrast" : "neutral",
-                        size: "small",
-                        icon: "download",
-                        busy: guiState.updateStatus !== "idle",
-                        onClick: () => {
-                          runCheckForUpdates({ manual: true });
-                        },
-                        children: guiState.updateAvailable ? "Install update" : "Check for updates"
-                      });
-                    }
+              children: () => [
+                switchRow({
+                  id: "agy-updates-auto-check",
+                  title: "Automatic update checks",
+                  description: "Check for opencode-agy-client npm package updates every 24 hours.",
+                  label: "Automatic update checks",
+                  checked: () => effective.updates.autoCheck,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { updates: { autoCheck: checked } } });
+                  }
+                }),
+                infoRow({
+                  id: "agy-updates-check-now",
+                  title: "Check for updates",
+                  description: () => guiState.updateAvailable ? "An opencode-agy-client update is available to install." : "Check npm for a newer opencode-agy-client release and install if available.",
+                  children: () => import_solid_js.createComponent(ui.Button, {
+                    variant: guiState.updateAvailable ? "contrast" : "neutral",
+                    size: "small",
+                    icon: "download",
+                    busy: guiState.updateStatus !== "idle",
+                    onClick: () => {
+                      runCheckForUpdates({ manual: true });
+                    },
+                    children: guiState.updateAvailable ? "Install update" : "Check for updates"
                   })
-                ];
-              }
+                })
+              ]
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Bridges & Authentication",
               footer: "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions.",
-              get children() {
-                return [
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-bridge-code-mode",
-                    title: "Code Mode bridge",
-                    description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Code Mode bridge",
-                        hideLabel: true,
-                        checked: effective.codeMode.enabled,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { codeMode: { enabled: checked } } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-bridge-skills",
-                    title: "Skills bridge",
-                    description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Skills bridge",
-                        hideLabel: true,
-                        checked: effective.skills,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { skills: checked } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-bridge-worktrees",
-                    title: "Worktrees bridge",
-                    description: "Expose the opencode-worktree MCP server for git worktree management.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Worktrees bridge",
-                        hideLabel: true,
-                        checked: effective.worktrees,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { worktrees: checked } });
-                        }
-                      });
-                    }
-                  }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
-                    id: "agy-bridge-auth-method",
-                    title: "Fallback authentication method",
-                    description: "Authentication method passed to agy acp when no explicit account login is configured.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Select, {
-                        label: "Fallback authentication method",
-                        options: AUTH_METHOD_SELECT_OPTIONS,
-                        value: effective.authMethod,
-                        disabled: guiState.settingsSaving,
-                        onChange: (nextAuth) => {
-                          commitSettings({ patch: { authMethod: nextAuth } });
-                        }
-                      });
-                    }
-                  })
-                ];
-              }
+              children: () => [
+                switchRow({
+                  id: "agy-bridge-code-mode",
+                  title: "Code Mode bridge",
+                  description: "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.",
+                  label: "Code Mode bridge",
+                  checked: () => effective.codeMode.enabled,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { codeMode: { enabled: checked } } });
+                  }
+                }),
+                switchRow({
+                  id: "agy-bridge-skills",
+                  title: "Skills bridge",
+                  description: "Expose the read-only opencode-skill MCP server for OpenCode skills.",
+                  label: "Skills bridge",
+                  checked: () => effective.skills,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { skills: checked } });
+                  }
+                }),
+                switchRow({
+                  id: "agy-bridge-worktrees",
+                  title: "Worktrees bridge",
+                  description: "Expose the opencode-worktree MCP server for git worktree management.",
+                  label: "Worktrees bridge",
+                  checked: () => effective.worktrees,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (checked) => {
+                    commitSettings({ patch: { worktrees: checked } });
+                  }
+                }),
+                selectRow({
+                  id: "agy-bridge-auth-method",
+                  title: "Fallback authentication method",
+                  description: "Authentication method passed to agy acp when no explicit account login is configured.",
+                  label: "Fallback authentication method",
+                  options: AUTH_METHOD_SELECT_OPTIONS,
+                  value: () => effective.authMethod,
+                  disabled: () => guiState.settingsSaving,
+                  onChange: (nextAuth) => {
+                    commitSettings({ patch: { authMethod: nextAuth } });
+                  }
+                })
+              ]
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Code Mode MCP Access",
               footer: "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
-              get children() {
+              children: () => {
                 if (codeModeRows.length === 0) {
-                  return import_solid_js.createComponent(ui.SettingsRow, {
+                  return infoRow({
                     id: "agy-codemode-mcp",
                     title: "No OpenCode MCP servers detected",
                     description: "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode."
                   });
                 }
                 return [
-                  import_solid_js.createComponent(ui.SettingsRow, {
+                  infoRow({
                     id: "agy-codemode-mcp",
                     title: "Code Mode MCP allowlist & denylist",
                     description: "Select Allow, Deny, or Default for each OpenCode MCP server."
@@ -3176,30 +3104,25 @@ var gui_default = import_gui.Plugin.define({
                 ];
               }
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "ACP MCP Forwarding",
               footer: "Forwarded MCP servers are passed directly to agy acp sessions. Changes apply to new ACP sessions (run /agy-refresh for active sessions).",
-              get children() {
+              children: () => {
                 const rows = [
-                  import_solid_js.createComponent(ui.SettingsRow, {
+                  switchRow({
                     id: "agy-mcp-forward-enabled",
                     title: "Enable MCP forwarding",
                     description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Enable MCP forwarding",
-                        hideLabel: true,
-                        checked: effective.mcpForward.enabled,
-                        disabled: guiState.settingsSaving,
-                        onChange: (checked) => {
-                          commitSettings({ patch: { mcpForward: { enabled: checked } } });
-                        }
-                      });
+                    label: "Enable MCP forwarding",
+                    checked: () => effective.mcpForward.enabled,
+                    disabled: () => guiState.settingsSaving,
+                    onChange: (checked) => {
+                      commitSettings({ patch: { mcpForward: { enabled: checked } } });
                     }
                   })
                 ];
                 if (mcpForwardRows.length === 0) {
-                  rows.push(import_solid_js.createComponent(ui.SettingsRow, {
+                  rows.push(infoRow({
                     title: "No OpenCode MCP servers detected",
                     description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists."
                   }));
@@ -3221,38 +3144,31 @@ var gui_default = import_gui.Plugin.define({
                 return rows;
               }
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Quota Bridge",
               footer: "Quota bridge changes apply immediately without restarting active sessions.",
-              get children() {
+              children: () => {
                 const canClearToken = !tokenInfo.readOnly && (overrides.quotaBridge?.hasTokenOverride === true || tokenInfo.source === "storage");
                 return [
-                  import_solid_js.createComponent(ui.SettingsRow, {
+                  switchRow({
                     id: "agy-quota-bridge-enabled",
                     title: "Enable local quota bridge",
                     description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.",
-                    get children() {
-                      return import_solid_js.createComponent(ui.Switch, {
-                        label: "Enable local quota bridge",
-                        hideLabel: true,
-                        checked: effective.quotaBridge.enabled,
-                        get disabled() {
-                          return guiState.settingsSaving;
-                        },
-                        onChange: (checked) => {
-                          commitSettings({
-                            patch: { quotaBridge: { enabled: checked } },
-                            successMessage: checked ? "Local quota bridge enabled." : "Local quota bridge disabled."
-                          });
-                        }
+                    label: "Enable local quota bridge",
+                    checked: () => effective.quotaBridge.enabled,
+                    disabled: () => guiState.settingsSaving,
+                    onChange: (checked) => {
+                      commitSettings({
+                        patch: { quotaBridge: { enabled: checked } },
+                        successMessage: checked ? "Local quota bridge enabled." : "Local quota bridge disabled."
                       });
                     }
                   }),
-                  import_solid_js.createComponent(ui.SettingsRow, {
+                  infoRow({
                     id: "agy-quota-bridge-port",
                     title: "Quota bridge port",
-                    description: formatQuotaBridgePortDescription(portInfo),
-                    get children() {
+                    description: () => formatQuotaBridgePortDescription(portInfo),
+                    children: () => {
                       if (portInfo.readOnly) {
                         return import_solid_js.createComponent(ui.TextInput, {
                           label: "Quota bridge port",
@@ -3300,11 +3216,11 @@ var gui_default = import_gui.Plugin.define({
                     }
                   }),
                   renderQuotaBridgeValidation(portValidationMessage),
-                  import_solid_js.createComponent(ui.SettingsRow, {
+                  infoRow({
                     id: "agy-quota-bridge-token",
                     title: "Quota bridge access token",
-                    description: formatQuotaBridgeTokenDescription(tokenInfo),
-                    get children() {
+                    description: () => formatQuotaBridgeTokenDescription(tokenInfo),
+                    children: () => {
                       if (tokenInfo.readOnly) {
                         return import_solid_js.createComponent(ui.TextInput, {
                           label: "Quota bridge access token",
@@ -3371,27 +3287,23 @@ var gui_default = import_gui.Plugin.define({
                 ];
               }
             }));
-            sections.push(import_solid_js.createComponent(ui.SettingsSection, {
+            sections.push(section({
               title: "Reset",
-              get children() {
-                return import_solid_js.createComponent(ui.SettingsRow, {
-                  id: "agy-settings-reset",
-                  title: "Reset Antigravity settings",
-                  description: overrideCount > 0 ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved settings; currently using built-in defaults.",
-                  get children() {
-                    return import_solid_js.createComponent(ui.Button, {
-                      variant: "danger",
-                      size: "small",
-                      icon: "reset",
-                      disabled: guiState.settingsSaving || overrideCount === 0,
-                      onClick: () => {
-                        commitSettings({ reset: true });
-                      },
-                      children: "Reset all settings"
-                    });
-                  }
-                });
-              }
+              children: () => infoRow({
+                id: "agy-settings-reset",
+                title: "Reset Antigravity settings",
+                description: () => overrideCount > 0 ? `Clear ${overrideCount} saved setting${overrideCount === 1 ? "" : "s"} and revert to built-in defaults.` : "No saved settings; currently using built-in defaults.",
+                children: () => import_solid_js.createComponent(ui.Button, {
+                  variant: "danger",
+                  size: "small",
+                  icon: "reset",
+                  disabled: guiState.settingsSaving || overrideCount === 0,
+                  onClick: () => {
+                    commitSettings({ reset: true });
+                  },
+                  children: "Reset all settings"
+                })
+              })
             }));
             return sections;
           }
