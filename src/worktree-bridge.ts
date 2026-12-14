@@ -8,45 +8,44 @@ import {
   assertCapabilityActive,
   canonicalizePath,
   dispatchMcpRpc,
+  mcpObjectSchema,
   mcpTextResult,
   normalizePathKey,
   readToolArguments,
   revokeSessionCapability,
   validateMcpArgumentKeys,
   validateMcpStringArg,
+  validateOptionalBooleanArg,
   type McpSessionCapability,
   type McpTextToolResult,
-  type ValidatedMcpInput,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
-const WORKTREE_MCP_SERVER_NAME = "opencode-worktree";
 export const WORKTREE_TOOL_LIST = "worktree_list";
 export const WORKTREE_TOOL_CREATE = "worktree_create";
 export const WORKTREE_TOOL_REMOVE = "worktree_remove";
 export const WORKTREE_TOOL_SESSION_MOVE = "session_move";
 
-const SESSION_MOVE_NOTE =
-  "Session move is queued and takes effect after this turn completes. End this turn without running destination-dependent edits or commands so the next turn starts in the destination directory.";
+const WORKTREE_MCP_SERVER_NAME = "opencode-worktree";
+const FORCE_REQUIRED_MESSAGE_RE = /uncommitted|untracked|modified|dirty|contains modified|working tree/i;
+const SESSION_MOVE_NOTE = "Session move is queued and takes effect after this turn completes. End this turn without running destination-dependent edits or commands so the next turn starts in the destination directory.";
 
-/** Matches ACP or MCP tool names belonging to the `opencode-worktree` server. */
 export const isOpenCodeWorktreeToolName = (name: string): boolean =>
   /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
 
-/** Host APIs the `opencode-worktree` server needs from the OpenCode v2 plugin context. */
-export interface OpenCodeWorktreeHostContext {
+export type OpenCodeWorktreeHostContext = Partial<Pick<Plugin.Context, "worktree" | "session" | "permission">> & {
   readonly projectID?: string;
-  readonly worktree?: Partial<Pick<Plugin.Context["worktree"], "list" | "refresh" | "create" | "remove">>;
-  readonly session?: Partial<Pick<Plugin.Context["session"], "move">>;
-  readonly permission?: Partial<Pick<Plugin.Context["permission"], "assert">>;
+};
+
+interface RecordedWorktree {
+  readonly name?: string;
+  readonly directory: string;
+  readonly branch?: string;
+  readonly strategy?: string;
 }
 
-/**
- * Builds the prompt instruction block that points Antigravity at the `opencode-worktree` server.
- *
- * @param toolNames Tool names advertised by the attached server, in host order.
- * @returns A compact `[OpenCode worktrees]` block, or `undefined` when no tool is available.
- */
+interface WorktreeSessionCapability extends McpSessionCapability { cwd: string; }
+
 export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string[]): string | undefined {
   const available = toolNames.filter((name) => name.trim().length > 0);
   if (available.length === 0) return undefined;
@@ -67,362 +66,187 @@ export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string
   return lines.join("\n");
 }
 
-interface WorktreeSessionCapability extends McpSessionCapability {
-  cwd: string;
-}
-
-interface RecordedWorktree {
-  readonly directory: string;
-  readonly strategy?: string;
-}
-
-interface ExtractedWorktreeError {
-  readonly message: string;
-  readonly forceRequired: boolean;
-}
-
-const FORCE_REQUIRED_MESSAGE_RE =
-  /\buse --force\b|contains modified or untracked files|\bforceRequired\b/i;
-
-function extractWorktreeError(error: unknown, seen = new Set<unknown>()): ExtractedWorktreeError | undefined {
-  if (typeof error === "string") {
-    const trimmed = error.trim();
-    if (trimmed && FORCE_REQUIRED_MESSAGE_RE.test(trimmed)) {
-      return { message: trimmed, forceRequired: true };
-    }
-    return undefined;
-  }
-  if (!error || typeof error !== "object" || seen.has(error)) return undefined;
-  seen.add(error);
-  const record = error as Record<string, unknown>;
-  const data =
-    record.data && typeof record.data === "object" && !Array.isArray(record.data)
-      ? (record.data as Record<string, unknown>)
-      : undefined;
-  const tag = typeof record._tag === "string" ? record._tag : "";
-  const name = typeof record.name === "string" ? record.name : "";
-  const isWorktreeError =
-    tag === "WorktreeError" ||
-    name === "WorktreeError" ||
-    /worktree/i.test(tag) ||
-    /worktree/i.test(name);
-  const ownMessage = typeof record.message === "string" ? record.message.trim() : "";
-  if (data && (isWorktreeError || typeof data.forceRequired === "boolean")) {
-    const rawMessage =
-      typeof data.message === "string" && data.message.trim() ? data.message.trim() : ownMessage;
-    return {
-      message: rawMessage || "Worktree operation failed.",
-      forceRequired: data.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(rawMessage),
-    };
-  }
-  if (typeof record.forceRequired === "boolean" || isWorktreeError) {
-    return {
-      message: ownMessage || "Worktree operation failed.",
-      forceRequired: record.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(ownMessage),
-    };
-  }
-  for (const key of ["cause", "error", "failure", "reason"] as const) {
-    if (key in record) {
-      const nested = extractWorktreeError(record[key], seen);
-      if (nested) return nested;
-    }
-  }
-  if (Array.isArray(record.reasons)) {
-    for (const reason of record.reasons) {
-      const nested = extractWorktreeError(reason, seen);
-      if (nested) return nested;
-    }
-  }
-  for (const sym of Object.getOwnPropertySymbols(error)) {
-    const nested = extractWorktreeError((record as Record<symbol, unknown>)[sym], seen);
-    if (nested) return nested;
-  }
-  if (ownMessage && FORCE_REQUIRED_MESSAGE_RE.test(ownMessage)) {
-    return { message: ownMessage, forceRequired: true };
-  }
-  return undefined;
-}
-
-interface WorktreeHostOptions {
-  readonly enabled?: boolean;
-}
-
-function fail(error: string): McpTextToolResult {
-  return mcpTextResult(scrubSecrets(error), true);
-}
-
-function scrubValue(value: unknown): unknown {
-  if (typeof value === "string") return scrubSecrets(value);
-  if (Array.isArray(value)) return value.map(scrubValue);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) out[key] = scrubValue(entry);
-    return out;
-  }
-  return value;
-}
-
-function ok(value: unknown): McpTextToolResult {
-  return mcpTextResult(JSON.stringify(scrubValue(value), null, 2));
-}
-
-function expandDirectory(raw: string, cwd: string): string {
-  if (raw === "~") return os.homedir();
-  if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
-  return path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
-}
-
-function readArguments(raw: unknown): ValidatedMcpInput<Record<string, unknown>> {
-  const args = readToolArguments(raw);
-  return args === undefined ? { error: "Tool arguments must be a JSON object." } : { value: args };
-}
-
 export function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
-  const items = Array.isArray(raw) ? raw : [];
+  if (!Array.isArray(raw)) return [];
   const out: RecordedWorktree[] = [];
-  for (const item of items) {
+  for (const item of raw) {
     if (!item || typeof item !== "object") continue;
-    const directory = (item as { directory?: unknown }).directory;
-    if (typeof directory !== "string" || !directory.trim()) continue;
-    const strategy = (item as { strategy?: unknown }).strategy;
-    out.push({ directory, ...(typeof strategy === "string" && strategy.trim() ? { strategy: strategy.trim() } : {}) });
+    const rec = item as Record<string, unknown>;
+    const directory = typeof rec.directory === "string" ? rec.directory.trim() : "";
+    if (!directory) continue;
+    const opt = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+    const name = opt(rec.name), branch = opt(rec.branch), strategy = opt(rec.strategy);
+    out.push({ ...(name ? { name } : {}), directory, ...(branch ? { branch } : {}), ...(strategy ? { strategy } : {}) });
   }
   return out;
 }
 
-/** Serves the loopback HTTP MCP server (`opencode-worktree`) exposing OpenCode worktree control tools. */
+function extractWorktreeError(error: unknown, seen = new Set<unknown>()): { readonly message: string; readonly forceRequired: boolean } | undefined {
+  if (!error || typeof error !== "object" || seen.has(error)) return undefined;
+  seen.add(error);
+  const rec = error as Record<string, unknown>;
+  const data = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data) ? (rec.data as Record<string, unknown>) : undefined;
+  const tag = `${typeof rec._tag === "string" ? rec._tag : ""} ${typeof rec.name === "string" ? rec.name : ""}`;
+  const isWt = /worktree/i.test(tag);
+  const ownMsg = typeof rec.message === "string" ? rec.message.trim() : "";
+  if (data && (isWt || typeof data.forceRequired === "boolean")) {
+    const msg = typeof data.message === "string" && data.message.trim() ? data.message.trim() : ownMsg;
+    return { message: msg || "Worktree operation failed.", forceRequired: data.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(msg) };
+  }
+  if (typeof rec.forceRequired === "boolean" || isWt) {
+    return { message: ownMsg || "Worktree operation failed.", forceRequired: rec.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(ownMsg) };
+  }
+  const nested: unknown[] = [...["cause", "error", "failure", "reason"].map((k) => rec[k]), ...(Array.isArray(rec.reasons) ? rec.reasons : []), ...Object.getOwnPropertySymbols(error).map((s) => (rec as Record<symbol, unknown>)[s])];
+  for (const cand of nested) { const found = extractWorktreeError(cand, seen); if (found) return found; }
+  return ownMsg && FORCE_REQUIRED_MESSAGE_RE.test(ownMsg) ? { message: ownMsg, forceRequired: true } : undefined;
+}
+
+const fail = (error: string): McpTextToolResult => mcpTextResult(scrubSecrets(error), true);
+const scrubVal = (v: unknown): unknown =>
+  typeof v === "string" ? scrubSecrets(v) : Array.isArray(v) ? v.map(scrubVal) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, scrubVal(e)])) : v;
+const ok = (value: unknown): McpTextToolResult => mcpTextResult(JSON.stringify(scrubVal(value), null, 2));
+const expandDir = (raw: string, cwd: string) =>
+  raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+
 export class WorktreeBridgeHost {
-  readonly isEnabled: boolean;
-  private readonly httpServer: LoopbackMcpHttpServer<WorktreeSessionCapability>;
+  private enabled: boolean;
+  private readonly server: LoopbackMcpHttpServer<WorktreeSessionCapability>;
 
   constructor(
     private readonly openCodeCtx: OpenCodeWorktreeHostContext,
     private readonly getSessionAgent: (sessionID: string) => string | undefined,
-    options?: WorktreeHostOptions,
+    options?: { readonly enabled?: boolean },
   ) {
-    this.isEnabled = options?.enabled !== false;
-    this.httpServer = new LoopbackMcpHttpServer<WorktreeSessionCapability>({
+    this.enabled = options?.enabled !== false;
+    this.server = new LoopbackMcpHttpServer<WorktreeSessionCapability>({
       label: WORKTREE_MCP_SERVER_NAME,
-      maxBodyBytes: 256 * 1024,
+      maxBodyBytes: 1024 * 1024,
       formatError: (err) => scrubSecrets(err instanceof Error ? err.message : String(err)),
-      onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
+      onRpc: (cap, message) =>
+        dispatchMcpRpc({
+          serverName: WORKTREE_MCP_SERVER_NAME,
+          message,
+          getInstructions: () => buildOpenCodeWorktreeInstructionBlock(this.getAvailableToolNames())?.replace(`\`${WORKTREE_TOOL_SESSION_MOVE}\``, WORKTREE_TOOL_SESSION_MOVE) ?? "OpenCode worktree control.",
+          listTools: () => this.listTools(),
+          callTool: async (toolName, rawArgs) => {
+            const args = readToolArguments(rawArgs);
+            if (!args) return fail("Tool arguments must be a JSON object.");
+            this.assertCapabilityActive(cap);
+            return this.callTool(cap, toolName, args);
+          },
+        }),
     });
   }
 
   private projectID(): string {
-    const value = typeof this.openCodeCtx.projectID === "string" ? this.openCodeCtx.projectID.trim() : "";
-    return value;
+    return typeof this.openCodeCtx.projectID === "string" ? this.openCodeCtx.projectID.trim() : "";
   }
 
   getAvailableToolNames(): string[] {
-    const projectID = this.projectID();
-    const worktree = this.openCodeCtx.worktree;
-    const names: string[] = [];
-    if (projectID && typeof worktree?.list === "function") names.push(WORKTREE_TOOL_LIST);
-    if (projectID && typeof worktree?.create === "function") names.push(WORKTREE_TOOL_CREATE);
-    if (
-      projectID &&
-      typeof worktree?.remove === "function" &&
-      typeof worktree?.list === "function" &&
-      typeof this.openCodeCtx.permission?.assert === "function"
-    ) {
-      names.push(WORKTREE_TOOL_REMOVE);
+    const out: string[] = [];
+    const wt = this.openCodeCtx.worktree;
+    if (this.projectID()) {
+      if (typeof wt?.list === "function") out.push(WORKTREE_TOOL_LIST);
+      if (typeof wt?.create === "function") out.push(WORKTREE_TOOL_CREATE);
+      if (typeof wt?.list === "function" && typeof wt?.remove === "function" && typeof this.openCodeCtx.permission?.assert === "function") {
+        out.push(WORKTREE_TOOL_REMOVE);
+      }
     }
-    if (typeof this.openCodeCtx.session?.move === "function") names.push(WORKTREE_TOOL_SESSION_MOVE);
-    return names;
+    if (typeof this.openCodeCtx.session?.move === "function") out.push(WORKTREE_TOOL_SESSION_MOVE);
+    return out;
   }
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
-    if (!this.isEnabled || this.getAvailableToolNames().length === 0) return undefined;
-    const resolvedCwd = path.resolve(cwd);
-    return this.httpServer.issueSessionServer({
-      serverName: WORKTREE_MCP_SERVER_NAME,
+    if (!this.enabled || this.getAvailableToolNames().length === 0) return undefined;
+    const normalizedCwd = path.resolve(cwd);
+    return this.server.issueSessionServer({
       sessionID,
+      serverName: WORKTREE_MCP_SERVER_NAME,
+      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(normalizedCwd),
+      create: (base) => ({ ...base, cwd: normalizedCwd }),
       returnUndefinedOnDisposed: true,
-      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(resolvedCwd),
-      create: (base) => ({ ...base, cwd: resolvedCwd }),
     });
   }
 
-  async revokeSession(sessionID: string): Promise<void> {
-    revokeSessionCapability(this.httpServer, sessionID);
-  }
+  async revokeSession(sessionID: string): Promise<void> { revokeSessionCapability(this.server, sessionID); }
 
   private assertCapabilityActive(cap: WorktreeSessionCapability): void {
-    assertCapabilityActive(
-      this.httpServer,
-      cap,
-      () => new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been shut down`),
-      () => new Error("OpenCode worktree session access was revoked"),
-    );
+    assertCapabilityActive(this.server, cap, () => new Error("opencode-worktree host has been shut down"), () => new Error("opencode-worktree session access was revoked"));
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
-    return {
-      enabled: this.isEnabled,
-      tools: this.getAvailableToolNames(),
-      activeSessions: this.httpServer.capabilities.size,
-    };
+    return { enabled: this.enabled, tools: this.getAvailableToolNames(), activeSessions: this.server.capabilities.size };
   }
 
   async dispose(): Promise<void> {
-    await this.httpServer.dispose();
-  }
-
-  private getInstructions(): string {
-    const tools = this.getAvailableToolNames();
-    if (tools.length === 0) return "OpenCode worktree control.";
-    const lines = [
-      `OpenCode worktree control for the current project. Use the ${WORKTREE_MCP_SERVER_NAME} MCP server tools: ${tools.join(", ")}.`,
-    ];
-    if (tools.includes(WORKTREE_TOOL_SESSION_MOVE)) {
-      lines.push(
-        `${WORKTREE_TOOL_SESSION_MOVE} is queued and takes effect after the current turn completes; end the turn without destination-dependent edits or commands.`,
-      );
-    }
-    if (tools.includes(WORKTREE_TOOL_CREATE)) {
-      lines.push(
-        `Omit ${WORKTREE_TOOL_CREATE} directory so OpenCode's configured worktree.directory applies as the parent directory; pass name for the leaf folder and branch only for an existing starting ref.`,
-      );
-    }
-    return lines.join(" ");
-  }
-
-  private async handleRpc(cap: WorktreeSessionCapability, message: any, _signal: AbortSignal): Promise<unknown> {
-    return dispatchMcpRpc({
-      serverName: WORKTREE_MCP_SERVER_NAME,
-      message,
-      getInstructions: () => this.getInstructions(),
-      listTools: () => this.listTools(),
-      callTool: (toolName, rawArgs) => {
-        const args = readArguments(rawArgs);
-        if ("error" in args) return fail(args.error);
-        return this.callTool(cap, toolName, args.value);
-      },
-    });
+    this.enabled = false;
+    await this.server.dispose();
   }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
-    const tools: Array<Record<string, unknown>> = [];
-    for (const name of this.getAvailableToolNames()) {
-      switch (name) {
-        case WORKTREE_TOOL_LIST: {
-          const canRefresh = typeof this.openCodeCtx.worktree?.refresh === "function";
-          tools.push({
-            name,
-            description: canRefresh
-              ? "List OpenCode worktrees recorded for this project. Pass refresh: true to reconcile worktrees created or deleted outside OpenCode first."
-              : "List OpenCode worktrees recorded for this project.",
-            inputSchema: {
-              type: "object",
-              properties: canRefresh
-                ? {
-                    refresh: {
-                      type: "boolean",
-                      description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
-                    },
-                  }
-                : {},
-              additionalProperties: false,
-            },
-          });
-          break;
-        }
-        case WORKTREE_TOOL_CREATE:
-          tools.push({
-            name,
-            description:
-              "Create an OpenCode worktree for this project and return its directory. Omitting directory uses OpenCode's configured worktree.directory parent, or OpenCode's default data directory, and OpenCode creates the worktree subdirectory under that parent. Relative and ~ paths resolve against the current session directory.",
-            inputSchema: {
-              type: "object",
-              properties: {
-                name: { type: "string", description: "Optional leaf directory name created under the parent directory." },
-                branch: {
-                  type: "string",
-                  description:
-                    "Optional existing Git starting ref (branch, tag, or commit) to base the new worktree on. This selects the base commit and does not create a new branch name.",
-                },
-                from: {
-                  type: "string",
-                  description: "Optional source checkout directory path (absolute, relative, or ~, resolved against the current session directory).",
-                },
-                directory: {
-                  type: "string",
-                  description: "Optional parent directory override for new worktrees. Omit it to use OpenCode's configured worktree.directory.",
-                },
-              },
-              additionalProperties: false,
-            },
-          });
-          break;
-        case WORKTREE_TOOL_REMOVE:
-          tools.push({
-            name,
-            description:
-              "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
-            inputSchema: {
-              type: "object",
-              properties: {
-                directory: { type: "string", description: "Directory of a recorded worktree to remove." },
-                force: { type: "boolean", description: "Remove even when the worktree has local changes." },
-              },
-              required: ["directory"],
-              additionalProperties: false,
-            },
-          });
-          break;
-        case WORKTREE_TOOL_SESSION_MOVE:
-          tools.push({
-            name,
-            description:
-              "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
-            inputSchema: {
-              type: "object",
-              properties: {
-                directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
-              },
-              required: ["directory"],
-              additionalProperties: false,
-            },
-          });
-          break;
-        default:
-          break;
-      }
-    }
-    return tools;
+    const schemas: Record<string, { readonly description: string; readonly inputSchema: Record<string, unknown> }> = {
+      [WORKTREE_TOOL_LIST]: {
+        description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
+        inputSchema: mcpObjectSchema({
+          refresh: {
+            type: "boolean",
+            description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
+          },
+        }),
+      },
+      [WORKTREE_TOOL_CREATE]: {
+        description: "Create an OpenCode Git worktree for this project and return its directory. Leave directory omitted so OpenCode's worktree.directory setting applies.",
+        inputSchema: mcpObjectSchema({
+          name: { type: "string", description: "Optional leaf directory name created under the worktree parent." },
+          branch: { type: "string", description: "Optional existing Git starting ref (branch, tag, or commit). This selects the base commit and does not create a new branch name." },
+          from: { type: "string", description: "Optional existing source checkout directory path (must already exist on disk; pass branch for a starting ref)." },
+          directory: { type: "string", description: "Optional parent directory override for new worktrees. Omit it to use OpenCode's configured worktree.directory." },
+        }),
+      },
+      [WORKTREE_TOOL_REMOVE]: {
+        description: "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
+        inputSchema: mcpObjectSchema({
+          directory: { type: "string", description: "Directory of a recorded worktree to remove." },
+          force: { type: "boolean", description: "Remove even when the worktree has local changes." },
+        }, ["directory"]),
+      },
+      [WORKTREE_TOOL_SESSION_MOVE]: {
+        description: "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
+        inputSchema: mcpObjectSchema({
+          directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
+        }, ["directory"]),
+      },
+    };
+    return this.getAvailableToolNames().map((name) => ({ name, ...schemas[name] }));
   }
 
   private async callTool(cap: WorktreeSessionCapability, toolName: string, args: Record<string, unknown>): Promise<McpTextToolResult> {
-    switch (toolName) {
-      case WORKTREE_TOOL_LIST:
-        return this.callList(cap, args);
-      case WORKTREE_TOOL_CREATE:
-        return this.callCreate(cap, args);
-      case WORKTREE_TOOL_REMOVE:
-        return this.callRemove(cap, args);
-      case WORKTREE_TOOL_SESSION_MOVE:
-        return this.callSessionMove(cap, args);
-      default:
-        return fail(`Unknown tool: ${toolName}. Available tools: ${this.getAvailableToolNames().join(", ") || "none"}.`);
-    }
+    if (toolName === WORKTREE_TOOL_LIST) return this.callList(cap, args);
+    if (toolName === WORKTREE_TOOL_CREATE) return this.callCreate(cap, args);
+    if (toolName === WORKTREE_TOOL_REMOVE) return this.callRemove(cap, args);
+    if (toolName === WORKTREE_TOOL_SESSION_MOVE) return this.callSessionMove(cap, args);
+    return fail(`Unknown tool: ${toolName}. Available tools: ${this.getAvailableToolNames().join(", ") || "none"}.`);
+  }
+
+  private validatePathArg(raw: unknown, field: string, cwd: string): { readonly resolved: string; readonly canonical: string } | McpTextToolResult {
+    const v = validateMcpStringArg(raw, field);
+    if ("error" in v) return fail(v.error);
+    const resolved = expandDir(v.value, cwd);
+    const canonical = canonicalizePath(resolved);
+    if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive path "${field}": "${scrubSecrets(resolved)}".`);
+    return { resolved, canonical };
   }
 
   private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateMcpArgumentKeys(args, ["refresh"]);
     if ("error" in parsed) return fail(parsed.error);
-    const refreshRaw = parsed.value.refresh;
-    if (refreshRaw !== undefined && typeof refreshRaw !== "boolean") return fail('Parameter "refresh" must be a boolean.');
-    const list = this.openCodeCtx.worktree?.list;
-    const projectID = this.projectID();
+    const refresh = validateOptionalBooleanArg(parsed.value.refresh, "refresh");
+    if ("error" in refresh) return fail(refresh.error);
+    const list = this.openCodeCtx.worktree?.list, projectID = this.projectID();
     if (typeof list !== "function" || !projectID) return fail("worktree_list is unavailable in this OpenCode host.");
-    if (refreshRaw === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
-      try {
-        await this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID });
-      } catch (error) {
-        const worktreeError = extractWorktreeError(error);
-        const detail = worktreeError?.message ?? (error instanceof Error ? error.message : String(error));
-        return fail(`Failed to refresh OpenCode worktrees: ${detail}`);
+    if (refresh.value === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
+      try { await this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID }); } catch (error) {
+        return fail(`Failed to refresh OpenCode worktrees: ${extractWorktreeError(error)?.message ?? (error instanceof Error ? error.message : String(error))}`);
       }
     }
     const raw = await list.call(this.openCodeCtx.worktree, { projectID });
@@ -433,160 +257,95 @@ export class WorktreeBridgeHost {
   private async callCreate(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateMcpArgumentKeys(args, ["name", "branch", "from", "directory"]);
     if ("error" in parsed) return fail(parsed.error);
-    const create = this.openCodeCtx.worktree?.create;
-    const projectID = this.projectID();
+    const create = this.openCodeCtx.worktree?.create, projectID = this.projectID();
     if (typeof create !== "function" || !projectID) return fail("worktree_create is unavailable in this OpenCode host.");
     const input: { projectID: string; name?: string; branch?: string; from?: string; directory?: string } = { projectID };
     for (const field of ["name", "branch", "from", "directory"] as const) {
       const raw = parsed.value[field];
       if (raw === undefined) continue;
-      const validated = validateMcpStringArg(raw, field);
-      if ("error" in validated) return fail(validated.error);
-      if (field === "directory") {
-        const resolved = expandDirectory(validated.value, cap.cwd);
-        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizePath(resolved))) {
-          return fail(`Refused sensitive path "${field}".`);
-        }
-        input.directory = resolved;
+      if (field === "name" || field === "branch") {
+        const v = validateMcpStringArg(raw, field);
+        if ("error" in v) return fail(v.error);
+        input[field] = v.value;
         continue;
       }
+      const checked = this.validatePathArg(raw, field, cap.cwd);
+      if ("content" in checked) return checked;
       if (field === "from") {
-        const resolved = expandDirectory(validated.value, cap.cwd);
-        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizePath(resolved))) {
-          return fail(`Refused sensitive path "${field}".`);
+        let stat: fs.Stats | undefined;
+        try { stat = fs.statSync(checked.resolved); } catch {}
+        if (!stat?.isDirectory()) {
+          return fail(`Parameter "from" must be an existing source directory ("${checked.resolved}" ${stat ? "is not a directory" : "does not exist"}). Pass "branch" to select a starting ref (branch, tag, or commit).`);
         }
-        let stat: fs.Stats;
-        try {
-          stat = fs.statSync(resolved);
-        } catch {
-          return fail(
-            `Parameter "from" must be an existing source directory ("${resolved}" does not exist). Pass "branch" to select a starting ref (branch, tag, or commit).`,
-          );
-        }
-        if (!stat.isDirectory()) {
-          return fail(
-            `Parameter "from" must be an existing source directory ("${resolved}" is not a directory). Pass "branch" to select a starting ref (branch, tag, or commit).`,
-          );
-        }
-        if (isSensitiveResource(canonicalizePath(resolved))) return fail(`Refused sensitive path "${field}".`);
-        input.from = resolved;
-        continue;
       }
-      input[field] = validated.value;
+      input[field] = checked.resolved;
     }
     const result = await create.call(this.openCodeCtx.worktree, input);
     const directory = result && typeof result === "object" ? (result as { directory?: unknown }).directory : undefined;
-    if (typeof directory !== "string" || !directory.trim()) {
-      return fail("worktree_create returned no directory.");
-    }
-    return ok({ directory: scrubSecrets(directory.trim()) });
+    return typeof directory === "string" && directory.trim() ? ok({ directory: scrubSecrets(directory.trim()) }) : fail("worktree_create returned no directory.");
   }
 
   private async callRemove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateMcpArgumentKeys(args, ["directory", "force"]);
     if ("error" in parsed) return fail(parsed.error);
-    const directoryArg = validateMcpStringArg(parsed.value.directory, "directory");
-    if ("error" in directoryArg) return fail(directoryArg.error);
-    const forceRaw = parsed.value.force;
-    if (forceRaw !== undefined && typeof forceRaw !== "boolean") return fail('Parameter "force" must be a boolean.');
-    const force = forceRaw === true;
-    const projectID = this.projectID();
-    const worktree = this.openCodeCtx.worktree;
-    const permissionAssert = this.openCodeCtx.permission?.assert;
-    if (
-      !projectID ||
-      typeof worktree?.list !== "function" ||
-      typeof worktree?.remove !== "function" ||
-      typeof permissionAssert !== "function"
-    ) {
+    const dirArg = validateMcpStringArg(parsed.value.directory, "directory");
+    if ("error" in dirArg) return fail(dirArg.error);
+    const forceArg = validateOptionalBooleanArg(parsed.value.force, "force");
+    if ("error" in forceArg) return fail(forceArg.error);
+    const force = forceArg.value === true, projectID = this.projectID(), wt = this.openCodeCtx.worktree, perm = this.openCodeCtx.permission?.assert;
+    if (!projectID || typeof wt?.list !== "function" || typeof wt?.remove !== "function" || typeof perm !== "function") {
       return fail("worktree_remove is unavailable in this OpenCode host.");
     }
 
-    const target = canonicalizePath(expandDirectory(directoryArg.value, cap.cwd));
-    let recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
-    let match = recorded.find((entry) => normalizePathKey(canonicalizePath(entry.directory)) === normalizePathKey(target));
-    if (!match && typeof worktree.refresh === "function") {
+    const target = canonicalizePath(expandDir(dirArg.value, cap.cwd));
+    const findMatch = (raw: unknown) =>
+      normalizeRecordedWorktrees(raw).find((e) => normalizePathKey(canonicalizePath(e.directory)) === normalizePathKey(target));
+    let match = findMatch(await wt.list.call(wt, { projectID }));
+    if (!match && typeof wt.refresh === "function") {
       try {
-        await worktree.refresh.call(worktree, { projectID });
-        recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
-        match = recorded.find((entry) => normalizePathKey(canonicalizePath(entry.directory)) === normalizePathKey(target));
-      } catch {
-        // Keep the recorded-worktree gate intact if refresh fails.
-      }
+        await wt.refresh.call(wt, { projectID });
+        match = findMatch(await wt.list.call(wt, { projectID }));
+      } catch {}
     }
     this.assertCapabilityActive(cap);
-    if (!match) {
-      return fail(
-        `Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`,
-      );
-    }
-    const matchedDirectory = canonicalizePath(match.directory);
-    const canonicalCwd = canonicalizePath(cap.cwd);
-    if (normalizePathKey(matchedDirectory) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDirectory), normalizePathKey(canonicalCwd))) {
-      return fail(
-        `Refused to remove "${scrubSecrets(matchedDirectory)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`,
-      );
-    }
+    if (!match) return fail(`Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
 
+    const matchedDir = canonicalizePath(match.directory), canonicalCwd = canonicalizePath(cap.cwd);
+    if (normalizePathKey(matchedDir) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDir), normalizePathKey(canonicalCwd))) {
+      return fail(`Refused to remove "${scrubSecrets(matchedDir)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`);
+    }
     try {
-      await permissionAssert.call(this.openCodeCtx.permission, {
-        sessionID: cap.sessionID,
-        agent: this.getSessionAgent(cap.sessionID),
-        action: "edit",
-        resources: [matchedDirectory],
-        metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDirectory, force },
-      });
+      await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, agent: this.getSessionAgent(cap.sessionID), action: "edit", resources: [matchedDir], metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDir, force } });
     } catch (error) {
-      return fail(
-        `worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`,
-      );
+      return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
     }
     this.assertCapabilityActive(cap);
     try {
-      await worktree.remove.call(worktree, { projectID, directory: match.directory, force });
+      await wt.remove.call(wt, { projectID, directory: match.directory, force });
     } catch (error) {
-      const worktreeError = extractWorktreeError(error);
-      if (!force && worktreeError?.forceRequired) {
-        return fail(
-          `Cannot remove worktree "${scrubSecrets(matchedDirectory)}" without force (forceRequired: true): ${worktreeError.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`,
-        );
+      const we = extractWorktreeError(error);
+      if (!force && we?.forceRequired) {
+        return fail(`Cannot remove worktree "${scrubSecrets(matchedDir)}" without force (forceRequired: true): ${we.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`);
       }
-      if (worktreeError) {
-        return fail(`Failed to remove worktree "${scrubSecrets(matchedDirectory)}": ${worktreeError.message}`);
-      }
-      const message = error instanceof Error && error.message.trim() ? error.message.trim() : String(error);
-      return fail(`Failed to remove worktree "${scrubSecrets(matchedDirectory)}": ${message}`);
+      return fail(`Failed to remove worktree "${scrubSecrets(matchedDir)}": ${we?.message ?? (error instanceof Error && error.message.trim() ? error.message.trim() : String(error))}`);
     }
-    return ok({ removed: true, directory: scrubSecrets(matchedDirectory), force });
+    return ok({ removed: true, directory: scrubSecrets(matchedDir), force });
   }
 
   private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateMcpArgumentKeys(args, ["directory"]);
     if ("error" in parsed) return fail(parsed.error);
-    const directoryArg = validateMcpStringArg(parsed.value.directory, "directory");
-    if ("error" in directoryArg) return fail(directoryArg.error);
+    const dirArg = validateMcpStringArg(parsed.value.directory, "directory");
+    if ("error" in dirArg) return fail(dirArg.error);
     const move = this.openCodeCtx.session?.move;
     if (typeof move !== "function") return fail("session_move is unavailable in this OpenCode host.");
-
-    const resolved = expandDirectory(directoryArg.value, cap.cwd);
+    const resolved = expandDir(dirArg.value, cap.cwd);
     let stat: fs.Stats;
-    try {
-      stat = fs.statSync(resolved);
-    } catch {
-      return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`);
-    }
+    try { stat = fs.statSync(resolved); } catch { return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`); }
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
     const canonical = canonicalizePath(resolved);
-    if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) {
-      return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
-    }
-
+    if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
     await move.call(this.openCodeCtx.session, { sessionID: cap.sessionID, directory: canonical, delivery: "queue" });
-    return ok({
-      sessionID: cap.sessionID,
-      directory: scrubSecrets(canonical),
-      applied: "after_turn",
-      note: SESSION_MOVE_NOTE,
-    });
+    return ok({ sessionID: cap.sessionID, directory: scrubSecrets(canonical), applied: "after_turn", note: SESSION_MOVE_NOTE });
   }
 }

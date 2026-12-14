@@ -26,14 +26,16 @@ import {
   LoopbackMcpHttpServer,
   MCP_SERVER_VERSION,
   RpcError,
+  assertCapabilityActive,
   createNdjsonLineParser,
   dispatchMcpRpc,
+  mcpObjectSchema,
   mcpTextResult,
   normalizePathKey,
   type McpSessionCapability,
 } from "./mcp-http.js";
-import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
+import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
@@ -44,12 +46,7 @@ const MAX_SEARCH_RESULTS = 50;
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000;
 const REAPER_INTERVAL_MS = 60_000;
 const ALLOWED_MODEL_TYPES = new Set(["chat", "image", "video", "decision"]);
-
-/** OpenCode v2 plugin services Code Mode reads, all optional so a host can expose only what it supports. */
-type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission">> & {
-  readonly projectID?: string;
-  readonly isWebsearchDisabled?: () => boolean;
-};
+const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 
 const MUTATING_TOOL_WORDS = new Set([
   "create", "delete", "del", "remove", "rm", "destroy", "purge", "truncate", "update", "write", "edit", "patch", "save",
@@ -68,80 +65,68 @@ const SAFE_READ_ONLY_TOOL_WORDS = new Set([
   "head", "tail", "reverse",
 ]);
 
-interface SessionCapability extends McpSessionCapability {
-  cwd: string;
-}
+type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission">> & {
+  readonly projectID?: string;
+  readonly isWebsearchDisabled?: () => boolean;
+};
 
-interface McpToolRecord {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: Record<string, unknown>;
-}
-
-interface CodeModeDiagnostic {
-  readonly kind: string;
-  readonly message: string;
-  readonly location?: { readonly line: number; readonly column: number };
-  readonly suggestions?: readonly string[];
-}
+interface SessionCapability extends McpSessionCapability { cwd: string; }
+interface McpToolRecord { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown>; }
+interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
 
 class CodeModeDiagnosticError extends Error {
-  readonly diagnostic: CodeModeDiagnostic;
-  readonly logs?: readonly string[];
-  readonly logsTruncated?: boolean;
-
-  constructor(diagnostic: CodeModeDiagnostic, logs?: readonly string[], logsTruncated?: boolean) {
+  constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean) {
     super(diagnostic.message);
     this.name = "CodeModeDiagnosticError";
-    this.diagnostic = diagnostic;
-    if (logs !== undefined) this.logs = logs;
-    if (logsTruncated !== undefined) this.logsTruncated = logsTruncated;
   }
 }
 
-const SECRET_ENV_KEY_PATTERN = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
+
+function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
+  if (raw === undefined) return def;
+  const ok = typeof raw === "number" && (requireInteger ? Number.isInteger(raw) : Number.isFinite(raw));
+  if (!ok || (requireInteger && (raw < min || raw > max))) {
+    throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite integer"}`);
+  }
+  return Math.min(max, Math.max(min, Math.trunc(raw)));
+}
 
 function collectEnvSecrets(env: Readonly<Record<string, string>> | undefined): string[] {
   if (!env) return [];
   return Object.entries(env)
-    .filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_PATTERN.test(k))
+    .filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_RE.test(k))
     .map(([, v]) => v);
 }
 
-function formatError(error: unknown, secrets?: Iterable<string>): string {
-  return scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
-}
-
-function describeSchemaType(def: any): string {
-  if (!def || typeof def !== "object") return "unknown";
-  if (Array.isArray(def.enum) && def.enum.length > 0) {
-    return `enum(${def.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${def.enum.length > 5 ? "|..." : ""})`;
+function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly string[]): Record<string, unknown> {
+  if (raw !== undefined && !isPlainObject(raw)) throw new TypeError(`${label} input must be an object`);
+  const args = (raw ?? {}) as Record<string, unknown>;
+  for (const key of Object.keys(args)) {
+    if (!allowed.includes(key)) throw new TypeError(`Unknown ${label} argument: ${key}`);
   }
-  if (Array.isArray(def.type)) return def.type.join(" | ");
-  if (def.type === "array") return def.items ? `array<${describeSchemaType(def.items)}>` : "array";
-  if (Array.isArray(def.anyOf)) return def.anyOf.slice(0, 3).map(describeSchemaType).join(" | ");
-  if (Array.isArray(def.oneOf)) return def.oneOf.slice(0, 3).map(describeSchemaType).join(" | ");
-  return typeof def.type === "string" ? def.type : "any";
+  return args;
 }
 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   const props = schema?.properties;
-  if (!props || typeof props !== "object" || Array.isArray(props)) return {};
-  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : []);
-  const out: Record<string, string> = {};
-  for (const [key, def] of Object.entries(props)) {
-    const label = describeSchemaType(def);
-    out[key] = required.has(key) ? `${label} (required)` : label;
-  }
-  return out;
+  if (!isPlainObject(props)) return {};
+  const describe = (d: any): string => !d || typeof d !== "object" ? "unknown"
+    : Array.isArray(d.enum) && d.enum.length > 0 ? `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`
+    : Array.isArray(d.type) ? d.type.join(" | ")
+    : d.type === "array" ? (d.items ? `array<${describe(d.items)}>` : "array")
+    : Array.isArray(d.anyOf) ? d.anyOf.slice(0, 3).map(describe).join(" | ")
+    : Array.isArray(d.oneOf) ? d.oneOf.slice(0, 3).map(describe).join(" | ")
+    : typeof d.type === "string" ? d.type : "any";
+  const req = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : []);
+  return Object.fromEntries(Object.entries(props).map(([k, d]) => [k, req.has(k) ? `${describe(d)} (required)` : describe(d)]));
 }
 
-/** Determines whether an upstream MCP tool descriptor is safe for read-only Code Mode exposure. */
-function isReadOnlyMcpTool(tool: {
-  readonly name?: unknown;
-  readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown };
-}): boolean {
-  const name = typeof tool?.name === "string" ? tool.name.trim() : "";
+function isReadOnlyMcpTool(tool: { readonly name?: unknown; readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown } }): boolean {
+  const name = nonEmptyStr(tool?.name) ?? "";
   if (!name || tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false) return false;
   if (tool.annotations?.readOnlyHint === true) return true;
   const words = name
@@ -150,91 +135,44 @@ function isReadOnlyMcpTool(tool: {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  if (words.some((w) => MUTATING_TOOL_WORDS.has(w))) return false;
-  return words.some((w) => SAFE_READ_ONLY_TOOL_WORDS.has(w));
+  return !words.some((w) => MUTATING_TOOL_WORDS.has(w)) && words.some((w) => SAFE_READ_ONLY_TOOL_WORDS.has(w));
 }
 
 function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): unknown {
-  const content = Array.isArray(rawResult?.content) ? rawResult.content : [];
-  const texts = content
-    .filter((item: any) => item !== undefined)
-    .map((item: any) => (item?.type === "text" && typeof item.text === "string" ? item.text : JSON.stringify(item)));
+  const texts = (Array.isArray(rawResult?.content) ? rawResult.content : [])
+    .filter((i: any) => i !== undefined)
+    .map((i: any) => (i?.type === "text" && typeof i.text === "string" ? i.text : JSON.stringify(i)));
   const combined = scrubSecrets(texts.join("\n"), secrets);
   if (rawResult?.isError === true) throw new Error(combined || "MCP tool returned an error");
   if (rawResult?.structuredContent !== undefined) return JSON.parse(scrubSecrets(JSON.stringify(rawResult.structuredContent), secrets));
   if (texts.length === 1) {
-    const trimmed = combined.trim();
-    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-      try {
-        return JSON.parse(trimmed);
-      } catch {}
+    const t = combined.trim();
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+      try { return JSON.parse(t); } catch {}
     }
   }
   return combined;
 }
 
-function normalizeToolsList(
-  rawTools: unknown,
-  options?: { readonly secrets?: Iterable<string> },
-): { readonly tools: McpToolRecord[]; readonly allowedNames: Set<string> } {
-  const tools: McpToolRecord[] = [];
-  const allowedNames = new Set<string>();
-  for (const item of Array.isArray(rawTools) ? rawTools : []) {
-    if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any)) continue;
-    const name = String((item as any).name).trim();
-    if (allowedNames.has(name)) continue;
-    allowedNames.add(name);
-    const schema: Record<string, unknown> =
-      (item as any).inputSchema && typeof (item as any).inputSchema === "object"
-        ? { ...((item as any).inputSchema as Record<string, unknown>) }
-        : { type: "object", properties: {} };
-    delete schema.$schema;
-    tools.push({
-      name,
-      description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, options?.secrets).slice(0, 1_500) : "",
-      inputSchema: schema,
-    });
-  }
-  return { tools, allowedNames };
-}
-
 function resolveStdioSpawn(command: string, args: readonly string[]): { readonly command: string; readonly args: readonly string[] } {
-  if (process.platform === "win32") {
-    const base = path.basename(command).toLowerCase();
-    if (base === "npx" || base === "npx.cmd") {
-      try {
-        const nodeBin = resolveNodeBinary();
-        const npxCli = path.join(path.dirname(nodeBin), "node_modules", "npm", "bin", "npx-cli.js");
-        if (fs.existsSync(npxCli)) return { command: nodeBin, args: [npxCli, ...args] };
-      } catch {}
-    }
+  if (process.platform === "win32" && ["npx", "npx.cmd"].includes(path.basename(command).toLowerCase())) {
+    try {
+      const nodeBin = resolveNodeBinary();
+      const npxCli = path.join(path.dirname(nodeBin), "node_modules", "npm", "bin", "npx-cli.js");
+      if (fs.existsSync(npxCli)) return { command: nodeBin, args: [npxCli, ...args] };
+    } catch {}
   }
   return { command, args };
 }
 
-function proxiedTargetSignature(target: CodeModeProxiedMcpTarget): string {
-  const env = target.env ?? {};
-  const sortedEnv = Object.keys(env)
-    .sort()
-    .map((k) => [k, env[k]]);
-  return JSON.stringify({
-    type: target.type,
-    name: target.name,
-    command: target.command,
-    args: Array.isArray(target.args) ? target.args : [],
-    env: sortedEnv,
-    cwd: target.cwd ?? null,
-    startupTimeoutMs: target.startupTimeoutMs ?? null,
-    catalogTimeoutMs: target.catalogTimeoutMs ?? null,
-    executionTimeoutMs: target.executionTimeoutMs ?? null,
-  });
+function proxiedTargetSignature(t: CodeModeProxiedMcpTarget): string {
+  const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const { type, name, command, args, cwd, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
+  return JSON.stringify({ type, name, command, args: Array.isArray(args) ? args : [], env, cwd: cwd ?? null, startupTimeoutMs: startupTimeoutMs ?? null, catalogTimeoutMs: catalogTimeoutMs ?? null, executionTimeoutMs: executionTimeoutMs ?? null });
 }
 
 class StdioMcpProxyClient {
-  private readonly pending = new Map<
-    number,
-    { readonly resolve: (val: unknown) => void; readonly reject: (err: Error) => void; readonly timer: ReturnType<typeof setTimeout> }
-  >();
+  private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout> }>();
   private nextId = 1;
   private stderrTail = "";
   private closed = false;
@@ -253,34 +191,15 @@ class StdioMcpProxyClient {
     onExit: () => void,
   ) {
     this.envSecrets = collectEnvSecrets(target.env);
-    proc.stdin.on("error", () => {});
-    proc.stdout.on("error", () => {});
-    proc.stderr.on("error", () => {});
+    for (const s of [proc.stdin, proc.stdout, proc.stderr]) s.on("error", () => {});
     const parser = createNdjsonLineParser(
       (line) => {
         let msg: any;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          return;
-        }
-        if (msg?.id === undefined || msg?.id === null) {
-          if (msg?.method === "notifications/tools/list_changed") {
-            this.invalidateTools();
-          }
-          return;
-        }
+        try { msg = JSON.parse(line); } catch { return; }
+        if (msg?.id == null) { if (msg?.method === "notifications/tools/list_changed") this.invalidateTools(); return; }
         if (typeof msg.method === "string") {
-          if (!this.closed && this.proc.stdin.writable) {
-            try {
-              this.proc.stdin.write(
-                `${JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
-                })}\n`,
-              );
-            } catch {}
+          if (!this.closed && proc.stdin.writable) {
+            try { proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } })}\n`); } catch {}
           }
           return;
         }
@@ -291,147 +210,92 @@ class StdioMcpProxyClient {
         if (msg.error) entry.reject(new Error(scrubSecrets(String(msg.error?.message ?? "MCP error"), this.envSecrets)));
         else entry.resolve(msg.result);
       },
-      {
-        maxBytes: maxTransportBytes,
-        onOverflow: () => {
-          this.closed = true;
-          this.rejectAll(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`);
-          void terminateProcessTree(proc, 0);
-          onExit();
-        },
-      },
+      { maxBytes: maxTransportBytes, onOverflow: () => { this.failClosed(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`, onExit); void terminateProcessTree(proc, 0); } },
     );
-    proc.stderr.on("data", (chunk: Buffer) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
-    });
-    proc.stdout.on("data", (chunk: Buffer) => parser.push(chunk));
-    proc.on("error", (err) => {
-      this.closed = true;
-      this.rejectAll(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets));
-      onExit();
-    });
+    proc.stderr.on("data", (c: Buffer) => { this.stderrTail = `${this.stderrTail}${c.toString("utf8")}`.slice(-4_000); });
+    proc.stdout.on("data", (c: Buffer) => parser.push(c));
+    proc.on("error", (err) => this.failClosed(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets), onExit));
     proc.on("exit", (code, signal) => {
-      this.closed = true;
       const tail = scrubSecrets(this.stderrTail.trim().split("\n").at(-1) ?? "", this.envSecrets);
-      this.rejectAll(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`);
-      onExit();
+      this.failClosed(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`, onExit);
     });
   }
 
-  private getStartupTimeoutMs(): number {
-    return parseClampedTimeoutMs(this.target.startupTimeoutMs) ?? 30_000;
+  private getStartupTimeoutMs = () => parseClampedTimeoutMs(this.target.startupTimeoutMs) ?? 30_000;
+  private getCatalogTimeoutMs = () => parseClampedTimeoutMs(this.target.catalogTimeoutMs) ?? this.getStartupTimeoutMs();
+
+  private failClosed(reason: string, onExit?: () => void): void {
+    this.closed = true;
+    for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(new Error(reason)); }
+    this.pending.clear();
+    onExit?.();
   }
 
-  private getCatalogTimeoutMs(): number {
-    return parseClampedTimeoutMs(this.target.catalogTimeoutMs) ?? this.getStartupTimeoutMs();
+  private applyTools(listed: { readonly tools?: unknown } | undefined, startGen: number): void {
+    const tools: McpToolRecord[] = [];
+    const allowedNames = new Set<string>();
+    for (const item of Array.isArray(listed?.tools) ? listed.tools : []) {
+      if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any)) continue;
+      const name = String((item as any).name).trim();
+      if (allowedNames.has(name)) continue;
+      allowedNames.add(name);
+      const inputSchema: Record<string, unknown> = isPlainObject((item as any).inputSchema) ? { ...(item as any).inputSchema } : { type: "object", properties: {} };
+      delete inputSchema.$schema;
+      tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 1_500) : "", inputSchema });
+    }
+    this.tools = tools;
+    this.allowedNames = allowedNames;
+    this.lastUsedAt = Date.now();
+    if (this.toolsGeneration === startGen) this.toolsStale = false;
   }
 
-  invalidateTools(): void {
-    this.toolsStale = true;
-    this.toolsGeneration += 1;
-  }
+  invalidateTools(): void { this.toolsStale = true; this.toolsGeneration += 1; }
 
   async ensureToolsFresh(maxTimeoutMs?: number): Promise<void> {
     while (this.toolsStale) {
-      if (this.toolsRefreshPromise) {
-        await this.toolsRefreshPromise;
-        continue;
-      }
-      const startGen = this.toolsGeneration;
-      const catalogTimeout =
-        maxTimeoutMs !== undefined
-          ? Math.min(this.getCatalogTimeoutMs(), parseClampedTimeoutMs(maxTimeoutMs) ?? this.getCatalogTimeoutMs())
-          : this.getCatalogTimeoutMs();
-      const refresh = (async () => {
-        const listed = (await this.request("tools/list", {}, catalogTimeout)) as { readonly tools?: unknown };
-        const normalized = normalizeToolsList(listed?.tools, { secrets: this.envSecrets });
-        this.tools = normalized.tools;
-        this.allowedNames = normalized.allowedNames;
-        this.lastUsedAt = Date.now();
-        if (this.toolsGeneration === startGen) {
-          this.toolsStale = false;
-        }
-      })().finally(() => {
-        if (this.toolsRefreshPromise === refresh) {
-          this.toolsRefreshPromise = undefined;
-        }
-      });
+      if (this.toolsRefreshPromise) { await this.toolsRefreshPromise; continue; }
+      const startGen = this.toolsGeneration, base = this.getCatalogTimeoutMs();
+      const timeout = maxTimeoutMs !== undefined ? Math.min(base, parseClampedTimeoutMs(maxTimeoutMs) ?? base) : base;
+      const refresh = (async () => this.applyTools((await this.request("tools/list", {}, timeout)) as { readonly tools?: unknown }, startGen))()
+        .finally(() => { if (this.toolsRefreshPromise === refresh) this.toolsRefreshPromise = undefined; });
       this.toolsRefreshPromise = refresh;
       await refresh;
     }
-  }
-
-  private rejectAll(reason: string): void {
-    for (const entry of this.pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error(reason));
-    }
-    this.pending.clear();
   }
 
   private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     if (this.closed || !this.proc.stdin.writable) return Promise.reject(new Error(`MCP server "${this.target.name}" is closed`));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const failWrite = (err: unknown) => {
+        const e = this.pending.get(id);
+        if (!e) return;
         this.pending.delete(id);
-        reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        clearTimeout(e.timer);
+        e.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
+      };
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`)); }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
-      try {
-        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => {
-          if (!err) return;
-          const entry = this.pending.get(id);
-          if (!entry) return;
-          this.pending.delete(id);
-          clearTimeout(entry.timer);
-          entry.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err.message}`, this.envSecrets)));
-        });
-      } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
-      }
+      try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); }
+      catch (err) { failWrite(err); }
     });
   }
 
-  static async connect(
-    target: CodeModeProxiedMcpTarget,
-    maxTransportBytes: number,
-    onExit: (client: StdioMcpProxyClient) => void,
-    baseDir?: string,
-  ): Promise<StdioMcpProxyClient> {
-    const spawnCwd = target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir();
+  static async connect(target: CodeModeProxiedMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
     const proc = spawn(resolved.command, [...resolved.args], {
-      cwd: spawnCwd,
-      windowsHide: true,
-      shell: false,
-      detached: process.platform !== "win32",
-      stdio: ["pipe", "pipe", "pipe"],
+      cwd: target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir(),
+      windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
       env: buildSanitizedEnv(process.env, target.env) as NodeJS.ProcessEnv,
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {
-      const startupTimeout = client.getStartupTimeoutMs();
-      await client.request(
-        "initialize",
-        { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } },
-        startupTimeout,
-      );
-      if (proc.stdin.writable && !client.closed) {
-        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-      }
+      await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs());
+      if (proc.stdin.writable && !client.closed) proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       const initialGen = client.toolsGeneration;
-      const listed = (await client.request("tools/list", {}, client.getCatalogTimeoutMs())) as { readonly tools?: unknown };
-      const normalized = normalizeToolsList(listed?.tools, { secrets: client.envSecrets });
-      client.tools = normalized.tools;
-      client.allowedNames = normalized.allowedNames;
-      client.lastUsedAt = Date.now();
-      if (client.toolsGeneration !== initialGen) {
-        client.toolsStale = true;
-      }
+      client.applyTools((await client.request("tools/list", {}, client.getCatalogTimeoutMs())) as { readonly tools?: unknown }, initialGen);
+      if (client.toolsGeneration !== initialGen) client.toolsStale = true;
       return client;
     } catch (error) {
       await terminateProcessTree(proc, 0).catch(() => {});
@@ -441,41 +305,27 @@ class StdioMcpProxyClient {
 
   async callTool(toolName: string, args: unknown, timeoutMs: number): Promise<unknown> {
     this.lastUsedAt = Date.now();
-    const rawResult = await this.request("tools/call", { name: toolName, arguments: args ?? {} }, timeoutMs);
+    const raw = await this.request("tools/call", { name: toolName, arguments: args ?? {} }, timeoutMs);
     this.lastUsedAt = Date.now();
-    return extractMcpCallResultValue(rawResult, this.envSecrets);
+    return extractMcpCallResultValue(raw, this.envSecrets);
   }
 
   async close(): Promise<void> {
-    this.closed = true;
-    this.rejectAll(`MCP server "${this.target.name}" was closed`);
+    this.failClosed(`MCP server "${this.target.name}" was closed`);
     await terminateProcessTree(this.proc, 250).catch(() => {});
-    for (const s of [this.proc.stdin, this.proc.stdout, this.proc.stderr] as const) {
-      try {
-        (s as { destroy?: () => void }).destroy?.();
-      } catch {}
-    }
+    for (const s of [this.proc.stdin, this.proc.stdout, this.proc.stderr]) { try { (s as { destroy?: () => void }).destroy?.(); } catch {} }
   }
 }
 
-/** Serves read-only Code Mode over a lazy loopback HTTP MCP endpoint and proxies allowlisted stdio MCP tools host-side. */
 export class CodeModeHost {
   private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>();
   private readonly pendingTerminations = new Set<Promise<void>>();
   private activeExecutions = 0;
-  private readonly executionWaiters: Array<{
-    readonly sessionID: string;
-    readonly resolve: () => void;
-    readonly reject: (err: Error) => void;
-    readonly cleanup: () => void;
-  }> = [];
+  private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>();
-  private readonly proxiedConnectLocks = new Map<
-    string,
-    { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }
-  >();
+  private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }>();
   private reaperTimer?: ReturnType<typeof setInterval>;
   private lastResolvedNodeBinary?: string;
   private disposePromise?: Promise<void>;
@@ -510,189 +360,99 @@ export class CodeModeHost {
     this.reaperTimer.unref?.();
   }
 
-  get workerPath(): string {
-    return WORKER_PATH;
+  get workerPath(): string { return WORKER_PATH; }
+  get nodeBinary(): string | undefined { return this.lastResolvedNodeBinary; }
+  getProxiedMcpNames(): string[] { return this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []; }
+  updateOptions(rawOptions: CodeModeOptions | undefined): void { this.limits = normalizeCodeModeOptions(rawOptions); }
+  getOpenCodeToolNames(): string[] { return this.getOpenCodeVirtualTools().map((t) => t.name); }
+  getDiagnostics(): { readonly connectedMcps: string[]; readonly activeExecutions: number } {
+    return { connectedMcps: [...this.proxiedClients.keys()], activeExecutions: this.activeExecutions };
   }
 
-  get nodeBinary(): string | undefined {
-    return this.lastResolvedNodeBinary;
-  }
+  private isWebsearchDisabledByHost = () => this.openCodeCtx?.isWebsearchDisabled?.() === true;
+  private isWebsearchApiReady = () => !this.isWebsearchDisabledByHost() && typeof this.openCodeCtx?.websearch?.query === "function" && typeof this.openCodeCtx?.permission?.assert === "function";
+  private isWebsearchEnabledNow = () => this.websearchEnabled && this.isWebsearchApiReady();
+  private resolveMcpTargets = () => resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits);
+  private collectProxiedEnvSecrets = () => this.resolveMcpTargets().flatMap((t) => collectEnvSecrets(t.env));
 
-  getProxiedMcpNames(): string[] {
-    if (!this.limits.enabled) return [];
-    return this.resolveMcpTargets().map((t) => t.name);
-  }
-
-  /** Updates normalized Code Mode options (enablement and MCP allow/deny lists) in place. */
-  updateOptions(rawOptions: CodeModeOptions | undefined): void {
-    this.limits = normalizeCodeModeOptions(rawOptions);
-  }
-
-  getOpenCodeToolNames(): string[] {
-    return this.getOpenCodeVirtualTools().map((t) => t.name);
-  }
-
-  private isWebsearchDisabledByHost(): boolean {
-    return this.openCodeCtx?.isWebsearchDisabled?.() === true;
-  }
-
-  /** Refreshes whether OpenCode websearch is enabled and has at least one available provider. */
   async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
     this.websearchStateInitialized = true;
     const ws = this.openCodeCtx?.websearch;
-    const perm = this.openCodeCtx?.permission;
-    if (
-      this.isWebsearchDisabledByHost() ||
-      typeof ws?.query !== "function" ||
-      typeof ws?.providers !== "function" ||
-      typeof perm?.assert !== "function"
-    ) {
-      this.websearchEnabled = false;
-      this.websearchProviders = [];
-      return false;
-    }
+    const reset = () => { this.websearchEnabled = false; this.websearchProviders = []; return false; };
+    if (!this.isWebsearchApiReady() || typeof ws?.providers !== "function") return reset();
     try {
-      const rawProviders = await ws.providers({ location: { directory } });
-      if (this.isWebsearchDisabledByHost()) {
-        this.websearchEnabled = false;
-        this.websearchProviders = [];
-        return false;
-      }
+      const raw = await ws.providers({ location: { directory } });
+      if (this.isWebsearchDisabledByHost()) return reset();
       const providers: Array<{ readonly id: string; readonly name: string }> = [];
       const seen = new Set<string>();
-      for (const item of rawProviders.data) {
-        if (!item || typeof item !== "object") continue;
-        const id = typeof item.id === "string" ? item.id.trim() : "";
+      for (const item of raw.data) {
+        const id = nonEmptyStr((item as any)?.id);
         if (!id || seen.has(id)) continue;
         seen.add(id);
-        const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
-        providers.push({ id, name });
+        providers.push({ id, name: nonEmptyStr((item as any)?.name) ?? id });
       }
       this.websearchProviders = providers;
       this.websearchEnabled = providers.length > 0;
       return this.websearchEnabled;
     } catch {
-      this.websearchEnabled = false;
-      this.websearchProviders = [];
-      return false;
+      return reset();
     }
   }
 
   private getOpenCodeVirtualTools(): McpToolRecord[] {
     const tools: McpToolRecord[] = [];
+    const intProp = (minimum: number, maximum: number | undefined, description: string) =>
+      ({ type: "integer", minimum, ...(maximum !== undefined ? { maximum } : {}), description });
     if (typeof this.openCodeCtx?.model?.list === "function") {
       tools.push({
         name: "models",
         description:
           "Search the models available to use. Use this to turn a model name the user mentions into an exact reference (providerID/modelID and optional #variant) for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Text to search for in model names and IDs." },
-            provider: { type: "string", description: "Provider ID or name to filter by." },
-            type: {
-              type: "string",
-              enum: ["chat", "image", "video", "decision"],
-              description: 'Which kind of model to list. Defaults to "chat".',
-            },
-            all: { type: "boolean", description: "Include older and deprecated versions of each model family. Defaults to false." },
-            limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum number of models to return. Defaults to 20." },
-            offset: { type: "integer", minimum: 0, description: "Number of models to skip for paging. Defaults to 0." },
-          },
-          additionalProperties: false,
-        },
+        inputSchema: mcpObjectSchema({
+          query: { type: "string", description: "Text to search for in model names and IDs." },
+          provider: { type: "string", description: "Provider ID or name to filter by." },
+          type: { type: "string", enum: ["chat", "image", "video", "decision"], description: 'Which kind of model to list. Defaults to "chat".' },
+          all: { type: "boolean", description: "Include older and deprecated versions of each model family. Defaults to false." },
+          limit: intProp(1, 100, "Maximum number of models to return. Defaults to 20."),
+          offset: intProp(0, undefined, "Number of models to skip for paging. Defaults to 0."),
+        }),
       });
     }
-    if (typeof this.openCodeCtx?.worktree?.list === "function" && typeof this.openCodeCtx.projectID === "string" && this.openCodeCtx.projectID.trim()) {
-      tools.push({
-        name: "worktree_list",
-        description: "List a repository's worktrees.",
-        inputSchema: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-      });
+    if (typeof this.openCodeCtx?.worktree?.list === "function" && nonEmptyStr(this.openCodeCtx.projectID)) {
+      tools.push({ name: "worktree_list", description: "List a repository's worktrees.", inputSchema: mcpObjectSchema({}) });
     }
-    if (
-      this.websearchEnabled &&
-      !this.isWebsearchDisabledByHost() &&
-      typeof this.openCodeCtx?.websearch?.query === "function" &&
-      typeof this.openCodeCtx?.permission?.assert === "function"
-    ) {
-      const providerHint =
-        this.websearchProviders.length > 0
-          ? ` Available providers: ${this.websearchProviders.map((p) => p.id).join(", ")}.`
-          : "";
+    if (this.isWebsearchEnabledNow()) {
+      const hint = this.websearchProviders.length > 0 ? ` Available providers: ${this.websearchProviders.map((p) => p.id).join(", ")}.` : "";
       tools.push({
         name: "websearch",
-        description:
-          `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${providerHint}`,
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Web search query text." },
-            providerID: { type: "string", description: "Optional OpenCode websearch provider ID override." },
-            limit: { type: "integer", minimum: 1, maximum: 20, description: "Maximum number of results to return. Defaults to 10." },
-            maxContentChars: { type: "integer", minimum: 100, maximum: 20000, description: "Maximum characters per result content snippet. Defaults to 4000." },
-          },
-          required: ["query"],
-          additionalProperties: false,
-        },
+        description: `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${hint}`,
+        inputSchema: mcpObjectSchema({
+          query: { type: "string", description: "Web search query text." },
+          providerID: { type: "string", description: "Optional OpenCode websearch provider ID override." },
+          limit: intProp(1, 20, "Maximum number of results to return. Defaults to 10."),
+          maxContentChars: intProp(100, 20000, "Maximum characters per result content snippet. Defaults to 4000."),
+        }, ["query"]),
       });
     }
     return tools;
   }
 
   private getAllNamespaceNames(): string[] {
-    const names: string[] = [];
-    if (this.getOpenCodeVirtualTools().length > 0) names.push(OPENCODE_NAMESPACE);
-    names.push(...this.resolveMcpTargets().map((t) => t.name));
-    return names;
+    const names = this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : [];
+    return [...names, ...this.resolveMcpTargets().map((t) => t.name)];
   }
 
-  getDiagnostics(): { readonly connectedMcps: string[]; readonly activeExecutions: number } {
-    return {
-      connectedMcps: [...this.proxiedClients.keys()],
-      activeExecutions: this.activeExecutions,
-    };
-  }
-
-  private resolveMcpTargets(): CodeModeProxiedMcpTarget[] {
-    return resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits);
-  }
-
-  private collectProxiedEnvSecrets(): string[] {
-    const secrets: string[] = [];
-    for (const target of this.resolveMcpTargets()) {
-      secrets.push(...collectEnvSecrets(target.env));
-    }
-    return secrets;
-  }
-
-  /** Registers a session capability and returns the HTTP MCP entry for `agy acp`. */
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
     if (this.server.disposed) throw new Error("Code Mode server has been shut down");
-    if (!fs.existsSync(WORKER_PATH)) {
-      throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
-    }
+    if (!fs.existsSync(WORKER_PATH)) throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     const resolvedRoot = path.resolve(this.defaultCwd);
     const resolvedCwd = path.resolve(cwd);
-    if (!isPathInsideRoot(resolvedRoot, resolvedCwd)) {
+    if (!isPathInsideRoot(resolvedRoot, resolvedCwd) || (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedCwd) && !isPathInsideRoot(fs.realpathSync(resolvedRoot), fs.realpathSync(resolvedCwd)))) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
-    if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedCwd)) {
-      if (!isPathInsideRoot(fs.realpathSync(resolvedRoot), fs.realpathSync(resolvedCwd))) {
-        throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
-      }
-    }
-    if (!this.lastResolvedNodeBinary) {
-      this.lastResolvedNodeBinary = resolveNodeBinary();
-    }
-    if (!this.websearchStateInitialized) {
-      await this.refreshWebsearchState(resolvedCwd);
-    }
+    if (!this.lastResolvedNodeBinary) this.lastResolvedNodeBinary = resolveNodeBinary();
+    if (!this.websearchStateInitialized) await this.refreshWebsearchState(resolvedCwd);
     return this.server.issueSessionServer({
       serverName: CODE_MODE_SERVER_NAME,
       sessionID,
@@ -701,14 +461,18 @@ export class CodeModeHost {
     });
   }
 
+  private rejectWaiters(reason: string, sessionID?: string): void {
+    for (let i = this.executionWaiters.length - 1; i >= 0; i -= 1) {
+      if (sessionID !== undefined && this.executionWaiters[i].sessionID !== sessionID) continue;
+      const [w] = this.executionWaiters.splice(i, 1);
+      w.cleanup();
+      w.reject(new Error(reason));
+    }
+  }
+
   async revokeSession(sessionID: string): Promise<void> {
     this.server.capabilities.delete(sessionID);
-    for (let i = this.executionWaiters.length - 1; i >= 0; i -= 1) {
-      if (this.executionWaiters[i].sessionID !== sessionID) continue;
-      const [waiter] = this.executionWaiters.splice(i, 1);
-      waiter.cleanup();
-      waiter.reject(new Error("Code Mode session was revoked"));
-    }
+    this.rejectWaiters("Code Mode session was revoked", sessionID);
     const workers = this.activeWorkers.get(sessionID);
     if (!workers) return;
     this.activeWorkers.delete(sessionID);
@@ -716,21 +480,13 @@ export class CodeModeHost {
   }
 
   private assertSessionCapabilityActive(cap: SessionCapability): void {
-    if (this.server.disposed) throw new Error("Code Mode server has been shut down");
-    const current = this.server.capabilities.get(cap.sessionID);
-    if (!current || current.token !== cap.token) throw new Error("Code Mode session was revoked");
+    assertCapabilityActive(this.server, cap, () => new Error("Code Mode server has been shut down"), () => new Error("Code Mode session was revoked"));
   }
 
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
-    if (this.reaperTimer) {
-      clearInterval(this.reaperTimer);
-      this.reaperTimer = undefined;
-    }
-    for (const waiter of this.executionWaiters.splice(0)) {
-      waiter.cleanup();
-      waiter.reject(new Error("Code Mode server has been shut down"));
-    }
+    if (this.reaperTimer) { clearInterval(this.reaperTimer); this.reaperTimer = undefined; }
+    this.rejectWaiters("Code Mode server has been shut down");
     const serverDispose = this.server.dispose();
     const allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]);
     this.activeWorkers.clear();
@@ -738,45 +494,36 @@ export class CodeModeHost {
     this.proxiedClients.clear();
     for (const lock of this.proxiedConnectLocks.values()) lock.stale = true;
     this.proxiedConnectLocks.clear();
-    this.disposePromise = (async () => {
-      await Promise.allSettled([
-        ...allWorkers.map((w) => terminateProcessTree(w, 0)),
-        ...this.pendingTerminations,
-        ...clients.map((c) => c.close()),
-        serverDispose,
-      ]);
-    })();
+    this.disposePromise = Promise.allSettled([
+      ...allWorkers.map((w) => terminateProcessTree(w, 0)),
+      ...this.pendingTerminations,
+      ...clients.map((c) => c.close()),
+      serverDispose,
+    ]).then(() => undefined);
     return this.disposePromise;
   }
 
+  private getNamespaceDescription(proxiedNames: readonly string[], forTool: boolean): string {
+    const oc = this.getOpenCodeToolNames();
+    const ocList = oc.map((t) => `tools.opencode.${t}`).join(", ");
+    if (forTool) {
+      const ocDesc = oc.length > 0 ? ` Read-only OpenCode namespace (${OPENCODE_NAMESPACE}): ${ocList} (discoverable via search({ namespace: "opencode" })).` : "";
+      const mcpDesc = proxiedNames.length > 0
+        ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).`
+        : "";
+      return ocDesc + mcpDesc;
+    }
+    const ocPart = oc.length > 0 ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${ocList}).` : "";
+    const wsPart = oc.includes("websearch") ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups." : "";
+    const mcpPart = proxiedNames.length > 0 ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).` : "";
+    return `${ocPart}${wsPart}${mcpPart}`;
+  }
+
   private buildInstructions(proxiedNames: readonly string[]): string {
-    const base =
-      `Prefer the \`${CODE_MODE_SERVER_NAME}\` MCP server's \`${CODE_MODE_TOOL_NAME}\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or extracting and filtering slices from large files (tools.read), and web fetches (tools.webfetch).`;
-    const openCodeTools = this.getOpenCodeToolNames();
-    const openCodePart =
-      openCodeTools.length > 0
-        ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).`
-        : "";
-    const websearchRouting = openCodeTools.includes("websearch")
-      ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups."
-      : "";
-    const proxied =
-      proxiedNames.length > 0
-        ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).`
-        : "";
-    return `${base}${openCodePart}${websearchRouting}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
+    return `Prefer the \`${CODE_MODE_SERVER_NAME}\` MCP server's \`${CODE_MODE_TOOL_NAME}\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or extracting and filtering slices from large files (tools.read), and web fetches (tools.webfetch).${this.getNamespaceDescription(proxiedNames, false)} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
   }
 
   private buildToolDefinition(proxiedNames: readonly string[]) {
-    const openCodeTools = this.getOpenCodeToolNames();
-    const openCodeDesc =
-      openCodeTools.length > 0
-        ? ` Read-only OpenCode namespace (${OPENCODE_NAMESPACE}): ${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")} (discoverable via search({ namespace: "opencode" })).`
-        : "";
-    const mcpDesc =
-      proxiedNames.length > 0
-        ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).`
-        : "";
     return {
       name: CODE_MODE_TOOL_NAME,
       title: "Code Mode",
@@ -785,20 +532,12 @@ export class CodeModeHost {
         "Workspace tools: await tools.read({ path, offset?, limit? }) -> { path, content, totalLines, truncated }; " +
         "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
         "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated }; " +
-        `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown").${openCodeDesc}${mcpDesc} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
+        `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown").${this.getNamespaceDescription(proxiedNames, true)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
-        type: "object",
-        properties: {
-          code: {
-            type: "string",
-            description:
-              "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); " +
-              "const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };",
-          },
-        },
-        required: ["code"],
-        additionalProperties: false,
+        ...mcpObjectSchema({
+          code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" },
+        }, ["code"]),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     };
@@ -807,112 +546,70 @@ export class CodeModeHost {
   private formatToolResult(payload: unknown, isError = false) {
     const text = JSON.stringify(payload);
     if (Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) {
-      return mcpTextResult(
-        JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }),
-        true,
-      );
+      return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
     }
     return mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
   }
 
-  /** Immediately closes connected or in-flight proxied stdio MCP clients that were removed or reconfigured. */
+  private trackTermination(p: Promise<unknown>): Promise<void> {
+    const wrapped = p.catch(() => {}).then(() => undefined);
+    this.pendingTerminations.add(wrapped);
+    void wrapped.finally(() => this.pendingTerminations.delete(wrapped));
+    return wrapped;
+  }
+
+  private closeClientAsync(client: StdioMcpProxyClient): Promise<void> {
+    return this.trackTermination(client.close());
+  }
+
   async reconcileProxiedClients(): Promise<void> {
-    const targets = this.resolveMcpTargets();
-    const desiredSignatureByName = new Map<string, string>();
-    for (const target of targets) {
-      desiredSignatureByName.set(target.name, proxiedTargetSignature(target));
-    }
-    const toClose: StdioMcpProxyClient[] = [];
+    const desired = new Map(this.resolveMcpTargets().map((t) => [t.name, proxiedTargetSignature(t)]));
+    const closing: Promise<void>[] = [];
     for (const [name, client] of this.proxiedClients) {
-      const desiredSignature = desiredSignatureByName.get(name);
-      const currentSignature = client.target ? proxiedTargetSignature(client.target) : undefined;
-      if (!desiredSignature || (currentSignature !== undefined && currentSignature !== desiredSignature)) {
+      const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
+      if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) {
         this.proxiedClients.delete(name);
-        toClose.push(client);
+        closing.push(this.closeClientAsync(client));
       }
     }
     for (const [name, lock] of this.proxiedConnectLocks) {
-      const desiredSignature = desiredSignatureByName.get(name);
-      if (!desiredSignature || lock.signature !== desiredSignature) {
-        lock.stale = true;
-        this.proxiedConnectLocks.delete(name);
-      }
+      if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; this.proxiedConnectLocks.delete(name); }
     }
-    if (toClose.length === 0) return;
-    const closePromises = toClose.map((client) => {
-      const p = client.close().catch(() => {});
-      this.pendingTerminations.add(p);
-      void p.finally(() => this.pendingTerminations.delete(p));
-      return p;
-    });
-    await Promise.allSettled(closePromises);
+    if (closing.length > 0) await Promise.allSettled(closing);
   }
 
-  /** Invalidates cached read-only tool catalogs for one or all connected proxied MCP clients. */
   invalidateProxiedToolList(serverName?: string): void {
-    const trimmed = typeof serverName === "string" ? serverName.trim() : "";
-    if (trimmed) {
-      this.proxiedClients.get(trimmed)?.invalidateTools?.();
-      return;
-    }
-    for (const client of this.proxiedClients.values()) {
-      client.invalidateTools?.();
-    }
+    const trimmed = nonEmptyStr(serverName);
+    if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools?.(); return; }
+    for (const c of this.proxiedClients.values()) c.invalidateTools?.();
   }
 
   private async getOrConnectProxiedClient(target: CodeModeProxiedMcpTarget): Promise<StdioMcpProxyClient> {
     if (this.server.disposed) throw new Error("CodeModeHost disposed");
-    const targetSignature = proxiedTargetSignature(target);
-    const existing = this.proxiedClients.get(target.name);
+    const sig = proxiedTargetSignature(target), existing = this.proxiedClients.get(target.name);
     if (existing) {
-      if (!existing.target || proxiedTargetSignature(existing.target) === targetSignature) {
-        existing.lastUsedAt = Date.now();
-        return existing;
-      }
+      if (!existing.target || proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name);
-      const closePromise = existing.close().catch(() => {});
-      this.pendingTerminations.add(closePromise);
-      void closePromise.finally(() => this.pendingTerminations.delete(closePromise));
-      await closePromise;
+      await this.closeClientAsync(existing);
       if (this.server.disposed) throw new Error("CodeModeHost disposed");
     }
     const inflight = this.proxiedConnectLocks.get(target.name);
     if (inflight) {
-      if (!inflight.stale && inflight.signature === targetSignature) return inflight.promise;
+      if (!inflight.stale && inflight.signature === sig) return inflight.promise;
       inflight.stale = true;
       this.proxiedConnectLocks.delete(target.name);
     }
-
-    const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean } = {
-      promise: undefined as unknown as Promise<StdioMcpProxyClient>,
-      signature: targetSignature,
-      stale: false,
-    };
+    const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean } = { promise: undefined as any, signature: sig, stale: false };
     const connectPromise = (async () => {
-      const maxTransportBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
-      const client = await StdioMcpProxyClient.connect(
-        target,
-        maxTransportBytes,
-        (exited) => {
-          if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name);
-        },
-        this.defaultCwd,
-      );
+      const maxBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
+      const client = await StdioMcpProxyClient.connect(target, maxBytes, (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd);
       if (this.server.disposed || lock.stale) {
         await client.close();
-        throw new Error(
-          this.server.disposed
-            ? "CodeModeHost disposed"
-            : `MCP server "${target.name}" was reconfigured or removed during connect`,
-        );
+        throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`);
       }
       this.proxiedClients.set(target.name, client);
       return client;
-    })().finally(() => {
-      if (this.proxiedConnectLocks.get(target.name) === lock) {
-        this.proxiedConnectLocks.delete(target.name);
-      }
-    });
+    })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise;
     this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -921,24 +618,14 @@ export class CodeModeHost {
   private sanitizePublicModelCost(rawCost: unknown): Array<Record<string, unknown>> {
     if (!Array.isArray(rawCost)) return [];
     const tiers: Array<Record<string, unknown>> = [];
-    for (const item of rawCost) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const rec = item as Record<string, unknown>;
-      const input = typeof rec.input === "number" && Number.isFinite(rec.input) ? rec.input : undefined;
-      const output = typeof rec.output === "number" && Number.isFinite(rec.output) ? rec.output : undefined;
-      if (input === undefined || output === undefined) continue;
-      const out: Record<string, unknown> = { input, output };
-      if (rec.tier && typeof rec.tier === "object" && !Array.isArray(rec.tier)) {
-        const t = rec.tier as Record<string, unknown>;
-        if (t.type === "context" && typeof t.size === "number" && Number.isFinite(t.size)) {
-          out.tier = { type: "context", size: Math.trunc(t.size) };
-        }
+    for (const rec of rawCost) {
+      if (!isPlainObject(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
+      const out: Record<string, unknown> = { input: rec.input, output: rec.output };
+      if (isPlainObject(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size)) {
+        out.tier = { type: "context", size: Math.trunc(rec.tier.size) };
       }
-      if (rec.cache && typeof rec.cache === "object" && !Array.isArray(rec.cache)) {
-        const c = rec.cache as Record<string, unknown>;
-        const read = typeof c.read === "number" && Number.isFinite(c.read) ? c.read : 0;
-        const write = typeof c.write === "number" && Number.isFinite(c.write) ? c.write : 0;
-        out.cache = { read, write };
+      if (isPlainObject(rec.cache)) {
+        out.cache = { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 };
       }
       tiers.push(out);
     }
@@ -946,265 +633,97 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeModels(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.model?.list !== "function") {
-      throw new Error("tools.opencode.models is unavailable in this OpenCode host");
-    }
-    if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
-      throw new TypeError("models input must be an object");
-    }
-    const args = (rawArgs ?? {}) as Record<string, unknown>;
-    const allowedKeys = new Set(["query", "provider", "type", "all", "limit", "offset"]);
-    for (const key of Object.keys(args)) {
-      if (!allowedKeys.has(key)) throw new TypeError(`Unknown models argument: ${key}`);
-    }
-    const query =
-      args.query === undefined
-        ? ""
-        : typeof args.query === "string"
-          ? args.query.trim().toLowerCase()
-          : (() => {
-              throw new TypeError("query must be a string");
-            })();
-    const providerFilter =
-      args.provider === undefined
-        ? ""
-        : typeof args.provider === "string"
-          ? args.provider.trim().toLowerCase()
-          : (() => {
-              throw new TypeError("provider must be a string");
-            })();
-    const modelType =
-      args.type === undefined
-        ? "chat"
-        : typeof args.type === "string" && ALLOWED_MODEL_TYPES.has(args.type)
-          ? args.type
-          : (() => {
-              throw new TypeError('type must be one of "chat", "image", "video", or "decision"');
-            })();
-    const includeAll =
-      args.all === undefined
-        ? false
-        : typeof args.all === "boolean"
-          ? args.all
-          : (() => {
-              throw new TypeError("all must be a boolean");
-            })();
-    const limit =
-      args.limit === undefined
-        ? 20
-        : typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1 && args.limit <= 100
-          ? args.limit
-          : (() => {
-              throw new TypeError("limit must be an integer between 1 and 100");
-            })();
-    const offset =
-      args.offset === undefined
-        ? 0
-        : typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 0
-          ? args.offset
-          : (() => {
-              throw new TypeError("offset must be a non-negative integer");
-            })();
+    if (typeof this.openCodeCtx?.model?.list !== "function") throw new Error("tools.opencode.models is unavailable in this OpenCode host");
+    const args = assertObjectWithKeys(rawArgs, "models", ["query", "provider", "type", "all", "limit", "offset"]);
+    const optStr = (k: string) => (args[k] === undefined ? "" : typeof args[k] === "string" ? args[k].trim().toLowerCase() : (() => { throw new TypeError(`${k} must be a string`); })());
+    const query = optStr("query"), providerFilter = optStr("provider");
+    const modelType = args.type === undefined ? "chat" : typeof args.type === "string" && ALLOWED_MODEL_TYPES.has(args.type) ? args.type : (() => { throw new TypeError('type must be one of "chat", "image", "video", or "decision"'); })();
+    const includeAll = args.all === undefined ? false : typeof args.all === "boolean" ? args.all : (() => { throw new TypeError("all must be a boolean"); })();
+    const limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
+    const offset = args.offset === undefined ? 0 : typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : (() => { throw new TypeError("offset must be a non-negative integer"); })();
 
     const [modelsRes, providersRes] = await Promise.all([
       this.openCodeCtx.model.list({ location: { directory: cwd }, types: [modelType] }),
-      typeof this.openCodeCtx.provider?.list === "function"
-        ? Promise.resolve(this.openCodeCtx.provider.list({ location: { directory: cwd } })).catch(() => undefined)
-        : Promise.resolve(undefined),
+      typeof this.openCodeCtx.provider?.list === "function" ? Promise.resolve(this.openCodeCtx.provider.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
     ]);
-
     const providerNames = new Map<string, string>();
-    for (const p of providersRes?.data ?? []) {
-      if (p && typeof p === "object" && typeof p.id === "string" && p.id.trim()) {
-        providerNames.set(p.id.trim(), typeof p.name === "string" && p.name.trim() ? p.name.trim() : p.id.trim());
-      }
+    for (const p of (providersRes?.data ?? []) as any[]) {
+      const id = nonEmptyStr(p?.id);
+      if (id) providerNames.set(id, nonEmptyStr(p?.name) ?? id);
     }
 
-    interface PublicModelItem {
-      readonly providerID: string;
-      readonly providerName: string;
-      readonly family?: string;
-      readonly id: string;
-      readonly name: string;
-      readonly released: number;
-      readonly variants: string[];
-      readonly cost: Array<Record<string, unknown>>;
-      readonly status: "alpha" | "beta" | "deprecated" | "active";
-    }
-
-    const normalized: PublicModelItem[] = [];
-    for (const entry of modelsRes.data) {
-      if (!entry || typeof entry !== "object" || entry.enabled === false) continue;
-      const entryType = typeof entry.type === "string" ? entry.type : "chat";
-      if (entryType !== modelType) continue;
-      const providerID = typeof entry.providerID === "string" ? entry.providerID.trim() : "";
-      const modelID = typeof entry.id === "string" ? entry.id.trim() : typeof entry.modelID === "string" ? entry.modelID.trim() : "";
+    type Item = { providerID: string; providerName: string; family?: string; id: string; name: string; released: number; variants: string[]; cost: Array<Record<string, unknown>>; status: "alpha" | "beta" | "deprecated" | "active" };
+    const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    const normalized: Item[] = [];
+    for (const e of modelsRes.data as any[]) {
+      if (!e || typeof e !== "object" || e.enabled === false || (typeof e.type === "string" ? e.type : "chat") !== modelType) continue;
+      const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID);
       if (!providerID || !modelID) continue;
-      const statusRaw = entry.status;
-      const status: PublicModelItem["status"] =
-        statusRaw === "alpha" || statusRaw === "beta" || statusRaw === "deprecated" || statusRaw === "active" ? statusRaw : "active";
+      const status: Item["status"] = ["alpha", "beta", "deprecated", "active"].includes(e.status) ? e.status : "active";
       if (!includeAll && status === "deprecated") continue;
-      const providerName = providerNames.get(providerID) ?? providerID;
-      const fullId = `${providerID}/${modelID}`;
-      const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : modelID;
-      const released = typeof entry.time?.released === "number" && Number.isFinite(entry.time.released) ? entry.time.released : 0;
-      const variants = Array.isArray(entry.variants)
-        ? entry.variants
-            .map((v: any) => (typeof v === "string" ? v.trim() : typeof v?.id === "string" ? v.id.trim() : ""))
-            .filter(Boolean)
-        : [];
-      const family = typeof entry.family === "string" && entry.family.trim() ? entry.family.trim() : undefined;
-      if (providerFilter) {
-        const pIdLower = providerID.toLowerCase();
-        const pNameLower = providerName.toLowerCase();
-        if (!pIdLower.includes(providerFilter) && !pNameLower.includes(providerFilter)) continue;
-      }
-      if (query) {
-        const haystack = `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase();
-        const tokens = query.split(/\s+/).filter(Boolean);
-        if (!tokens.every((tok) => haystack.includes(tok))) continue;
-      }
+      const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
+      if (providerFilter && !providerID.toLowerCase().includes(providerFilter) && !providerName.toLowerCase().includes(providerFilter)) continue;
+      if (queryTokens.length > 0 && !queryTokens.every((t) => `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase().includes(t))) continue;
       normalized.push({
-        providerID,
-        providerName,
-        ...(family ? { family } : {}),
-        id: fullId,
-        name,
-        released,
-        variants,
-        cost: this.sanitizePublicModelCost(entry.cost),
-        status,
+        providerID, providerName, ...(nonEmptyStr(e.family) ? { family: nonEmptyStr(e.family) } : {}),
+        id: fullId, name, released: isFiniteNum(e.time?.released) ? e.time.released : 0,
+        variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [],
+        cost: this.sanitizePublicModelCost(e.cost), status,
       });
     }
 
     let candidates = normalized;
     if (!includeAll) {
-      const latestByFamily = new Map<string, PublicModelItem>();
-      const ungrouped: PublicModelItem[] = [];
+      const latest = new Map<string, Item>(), ungrouped: Item[] = [];
       for (const item of normalized) {
-        if (!item.family) {
-          ungrouped.push(item);
-          continue;
-        }
-        const key = `${item.providerID}\0${item.family}`;
-        const prev = latestByFamily.get(key);
-        if (!prev || item.released > prev.released || (item.released === prev.released && item.status === "active" && prev.status !== "active")) {
-          latestByFamily.set(key, item);
-        }
+        if (!item.family) { ungrouped.push(item); continue; }
+        const k = `${item.providerID}\0${item.family}`, prev = latest.get(k);
+        if (!prev || item.released > prev.released || (item.released === prev.released && item.status === "active" && prev.status !== "active")) latest.set(k, item);
       }
-      candidates = [...latestByFamily.values(), ...ungrouped];
+      candidates = [...latest.values(), ...ungrouped];
     }
 
-    const byProvider = new Map<string, { id: string; name: string; models: PublicModelItem[] }>();
-    for (const item of candidates) {
-      let group = byProvider.get(item.providerID);
-      if (!group) {
-        group = { id: item.providerID, name: item.providerName, models: [] };
-        byProvider.set(item.providerID, group);
+    const groupProviders = <T>(items: Item[], mapModel: (m: Item) => T) => {
+      const grouped = new Map<string, { id: string; name: string; models: T[] }>();
+      for (const item of items) {
+        const g = grouped.get(item.providerID) ?? { id: item.providerID, name: item.providerName, models: [] };
+        grouped.set(item.providerID, g);
+        g.models.push(mapModel(item));
       }
-      group.models.push(item);
-    }
-
-    const sortedProviders = [...byProvider.values()].sort((a, b) => {
-      const aOwn = a.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1;
-      const bOwn = b.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1;
-      if (aOwn !== bOwn) return aOwn - bOwn;
-      return a.id.localeCompare(b.id);
-    });
-    const flat: PublicModelItem[] = [];
-    for (const group of sortedProviders) {
-      group.models.sort((a, b) => b.released - a.released || a.name.localeCompare(b.name));
-      flat.push(...group.models);
-    }
-
-    const total = flat.length;
+      return [...grouped.values()];
+    };
+    const flat = groupProviders(candidates, (m) => m)
+      .sort((a, b) => (a.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1) - (b.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1) || a.id.localeCompare(b.id))
+      .flatMap((g) => g.models.sort((a, b) => b.released - a.released || a.name.localeCompare(b.name)));
     const page = flat.slice(offset, offset + limit);
-    const next = offset + page.length < total ? offset + page.length : null;
-    const pagedProviders = new Map<string, { id: string; name: string; models: Array<Record<string, unknown>> }>();
-    for (const item of page) {
-      let group = pagedProviders.get(item.providerID);
-      if (!group) {
-        group = { id: item.providerID, name: item.providerName, models: [] };
-        pagedProviders.set(item.providerID, group);
-      }
-      group.models.push({
-        id: item.id,
-        name: item.name,
-        released: item.released,
-        variants: item.variants,
-        cost: item.cost,
-        status: item.status,
-      });
-    }
-    return { total, next, providers: [...pagedProviders.values()] };
+    return {
+      total: flat.length,
+      next: offset + page.length < flat.length ? offset + page.length : null,
+      providers: groupProviders(page, ({ id, name, released, variants, cost, status }) => ({ id, name, released, variants, cost, status })),
+    };
   }
 
   private async executeOpenCodeWorktreeList(rawArgs: unknown): Promise<Record<string, unknown>> {
-    const projectID = typeof this.openCodeCtx?.projectID === "string" ? this.openCodeCtx.projectID.trim() : "";
-    if (typeof this.openCodeCtx?.worktree?.list !== "function" || !projectID) {
-      throw new Error("tools.opencode.worktree_list is unavailable in this OpenCode host");
-    }
-    if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
-      throw new TypeError("worktree_list input must be an object");
-    }
-    if (rawArgs && Object.keys(rawArgs as Record<string, unknown>).length > 0) {
-      throw new TypeError("worktree_list does not accept arguments");
-    }
-    const raw = await this.openCodeCtx.worktree.list({ projectID });
-    return { worktrees: normalizeRecordedWorktrees(raw) };
+    const projectID = nonEmptyStr(this.openCodeCtx?.projectID);
+    if (typeof this.openCodeCtx?.worktree?.list !== "function" || !projectID) throw new Error("tools.opencode.worktree_list is unavailable in this OpenCode host");
+    assertObjectWithKeys(rawArgs, "worktree_list", []);
+    return { worktrees: normalizeRecordedWorktrees(await this.openCodeCtx.worktree.list({ projectID })) };
   }
 
-  private async executeOpenCodeWebsearch(
-    cap: SessionCapability,
-    rawArgs: unknown,
-    deadlineMs: number,
-  ): Promise<Record<string, unknown>> {
-    if (
-      !this.websearchEnabled ||
-      this.isWebsearchDisabledByHost() ||
-      typeof this.openCodeCtx?.websearch?.query !== "function" ||
-      typeof this.openCodeCtx?.permission?.assert !== "function"
-    ) {
-      throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
-    }
-    if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
-      throw new TypeError("websearch input must be an object");
-    }
-    const args = rawArgs as Record<string, unknown>;
-    const allowedKeys = new Set(["query", "providerID", "limit", "maxContentChars"]);
-    for (const key of Object.keys(args)) {
-      if (!allowedKeys.has(key)) throw new TypeError(`Unknown websearch argument: ${key}`);
-    }
-    const query = typeof args.query === "string" ? args.query.trim() : "";
+  private async executeOpenCodeWebsearch(cap: SessionCapability, rawArgs: unknown, deadlineMs: number): Promise<Record<string, unknown>> {
+    if (!this.isWebsearchEnabledNow()) throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
+    if (!isPlainObject(rawArgs)) throw new TypeError("websearch input must be an object");
+    const args = assertObjectWithKeys(rawArgs, "websearch", ["query", "providerID", "limit", "maxContentChars"]);
+    const query = nonEmptyStr(args.query) ?? "";
     if (!query) throw new TypeError("websearch requires a non-empty string query");
     if (query.length > 2_000) throw new TypeError("websearch query exceeds 2000 characters");
 
-    let providerID: string | undefined;
-    if (args.providerID !== undefined) {
-      if (typeof args.providerID !== "string" || !args.providerID.trim()) {
-        throw new TypeError("websearch providerID must be a non-empty string");
-      }
-      providerID = args.providerID.trim();
-    }
-
-    let limit = 10;
-    if (args.limit !== undefined) {
-      if (typeof args.limit !== "number" || !Number.isFinite(args.limit)) {
-        throw new TypeError("websearch limit must be a finite integer");
-      }
-      limit = Math.min(20, Math.max(1, Math.trunc(args.limit)));
-    }
-
-    let maxContentChars = 4_000;
-    if (args.maxContentChars !== undefined) {
-      if (typeof args.maxContentChars !== "number" || !Number.isFinite(args.maxContentChars)) {
-        throw new TypeError("websearch maxContentChars must be a finite integer");
-      }
-      maxContentChars = Math.min(20_000, Math.max(100, Math.trunc(args.maxContentChars)));
-    }
+    const providerID = args.providerID === undefined ? undefined : nonEmptyStr(args.providerID) ?? (() => { throw new TypeError("websearch providerID must be a non-empty string"); })();
+    const limit = optIntArg(args.limit, "websearch limit", 10, 1, 20);
+    const maxContentChars = optIntArg(args.maxContentChars, "websearch maxContentChars", 4_000, 100, 20_000);
 
     const agent = this.getSessionAgent?.(cap.sessionID);
-    await this.openCodeCtx.permission.assert({
+    await this.openCodeCtx!.permission!.assert!({
       sessionID: cap.sessionID,
       ...(agent ? { agent } : {}),
       action: "websearch",
@@ -1215,106 +734,59 @@ export class CodeModeHost {
     this.assertSessionCapabilityActive(cap);
 
     const controller = new AbortController();
-    const timeoutMs = Math.max(1_000, deadlineMs - Date.now());
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(1_000, deadlineMs - Date.now()));
     let raw: any;
     try {
-      raw = await this.openCodeCtx.websearch.query(
-        {
-          location: { directory: cap.cwd },
-          query,
-          ...(providerID ? { providerID } : {}),
-        },
-        { signal: controller.signal },
-      );
+      raw = await this.openCodeCtx!.websearch!.query!({ location: { directory: cap.cwd }, query, ...(providerID ? { providerID } : {}) }, { signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
 
     const payload = raw && typeof raw === "object" && "data" in raw ? raw.data : raw;
-    const resolvedProviderID =
-      typeof payload?.providerID === "string" && payload.providerID.trim()
-        ? payload.providerID.trim()
-        : providerID ?? "";
-    const rawResults: unknown[] = Array.isArray(payload?.results) ? payload.results : [];
+    const resolvedProviderID = nonEmptyStr(payload?.providerID) ?? providerID ?? "";
     const results: Array<Record<string, unknown>> = [];
-    for (const item of rawResults.slice(0, limit)) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
+    for (const rec of (Array.isArray(payload?.results) ? payload.results : []).slice(0, limit)) {
+      if (!isPlainObject(rec)) continue;
       const url = typeof rec.url === "string" ? scrubSecrets(rec.url.trim()) : "";
       if (!url) continue;
       const entry: Record<string, unknown> = { url };
-      if (typeof rec.title === "string" && rec.title.trim()) {
-        entry.title = scrubSecrets(rec.title.trim());
-      }
+      if (typeof rec.title === "string" && rec.title.trim()) entry.title = scrubSecrets(rec.title.trim());
       if (typeof rec.content === "string" && rec.content) {
         let content = scrubSecrets(rec.content);
-        if (content.length > maxContentChars) {
-          content = content.slice(0, maxContentChars);
-          entry.truncated = true;
-        }
+        if (content.length > maxContentChars) { content = content.slice(0, maxContentChars); entry.truncated = true; }
         entry.content = content;
       }
-      const timeObj = rec.time && typeof rec.time === "object" ? (rec.time as Record<string, unknown>) : undefined;
-      if (typeof timeObj?.published === "number" && Number.isFinite(timeObj.published)) {
-        entry.published = timeObj.published;
-      }
+      if (isPlainObject(rec.time) && isFiniteNum(rec.time.published)) entry.published = rec.time.published;
       results.push(entry);
     }
     return { providerID: resolvedProviderID, results };
   }
 
   private async handleProxiedSearch(
-    input: {
-      readonly query?: unknown;
-      readonly server?: unknown;
-      readonly namespace?: unknown;
-      readonly tool?: unknown;
-      readonly includeSchema?: unknown;
-      readonly limit?: unknown;
-    },
+    input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown },
     deadlineMs: number,
   ): Promise<Array<Record<string, unknown>>> {
-    const targets = this.resolveMcpTargets();
-    const openCodeTools = this.getOpenCodeVirtualTools();
-    const serverFilter =
-      typeof input.server === "string" && input.server.trim()
-        ? input.server.trim()
-        : typeof input.namespace === "string" && input.namespace.trim()
-          ? input.namespace.trim()
-          : "";
+    const targets = this.resolveMcpTargets(), openCodeTools = this.getOpenCodeVirtualTools();
+    const serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
     const queryFilter = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
     const queryTokens = queryFilter ? queryFilter.split(/\s+/).filter(Boolean) : [];
     const toolFilter = typeof input.tool === "string" ? input.tool.trim().toLowerCase() : "";
     const wantFullSchema = input.includeSchema === true || toolFilter.length > 0;
-    const maxResults =
-      typeof input.limit === "number" && Number.isFinite(input.limit)
-        ? Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.trunc(input.limit)))
-        : MAX_SEARCH_RESULTS;
+    const maxResults = isFiniteNum(input.limit) ? Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.trunc(input.limit))) : MAX_SEARCH_RESULTS;
 
     const includeOpenCode = openCodeTools.length > 0 && (!serverFilter || serverFilter === OPENCODE_NAMESPACE);
-    const selectedTargets =
-      serverFilter === OPENCODE_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
-    if (serverFilter && !includeOpenCode && selectedTargets.length === 0) {
-      throw new Error(`Unknown or disallowed MCP server: ${serverFilter}`);
-    }
+    const selected = serverFilter === OPENCODE_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
+    if (serverFilter && !includeOpenCode && selected.length === 0) throw new Error(`Unknown or disallowed MCP server: ${serverFilter}`);
 
-    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [];
-    if (includeOpenCode) resolved.push({ server: OPENCODE_NAMESPACE, tools: openCodeTools });
-
-    const settled = await Promise.allSettled(
-      selectedTargets.map(async (target) => {
-        const client = await this.getOrConnectProxiedClient(target);
-        await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-        return { server: target.name, tools: client.tools };
-      }),
-    );
+    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools }] : [];
+    const settled = await Promise.allSettled(selected.map(async (target) => {
+      const client = await this.getOrConnectProxiedClient(target);
+      await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
+      return { server: target.name, tools: client.tools };
+    }));
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
-    settled.forEach((outcome, i) => {
-      if (outcome.status === "fulfilled") resolved.push(outcome.value);
-      else failures.push({ server: selectedTargets[i].name, error: formatError(outcome.reason, this.collectProxiedEnvSecrets()) });
-    });
-    if ((selectedTargets.length === 1 && !includeOpenCode && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) {
+    settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, this.collectProxiedEnvSecrets()) }));
+    if ((selected.length === 1 && !includeOpenCode && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) {
       throw new Error(failures.map((f) => `MCP server "${f.server}" failed: ${f.error}`).join("; "));
     }
 
@@ -1324,14 +796,9 @@ export class CodeModeHost {
         if (toolFilter && !tool.name.toLowerCase().includes(toolFilter)) continue;
         let score = 0;
         if (queryFilter) {
-          const haystack = `${server} ${tool.name} ${tool.description}`.toLowerCase();
-          if (haystack.includes(queryFilter)) {
-            score = queryTokens.length + 1;
-          } else {
-            const matched = queryTokens.filter((tok) => haystack.includes(tok)).length;
-            if (matched === 0) continue;
-            score = matched;
-          }
+          const hay = `${server} ${tool.name} ${tool.description}`.toLowerCase();
+          score = hay.includes(queryFilter) ? queryTokens.length + 1 : queryTokens.filter((tok) => hay.includes(tok)).length;
+          if (score === 0) continue;
         }
         scored.push({
           score,
@@ -1342,68 +809,61 @@ export class CodeModeHost {
       }
     }
     if (queryFilter) scored.sort((a, b) => b.score - a.score);
-    const results = scored.slice(0, maxResults).map((entry) => entry.item);
+    const results = scored.slice(0, maxResults).map((e) => e.item);
     for (const f of failures) {
       if (results.length >= maxResults) break;
-      results.push({
-        server: f.server,
-        tool: "__error__",
-        description: `Connection failed: ${f.error}`,
-        ...(wantFullSchema ? { inputSchema: {} } : { params: {} }),
-      });
+      results.push({ server: f.server, tool: "__error__", description: `Connection failed: ${f.error}`, ...(wantFullSchema ? { inputSchema: {} } : { params: {} }) });
     }
     return results;
   }
 
-  private async handleProxiedCall(
-    cap: SessionCapability,
-    input: { readonly server?: unknown; readonly tool?: unknown; readonly args?: unknown },
-    deadlineMs: number,
-  ): Promise<unknown> {
-    const serverName = typeof input.server === "string" ? input.server.trim() : "";
-    const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
+  private buildWorkerDiagnostic(msg: any): CodeModeDiagnosticError {
+    const secrets = this.collectProxiedEnvSecrets();
+    const d = msg.diagnostic;
+    const loc = isPlainObject(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column)
+      ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) }
+      : undefined;
+    const suggestions = Array.isArray(d.suggestions) ? d.suggestions.filter((s: unknown): s is string => typeof s === "string").map((s: string) => formatError(s, secrets)).filter(Boolean) : undefined;
+    const logs = Array.isArray(msg.logs) ? msg.logs.filter((e: unknown): e is string => typeof e === "string").map((e: string) => formatError(e, secrets)) : undefined;
+    return new CodeModeDiagnosticError(
+      {
+        kind: d.kind,
+        message: formatError(typeof d.message === "string" ? d.message : String(d.message ?? msg.error ?? "Code Mode execution failed"), secrets),
+        ...(loc ? { location: loc } : {}),
+        ...(suggestions?.length ? { suggestions } : {}),
+      },
+      logs,
+      Boolean(msg.logsTruncated),
+    );
+  }
+
+  private async handleProxiedCall(cap: SessionCapability, input: { readonly server?: unknown; readonly tool?: unknown; readonly args?: unknown }, deadlineMs: number): Promise<unknown> {
+    const serverName = nonEmptyStr(input.server) ?? "";
+    const toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
+    const unavailableErr = (kind: string, label: string, avail: readonly string[]) =>
+      new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on ${kind} "${label}"${avail.length ? `. Available read-only tools: ${avail.join(", ")}` : ""}`);
     if (serverName === OPENCODE_NAMESPACE) {
       if (toolName === "models") return this.executeOpenCodeModels(cap.cwd, input.args);
       if (toolName === "worktree_list") return this.executeOpenCodeWorktreeList(input.args);
-      if (toolName === "websearch" && this.websearchEnabled && !this.isWebsearchDisabledByHost()) {
-        return this.executeOpenCodeWebsearch(cap, input.args, deadlineMs);
-      }
-      const available = this.getOpenCodeToolNames();
-      const suffix = available.length > 0 ? `. Available read-only tools: ${available.join(", ")}` : "";
-      throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on namespace "${OPENCODE_NAMESPACE}"${suffix}`);
+      if (toolName === "websearch" && this.isWebsearchEnabledNow()) return this.executeOpenCodeWebsearch(cap, input.args, deadlineMs);
+      throw unavailableErr("namespace", OPENCODE_NAMESPACE, this.getOpenCodeToolNames());
     }
     const target = this.resolveMcpTargets().find((t) => t.name === serverName);
     if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-    if (!client.allowedNames.has(toolName)) {
-      const available = [...client.allowedNames].slice(0, 5);
-      const suffix = available.length > 0 ? `. Available read-only tools: ${available.join(", ")}` : "";
-      throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on server "${serverName}"${suffix}`);
-    }
-    if (
-      toolName === "firecrawl_scrape" &&
-      input.args &&
-      typeof input.args === "object" &&
-      !Array.isArray(input.args) &&
-      ((input.args as Record<string, unknown>).actions !== undefined ||
-        (input.args as Record<string, unknown>).profile !== undefined)
-    ) {
+    if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames].slice(0, 5));
+    if (toolName === "firecrawl_scrape" && isPlainObject(input.args) && (input.args.actions !== undefined || input.args.profile !== undefined)) {
       throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     }
-    const remainingMs = Math.max(1_000, deadlineMs - Date.now());
-    const executionTimeoutMs =
-      target.executionTimeoutMs !== undefined
-        ? Math.min(remainingMs, parseClampedTimeoutMs(target.executionTimeoutMs) ?? remainingMs)
-        : remainingMs;
-    return client.callTool(toolName, input.args ?? {}, executionTimeoutMs);
+    const rem = Math.max(1_000, deadlineMs - Date.now());
+    const timeoutMs = target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs) ?? rem) : rem;
+    return client.callTool(toolName, input.args ?? {}, timeoutMs);
   }
 
   private acquireExecutionSlot(sessionID: string): Promise<void> {
-    if (this.server.disposed) {
-      return Promise.reject(new Error("Code Mode server has been shut down"));
-    }
+    if (this.server.disposed) return Promise.reject(new Error("Code Mode server has been shut down"));
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) {
       this.activeExecutions += 1;
       return Promise.resolve();
@@ -1411,14 +871,8 @@ export class CodeModeHost {
     return new Promise((resolve, reject) => {
       const entry = {
         sessionID,
-        resolve: () => {
-          entry.cleanup();
-          resolve();
-        },
-        reject: (err: Error) => {
-          entry.cleanup();
-          reject(err);
-        },
+        resolve: () => { entry.cleanup(); resolve(); },
+        reject: (err: Error) => { entry.cleanup(); reject(err); },
         cleanup: () => clearTimeout(timer),
       };
       const timer = setTimeout(() => {
@@ -1440,13 +894,8 @@ export class CodeModeHost {
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal): Promise<unknown> {
     if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MB limit");
     await this.acquireExecutionSlot(cap.sessionID);
-    const currentCap = this.server.capabilities.get(cap.sessionID);
-    if (
-      abortSignal.aborted ||
-      this.server.disposed ||
-      !currentCap ||
-      currentCap.token !== cap.token
-    ) {
+    const cur = this.server.capabilities.get(cap.sessionID);
+    if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) {
       this.releaseExecutionSlot();
       throw new Error("Code Mode execution was cancelled");
     }
@@ -1470,11 +919,8 @@ export class CodeModeHost {
     child.stdin.on("error", () => {});
 
     return new Promise<unknown>((resolve, reject) => {
-      let workerSet = this.activeWorkers.get(cap.sessionID);
-      if (!workerSet) {
-        workerSet = new Set();
-        this.activeWorkers.set(cap.sessionID, workerSet);
-      }
+      const workerSet = this.activeWorkers.get(cap.sessionID) ?? new Set<ChildProcess>();
+      this.activeWorkers.set(cap.sessionID, workerSet);
       workerSet.add(child);
       let settled = false;
       let stderrTail = "";
@@ -1485,16 +931,10 @@ export class CodeModeHost {
         clearTimeout(timeoutTimer);
         abortSignal.removeEventListener("abort", onAbort);
         const set = this.activeWorkers.get(cap.sessionID);
-        if (set) {
-          set.delete(child);
-          if (set.size === 0) this.activeWorkers.delete(cap.sessionID);
-        }
+        if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
         this.releaseExecutionSlot();
-        const killPromise = terminateProcessTree(child, 0).catch(() => {});
-        this.pendingTerminations.add(killPromise);
-        void killPromise.finally(() => this.pendingTerminations.delete(killPromise));
-        if (err) reject(err);
-        else resolve(value);
+        void this.trackTermination(terminateProcessTree(child, 0));
+        if (err) reject(err); else resolve(value);
       };
 
       const onAbort = () => finish(new Error("Code Mode execution was cancelled"));
@@ -1502,12 +942,7 @@ export class CodeModeHost {
       const timeoutTimer = setTimeout(() => finish(new Error(`Code Mode execution timed out after ${CODE_MODE_TIMEOUT_MS}ms`)), CODE_MODE_TIMEOUT_MS);
       timeoutTimer.unref?.();
 
-      const writeLine = (payload: unknown) => {
-        if (settled || !child.stdin.writable) return;
-        try {
-          child.stdin.write(`${JSON.stringify(payload)}\n`);
-        } catch {}
-      };
+      const writeLine = (payload: unknown) => { if (!settled && child.stdin.writable) { try { child.stdin.write(`${JSON.stringify(payload)}\n`); } catch {} } };
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
@@ -1521,73 +956,26 @@ export class CodeModeHost {
         }
       };
 
+      const maxLineBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
       const stdoutParser = createNdjsonLineParser(
         (line) => {
           let msg: any;
-          try {
-            msg = JSON.parse(line);
-          } catch {
-            return;
-          }
+          try { msg = JSON.parse(line); } catch { return; }
           if (!msg || typeof msg !== "object") return;
           if (msg.type === "done") {
             if (msg.ok) return finish(undefined, msg.output);
-            if (msg.diagnostic && typeof msg.diagnostic === "object" && typeof msg.diagnostic.kind === "string") {
-              const secrets = this.collectProxiedEnvSecrets();
-              const rawDiagnostic = msg.diagnostic;
-              const location =
-                rawDiagnostic.location &&
-                typeof rawDiagnostic.location.line === "number" &&
-                Number.isFinite(rawDiagnostic.location.line) &&
-                typeof rawDiagnostic.location.column === "number" &&
-                Number.isFinite(rawDiagnostic.location.column)
-                  ? { line: Math.trunc(rawDiagnostic.location.line), column: Math.trunc(rawDiagnostic.location.column) }
-                  : undefined;
-              const suggestions = Array.isArray(rawDiagnostic.suggestions)
-                ? rawDiagnostic.suggestions
-                    .filter((suggestion: unknown): suggestion is string => typeof suggestion === "string")
-                    .map((suggestion: string) => formatError(suggestion, secrets))
-                    .filter((suggestion: string) => suggestion.length > 0)
-                : undefined;
-              const diagnostic: CodeModeDiagnostic = {
-                kind: rawDiagnostic.kind,
-                message: formatError(
-                  typeof rawDiagnostic.message === "string" ? rawDiagnostic.message : String(rawDiagnostic.message ?? msg.error ?? "Code Mode execution failed"),
-                  secrets,
-                ),
-                ...(location ? { location } : {}),
-                ...(suggestions?.length ? { suggestions } : {}),
-              };
-              const scrubbedLogs = Array.isArray(msg.logs)
-                ? msg.logs.filter((entry: unknown): entry is string => typeof entry === "string").map((entry: string) => formatError(entry, secrets))
-                : undefined;
-              return finish(new CodeModeDiagnosticError(diagnostic, scrubbedLogs, Boolean(msg.logsTruncated)));
-            }
-            return finish(new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
+            return finish(isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
           }
-          if (msg.type === "mcp_search" && typeof msg.id === "number") {
-            void this.handleProxiedSearch(msg, deadlineMs).then(
-              (val) => sendMcpValue(msg.id, val),
-              (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }),
-            );
-          } else if (msg.type === "mcp_call" && typeof msg.id === "number") {
-            void this.handleProxiedCall(cap, msg, deadlineMs).then(
-              (val) => sendMcpValue(msg.id, val),
-              (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }),
-            );
+          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs) : undefined;
+          if (rpcCall && typeof msg.id === "number") {
+            void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }));
           }
         },
-        {
-          maxBytes: Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024),
-          onOverflow: () =>
-            finish(new Error(`Code Mode worker output exceeded the ${Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024)}-byte line limit`)),
-        },
+        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error(`Code Mode worker output exceeded the ${maxLineBytes}-byte line limit`)) },
       );
 
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
-      });
-      child.stdout.on("data", (chunk: Buffer) => stdoutParser.push(chunk));
+      child.stderr.on("data", (c: Buffer) => { stderrTail = `${stderrTail}${c.toString("utf8")}`.slice(-4_000); });
+      child.stdout.on("data", (c: Buffer) => stdoutParser.push(c));
       child.on("error", (err) => finish(new Error(`Code Mode worker error: ${formatError(err)}`)));
       child.on("exit", (code, signal) => {
         const suffix = stderrTail ? `: ${scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "")}` : "";
@@ -1606,26 +994,19 @@ export class CodeModeHost {
       getInstructions: () => this.buildInstructions(proxiedNames),
       listTools: () => [this.buildToolDefinition(proxiedNames)],
       callTool: async (toolName, args) => {
-        if (toolName !== CODE_MODE_TOOL_NAME) {
-          throw new RpcError(-32602, `Unknown tool: ${toolName}`);
-        }
-        if (!args || typeof args !== "object" || Array.isArray(args)) throw new RpcError(-32602, "tool arguments must be an object");
-        if (typeof (args as any).code !== "string") throw new RpcError(-32602, "code must be a string");
+        if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
+        if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+        if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
         try {
-          return this.formatToolResult(await this.runInWorker(cap, (args as any).code, abortSignal));
+          return this.formatToolResult(await this.runInWorker(cap, args.code, abortSignal));
         } catch (error) {
           if (error instanceof CodeModeDiagnosticError) {
-            return this.formatToolResult(
-              {
-                error: formatError(error, this.collectProxiedEnvSecrets()),
-                kind: error.diagnostic.kind,
-                ...(error.diagnostic.location ? { location: error.diagnostic.location } : {}),
-                ...(error.diagnostic.suggestions?.length ? { suggestions: error.diagnostic.suggestions } : {}),
-                ...(error.logs?.length ? { logs: error.logs } : {}),
-                ...(error.logsTruncated ? { logsTruncated: true } : {}),
-              },
-              true,
-            );
+            const d = error.diagnostic;
+            return this.formatToolResult({
+              error: formatError(error, this.collectProxiedEnvSecrets()), kind: d.kind,
+              ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
+              ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
+            }, true);
           }
           return this.formatToolResult({ error: formatError(error) }, true);
         }
