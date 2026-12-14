@@ -157,6 +157,24 @@ export function resolveGuiSessionDirectory(session: GuiSessionLike | undefined):
 }
 
 /**
+ * Normalizes a server reference into a connected `GuiServerConnection`, or `undefined`
+ * when the reference is missing or reports `connected !== true`.
+ */
+export function toGuiServerConnection(
+  serverId: string,
+  ref: GuiServerRefLike | undefined,
+  fallbackClient: OpenCodeClient,
+): GuiServerConnection | undefined {
+  if (!ref || ref.connected !== true) return undefined;
+  return {
+    serverId,
+    connected: true,
+    client: ref.client ?? fallbackClient,
+    ...(ref.data ? { data: ref.data } : {}),
+  };
+}
+
+/**
  * Resolves the active, connected server handle for a mounted GUI session.
  * Returns `undefined` when no session is active or `server.connected !== true`,
  * gating RPC fetches, subscriptions, and refresh timers on a live connection.
@@ -170,17 +188,18 @@ export function resolveGuiServerConnection(
   const sessionServer = session.server;
   const rawId = typeof sessionServer?.id === "string" && sessionServer.id.trim() !== "" ? sessionServer.id.trim() : "";
   const liveServer = (rawId ? servers?.get(rawId) : undefined) ?? sessionServer;
-  if (!liveServer || liveServer.connected !== true) return undefined;
+  if (!liveServer) return undefined;
   const serverId =
     typeof liveServer.id === "string" && liveServer.id.trim() !== "" ? liveServer.id.trim() : rawId || "default";
-  const client = liveServer.client ?? sessionServer?.client ?? fallbackClient;
-  const data = liveServer.data ?? sessionServer?.data;
-  return {
+  return toGuiServerConnection(
     serverId,
-    connected: true,
-    client,
-    ...(data ? { data } : {}),
-  };
+    {
+      ...liveServer,
+      client: liveServer.client ?? sessionServer?.client,
+      data: liveServer.data ?? sessionServer?.data,
+    },
+    fallbackClient,
+  );
 }
 
 /** Equality comparator for reconnect-aware `createKeyed` server connections. */
@@ -209,6 +228,18 @@ export function combineAbortSignals(...signals: ReadonlyArray<AbortSignal | unde
   return active[0];
 }
 
+/** Builds `RpcCallOptions` scoping an RPC call to a workspace directory and abort signal. */
+export function buildGuiRpcOptions(
+  directory: string | undefined,
+  signal: AbortSignal | undefined,
+): RpcCallOptions | undefined {
+  if (!directory && !signal) return undefined;
+  return {
+    ...(directory ? { location: { directory } } : {}),
+    ...(signal ? { signal } : {}),
+  };
+}
+
 /**
  * Resolves the `OpenCodeClient` and `RpcCallOptions` for a GUI RPC invocation,
  * scoping to the routed session's server and directory when available.
@@ -228,13 +259,7 @@ export function resolveGuiRpcTarget(
       ? session.id.trim()
       : undefined;
   const directory = resolveGuiSessionDirectory(session);
-  const options: RpcCallOptions | undefined =
-    directory || signal
-      ? {
-          ...(directory ? { location: { directory } } : {}),
-          ...(signal ? { signal } : {}),
-        }
-      : undefined;
+  const options = buildGuiRpcOptions(directory, signal);
   return {
     client,
     serverId,
@@ -357,46 +382,48 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     quotaDetail = undefined;
   }
 
-  const rows: ComposerPillRow[] = [];
+  const alertDetail =
+    activeBlock?.kind === "tos_disabled"
+      ? "ToS"
+      : activeBlock?.kind === "cooldown"
+        ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}`
+        : undefined;
 
-  if (sidebarAlert) {
-    const alertTone: ComposerPillTone = sidebarAlert.level === "low" ? "danger" : "warning";
-    const alertIcon: IconName = sidebarAlert.level === "low" ? "circle-exclamation" : "warning";
-    const alertDetail =
-      activeBlock?.kind === "tos_disabled"
-        ? "ToS"
-        : activeBlock?.kind === "cooldown"
-          ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}`
-          : undefined;
-    rows.push({
-      id: "alert",
-      label: sidebarAlert.text,
-      icon: alertIcon,
-      tone: alertTone,
-      ...(alertDetail ? { detail: alertDetail } : {}),
-    });
-  }
+  const alertRows: ComposerPillRow[] = sidebarAlert
+    ? [
+        {
+          id: "alert",
+          label: sidebarAlert.text,
+          icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning",
+          tone: sidebarAlert.level === "low" ? "danger" : "warning",
+          ...(alertDetail ? { detail: alertDetail } : {}),
+        },
+      ]
+    : [];
 
-  if (Array.isArray(input.entries)) {
-    for (let i = 0; i < input.entries.length; i += 1) {
-      const entry = input.entries[i];
-      if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
-        continue;
-      }
-      const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
-      const level = quotaLevel(pct);
-      const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
-      rows.push({
-        id: `bucket-${i}`,
-        label: bucketLabel,
-        icon: quotaLevelToPillIcon(level),
-        tone: quotaLevelToPillTone(level),
-        detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`,
-      });
-    }
-  }
+  const bucketRows: ComposerPillRow[] = Array.isArray(input.entries)
+    ? input.entries.flatMap((entry, i): ComposerPillRow[] => {
+        if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
+          return [];
+        }
+        const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
+        const level = quotaLevel(pct);
+        const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
+        return [
+          {
+            id: `bucket-${i}`,
+            label: bucketLabel,
+            icon: quotaLevelToPillIcon(level),
+            tone: quotaLevelToPillTone(level),
+            detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`,
+          },
+        ];
+      })
+    : [];
 
-  rows.push(
+  const rows: ComposerPillRow[] = [
+    ...alertRows,
+    ...bucketRows,
     {
       id: "status",
       label: "Show status",
@@ -423,27 +450,26 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
       icon: "refresh",
       run: input.actions.refreshSession,
     },
-  );
-
-  if (input.actions.checkForUpdates) {
-    rows.push(
-      input.updateAvailable
-        ? {
-            id: "update",
-            label: "Update available",
-            detail: "Install",
-            icon: "download",
-            tone: "success",
-            run: input.actions.checkForUpdates,
-          }
-        : {
-            id: "update",
-            label: "Check for updates",
-            icon: "download",
-            run: input.actions.checkForUpdates,
-          },
-    );
-  }
+    ...(input.actions.checkForUpdates
+      ? ([
+          input.updateAvailable
+            ? {
+                id: "update",
+                label: "Update available",
+                detail: "Install",
+                icon: "download",
+                tone: "success",
+                run: input.actions.checkForUpdates,
+              }
+            : {
+                id: "update",
+                label: "Check for updates",
+                icon: "download",
+                run: input.actions.checkForUpdates,
+              },
+        ] satisfies ComposerPillRow[])
+      : []),
+  ];
 
   return {
     label,
@@ -479,116 +505,32 @@ export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessM
   { value: "deny", label: "Deny" },
 ];
 
-export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
-  {
-    id: AGY_SETTINGS_PAGE_ID,
-    title: "Antigravity",
-    description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings",
-    keywords: "antigravity agy acp plugin settings",
-  },
-  {
-    id: "agy-gui-quota-pill",
-    title: "Desktop quota pill",
-    description: "Show the Antigravity quota and status pill above the composer in OpenCode Desktop",
-    keywords: "antigravity agy gui desktop quota pill composer badge",
-  },
-  {
-    id: "agy-gui-commands",
-    title: "Desktop command palette actions",
-    description: "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette",
-    keywords: "antigravity agy gui desktop commands palette",
-  },
-  {
-    id: "agy-tui-quota-indicator",
-    title: "TUI quota badge",
-    description: "Control the Antigravity quota badge in the TUI prompt footer",
-    keywords: "antigravity agy tui quota indicator footer badge auto",
-  },
-  {
-    id: "agy-tui-sidebar",
-    title: "TUI sidebar quota panel",
-    description: "Show Antigravity quota groups and alerts in the TUI sidebar",
-    keywords: "antigravity agy tui sidebar quota panel",
-  },
-  {
-    id: "agy-tui-commands",
-    title: "TUI command palette actions",
-    description: "Register Antigravity commands in the TUI command palette",
-    keywords: "antigravity agy tui commands palette",
-  },
-  {
-    id: "agy-updates-auto-check",
-    title: "Automatic update checks",
-    description: "Check for opencode-agy-client npm package updates every 24 hours",
-    keywords: "antigravity agy updates auto check 24h npm",
-  },
-  {
-    id: "agy-updates-check-now",
-    title: "Check for updates",
-    description: "Check npm for a newer opencode-agy-client release and install if available",
-    keywords: "antigravity agy update upgrade version check now",
-  },
-  {
-    id: "agy-bridge-code-mode",
-    title: "Code Mode bridge",
-    description: "Expose the read-only Code Mode MCP server to Antigravity sessions",
-    keywords: "antigravity agy bridge codemode code mode mcp",
-  },
-  {
-    id: "agy-bridge-skills",
-    title: "Skills bridge",
-    description: "Expose the read-only opencode-skill MCP server for OpenCode skills",
-    keywords: "antigravity agy bridge skills opencode-skill mcp",
-  },
-  {
-    id: "agy-bridge-worktrees",
-    title: "Worktrees bridge",
-    description: "Expose the opencode-worktree MCP server for git worktree management",
-    keywords: "antigravity agy bridge worktrees git opencode-worktree mcp",
-  },
-  {
-    id: "agy-bridge-auth-method",
-    title: "Fallback authentication method",
-    description: "Authentication method passed to agy acp when no explicit account login is configured",
-    keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
-  },
-  {
-    id: "agy-codemode-mcp",
-    title: "Code Mode MCP access",
-    description: "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode",
-    keywords: "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers",
-  },
-  {
-    id: "agy-mcp-forward-enabled",
-    title: "Enable MCP forwarding",
-    description: "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions",
-    keywords: "antigravity agy mcpForward mcp forwarding allow deny acp",
-  },
-  {
-    id: "agy-quota-bridge-enabled",
-    title: "Enable local quota bridge",
-    description: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota",
-    keywords: "antigravity agy quotaBridge quota bridge http opencode-quota",
-  },
-  {
-    id: "agy-quota-bridge-token",
-    title: "Quota bridge access token",
-    description: "Manage the optional fixed access token for the local quota bridge",
-    keywords: "antigravity agy quotaBridge token secret bearer auth",
-  },
-  {
-    id: "agy-quota-bridge-port",
-    title: "Quota bridge port",
-    description: "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port",
-    keywords: "antigravity agy quotaBridge port localhost http fixed auto",
-  },
-  {
-    id: "agy-settings-reset",
-    title: "Reset Antigravity settings",
-    description: "Clear saved settings and revert to defaults",
-    keywords: "antigravity agy reset defaults saved clear",
-  },
+type AgySettingSearchEntry = readonly [id: string, title: string, description: string, keywords: string];
+
+const AGY_SETTINGS_SEARCH_TABLE: readonly AgySettingSearchEntry[] = [
+  [AGY_SETTINGS_PAGE_ID, "Antigravity", "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings", "antigravity agy acp plugin settings"],
+  ["agy-gui-quota-pill", "Desktop quota pill", "Show the Antigravity quota and status pill above the composer in OpenCode Desktop", "antigravity agy gui desktop quota pill composer badge"],
+  ["agy-gui-commands", "Desktop command palette actions", "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette", "antigravity agy gui desktop commands palette"],
+  ["agy-tui-quota-indicator", "TUI quota badge", "Control the Antigravity quota badge in the TUI prompt footer", "antigravity agy tui quota indicator footer badge auto"],
+  ["agy-tui-sidebar", "TUI sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar", "antigravity agy tui sidebar quota panel"],
+  ["agy-tui-commands", "TUI command palette actions", "Register Antigravity commands in the TUI command palette", "antigravity agy tui commands palette"],
+  ["agy-updates-auto-check", "Automatic update checks", "Check for opencode-agy-client npm package updates every 24 hours", "antigravity agy updates auto check 24h npm"],
+  ["agy-updates-check-now", "Check for updates", "Check npm for a newer opencode-agy-client release and install if available", "antigravity agy update upgrade version check now"],
+  ["agy-bridge-code-mode", "Code Mode bridge", "Expose the read-only Code Mode MCP server to Antigravity sessions", "antigravity agy bridge codemode code mode mcp"],
+  ["agy-bridge-skills", "Skills bridge", "Expose the read-only opencode-skill MCP server for OpenCode skills", "antigravity agy bridge skills opencode-skill mcp"],
+  ["agy-bridge-worktrees", "Worktrees bridge", "Expose the opencode-worktree MCP server for git worktree management", "antigravity agy bridge worktrees git opencode-worktree mcp"],
+  ["agy-bridge-auth-method", "Fallback authentication method", "Authentication method passed to agy acp when no explicit account login is configured", "antigravity agy auth authentication oauth gemini-api-key agent-platform"],
+  ["agy-codemode-mcp", "Code Mode MCP access", "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode", "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"],
+  ["agy-mcp-forward-enabled", "Enable MCP forwarding", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions", "antigravity agy mcpForward mcp forwarding allow deny acp"],
+  ["agy-quota-bridge-enabled", "Enable local quota bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota", "antigravity agy quotaBridge quota bridge http opencode-quota"],
+  ["agy-quota-bridge-token", "Quota bridge access token", "Manage the optional fixed access token for the local quota bridge", "antigravity agy quotaBridge token secret bearer auth"],
+  ["agy-quota-bridge-port", "Quota bridge port", "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port", "antigravity agy quotaBridge port localhost http fixed auto"],
+  ["agy-settings-reset", "Reset Antigravity settings", "Clear saved settings and revert to defaults", "antigravity agy reset defaults saved clear"],
 ];
+
+export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = AGY_SETTINGS_SEARCH_TABLE.map(
+  ([id, title, description, keywords]) => ({ id, title, description, keywords }),
+);
 
 export function quotaIndicatorToSelectValue(value: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue {
   if (value === true) return "true";
@@ -628,25 +570,25 @@ export function resolveGuiSettingsServerConnection(
   if (fromSession) return fromSession;
 
   const sidecar = servers?.get("sidecar");
-  if (sidecar && sidecar.connected === true) {
-    return {
-      serverId: typeof sidecar.id === "string" && sidecar.id.trim() ? sidecar.id.trim() : "sidecar",
-      connected: true,
-      client: sidecar.client ?? fallbackClient,
-      ...(sidecar.data ? { data: sidecar.data } : {}),
-    };
+  if (sidecar) {
+    const connection = toGuiServerConnection(
+      typeof sidecar.id === "string" && sidecar.id.trim() ? sidecar.id.trim() : "sidecar",
+      sidecar,
+      fallbackClient,
+    );
+    if (connection) return connection;
   }
 
   const ids = typeof servers?.list === "function" ? servers.list() : [];
   for (const id of ids) {
     const candidate = servers?.get(id);
-    if (!candidate || candidate.connected !== true) continue;
-    return {
-      serverId: typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : id,
-      connected: true,
-      client: candidate.client ?? fallbackClient,
-      ...(candidate.data ? { data: candidate.data } : {}),
-    };
+    if (!candidate) continue;
+    const connection = toGuiServerConnection(
+      typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : id,
+      candidate,
+      fallbackClient,
+    );
+    if (connection) return connection;
   }
 
   return undefined;
