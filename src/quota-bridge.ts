@@ -10,6 +10,7 @@ import {
   type AgyQuotaBucket,
 } from "./binary.js";
 import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
 const DEFAULT_QUOTA_BRIDGE_PORT = 0;
 export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -136,7 +137,7 @@ function listenOnce(server: Server, port: number): Promise<void> {
  * with no surrounding whitespace, so padded and whitespace-only values are rejected.
  */
 export function isValidQuotaBridgeToken(value: unknown): value is string {
-  return typeof value === "string" && value.length >= 32 && value === value.trim();
+  return typeof value === "string" && value.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH && value === value.trim();
 }
 
 function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean } {

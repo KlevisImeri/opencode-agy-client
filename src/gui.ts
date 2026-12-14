@@ -20,9 +20,11 @@ import {
   type AgyUpdateSettingsInput,
 } from "./rpc.js";
 import {
+  AGY_COMMAND_DESCRIPTORS,
   AGY_SETTINGS_PAGE_ID,
   AGY_SETTINGS_SEARCH_ENTRIES,
   AUTH_METHOD_SELECT_OPTIONS,
+  AUTO_UPDATE_COMMAND_TITLES,
   GUI_PROVIDER_ID,
   MCP_ACCESS_SELECT_OPTIONS,
   TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
@@ -53,32 +55,32 @@ import {
   type TuiQuotaIndicatorSelectValue,
 } from "./gui-helpers.js";
 import {
+  QUOTA_REFRESH_INTERVAL_MS,
   countSettingsOverrides,
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError,
-  formatBlockTransitionNotice,
   formatQuotaDialogMessage,
   formatRpcError,
   formatSettingsError,
   formatUpdateAvailableMessage,
   isBlockActive,
-  parseBlockState,
+  nextBlockAlertState,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   runAgyUpdateFlow,
   SESSION_RESET_TOAST_MESSAGE,
+  scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribeServerReconnect,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
+  type BlockAlertTransition,
   type PluginUpdatePrefs,
   type PluginUpdateStatus,
 } from "./tui-helpers.js";
 
-const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const RECONNECT_DEBOUNCE_MS = 2_000;
-const AUTO_UPDATE_DELAY_MS = 1500;
 
 const AGY_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" ' +
@@ -196,7 +198,7 @@ export default Plugin.define({
     const updatePrefs = () => ctx.stores.updatePrefs.value;
     let autoCheckOverride: boolean | undefined;
     let updateStatus: PluginUpdateStatus = "idle";
-    let autoUpdateTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelAutoUpdateCheck: (() => void) | undefined;
 
     function setUpdateStatus(next: PluginUpdateStatus): void {
       updateStatus = next;
@@ -215,9 +217,9 @@ export default Plugin.define({
 
     function setUpdatePrefs(patch: Partial<PluginUpdatePrefs>): void {
       if (typeof patch.autoCheck === "boolean") autoCheckOverride = patch.autoCheck;
-      if (patch.autoCheck === false && autoUpdateTimer !== undefined) {
-        clearTimeout(autoUpdateTimer);
-        autoUpdateTimer = undefined;
+      if (patch.autoCheck === false && cancelAutoUpdateCheck !== undefined) {
+        cancelAutoUpdateCheck();
+        cancelAutoUpdateCheck = undefined;
       }
       ctx.stores.updatePrefs.update((draft) => {
         if (typeof patch.autoCheck === "boolean") draft.autoCheck = patch.autoCheck;
@@ -254,20 +256,39 @@ export default Plugin.define({
       return typeof id === "string" && id.trim() !== "" ? id.trim() : undefined;
     }
 
-    /** Drops cached quota, block, and alert state for one server after its ACP session resets. */
-    function clearServerQuotaState(serverId: string): void {
-      lastQuotaFetchByServer.delete(serverId);
+    function applyBlockAlert(serverId: string, transition: BlockAlertTransition): void {
       updateGuiState((draft) => {
         draft.blocks ??= {};
         draft.alerts ??= {};
+        if (transition.block.kind === "none") {
+          delete draft.blocks[serverId];
+        } else {
+          draft.blocks[serverId] = transition.block;
+        }
+        if (transition.alert === "") {
+          delete draft.alerts[serverId];
+        } else {
+          draft.alerts[serverId] = transition.alert;
+        }
+      });
+    }
+
+    /** Drops cached quota for one server after its ACP session resets, keeping an active latch. */
+    function clearServerQuotaState(serverId: string): void {
+      lastQuotaFetchByServer.delete(serverId);
+      // An active cooldown or ToS disable latch is identity-level, so a session reset keeps it.
+      applyBlockAlert(
+        serverId,
+        nextBlockAlertState(
+          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
+          { kind: "session_reset" },
+        ),
+      );
+      updateGuiState((draft) => {
         draft.manualQuotas ??= {};
         draft.pushedQuotas ??= {};
         delete draft.manualQuotas[serverId];
         delete draft.pushedQuotas[serverId];
-        // A ToS disable latch is identity-level, so a session reset must not clear it.
-        if (draft.blocks[serverId]?.kind === "tos_disabled") return;
-        delete draft.blocks[serverId];
-        delete draft.alerts[serverId];
       });
     }
 
@@ -284,11 +305,16 @@ export default Plugin.define({
       source: "manual" | "pushed",
     ): void {
       lastQuotaFetchByServer.set(serverId, updatedAt);
+      applyBlockAlert(
+        serverId,
+        nextBlockAlertState(
+          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
+          { kind: "quota_updated" },
+        ),
+      );
       updateGuiState((draft) => {
         draft.manualQuotas ??= {};
         draft.pushedQuotas ??= {};
-        draft.blocks ??= {};
-        draft.alerts ??= {};
         const snapshot: GuiQuotaSnapshot = {
           serverId,
           entries: entries.map((entry) => ({ ...entry })),
@@ -299,24 +325,18 @@ export default Plugin.define({
         } else {
           draft.pushedQuotas[serverId] = snapshot;
         }
-        delete draft.blocks[serverId];
-        delete draft.alerts[serverId];
       });
     }
 
     function applyServerBlock(serverId: string, block: AgyBlockState): void {
       quotaSeq.invalidate();
-      updateGuiState((draft) => {
-        draft.blocks ??= {};
-        draft.alerts ??= {};
-        if (block.kind === "none") {
-          delete draft.blocks[serverId];
-          delete draft.alerts[serverId];
-        } else {
-          draft.blocks[serverId] = block;
-          draft.alerts[serverId] = block.message;
-        }
-      });
+      applyBlockAlert(
+        serverId,
+        nextBlockAlertState(
+          { block: guiState.blocks?.[serverId], alert: guiState.alerts?.[serverId] },
+          { kind: "state_changed", block },
+        ),
+      );
     }
 
     function applyServerError(serverId: string, err: unknown): void {
@@ -900,24 +920,24 @@ export default Plugin.define({
           },
           onStateChanged: (block) => {
             if (subController.signal.aborted) return;
-            const now = Date.now();
-            const previousBlock = guiState.blocks?.[conn.serverId];
-            const wasBlocked = isBlockActive(previousBlock, now);
-            const transition = formatBlockTransitionNotice(previousBlock, block, now);
+            const transition = nextBlockAlertState(
+              { block: guiState.blocks?.[conn.serverId], alert: guiState.alerts?.[conn.serverId] },
+              { kind: "state_changed", block },
+            );
             applyServerBlock(conn.serverId, block);
-            if (transition) {
+            if (transition.notice) {
               ctx.toast.show({
-                title: transition.title,
-                description: transition.message,
+                title: transition.notice.title,
+                description: transition.notice.message,
                 variant:
-                  transition.transition === "blocked"
+                  transition.notice.transition === "blocked"
                     ? block.kind === "tos_disabled"
                       ? "error"
                       : "default"
                     : "success",
               });
             }
-            if (wasBlocked && !isBlockActive(block, now) && isQuotaPillEnabled()) {
+            if (transition.resumed && isQuotaPillEnabled()) {
               bumpRefreshTick();
             }
           },
@@ -948,61 +968,27 @@ export default Plugin.define({
       },
     );
 
+    const COMMAND_RUNNERS: Record<string, () => void | Promise<void>> = {
+      status: () => runStatus(false),
+      "status.verbose": () => runStatus(true),
+      quota: () => runQuota(),
+      refresh: () => runRefresh(),
+      "update.check": () => runCheckForUpdates({ manual: true }),
+      "update.auto": () => toggleAutoUpdateCheck(),
+    };
+
     // Command palette actions stay reactive to live `gui.commands` settings_changed updates.
-    const commandTable: readonly Command[] = [
-      {
-        id: "status",
-        title: "Antigravity: Show status",
-        description: "Show Antigravity ACP bridge and session status",
-        keywords: "antigravity agy acp status",
-        section: "session",
-        run: () => runStatus(false),
+    const commandTable: readonly Command[] = AGY_COMMAND_DESCRIPTORS.map((descriptor) => ({
+      id: descriptor.id,
+      get title() {
+        if (descriptor.id !== "update.auto") return descriptor.title;
+        return getUpdatePrefs().autoCheck ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off;
       },
-      {
-        id: "status.verbose",
-        title: "Antigravity: Show verbose status",
-        description: "Show detailed Antigravity ACP diagnostics and session state",
-        keywords: "antigravity agy acp status verbose diagnostics",
-        section: "session",
-        run: () => runStatus(true),
-      },
-      {
-        id: "quota",
-        title: "Antigravity: Show quota",
-        description: "Fetch and display remaining Antigravity model quota",
-        keywords: "antigravity agy quota usage limits",
-        section: "model",
-        run: () => runQuota(),
-      },
-      {
-        id: "refresh",
-        title: "Antigravity: Refresh ACP session",
-        description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
-        keywords: "antigravity agy acp refresh reset restart",
-        section: "session",
-        run: () => runRefresh(),
-      },
-      {
-        id: "update.check",
-        title: "Antigravity: Check for updates",
-        description: "Check for opencode-agy-client updates and install if available",
-        keywords: "antigravity agy update upgrade version check",
-        section: "general",
-        run: () => runCheckForUpdates({ manual: true }),
-      },
-      {
-        id: "update.auto",
-        get title() {
-          return getUpdatePrefs().autoCheck
-            ? "Antigravity: Automatic update checks (On)"
-            : "Antigravity: Automatic update checks (Off)";
-        },
-        description: "Toggle automatic 24-hour update checks for opencode-agy-client",
-        keywords: "antigravity agy update auto check toggle",
-        section: "general",
-        run: () => toggleAutoUpdateCheck(),
-      },
-    ];
+      description: descriptor.description,
+      keywords: descriptor.keywords,
+      section: descriptor.section,
+      run: COMMAND_RUNNERS[descriptor.id]!,
+    }));
 
     for (const command of commandTable) {
       ctx.add(Command, {
@@ -1087,7 +1073,7 @@ export default Plugin.define({
               .status({}, { signal: subController.signal })
               .catch(() => undefined);
             if (subController.signal.aborted) return;
-            const block = parseBlockState((statusRaw as Record<string, unknown> | undefined)?.block);
+            const block = parseStatusResponse(statusRaw).block;
             if (block) {
               applyServerBlock(conn.serverId, block);
               if (isBlockActive(block, Date.now())) return;
@@ -1121,7 +1107,7 @@ export default Plugin.define({
           if (live && live.connected !== true) return;
           if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return;
           bumpRefreshTick();
-        }, QUOTA_REFRESH_MS);
+        }, QUOTA_REFRESH_INTERVAL_MS);
 
         return () => {
           clearInterval(timer);
@@ -1931,17 +1917,19 @@ export default Plugin.define({
     });
 
     if (shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
-      autoUpdateTimer = setTimeout(() => {
-        if (!ctx.signal.aborted && shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now())) {
+      cancelAutoUpdateCheck = scheduleAutoUpdateCheck({
+        shouldCheck: () => shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now()),
+        run: () => {
           void runCheckForUpdates({ manual: false });
-        }
-      }, AUTO_UPDATE_DELAY_MS);
+        },
+        isDisposed: () => ctx.signal.aborted,
+      });
     }
 
     return () => {
-      if (autoUpdateTimer !== undefined) {
-        clearTimeout(autoUpdateTimer);
-        autoUpdateTimer = undefined;
+      if (cancelAutoUpdateCheck !== undefined) {
+        cancelAutoUpdateCheck();
+        cancelAutoUpdateCheck = undefined;
       }
       updateGuiState((draft) => {
         draft.tokenDraft = "";

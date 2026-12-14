@@ -22,8 +22,10 @@ import {
   type AgySettingsSnapshot,
   type AgyTuiSettings,
 } from "./rpc.js";
-import { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
+import { AGY_RPC_EVENT_TYPES, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 import type { Plugin } from "@opencode/plugin";
+
+export { QUOTA_BRIDGE_TOKEN_MIN_LENGTH };
 
 export type { AgyBlockState };
 
@@ -101,6 +103,18 @@ export function normalizeSingleLine(text: string): string {
     .join(" ");
 }
 
+export type AlertSeverity = "tos_disabled" | "cooldown" | "other";
+
+/**
+ * Classifies a quota pause message. A Terms of Service or account-disable match wins over a
+ * cooldown match, so a disabled account is never reported as a temporary pause.
+ */
+export function classifyAlertText(raw: string): AlertSeverity {
+  if (TOS_DISABLED_PATTERN.test(raw)) return "tos_disabled";
+  if (COOLDOWN_PAUSE_PATTERN.test(raw)) return "cooldown";
+  return "other";
+}
+
 function isBlockKind(value: unknown): value is AgyBlockKind {
   return value === "cooldown" || value === "tos_disabled" || value === "none";
 }
@@ -115,6 +129,40 @@ export function parseQuotaEntries(raw: unknown): QuotaEntryLike[] {
       typeof item.label === "string" &&
       typeof item.percentRemaining === "number",
   ) as QuotaEntryLike[];
+}
+
+export interface AgyStatusResponse {
+  readonly summary: string;
+  readonly markdown?: string;
+  readonly block?: AgyBlockState;
+}
+
+export interface AgyQuotaResponse {
+  readonly text: string;
+  readonly entries: readonly QuotaEntryLike[];
+}
+
+/**
+ * Validates an `AgyRpc.status` reply into summary, optional Markdown, and optional block state.
+ * JSON-Schema RPC methods type their output as `unknown`, so this is the decoding boundary.
+ */
+export function parseStatusResponse(raw: unknown): AgyStatusResponse {
+  const record = isRecord(raw) ? raw : {};
+  const summary = typeof record.summary === "string" ? record.summary.trim() : "";
+  const markdown = typeof record.markdown === "string" && record.markdown.trim() ? record.markdown : undefined;
+  const block = parseBlockState(record.block);
+  return {
+    summary: summary || "No Antigravity status summary returned.",
+    ...(markdown !== undefined ? { markdown } : {}),
+    ...(block !== undefined ? { block } : {}),
+  };
+}
+
+/** Validates an `AgyRpc.quota` reply into typed text and quota entries. */
+export function parseQuotaResponse(raw: unknown): AgyQuotaResponse {
+  const record = isRecord(raw) ? raw : {};
+  const text = typeof record.text === "string" ? record.text : "";
+  return { text, entries: parseQuotaEntries(record.entries) };
 }
 
 /** Parses a server-pushed `quota_updated` RPC event payload, or returns `undefined` for legacy count-only payloads. */
@@ -196,6 +244,71 @@ export function formatBlockTransitionNotice(
   };
 }
 
+export interface BlockAlertState {
+  readonly block?: AgyBlockState;
+  readonly alert?: string;
+}
+
+/** One quota-related event whose effect on the block/alert pair is shared by every UI entry. */
+export type BlockAlertEvent =
+  | { readonly kind: "state_changed"; readonly block: AgyBlockState }
+  | { readonly kind: "quota_updated" }
+  | { readonly kind: "session_reset" };
+
+export interface BlockAlertTransition {
+  readonly block: AgyBlockState;
+  readonly alert: string;
+  readonly wasBlocked: boolean;
+  readonly isBlocked: boolean;
+  /** True only when polling was paused and the event resumed it, so callers can refetch once. */
+  readonly resumed: boolean;
+  readonly notice?: BlockTransitionNotice;
+}
+
+const NO_BLOCK_STATE: AgyBlockState = { kind: "none" };
+
+/**
+ * Computes the next block/alert pair for a pushed `state_changed`, `quota_updated`, or
+ * `session_reset` event. A ToS disable latch survives `session_reset`; a cooldown clears with
+ * the ACP session so every surface resumes polling identically after a reset.
+ */
+export function nextBlockAlertState(
+  previous: BlockAlertState | undefined,
+  event: BlockAlertEvent,
+  nowMs = Date.now(),
+): BlockAlertTransition {
+  const previousBlock = previous?.block;
+  const wasBlocked = isBlockActive(previousBlock, nowMs);
+  let block: AgyBlockState;
+  let alert: string;
+  let notice: BlockTransitionNotice | undefined;
+  switch (event.kind) {
+    case "state_changed":
+      block = event.block;
+      alert = block.kind === "none" ? "" : (block.message ?? "");
+      notice = formatBlockTransitionNotice(previousBlock, block, nowMs);
+      break;
+    case "session_reset":
+      // Only a ToS disable latch is identity-level; a cooldown clears with the ACP session.
+      block = previousBlock?.kind === "tos_disabled" ? previousBlock : NO_BLOCK_STATE;
+      alert = block.kind === "none" ? "" : (previous?.alert ?? block.message ?? "");
+      break;
+    default:
+      block = NO_BLOCK_STATE;
+      alert = "";
+      break;
+  }
+  const isBlocked = isBlockActive(block, nowMs);
+  return {
+    block,
+    alert,
+    wasBlocked,
+    isBlocked,
+    resumed: wasBlocked && !isBlocked,
+    ...(notice ? { notice } : {}),
+  };
+}
+
 export interface SessionResetEventPayload {
   readonly sessionID?: string;
   readonly directory?: string;
@@ -235,13 +348,25 @@ export function extractBlockStateFromRpcError(err: unknown): AgyBlockState {
       message,
     };
   }
-  if (TOS_DISABLED_PATTERN.test(message)) {
-    return { kind: "tos_disabled", message };
-  }
-  if (COOLDOWN_PAUSE_PATTERN.test(message)) {
-    return { kind: "cooldown", message };
+  const severity = classifyAlertText(message);
+  if (severity !== "other") {
+    return { kind: severity, message };
   }
   return { kind: "none", message };
+}
+
+/**
+ * Formats whole minutes as `3d2h`, `2h15m`, or `45m`. `unitSeparator` is the space between
+ * the day/hour and hour/minute parts, so each surface keeps its exact existing copy.
+ */
+export function formatDurationMinutes(totalMinutes: number, unitSeparator = ""): string {
+  if (totalMinutes >= 1440) {
+    return `${Math.floor(totalMinutes / 1440)}d${unitSeparator}${Math.floor((totalMinutes % 1440) / 60)}h`;
+  }
+  if (totalMinutes >= 60) {
+    return `${Math.floor(totalMinutes / 60)}h${unitSeparator}${totalMinutes % 60}m`;
+  }
+  return `${totalMinutes}m`;
 }
 
 /** Formats a compact remaining duration suffix for an active cooldown (` · 45s`, ` · 2m`, ` · 1h5m`). */
@@ -251,10 +376,7 @@ export function formatCompactCooldown(untilMs: number | undefined, nowMs = Date.
   if (remainingMs <= 0) return "";
   const totalSec = Math.ceil(remainingMs / 1000);
   if (totalSec < 60) return ` · ${totalSec}s`;
-  const totalMin = Math.ceil(totalSec / 60);
-  if (totalMin >= 1440) return ` · ${Math.floor(totalMin / 1440)}d${Math.floor((totalMin % 1440) / 60)}h`;
-  if (totalMin >= 60) return ` · ${Math.floor(totalMin / 60)}h${totalMin % 60}m`;
-  return ` · ${totalMin}m`;
+  return ` · ${formatDurationMinutes(Math.ceil(totalSec / 60))}`;
 }
 
 /** Normalizes the raw `tui` option object into the flags the TUI entry acts on. */
@@ -295,13 +417,19 @@ function isPluginEntry(value: unknown): value is PluginEntry {
   return isRecord(value) && isPluginSource(value.source);
 }
 
-function extractPluginList(plugins: unknown): PluginEntry[] {
-  const list = Array.isArray(plugins)
-    ? plugins
-    : isRecord(plugins) && Array.isArray(plugins.data)
-      ? plugins.data
-      : [];
-  return list.filter(isPluginEntry);
+/**
+ * Unwraps `client.plugin.list()` output and Rune `Server.RequestAsync` `/api/plugin` responses,
+ * which nest the plugin array under `data` up to three levels deep.
+ */
+export function extractPluginList(plugins: unknown): PluginEntry[] {
+  let current: unknown = plugins;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (Array.isArray(current)) return current.filter(isPluginEntry);
+    if (!isRecord(current)) return [];
+    if (Array.isArray(current.data)) return current.data.filter(isPluginEntry);
+    current = current.data;
+  }
+  return [];
 }
 
 function pluginSourceIdentity(source: PluginSource): string[] {
@@ -342,9 +470,7 @@ export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowM
   if (!Number.isFinite(resetMs)) return "";
   const diffMin = Math.floor((resetMs - nowMs) / 60_000);
   if (diffMin <= 0) return " · now";
-  if (diffMin >= 1440) return ` · ${Math.floor(diffMin / 1440)}d${Math.floor((diffMin % 1440) / 60)}h`;
-  if (diffMin >= 60) return ` · ${Math.floor(diffMin / 60)}h${diffMin % 60}m`;
-  return ` · ${diffMin}m`;
+  return ` · ${formatDurationMinutes(diffMin)}`;
 }
 
 function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string): readonly QuotaEntryLike[] {
@@ -377,6 +503,42 @@ function buildBarCells(pct: number, cells: number): { filled: string; empty: str
   };
 }
 
+export interface NormalizedQuotaEntry {
+  readonly index: number;
+  /** Stable row key: the raw bucket name, or the display label when the name is empty. */
+  readonly key: string;
+  readonly label: string;
+  /** Clamped remaining percentage rounded to a whole number for display. */
+  readonly pct: number;
+  /** Clamped remaining percentage before rounding, used to pick the lowest bucket. */
+  readonly remaining: number;
+  readonly entry: QuotaEntryLike;
+}
+
+/**
+ * Validates and normalizes quota entries once for every surface: drops malformed rows,
+ * clamps each percentage, and resolves the display label used by badges, dialogs, and the sidebar.
+ */
+export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undefined): NormalizedQuotaEntry[] {
+  if (!Array.isArray(entries)) return [];
+  const normalized: NormalizedQuotaEntry[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) continue;
+    const remaining = Math.min(100, Math.max(0, entry.percentRemaining));
+    const label = (entry.label || entry.name || "Quota").trim() || "Quota";
+    normalized.push({
+      index,
+      key: `${entry.name || label}#${index}`,
+      label,
+      pct: Math.round(remaining),
+      remaining,
+      entry,
+    });
+  }
+  return normalized;
+}
+
 /**
  * Resolves an active cooldown or ToS block from structured block state (preferred)
  * or fallback alert text so alerts are never masked by stale cached quota.
@@ -399,8 +561,9 @@ export function resolveActiveBlockForBadge(
   }
   const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "";
   if (!raw) return undefined;
-  if (TOS_DISABLED_PATTERN.test(raw)) return { kind: "tos_disabled" };
-  if (COOLDOWN_PAUSE_PATTERN.test(raw)) return { kind: "cooldown" };
+  const severity = classifyAlertText(raw);
+  if (severity === "tos_disabled") return { kind: "tos_disabled" };
+  if (severity === "cooldown") return { kind: "cooldown" };
   return undefined;
 }
 
@@ -438,25 +601,22 @@ export function formatQuotaBadge(
   }
 
   if (!Array.isArray(entries)) return undefined;
-  let lowestPct: number | undefined;
-  let lowestEntry: QuotaEntryLike | undefined;
-  for (const entry of selectModelEntries(entries, modelID)) {
-    if (!entry || typeof entry.percentRemaining !== "number") continue;
-    if (!Number.isFinite(entry.percentRemaining)) continue;
-    const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
-    if (lowestPct === undefined || clamped < lowestPct) {
-      lowestPct = clamped;
-      lowestEntry = entry;
+  let lowest: NormalizedQuotaEntry | undefined;
+  for (const item of normalizeQuotaEntries(selectModelEntries(entries, modelID))) {
+    if (!lowest || item.remaining < lowest.remaining) {
+      lowest = item;
     }
   }
-  if (lowestPct === undefined || lowestEntry === undefined) return undefined;
-  const pct = Math.round(lowestPct);
-  const level = quotaLevel(pct);
-  const { filled, empty } = buildBarCells(pct, BAR_CELLS);
-  const prefix = "AGY ";
-  const pctText = ` ${pct}%`;
-  const resetText = formatBadgeReset(lowestEntry, pct, nowMs);
-  return { prefix, filled, empty, pctText, resetText, level };
+  if (!lowest) return undefined;
+  const { filled, empty } = buildBarCells(lowest.pct, BAR_CELLS);
+  return {
+    prefix: "AGY ",
+    filled,
+    empty,
+    pctText: ` ${lowest.pct}%`,
+    resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs),
+    level: quotaLevel(lowest.pct),
+  };
 }
 
 const EMPTY_QUOTA_MESSAGE = "No Antigravity quota data available.";
@@ -468,11 +628,7 @@ function fallbackQuotaMessage(fallbackText: string | undefined): string {
 function formatResetCountdown(resetMs: number, nowMs: number, prefix = "resets in"): string {
   const diffMin = Math.floor((resetMs - nowMs) / 60_000);
   if (diffMin <= 0) return "resetting";
-  if (diffMin >= 1440) {
-    return `${prefix} ${Math.floor(diffMin / 1440)}d ${Math.floor((diffMin % 1440) / 60)}h`;
-  }
-  if (diffMin >= 60) return `${prefix} ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
-  return `${prefix} ${diffMin}m`;
+  return `${prefix} ${formatDurationMinutes(diffMin, " ")}`;
 }
 
 function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
@@ -503,23 +659,15 @@ export function formatQuotaDialogMessage(
   fallbackText?: string,
   nowMs = Date.now(),
 ): string {
-  if (!Array.isArray(entries) || entries.length === 0) return fallbackQuotaMessage(fallbackText);
-  const rows: Array<{ label: string; bar: string; pct: string; reset: string }> = [];
-  for (const entry of entries) {
-    if (!entry || typeof entry.percentRemaining !== "number") continue;
-    if (!Number.isFinite(entry.percentRemaining)) continue;
-    const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
-    const roundedPct = Math.round(clamped);
-    const label = (entry.label || entry.name || "Quota").trim() || "Quota";
-    const { filled, empty } = buildBarCells(roundedPct, DIALOG_BAR_CELLS);
-    const bar = `${filled}${empty}`;
-    rows.push({
-      label,
-      bar,
-      pct: `${roundedPct}%`,
-      reset: formatResetCell(entry, roundedPct, nowMs),
-    });
-  }
+  const rows = normalizeQuotaEntries(entries).map((item) => {
+    const { filled, empty } = buildBarCells(item.pct, DIALOG_BAR_CELLS);
+    return {
+      label: item.label,
+      bar: `${filled}${empty}`,
+      pct: `${item.pct}%`,
+      reset: formatResetCell(item.entry, item.pct, nowMs),
+    };
+  });
   if (rows.length === 0) return fallbackQuotaMessage(fallbackText);
   const labelWidth = Math.max(...rows.map((row) => row.label.length));
   return rows
@@ -563,9 +711,7 @@ export function formatSidebarAlert(
   const line = normalizeSingleLine(rawAlert);
   if (!line) return undefined;
   const text = truncateAlert(line);
-  const isTosOrDisabled = TOS_DISABLED_PATTERN.test(line);
-  const isCooldownOrPause = COOLDOWN_PAUSE_PATTERN.test(line);
-  const level: "warn" | "low" = isTosOrDisabled ? "low" : isCooldownOrPause ? "warn" : "low";
+  const level: "warn" | "low" = classifyAlertText(line) === "cooldown" ? "warn" : "low";
   return { level, text };
 }
 
@@ -578,28 +724,19 @@ export function formatQuotaSidebar(
   options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number },
 ): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
-  const rows: QuotaSidebarRow[] = [];
-  if (Array.isArray(entries)) {
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (!entry || typeof entry.percentRemaining !== "number") continue;
-      if (!Number.isFinite(entry.percentRemaining)) continue;
-      const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
-      const pct = Math.round(clamped);
-      const label = (entry.label || entry.name || "Quota").trim() || "Quota";
-      const { filled, empty } = buildBarCells(pct, SIDEBAR_BAR_CELLS);
-      rows.push({
-        key: `${entry.name || label}#${i}`,
-        label,
-        filled,
-        empty,
-        pct,
-        pctText: `${pct}%`,
-        resetText: formatResetCell(entry, pct, nowMs, "in"),
-        level: quotaLevel(pct),
-      });
-    }
-  }
+  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => {
+    const { filled, empty } = buildBarCells(item.pct, SIDEBAR_BAR_CELLS);
+    return {
+      key: item.key,
+      label: item.label,
+      filled,
+      empty,
+      pct: item.pct,
+      pctText: `${item.pct}%`,
+      resetText: formatResetCell(item.entry, item.pct, nowMs, "in"),
+      level: quotaLevel(item.pct),
+    };
+  });
   const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   if (rows.length === 0 && !alert) return undefined;
   return {
@@ -697,6 +834,31 @@ interface AgyRpcEventHandlers {
   readonly onSettingsChanged?: (payload: AgySettingsChangedEvent) => void;
 }
 
+interface AgyRpcEventBinding {
+  readonly type: string;
+  readonly handlerName: keyof AgyRpcEventHandlers;
+  readonly parse: (raw: unknown) => unknown;
+}
+
+const AGY_RPC_EVENT_BINDINGS: readonly AgyRpcEventBinding[] = [
+  {
+    type: AGY_RPC_EVENT_TYPES.quotaUpdated,
+    handlerName: "onQuotaUpdated",
+    parse: (raw) => parseQuotaUpdatedEventData(raw),
+  },
+  { type: AGY_RPC_EVENT_TYPES.stateChanged, handlerName: "onStateChanged", parse: (raw) => parseBlockState(raw) },
+  {
+    type: AGY_RPC_EVENT_TYPES.sessionReset,
+    handlerName: "onSessionReset",
+    parse: (raw) => parseSessionResetEvent(raw),
+  },
+  {
+    type: AGY_RPC_EVENT_TYPES.settingsChanged,
+    handlerName: "onSettingsChanged",
+    parse: (raw) => parseSettingsChangedEvent(raw),
+  },
+];
+
 /**
  * Subscribes to `rpc.agy-client.*` events over the host's shared auto-reconnecting
  * `data` stream (`context.data` in TUI or `server.data` in GUI), avoiding raw
@@ -710,44 +872,14 @@ export function subscribeAgyRpcEvents(
   let active = true;
   const cleanups: Array<() => void> = [];
 
-  const handleQuotaEvent = (event: unknown) => {
-    if (!active || !handlers.onQuotaUpdated) return;
-    const payload = parseQuotaUpdatedEventData(event);
-    if (payload) handlers.onQuotaUpdated(payload);
-  };
-
-  const handleStateEvent = (event: unknown) => {
-    if (!active || !handlers.onStateChanged) return;
-    const state = parseBlockState(event);
-    if (state) handlers.onStateChanged(state);
-  };
-
-  const handleSessionResetEvent = (event: unknown) => {
-    if (!active || !handlers.onSessionReset) return;
-    const payload = parseSessionResetEvent(event);
-    if (payload) handlers.onSessionReset(payload);
-  };
-
-  const handleSettingsEvent = (event: unknown) => {
-    if (!active || !handlers.onSettingsChanged) return;
-    const payload = parseSettingsChangedEvent(event);
-    if (payload) handlers.onSettingsChanged(payload);
-  };
-
-  if (handlers.onQuotaUpdated) {
-    const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
-    if (typeof dispose === "function") cleanups.push(dispose);
-  }
-  if (handlers.onStateChanged) {
-    const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
-    if (typeof dispose === "function") cleanups.push(dispose);
-  }
-  if (handlers.onSessionReset) {
-    const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
-    if (typeof dispose === "function") cleanups.push(dispose);
-  }
-  if (handlers.onSettingsChanged) {
-    const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
+  for (const binding of AGY_RPC_EVENT_BINDINGS) {
+    const handler = handlers[binding.handlerName] as ((payload: unknown) => void) | undefined;
+    if (!handler) continue;
+    const dispose = data.on(binding.type, (event: unknown) => {
+      if (!active) return;
+      const payload = binding.parse(event);
+      if (payload !== undefined) handler(payload);
+    });
     if (typeof dispose === "function") cleanups.push(dispose);
   }
 
@@ -766,6 +898,10 @@ export function subscribeAgyRpcEvents(
 
 export const AGY_PLUGIN_ID = "opencode-agy-client" as const;
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Shared background quota refresh cadence for the TUI, Desktop GUI, and Rune surfaces. */
+export const QUOTA_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+/** Shared delay before the first automatic update check of a session. */
+export const AUTO_UPDATE_DELAY_MS = 1500;
 
 export type PluginUpdateStatus = "idle" | "checking" | "updating";
 
@@ -774,14 +910,16 @@ export interface PluginUpdatePrefs {
   readonly lastCheckedAt: number;
 }
 
-type AgyPluginInstallInfo =
-  | {
-      readonly kind: "package";
-      readonly target: string;
-      readonly version?: string;
-      readonly outdated: boolean;
-      readonly updating: boolean;
-    }
+export type AgyPackageInstallInfo = {
+  readonly kind: "package";
+  readonly target: string;
+  readonly version?: string;
+  readonly outdated: boolean;
+  readonly updating: boolean;
+};
+
+export type AgyPluginInstallInfo =
+  | AgyPackageInstallInfo
   | {
       readonly kind: "local";
       readonly path?: string;
@@ -894,11 +1032,22 @@ export interface AgyUpdateFlowAdapter {
   updatePlugin(target: string): Promise<unknown>;
   recordLastCheckedAt(nowMs: number): void | Promise<void>;
   showInfo(message: string): void;
-  showAutoUpdateAvailable(version: string | undefined): void;
+  showAutoUpdateAvailable(version: string | undefined, install?: AgyPackageInstallInfo): void;
   confirmInstall(version: string | undefined): Promise<boolean>;
   showUpdating?(): (() => void) | void;
   showUpdated(): void;
   showError(message: string): void;
+  /** Formats the manual info message for an install that cannot be updated in-app. */
+  describeUnavailableInstall?(install: Exclude<AgyPluginInstallInfo, AgyPackageInstallInfo>): string;
+  /** Mirrors the manual error toast for failed background checks. */
+  readonly reportAutoCheckErrors?: boolean;
+}
+
+/** Default manual info message for an install that is not an updatable npm package. */
+function formatUnavailableInstallMessage(install: Exclude<AgyPluginInstallInfo, AgyPackageInstallInfo>): string {
+  return install.kind === "local"
+    ? formatLocalInstallMessage(install.path)
+    : "opencode-agy-client is not loaded as an npm package.";
 }
 
 /**
@@ -933,9 +1082,9 @@ export async function runAgyUpdateFlow(
       adapter.setUpdateAvailable?.(false);
       if (options.manual) {
         adapter.showInfo(
-          install.kind === "local"
-            ? formatLocalInstallMessage(install.path)
-            : "opencode-agy-client is not loaded as an npm package.",
+          adapter.describeUnavailableInstall
+            ? adapter.describeUnavailableInstall(install)
+            : formatUnavailableInstallMessage(install),
         );
       }
       return;
@@ -953,7 +1102,7 @@ export async function runAgyUpdateFlow(
 
     if (resolvedInstall.outdated) {
       if (!options.manual) {
-        adapter.showAutoUpdateAvailable(resolvedInstall.version);
+        adapter.showAutoUpdateAvailable(resolvedInstall.version, resolvedInstall);
         return;
       }
 
@@ -978,7 +1127,7 @@ export async function runAgyUpdateFlow(
       adapter.showInfo(formatUpToDateMessage(resolvedInstall.version));
     }
   } catch (err) {
-    if (options.manual && !adapter.isAborted()) {
+    if (!adapter.isAborted() && (options.manual || adapter.reportAutoCheckErrors === true)) {
       adapter.showError(formatRpcError(err));
     }
   } finally {
@@ -986,7 +1135,38 @@ export async function runAgyUpdateFlow(
   }
 }
 
-export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
+export interface AutoUpdateCheckOptions {
+  readonly shouldCheck: () => boolean;
+  readonly run: () => void;
+  readonly isDisposed?: () => boolean;
+}
+
+export interface AutoUpdateScheduleOptions {
+  /** Host timer override; the TUI and Desktop GUI use the default `setTimeout` scheduler. */
+  readonly schedule?: (task: () => void, delayMs: number) => () => void;
+  readonly delayMs?: number;
+}
+
+/**
+ * Schedules one delayed automatic update check behind the shared 24-hour
+ * `shouldRunAutoUpdateCheck` gate, returning a cancel function for plugin teardown.
+ */
+export function scheduleAutoUpdateCheck(
+  check: AutoUpdateCheckOptions,
+  options?: AutoUpdateScheduleOptions,
+): () => void {
+  const delayMs = options?.delayMs ?? AUTO_UPDATE_DELAY_MS;
+  const task = () => {
+    if (check.isDisposed?.() === true) return;
+    if (!check.shouldCheck()) return;
+    check.run();
+  };
+  const schedule = options?.schedule;
+  if (schedule) return schedule(task, delayMs);
+  const timer = setTimeout(task, delayMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return () => clearTimeout(timer);
+}
 
 const QUOTA_INDICATOR_OPTIONS: readonly AgyQuotaIndicatorSetting[] = ["auto", true, false] as const;
 
@@ -1113,7 +1293,7 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
     },
     authMethod: (raw.authMethod ?? "") as AgyAuthMethodSetting,
     mcpForward: {
-      enabled: mcpForward.enabled === true,
+      enabled: mcpForward.enabled !== false,
       allow: asStringArray(mcpForward.allow),
       deny: asStringArray(mcpForward.deny),
     },
@@ -1256,6 +1436,61 @@ export function formatMcpListSummary(names: readonly string[]): string {
   return `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 }
 
+export interface McpServerRowEntry {
+  readonly name: string;
+  /** `false` when the name is only present in a configured allow/deny list. */
+  readonly available: boolean;
+  readonly eligible: boolean;
+  readonly allow: boolean;
+  readonly deny: boolean;
+  readonly server?: AgyAvailableMcpServer;
+}
+
+/**
+ * Builds the shared MCP row core for Code Mode and ACP forwarding: every discovered server
+ * (deduplicated by trimmed name, with scope eligibility and allow/deny membership) followed by
+ * configured names that are no longer present so each surface can render a removable stale row.
+ */
+export function buildMcpServerRowEntries(
+  availableServers: readonly AgyAvailableMcpServer[],
+  allow: readonly string[],
+  deny: readonly string[],
+  scope: "codeMode" | "mcpForward",
+): McpServerRowEntry[] {
+  const allowSet = new Set(allow);
+  const denySet = new Set(deny);
+  const seen = new Set<string>();
+  const entries: McpServerRowEntry[] = [];
+
+  for (const server of availableServers) {
+    const name = server.name.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    entries.push({
+      name,
+      available: true,
+      eligible: scope === "codeMode" ? server.codeModeEligible : server.forwardEligible,
+      allow: allowSet.has(name),
+      deny: denySet.has(name),
+      server,
+    });
+  }
+
+  for (const name of [...new Set([...allow, ...deny])]) {
+    if (!name.trim() || seen.has(name)) continue;
+    seen.add(name);
+    entries.push({
+      name,
+      available: false,
+      eligible: false,
+      allow: allowSet.has(name),
+      deny: denySet.has(name),
+    });
+  }
+
+  return entries;
+}
+
 /**
  * Builds the interactive MCP server picker rows for either Code Mode or MCP Forwarding,
  * including both discovered servers from `availableMcpServers` and any stale configured names
@@ -1266,43 +1501,33 @@ export function buildMcpServerPickerItems(
   configuredNames: readonly string[],
   mode: "codeMode" | "mcpForward",
 ): McpServerPickerItem[] {
-  const configuredSet = new Set(configuredNames);
-  const knownNames = new Set<string>();
-  const items: McpServerPickerItem[] = [];
-
-  for (const server of availableServers) {
-    knownNames.add(server.name);
-    const eligible = mode === "codeMode" ? server.codeModeEligible : server.forwardEligible;
+  return buildMcpServerRowEntries(availableServers, configuredNames, [], mode).map((entry) => {
+    const server = entry.server;
+    if (!entry.available || !server) {
+      return {
+        name: entry.name,
+        selected: true,
+        stale: true,
+        eligible: false,
+        type: "unknown",
+        status: "unknown",
+        detail: "not currently configured (select to remove)",
+      };
+    }
     const parts: string[] = [server.type, server.status];
-    if (!eligible) {
+    if (!entry.eligible) {
       parts.push(mode === "codeMode" ? "not available in Code Mode" : "not available for forwarding");
     }
-    items.push({
-      name: server.name,
-      selected: configuredSet.has(server.name),
+    return {
+      name: entry.name,
+      selected: entry.allow,
       stale: false,
-      eligible,
+      eligible: entry.eligible,
       type: server.type,
       status: server.status,
       detail: parts.join(" · "),
-    });
-  }
-
-  for (const name of configuredNames) {
-    if (!name.trim() || knownNames.has(name)) continue;
-    knownNames.add(name);
-    items.push({
-      name,
-      selected: true,
-      stale: true,
-      eligible: false,
-      type: "unknown",
-      status: "unknown",
-      detail: "not currently configured (select to remove)",
-    });
-  }
-
-  return items;
+    };
+  });
 }
 
 /** Toggles a server name in an MCP allow/deny list, returning a deduplicated copy. */
@@ -1315,54 +1540,78 @@ export function toggleMcpServerInList(currentList: readonly string[], serverName
   return [...currentList, trimmed];
 }
 
+export type QuotaBridgeSecretState =
+  | { readonly kind: "env"; readonly masked: string }
+  | { readonly kind: "stored"; readonly masked: string }
+  | { readonly kind: "auto" };
+
+/** Resolves where an active Quota Bridge token comes from, with a display-safe mask. */
+export function resolveQuotaBridgeTokenState(info: AgyQuotaBridgeTokenInfo): QuotaBridgeSecretState {
+  const masked = info.masked || "••••••••";
+  if (info.readOnly) return { kind: "env", masked };
+  if (info.source === "storage") return { kind: "stored", masked };
+  return { kind: "auto" };
+}
+
+export type QuotaBridgePortState = "env" | "stored" | "auto";
+
+/** Resolves where an active Quota Bridge port comes from. */
+export function resolveQuotaBridgePortState(info: AgyQuotaBridgePortInfo): QuotaBridgePortState {
+  if (info.readOnly) return "env";
+  if (info.source === "storage") return "stored";
+  return "auto";
+}
+
 /** Formats masked Quota Bridge token metadata for TUI display without ever exposing raw secrets. */
 export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo): QuotaBridgeTokenView {
-  const masked = info.masked || "••••••••";
-  if (info.readOnly) {
-    return {
-      valueText: `${masked} (read-only)`,
-      description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN). Unset the environment variable to manage the token here.",
-      canEdit: false,
-      canClear: false,
-    };
+  const state = resolveQuotaBridgeTokenState(info);
+  switch (state.kind) {
+    case "env":
+      return {
+        valueText: `${state.masked} (read-only)`,
+        description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN). Unset the environment variable to manage the token here.",
+        canEdit: false,
+        canClear: false,
+      };
+    case "stored":
+      return {
+        valueText: `${state.masked} (saved)`,
+        description: `Saved token. Press Enter to replace it (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) or clear it below.`,
+        canEdit: true,
+        canClear: true,
+      };
+    default:
+      return {
+        valueText: "Auto (per-session)",
+        description: `Using a temporary per-session token. Press Enter to set a fixed token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters).`,
+        canEdit: true,
+        canClear: false,
+      };
   }
-  if (info.source === "storage") {
-    return {
-      valueText: `${masked} (saved)`,
-      description: `Saved token. Press Enter to replace it (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) or clear it below.`,
-      canEdit: true,
-      canClear: true,
-    };
-  }
-  return {
-    valueText: "Auto (per-session)",
-    description: `Using a temporary per-session token. Press Enter to set a fixed token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters).`,
-    canEdit: true,
-    canClear: false,
-  };
 }
 
 /** Formats Quota Bridge port metadata for TUI display. `0` means an automatic localhost port. */
 export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo): QuotaBridgePortView {
-  if (info.readOnly) {
-    return {
-      valueText: `${info.port} (read-only)`,
-      description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT). Unset the environment variable to manage the port here.",
-      canEdit: false,
-    };
+  switch (resolveQuotaBridgePortState(info)) {
+    case "env":
+      return {
+        valueText: `${info.port} (read-only)`,
+        description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT). Unset the environment variable to manage the port here.",
+        canEdit: false,
+      };
+    case "stored":
+      return {
+        valueText: `${info.port} (saved)`,
+        description: "Saved port. Press Enter to change it (1 to 65535) or clear it to Auto.",
+        canEdit: true,
+      };
+    default:
+      return {
+        valueText: "Auto (OS-assigned)",
+        description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).",
+        canEdit: true,
+      };
   }
-  if (info.source === "storage") {
-    return {
-      valueText: `${info.port} (saved)`,
-      description: "Saved port. Press Enter to change it (1 to 65535) or clear it to Auto.",
-      canEdit: true,
-    };
-  }
-  return {
-    valueText: "Auto (OS-assigned)",
-    description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).",
-    canEdit: true,
-  };
 }
 
 /** Validates a user-entered Quota Bridge port, where empty or `0` clears the override back to Auto. */
@@ -1630,6 +1879,83 @@ export function filterSettingsMenuItems(
     filtered.push(item);
   }
   return filtered;
+}
+
+export type AgyCommandSection = "session" | "model" | "general";
+
+export interface AgyCommandDescriptor {
+  readonly id: string;
+  readonly title: string;
+  readonly description: string;
+  readonly keywords: string;
+  readonly group: string;
+  /** Desktop command-palette grouping. */
+  readonly section: AgyCommandSection;
+}
+
+/**
+ * One command table shared by the TUI palette, the Desktop palette, and Rune. Each surface adds
+ * its own id prefix, `enabled` gate, dynamic auto-update title, and `run` handler.
+ */
+export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
+  {
+    id: "status",
+    title: "Antigravity: Show status",
+    description: "Show Antigravity ACP bridge and session status",
+    keywords: "antigravity agy acp status",
+    group: "Antigravity",
+    section: "session",
+  },
+  {
+    id: "status.verbose",
+    title: "Antigravity: Show verbose status",
+    description: "Show detailed Antigravity ACP diagnostics and session state",
+    keywords: "antigravity agy acp status verbose diagnostics",
+    group: "Antigravity",
+    section: "session",
+  },
+  {
+    id: "quota",
+    title: "Antigravity: Show quota",
+    description: "Fetch and display remaining Antigravity model quota",
+    keywords: "antigravity agy quota usage limits",
+    group: "Antigravity",
+    section: "model",
+  },
+  {
+    id: "refresh",
+    title: "Antigravity: Refresh ACP session",
+    description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
+    keywords: "antigravity agy acp refresh reset restart",
+    group: "Antigravity",
+    section: "session",
+  },
+  {
+    id: "update.check",
+    title: "Antigravity: Check for updates",
+    description: "Check for opencode-agy-client updates and install if available",
+    keywords: "antigravity agy update upgrade version check",
+    group: "Antigravity",
+    section: "general",
+  },
+  {
+    id: "update.auto",
+    title: "Antigravity: Toggle automatic update checks",
+    description: "Toggle automatic 24-hour update checks for opencode-agy-client",
+    keywords: "antigravity agy update auto check toggle",
+    group: "Antigravity",
+    section: "general",
+  },
+];
+
+/** Titles for the auto-update command while the TUI or Desktop palette shows its live state. */
+export const AUTO_UPDATE_COMMAND_TITLES = {
+  on: "Antigravity: Automatic update checks (On)",
+  off: "Antigravity: Automatic update checks (Off)",
+} as const;
+
+export function findAgyCommandDescriptor(id: string): AgyCommandDescriptor | undefined {
+  return AGY_COMMAND_DESCRIPTORS.find((descriptor) => descriptor.id === id);
 }
 
 /** Finds the next selectable row index in a list containing section headers, wrapping or clamping cleanly. */

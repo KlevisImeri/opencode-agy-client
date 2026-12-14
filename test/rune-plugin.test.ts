@@ -1913,7 +1913,12 @@ describe("Rune host runtime", () => {
     harness.dispose();
 
     expect(harness.taskHandles.every((handle) => handle.cancelled)).toBe(true);
-    expect(harness.disconnected).toEqual([]);
+    expect(harness.disconnected).toEqual([
+      "rpc.agy-client.quota_updated",
+      "rpc.agy-client.state_changed",
+      "rpc.agy-client.session_reset",
+      "rpc.agy-client.settings_changed",
+    ]);
 
     const fires = harness.signalFires();
     harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));

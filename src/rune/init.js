@@ -12,8 +12,7 @@ const helpers = require("./helpers.js");
 
 const RPC_ID = "agy-client";
 const PROVIDER_ID = "agy-client";
-const QUOTA_REFRESH_SECONDS = 5 * 60;
-const AUTO_UPDATE_DELAY_SECONDS = 1.5;
+const QUOTA_REFRESH_SECONDS = helpers.QUOTA_REFRESH_INTERVAL_MS / 1000;
 const CODE_MODE_FOOTER =
     "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).";
 const FORWARD_FOOTER =
@@ -101,35 +100,32 @@ module.exports = plugin.defineWindow((ctx) => {
         return helpers.unwrapRpcPayload(method, response);
     }
 
-    function parseStatusResponse(raw) {
-        const record = helpers.isRecord(raw) ? raw : {};
-        const summary = typeof record.summary === "string" ? record.summary.trim() : "";
-        const markdown = typeof record.markdown === "string" && record.markdown.trim() !== "" ? record.markdown : undefined;
-        const block = helpers.parseBlockState(record.block);
-        const result = { summary: summary !== "" ? summary : "No Antigravity status summary returned." };
-        if (markdown !== undefined) result.markdown = markdown;
-        if (block !== undefined) result.block = block;
-        return result;
-    }
-
+    /** Applies a status or `state_changed` block through the shared block/alert transition. */
     function applyBlock(block) {
-        if (!block) return;
-        state.block = block;
-        if (block.kind === "none") {
-            state.alert = "";
-        } else if (typeof block.message === "string" && block.message !== "") {
-            state.alert = block.message;
-        }
+        if (!block) return undefined;
+        const next = helpers.nextBlockAlertState(
+            { block: state.block, alert: state.alert },
+            { kind: "state_changed", block: block },
+            System.Now(),
+        );
+        state.block = next.block;
+        state.alert = next.alert;
         fire();
+        return next;
     }
 
     function applyQuota(sessionId, entries, text, updatedAt) {
+        const cleared = helpers.nextBlockAlertState(
+            { block: state.block, alert: state.alert },
+            { kind: "quota_updated" },
+            System.Now(),
+        );
+        state.block = cleared.block;
+        state.alert = cleared.alert;
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
         state.quotaText = text;
         state.quotaUpdatedAt = updatedAt;
-        state.block = { kind: "none" };
-        state.alert = "";
         fire();
     }
 
@@ -259,7 +255,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (verbose) input.verbose = true;
         const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
         try {
-            const result = parseStatusResponse(await callAgyRpc("status", input, sessionDirectory(session)));
+            const result = helpers.parseStatusResponse(await callAgyRpc("status", input, sessionDirectory(session)));
             if (disposed) return;
             if (result.block) applyBlock(result.block);
             const markdown = result.markdown !== undefined ? result.markdown : result.summary;
@@ -275,14 +271,11 @@ module.exports = plugin.defineWindow((ctx) => {
         state.quotaLoading = true;
         fire();
         try {
-            const raw = await callAgyRpc("quota", {}, sessionDirectory(session));
+            const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
             if (disposed) return;
-            const record = helpers.isRecord(raw) ? raw : {};
-            const entries = helpers.parseQuotaEntries(record.entries);
-            const text = typeof record.text === "string" ? record.text : "";
             const now = System.Now();
-            applyQuota(session ? session.id : "", entries, text, now);
-            Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(entries, text, now) });
+            applyQuota(session ? session.id : "", res.entries, res.text, now);
+            Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
         } catch (err) {
             if (disposed) return;
             applyBlock(helpers.extractRpcError(err));
@@ -300,12 +293,9 @@ module.exports = plugin.defineWindow((ctx) => {
         state.quotaSessionId = session.id;
         fire();
         try {
-            const raw = await callAgyRpc("quota", {}, sessionDirectory(session));
+            const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
             if (disposed) return;
-            const record = helpers.isRecord(raw) ? raw : {};
-            const entries = helpers.parseQuotaEntries(record.entries);
-            const text = typeof record.text === "string" ? record.text : "";
-            applyQuota(session.id, entries, text, System.Now());
+            applyQuota(session.id, res.entries, res.text, System.Now());
         } catch (err) {
             if (disposed) return;
             const block = helpers.extractRpcError(err);
@@ -340,11 +330,6 @@ module.exports = plugin.defineWindow((ctx) => {
             if (disposed) return;
             Toast.Error("Antigravity: Refresh ACP session", helpers.formatRpcError(err));
         }
-    }
-
-    function setUpdateStatus(status) {
-        state.updateStatus = status;
-        fire();
     }
 
     function syncAutoCheckPref(snapshot) {
@@ -394,109 +379,125 @@ module.exports = plugin.defineWindow((ctx) => {
         return helpers.extractPluginList(helpers.isRecord(response.json) ? response.json : undefined);
     }
 
+    /** Runs one install request through the shared update adapter hooks. */
     async function installPluginUpdate(target) {
-        if (disposed || state.updateStatus === "updating") return;
-        setUpdateStatus("updating");
-        const loadingToast = Toast.Show({
-            title: "Updating opencode-agy-client",
-            description: "Downloading and installing update...",
-            variant: "loading",
-            persistent: true,
-        });
+        if (disposed || !target || state.updateStatus === "updating") return;
+        const adapter = updateFlowAdapter();
+        adapter.setStatus("updating");
+        const stopUpdating = adapter.showUpdating();
         try {
-            const directory = sessionDirectory(routedSession());
-            await requestPlugin("/api/plugin/update" + pluginLocation(directory), { targets: [target] }, "The update did not install. Check the server's plugin list and try again.");
+            await adapter.updatePlugin(target);
             if (disposed) return;
-            state.updateAvailable = false;
-            Toast.Success(
-                "Antigravity Updated",
-                "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
-            );
+            adapter.setUpdateAvailable(false);
+            adapter.showUpdated();
         } catch (err) {
-            if (!disposed) Toast.Error("Antigravity Updates", helpers.formatRpcError(err));
+            if (!disposed) adapter.showError(helpers.formatRpcError(err));
         } finally {
-            loadingToast.Dismiss();
-            setUpdateStatus("idle");
+            stopUpdating();
+            adapter.setStatus("idle");
         }
     }
 
-    async function performUpdateCheck(manual) {
+    /** Adapts the shared update flow to Rune's toast, dialog, and `Server.RequestAsync` surfaces. */
+    function updateFlowAdapter() {
         const directory = sessionDirectory(routedSession());
-        const listed = await requestPlugin("/api/plugin" + pluginLocation(directory), undefined, "The server's plugin list could not be loaded.");
-        if (disposed) return;
-        const install = helpers.findAgyPluginInfo(listed);
-        if (install.kind === "not_found") {
-            if (manual) Toast.Info("Antigravity Updates", "opencode-agy-client was not found in the server's plugin list.");
-            return;
-        }
-        if (install.kind === "local") {
-            if (manual) Toast.Info("Antigravity Updates", helpers.formatLocalInstallMessage(install.path));
-            return;
-        }
-        if (install.kind !== "package") {
-            if (manual) {
-                Toast.Info(
-                    "Antigravity Updates",
-                    "opencode-agy-client is installed from " + (install.sourceType || "another source") + "; manage updates for that source.",
-                );
-            }
-            return;
-        }
-
-        const checked = await requestPlugin("/api/plugin/check" + pluginLocation(directory), { target: install.target }, "The server could not check for plugin updates.");
-        if (disposed) return;
-        const checkedInfo = helpers.findAgyPluginInfo(checked);
-        const current = checkedInfo.kind === "package" ? checkedInfo : install;
-        state.updateAvailable = current.outdated === true;
-        fire();
-        recordLastCheckedAt(System.Now());
-
-        if (current.outdated !== true) {
-            if (manual) Toast.Info("Antigravity Updates", helpers.formatUpToDateMessage(current.version));
-            return;
-        }
-
-        if (!manual) {
-            Toast.Show({
-                title: "Antigravity Update Available",
-                description: helpers.formatUpdateAvailableMessage(current.version),
-                variant: "default",
-                duration: 10,
-                actions: [
-                    {
-                        label: "Install update",
-                        variant: "primary",
-                        run: () => {
-                            void installPluginUpdate(current.target);
+        return {
+            isAborted: () => disposed,
+            getStatus: () => state.updateStatus,
+            setStatus: (status) => {
+                state.updateStatus = status;
+                fire();
+            },
+            setUpdateAvailable: (available) => {
+                state.updateAvailable = available === true;
+                fire();
+            },
+            listPlugins: () =>
+                requestPlugin(
+                    "/api/plugin" + pluginLocation(directory),
+                    undefined,
+                    "The server's plugin list could not be loaded.",
+                ),
+            checkPlugin: (target) =>
+                requestPlugin(
+                    "/api/plugin/check" + pluginLocation(directory),
+                    { target: target },
+                    "The server could not check for plugin updates.",
+                ),
+            updatePlugin: (target) =>
+                requestPlugin(
+                    "/api/plugin/update" + pluginLocation(directory),
+                    { targets: [target] },
+                    "The update did not install. Check the server's plugin list and try again.",
+                ),
+            recordLastCheckedAt: () => {
+                recordLastCheckedAt(System.Now());
+            },
+            showInfo: (message) => {
+                Toast.Info("Antigravity Updates", message);
+            },
+            showAutoUpdateAvailable: (version, install) => {
+                Toast.Show({
+                    title: "Antigravity Update Available",
+                    description: helpers.formatUpdateAvailableMessage(version),
+                    variant: "default",
+                    duration: 10,
+                    actions: [
+                        {
+                            label: "Install update",
+                            variant: "primary",
+                            run: () => {
+                                if (install) void installPluginUpdate(install.target);
+                            },
                         },
-                    },
-                ],
-            });
-            return;
-        }
-
-        const confirmed = await Dialog.ConfirmAsync({
-            title: "Antigravity Update Available",
-            body:
-                helpers.formatUpdateAvailableMessage(current.version) +
-                " OpenCode will download the update and reload the plugin.",
-            confirmLabel: "Install update",
-            cancelLabel: "Later",
-        });
-        if (!confirmed || disposed) return;
-
-        await installPluginUpdate(current.target);
+                    ],
+                });
+            },
+            confirmInstall: (version) =>
+                Dialog.ConfirmAsync({
+                    title: "Antigravity Update Available",
+                    body:
+                        helpers.formatUpdateAvailableMessage(version) +
+                        " OpenCode will download the update and reload the plugin.",
+                    confirmLabel: "Install update",
+                    cancelLabel: "Later",
+                }),
+            showUpdating: () => {
+                const loadingToast = Toast.Show({
+                    title: "Updating opencode-agy-client",
+                    description: "Downloading and installing update...",
+                    variant: "loading",
+                    persistent: true,
+                });
+                return () => loadingToast.Dismiss();
+            },
+            showUpdated: () => {
+                Toast.Success(
+                    "Antigravity Updated",
+                    "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
+                );
+            },
+            showError: (message) => {
+                Toast.Error("Antigravity Updates", message);
+            },
+            describeUnavailableInstall: (install) => {
+                if (install.kind === "local") return helpers.formatLocalInstallMessage(install.path);
+                if (install.kind === "other") {
+                    return (
+                        "opencode-agy-client is installed from " +
+                        (install.sourceType || "another source") +
+                        "; manage updates for that source."
+                    );
+                }
+                return "opencode-agy-client was not found in the server's plugin list.";
+            },
+            reportAutoCheckErrors: true,
+        };
     }
 
     async function runCheckForUpdates(manual) {
-        if (disposed || state.updateStatus !== "idle") return;
-        setUpdateStatus("checking");
-        try {
-            await performUpdateCheck(manual);
-        } catch (err) {
-            if (!disposed) Toast.Error("Antigravity Updates", helpers.formatRpcError(err));
-        }
-        setUpdateStatus("idle");
+        if (disposed) return;
+        await helpers.runAgyUpdateFlow(updateFlowAdapter(), { manual: manual });
     }
 
     async function toggleAutoUpdateCheck() {
@@ -1257,61 +1258,25 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    const COMMAND_ROWS = [
-        {
-            id: "status",
-            title: "Antigravity: Show status",
-            description: "Show Antigravity ACP bridge and session status",
-            keywords: "antigravity agy acp status",
-            run: () => runStatus(false),
-        },
-        {
-            id: "status.verbose",
-            title: "Antigravity: Show verbose status",
-            description: "Show detailed Antigravity ACP diagnostics and session state",
-            keywords: "antigravity agy acp status verbose diagnostics",
-            run: () => runStatus(true),
-        },
-        {
-            id: "quota",
-            title: "Antigravity: Show quota",
-            description: "Fetch and display remaining Antigravity model quota",
-            keywords: "antigravity agy quota usage limits",
-            run: () => runQuota(),
-        },
-        {
-            id: "refresh",
-            title: "Antigravity: Refresh ACP session",
-            description: "Drop the active Antigravity ACP process while preserving OpenCode chat history",
-            keywords: "antigravity agy acp refresh reset restart",
-            run: () => runRefresh(),
-        },
-        {
-            id: "update.check",
-            title: "Antigravity: Check for updates",
-            description: "Check for opencode-agy-client updates and install if available",
-            keywords: "antigravity agy update upgrade version check",
-            run: () => runCheckForUpdates(true),
-        },
-        {
-            id: "update.auto",
-            title: "Antigravity: Toggle automatic update checks",
-            description: "Toggle automatic 24-hour update checks for opencode-agy-client",
-            keywords: "antigravity agy update auto check toggle",
-            run: () => toggleAutoUpdateCheck(),
-        },
-    ];
+    const COMMAND_RUNNERS = {
+        status: () => runStatus(false),
+        "status.verbose": () => runStatus(true),
+        quota: () => runQuota(),
+        refresh: () => runRefresh(),
+        "update.check": () => runCheckForUpdates(true),
+        "update.auto": () => toggleAutoUpdateCheck(),
+    };
 
-    for (let i = 0; i < COMMAND_ROWS.length; i += 1) {
-        const row = COMMAND_ROWS[i];
+    for (let i = 0; i < helpers.AGY_COMMAND_DESCRIPTORS.length; i += 1) {
+        const descriptor = helpers.AGY_COMMAND_DESCRIPTORS[i];
         ctx.AddCommand({
-            id: row.id,
-            title: row.title,
-            description: row.description,
-            keywords: row.keywords,
-            group: "Antigravity",
+            id: descriptor.id,
+            title: descriptor.title,
+            description: descriptor.description,
+            keywords: descriptor.keywords,
+            group: descriptor.group,
             enabled: () => isCommandsEnabled(),
-            run: row.run,
+            run: COMMAND_RUNNERS[descriptor.id],
         });
     }
 
@@ -1415,66 +1380,65 @@ module.exports = plugin.defineWindow((ctx) => {
         render: renderQuotaDialog,
     });
 
-    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.settingsChanged).Connect((event) => {
-        if (disposed) return;
-        const parsed = helpers.parseSettingsChangedEvent(event.data);
-        if (!parsed) return;
-        applySnapshot(parsed);
-        fire();
-    });
+    /** Adapts `Server.OnEvent(...).Connect(...)` to the shared `{ on }` RPC event source. */
+    function rpcEventSource() {
+        return {
+            on: (type, handler) => {
+                const connection = Server.OnEvent(type).Connect((event) => handler(event));
+                return () => {
+                    const disconnect = connection && connection.Disconnect;
+                    if (typeof disconnect === "function") disconnect.call(connection);
+                };
+            },
+        };
+    }
 
-    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.quotaUpdated).Connect((event) => {
-        if (disposed) return;
-        const payload = helpers.isRecord(event.data) ? event.data : undefined;
-        if (!payload || !Array.isArray(payload.entries)) return;
-        const updatedAt =
-            typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
-                ? payload.updatedAt
-                : System.Now();
-        applyQuota(
-            state.quotaSessionId,
-            helpers.parseQuotaEntries(payload.entries),
-            typeof payload.text === "string" ? payload.text : "",
-            updatedAt,
-        );
-    });
-
-    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.stateChanged).Connect((event) => {
-        if (disposed) return;
-        const now = System.Now();
-        const nextBlock = helpers.parseBlockState(event.data);
-        if (!nextBlock) return;
-        const prevBlock = state.block;
-        applyBlock(nextBlock);
-        const notice = helpers.formatBlockTransitionNotice(prevBlock, nextBlock, now);
-        if (!notice) return;
-        if (notice.transition === "blocked") {
-            if (nextBlock.kind === "tos_disabled") Toast.Error(notice.title, notice.message);
-            else Toast.Info(notice.title, notice.message);
-            return;
-        }
-        Toast.Success(notice.title, notice.message);
-        void refreshQuota(true);
-    });
-
-    Server.OnEvent(helpers.AGY_RPC_EVENT_TYPES.sessionReset).Connect((event) => {
-        if (disposed) return;
-        const payload = helpers.isRecord(event.data) ? event.data : {};
-        const resetSessionId = typeof payload.sessionID === "string" ? payload.sessionID.trim() : "";
-        const session = routedSession();
-        const routedId = session ? session.id : "";
-        const targetsRouted = resetSessionId === "" || resetSessionId === routedId;
-        const targetsCached = resetSessionId !== "" && resetSessionId === state.quotaSessionId;
-        if (!targetsRouted && !targetsCached) return;
-        const blocked = helpers.isBlockActive(state.block, System.Now());
-        state.quotaEntries = [];
-        state.quotaText = "";
-        state.quotaUpdatedAt = 0;
-        state.quotaLoading = false;
-        if (!blocked) state.alert = "";
-        fire();
-        Toast.Info("Antigravity", "ACP session reset.");
-        if (session && targetsRouted && !blocked) void refreshQuota(true);
+    const stopRpcEvents = helpers.subscribeAgyRpcEvents(rpcEventSource(), {
+        onSettingsChanged: (event) => {
+            if (disposed) return;
+            applySnapshot(event);
+            fire();
+        },
+        onQuotaUpdated: (payload) => {
+            if (disposed) return;
+            applyQuota(state.quotaSessionId, payload.entries, payload.text, payload.updatedAt);
+        },
+        onStateChanged: (nextBlock) => {
+            if (disposed) return;
+            const next = applyBlock(nextBlock);
+            const notice = next ? next.notice : undefined;
+            if (!notice) return;
+            if (notice.transition === "blocked") {
+                if (nextBlock.kind === "tos_disabled") Toast.Error(notice.title, notice.message);
+                else Toast.Info(notice.title, notice.message);
+                return;
+            }
+            Toast.Success(notice.title, notice.message);
+            void refreshQuota(true);
+        },
+        onSessionReset: (payload) => {
+            if (disposed) return;
+            const resetSessionId = typeof payload.sessionID === "string" ? payload.sessionID : "";
+            const session = routedSession();
+            const routedId = session ? session.id : "";
+            const targetsRouted = resetSessionId === "" || resetSessionId === routedId;
+            const targetsCached = resetSessionId !== "" && resetSessionId === state.quotaSessionId;
+            if (!targetsRouted && !targetsCached) return;
+            const cleared = helpers.nextBlockAlertState(
+                { block: state.block, alert: state.alert },
+                { kind: "session_reset" },
+                System.Now(),
+            );
+            state.block = cleared.block;
+            state.alert = cleared.alert;
+            state.quotaEntries = [];
+            state.quotaText = "";
+            state.quotaUpdatedAt = 0;
+            state.quotaLoading = false;
+            fire();
+            Toast.Info("Antigravity", "ACP session reset.");
+            if (session && targetsRouted && !cleared.wasBlocked) void refreshQuota(true);
+        },
     });
 
     Server.Connected.Connect((connected) => {
@@ -1508,23 +1472,42 @@ module.exports = plugin.defineWindow((ctx) => {
         }),
     );
 
-    trackTask(
-        task.delay(AUTO_UPDATE_DELAY_SECONDS, () => {
-            if (disposed) return;
-            const prefs = updatePrefs.Get();
-            const effectivePrefs = state.snapshot
-                ? {
-                      autoCheck: state.snapshot.effective.updates.autoCheck !== false,
-                      lastCheckedAt: prefs ? prefs.lastCheckedAt : 0,
-                  }
-                : prefs;
-            if (!helpers.shouldRunAutoUpdateCheck(effectivePrefs, System.Now(), helpers.UPDATE_CHECK_INTERVAL_MS)) return;
-            void runCheckForUpdates(false);
-        }),
+    const cancelAutoUpdateCheck = helpers.scheduleAutoUpdateCheck(
+        {
+            shouldCheck: () => {
+                const prefs = updatePrefs.Get();
+                const effectivePrefs = state.snapshot
+                    ? {
+                          autoCheck: state.snapshot.effective.updates.autoCheck !== false,
+                          lastCheckedAt: prefs ? prefs.lastCheckedAt : 0,
+                      }
+                    : prefs;
+                return helpers.shouldRunAutoUpdateCheck(
+                    effectivePrefs,
+                    System.Now(),
+                    helpers.UPDATE_CHECK_INTERVAL_MS,
+                );
+            },
+            run: () => {
+                void runCheckForUpdates(false);
+            },
+            isDisposed: () => disposed,
+        },
+        {
+            delayMs: helpers.AUTO_UPDATE_DELAY_MS,
+            schedule: (run, delayMs) => {
+                const handle = task.delay(delayMs / 1000, run);
+                return () => {
+                    if (handle && typeof handle.cancel === "function") handle.cancel();
+                };
+            },
+        },
     );
 
     ctx.Disposing.Connect(() => {
         disposed = true;
+        cancelAutoUpdateCheck();
+        stopRpcEvents();
         for (let i = 0; i < tasks.length; i += 1) tasks[i].cancel();
         tasks.length = 0;
     });

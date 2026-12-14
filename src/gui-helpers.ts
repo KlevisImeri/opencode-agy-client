@@ -22,16 +22,24 @@ import {
   type AgyQuotaIndicatorSetting,
 } from "./rpc.js";
 import {
+  AGY_COMMAND_DESCRIPTORS,
+  AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  buildMcpServerRowEntries,
   formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
   formatSidebarAlert,
-  parseBlockState,
-  parseQuotaEntries,
+  isRecord,
+  normalizeQuotaEntries,
+  parseQuotaResponse,
+  parseStatusResponse,
   quotaLevel,
   resolveActiveBlockForBadge,
+  resolveQuotaBridgePortState,
+  resolveQuotaBridgeTokenState,
   type AgyBlockState,
+  type AgyStatusResponse,
   type QuotaBadgeLevel,
   type QuotaBadgeView,
   type QuotaEntryLike,
@@ -39,7 +47,13 @@ import {
   type ServerConnectedSource,
 } from "./tui-helpers.js";
 
+export { AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, parseQuotaResponse, parseStatusResponse };
+export type { AgyCommandDescriptor, AgyCommandSection } from "./tui-helpers.js";
+
 export const GUI_PROVIDER_ID = "agy-client";
+
+export type GuiStatusResponse = AgyStatusResponse;
+export type GuiQuotaResponse = ReturnType<typeof parseQuotaResponse>;
 
 export type GuiServerDataLike = RpcEventStreamSource & ServerConnectedSource;
 
@@ -104,45 +118,6 @@ export interface GuiComposerPillInput {
   readonly updateAvailable?: boolean;
   readonly nowMs?: number;
   readonly actions: GuiComposerPillActions;
-}
-
-export interface GuiStatusResponse {
-  readonly summary: string;
-  readonly markdown?: string;
-  readonly block?: AgyBlockState;
-}
-
-export interface GuiQuotaResponse {
-  readonly text: string;
-  readonly entries: readonly QuotaEntryLike[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Validates an `AgyRpc.status` reply into summary, optional Markdown, and optional block state.
- * JSON-Schema RPC methods type their output as `unknown`, so this is the decoding boundary.
- */
-export function parseStatusResponse(raw: unknown): GuiStatusResponse {
-  const record = isRecord(raw) ? raw : {};
-  const summary = typeof record.summary === "string" ? record.summary.trim() : "";
-  const markdown = typeof record.markdown === "string" && record.markdown.trim() ? record.markdown : undefined;
-  const block = parseBlockState(record.block);
-  return {
-    summary: summary || "No Antigravity status summary returned.",
-    ...(markdown !== undefined ? { markdown } : {}),
-    ...(block !== undefined ? { block } : {}),
-  };
-}
-
-/** Validates an `AgyRpc.quota` reply into typed text and quota entries. */
-export function parseQuotaResponse(raw: unknown): GuiQuotaResponse {
-  const record = isRecord(raw) ? raw : {};
-  const text = typeof record.text === "string" ? record.text : "";
-  const entries = parseQuotaEntries(record.entries);
-  return { text, entries };
 }
 
 /** Resolves the workspace directory for a mounted GUI session, preferring live `location.directory`. */
@@ -401,25 +376,16 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
       ]
     : [];
 
-  const bucketRows: ComposerPillRow[] = Array.isArray(input.entries)
-    ? input.entries.flatMap((entry, i): ComposerPillRow[] => {
-        if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
-          return [];
-        }
-        const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
-        const level = quotaLevel(pct);
-        const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
-        return [
-          {
-            id: `bucket-${i}`,
-            label: bucketLabel,
-            icon: quotaLevelToPillIcon(level),
-            tone: quotaLevelToPillTone(level),
-            detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`,
-          },
-        ];
-      })
-    : [];
+  const bucketRows: ComposerPillRow[] = normalizeQuotaEntries(input.entries).map((item) => {
+    const level = quotaLevel(item.pct);
+    return {
+      id: `bucket-${item.index}`,
+      label: item.label,
+      icon: quotaLevelToPillIcon(level),
+      tone: quotaLevelToPillTone(level),
+      detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`,
+    };
+  });
 
   const rows: ComposerPillRow[] = [
     ...alertRows,
@@ -630,42 +596,18 @@ export function buildMcpServerRows(
   deny: readonly string[],
   scope: "codeMode" | "mcpForward",
 ): GuiMcpServerRowModel[] {
-  const allowSet = new Set(allow);
-  const denySet = new Set(deny);
-  const seen = new Set<string>();
-  const rows: GuiMcpServerRowModel[] = [];
-
-  for (const server of availableServers) {
-    const name = server.name.trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    const mode: McpServerAccessMode = denySet.has(name) ? "deny" : allowSet.has(name) ? "allow" : "default";
-    const eligible = scope === "codeMode" ? server.codeModeEligible : server.forwardEligible;
-    rows.push({
-      name,
+  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((entry) => {
+    const mode: McpServerAccessMode = entry.deny ? "deny" : entry.allow ? "allow" : "default";
+    return {
+      name: entry.name,
       mode,
-      available: true,
-      eligible,
-      description: describeAvailableMcpServer(server, scope),
-    });
-  }
-
-  const extraNames = [...new Set([...allow, ...deny])].filter((name) => name.trim() !== "" && !seen.has(name.trim()));
-  for (const rawName of extraNames) {
-    const name = rawName.trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    const mode: McpServerAccessMode = denySet.has(name) ? "deny" : "allow";
-    rows.push({
-      name,
-      mode,
-      available: false,
-      eligible: false,
-      description: `Configured in ${mode} list (not currently in OpenCode MCP config)`,
-    });
-  }
-
-  return rows;
+      available: entry.available,
+      eligible: entry.eligible,
+      description: entry.server
+        ? describeAvailableMcpServer(entry.server, scope)
+        : `Configured in ${mode} list (not currently in OpenCode MCP config)`,
+    };
+  });
 }
 
 /** Computes updated deduplicated `allow` and `deny` arrays after changing one server's mode. */
@@ -687,11 +629,12 @@ export function applyMcpServerMode(
 
 /** Formats the masked token status description without ever exposing a raw secret. */
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
+  const state = resolveQuotaBridgeTokenState(tokenInfo);
   const maskedText = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
-  if (tokenInfo.readOnly) {
+  if (state.kind === "env") {
     return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${maskedText}. Read-only; unset the environment variable to manage the token here.`;
   }
-  if (tokenInfo.configured && tokenInfo.source === "storage") {
+  if (state.kind === "stored" && tokenInfo.configured) {
     return `Saved token${maskedText}. Enter a new token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) to replace it, or clear it below.`;
   }
   return `No fixed token set (using a temporary per-session token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
@@ -700,11 +643,12 @@ export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeToken
 /** Formats Quota Bridge port metadata for Desktop Settings. `0` means an automatic localhost port. */
 export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
   const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (OS-assigned)";
-  if (portInfo.readOnly) {
-    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
+  switch (resolveQuotaBridgePortState(portInfo)) {
+    case "env":
+      return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
+    case "stored":
+      return `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
+    default:
+      return "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
   }
-  if (portInfo.source === "storage") {
-    return `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`;
-  }
-  return "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
 }

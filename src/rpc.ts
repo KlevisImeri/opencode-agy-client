@@ -1,7 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc";
 import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID } from "./rpc-events.js";
 
-export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID };
+export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
 export type AgyBlockKind = "cooldown" | "tos_disabled" | "none";
 

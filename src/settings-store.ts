@@ -26,7 +26,7 @@ import type {
   AgySettingsSection,
   AgyUpdateSettingsInput,
 } from "./rpc.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./tui-helpers.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
 export const SETTINGS_STORAGE_KEY = "opencode-agy-client:settings:v1";
 export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migrated:v1";

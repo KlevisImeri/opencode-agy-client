@@ -899,13 +899,6 @@ export default Plugin.define({
         quota: async (_input: any, rpcContext: any) => {
           const result = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
           if (!result.ok) {
-            if (result.blocked) {
-              return rpcContext.error("quota_failed", result.message, {
-                message: result.message,
-                kind: result.block.kind,
-                ...(result.block.untilMs !== undefined ? { untilMs: result.block.untilMs } : {}),
-              });
-            }
             return rpcContext.error("quota_failed", result.message, {
               message: result.message,
               kind: result.block.kind,

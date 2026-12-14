@@ -24,11 +24,15 @@ import {
   type GuiComposerPillInput,
 } from "./gui-helpers.js";
 import {
+  AGY_COMMAND_DESCRIPTORS,
   AGY_PLUGIN_ID,
+  AUTO_UPDATE_DELAY_MS,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
   extractBlockStateFromRpcError,
+  extractPluginList,
   findAgyPluginInstall,
   formatBlockTransitionNotice,
   formatCompactCooldown,
@@ -40,15 +44,22 @@ import {
   formatUpdateAvailableMessage,
   isBlockActive,
   isRecord,
+  nextBlockAlertState,
   normalizeSingleLine,
   parseBlockState,
   parseQuotaEntries,
+  parseQuotaResponse,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  parseStatusResponse,
   quotaLevel,
+  runAgyUpdateFlow,
+  scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck,
+  subscribeAgyRpcEvents,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
+  type AgyPluginInstallInfo,
 } from "./tui-helpers.js";
 import { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
 
@@ -60,6 +71,7 @@ export const SETTINGS_CHANGED_EVENT = AGY_RPC_EVENT_TYPES.settingsChanged;
 export const SESSION_RESET_EVENT = AGY_RPC_EVENT_TYPES.sessionReset;
 
 export { AGY_PLUGIN_ID, AGY_RPC_EVENT_TYPES, AGY_SETTINGS_PAGE_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, UPDATE_CHECK_INTERVAL_MS };
+export { AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_DELAY_MS, QUOTA_REFRESH_INTERVAL_MS };
 export { AUTH_METHOD_SELECT_OPTIONS as AUTH_METHOD_OPTIONS, MCP_ACCESS_SELECT_OPTIONS };
 export { TUI_QUOTA_INDICATOR_SELECT_OPTIONS as TUI_QUOTA_INDICATOR_OPTIONS };
 export { formatQuotaBridgeTokenDescription as describeQuotaBridgeToken };
@@ -71,6 +83,7 @@ export {
   buildMcpServerRows,
   countSettingsOverrides,
   describeAvailableMcpServer,
+  extractPluginList,
   formatBlockTransitionNotice,
   formatLocalInstallMessage,
   formatQuotaDialogMessage,
@@ -80,17 +93,38 @@ export {
   formatUpdateAvailableMessage,
   isBlockActive,
   isRecord,
+  nextBlockAlertState,
   normalizeSingleLine,
   parseBlockState,
   parseQuotaEntries,
+  parseQuotaResponse,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  parseStatusResponse,
   quotaIndicatorToSelectValue,
   quotaLevel,
+  runAgyUpdateFlow,
+  scheduleAutoUpdateCheck,
   selectValueToQuotaIndicator,
   shouldRunAutoUpdateCheck,
+  subscribeAgyRpcEvents,
   validateQuotaBridgePortInput,
 };
+
+/** Resolves how opencode-agy-client is installed from a Rune plugin-list response. */
+export function findAgyPluginInfo(
+  plugins: unknown,
+): AgyPluginInstallInfo | { readonly kind: "package"; readonly updating?: true } {
+  const install = findAgyPluginInstall(plugins);
+  if (install.kind !== "package") return install;
+  return {
+    kind: "package",
+    target: install.target,
+    ...(install.version !== undefined ? { version: install.version } : {}),
+    outdated: install.outdated,
+    ...(install.updating ? { updating: true as const } : {}),
+  };
+}
 
 /** Validates a token typed into the Rune editor, including non-string host input. */
 export function validateQuotaBridgeToken(
@@ -144,45 +178,6 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
   if (data !== undefined) error.data = data;
   if (typeof response.status === "number") error.status = response.status;
   throw error;
-}
-
-type PluginEntryLike = Record<string, unknown>;
-
-/** Unwraps `/api/plugin` list responses, including the nested `{ data: { data } }` shape. */
-export function extractPluginList(plugins: unknown): PluginEntryLike[] {
-  let current: unknown = plugins;
-  for (let depth = 0; depth < 3; depth += 1) {
-    if (Array.isArray(current)) return current.filter(isRecord);
-    if (!isRecord(current)) return [];
-    if (Array.isArray(current.data)) return current.data.filter(isRecord);
-    current = current.data;
-  }
-  return [];
-}
-
-type RunePluginInstallInfo =
-  | {
-      readonly kind: "package";
-      readonly target: string;
-      readonly version?: string;
-      readonly outdated: boolean;
-      readonly updating?: true;
-    }
-  | { readonly kind: "local"; readonly path?: string }
-  | { readonly kind: "other"; readonly sourceType?: string }
-  | { readonly kind: "not_found" };
-
-/** Resolves how opencode-agy-client is installed from a Rune plugin-list response. */
-export function findAgyPluginInfo(plugins: unknown): RunePluginInstallInfo {
-  const install = findAgyPluginInstall(extractPluginList(plugins));
-  if (install.kind !== "package") return install;
-  return {
-    kind: "package",
-    target: install.target,
-    ...(install.version !== undefined ? { version: install.version } : {}),
-    outdated: install.outdated,
-    ...(install.updating ? { updating: true } : {}),
-  };
 }
 
 const PILL_ACTION_IDS: Record<string, string> = {

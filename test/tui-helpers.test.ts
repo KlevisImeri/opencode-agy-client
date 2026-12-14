@@ -3,7 +3,9 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
 import {
+  AGY_COMMAND_DESCRIPTORS,
   AUTH_METHOD_OPTIONS,
+  AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
@@ -39,6 +41,7 @@ import {
   isBlockActive,
   isSettingsCommandReachable,
   moveSelectableIndex,
+  nextBlockAlertState,
   parseBlockState,
   parseQuotaUpdatedEventData,
   parseSessionResetEvent,
@@ -386,6 +389,37 @@ describe("structured RPC events and block state helpers", () => {
     expect(sidebarExpired?.rows).toHaveLength(1);
   });
 
+  test("nextBlockAlertState keeps an active latch across session_reset and clears it on quota pushes", () => {
+    const now = 1_700_000_000_000;
+    const tos = { kind: "tos_disabled" as const, message: "Account disabled for a Terms of Service violation" };
+    const reset = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "session_reset" }, now);
+    expect(reset.block).toEqual(tos);
+    expect(reset.alert).toBe(tos.message);
+    expect(reset.wasBlocked).toBe(true);
+    expect(reset.isBlocked).toBe(true);
+    expect(reset.resumed).toBe(false);
+    expect(reset.notice).toBeUndefined();
+
+    const cooldown = { kind: "cooldown" as const, untilMs: now + 60_000, message: "cooldown" };
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
+    );
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now + 120_000)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", isBlocked: false }),
+    );
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "quota_updated" }, now)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", resumed: true }),
+    );
+
+    const cleared = nextBlockAlertState(
+      { block: cooldown, alert: "cooldown" },
+      { kind: "state_changed", block: { kind: "none" } },
+      now,
+    );
+    expect(cleared.resumed).toBe(true);
+    expect(cleared.notice?.transition).toBe("unblocked");
+  });
+
   test("formatBlockTransitionNotice reports one notice per block transition and none when nothing changed", () => {
     const now = 1_700_000_000_000;
     const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
@@ -709,6 +743,40 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
   };
 }
 
+describe("shared command descriptors", () => {
+  test("keep the six palette ids, titles, sections, and the live auto-update titles", () => {
+    expect(AGY_COMMAND_DESCRIPTORS.map((descriptor) => descriptor.id)).toEqual([
+      "status",
+      "status.verbose",
+      "quota",
+      "refresh",
+      "update.check",
+      "update.auto",
+    ]);
+    expect(AGY_COMMAND_DESCRIPTORS.map((descriptor) => descriptor.section)).toEqual([
+      "session",
+      "session",
+      "model",
+      "session",
+      "general",
+      "general",
+    ]);
+    expect(AGY_COMMAND_DESCRIPTORS.every((descriptor) => descriptor.group === "Antigravity")).toBe(true);
+    expect(AGY_COMMAND_DESCRIPTORS.map((descriptor) => descriptor.title)).toEqual([
+      "Antigravity: Show status",
+      "Antigravity: Show verbose status",
+      "Antigravity: Show quota",
+      "Antigravity: Refresh ACP session",
+      "Antigravity: Check for updates",
+      "Antigravity: Toggle automatic update checks",
+    ]);
+    expect(AUTO_UPDATE_COMMAND_TITLES).toEqual({
+      on: "Antigravity: Automatic update checks (On)",
+      off: "Antigravity: Automatic update checks (Off)",
+    });
+  });
+});
+
 describe("formatDialogCloseTitle", () => {
   test("names the closed dialog in the keymap close command", () => {
     expect(formatDialogCloseTitle("Antigravity Status")).toBe("Close antigravity status");
@@ -925,6 +993,32 @@ describe("TUI settings helpers", () => {
         data: { code: "invalid_token", message: "Token must be at least 32 characters" },
       }),
     ).toBe("Token must be at least 32 characters");
+  });
+
+  test("parseSettingsSnapshot defaults mcpForward.enabled to the built-in default when the section is absent", () => {
+    const raw = {
+      effective: {
+        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+        gui: { quotaPill: true, commands: true },
+        updates: { autoCheck: true },
+        codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
+        skills: true,
+        worktrees: true,
+        quotaBridge: { enabled: true, port: 0 },
+        authMethod: "",
+      },
+      overrides: {},
+      quotaBridgeToken: { configured: false, source: "none", readOnly: false },
+      quotaBridgePort: { port: 0, source: "default", readOnly: false },
+      availableMcpServers: [],
+      updatedAt: 1,
+    };
+
+    expect(parseSettingsSnapshot(raw)?.effective.mcpForward.enabled).toBe(true);
+    expect(
+      parseSettingsSnapshot({ ...raw, effective: { ...raw.effective, mcpForward: { enabled: false } } })?.effective
+        .mcpForward.enabled,
+    ).toBe(false);
   });
 
   test("parseSettingsChangedEvent, parseSettingsSnapshot, and subscribeAgyRpcEvents route live settings_changed updates", () => {
