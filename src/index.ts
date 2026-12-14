@@ -3,165 +3,68 @@ import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
-import {
-  isValidQuotaBridgeToken,
-  parseEnvQuotaBridgePort,
-  QUOTA_BRIDGE_PORT_ENV,
-  QUOTA_BRIDGE_TOKEN_ENV,
-  startAgyQuotaBridge,
-  toQuotaV1Payload,
-  type AgyQuotaBridgeHandle,
-} from "./quota-bridge.js";
-import {
-  ACP_PROVIDER_ID,
-  defaultContextLimitForModel,
-  flagAcpToolErrors,
-  PLUGIN_ID,
-  sanitizeForAcpModel,
-  sanitizeForNonAcpModel,
-  summarizeTitleFromMessages,
-} from "./prompt-guard.js";
-import {
-  AgySessionBridge,
-  clearReloadHandoverForLocation,
-  extractOpenCodeDate,
-  extractOpenCodeInstructions,
-  isTempDirectory,
-  resolveAgentSystem,
-  writeAcpTurnContext,
-} from "./session-bridge.js";
+import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
+import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
+import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
+import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
-  AgyRpc,
-  type AgyAvailableMcpServer,
-  type AgyBlockState,
-  type AgyEffectiveSettings,
-  type AgyResetSettingsInput,
-  type AgySettingsSnapshot,
-  type AgyUpdateSettingsInput,
-} from "./rpc.js";
-import {
-  applyPatchToOverrides,
-  applyResetToOverrides,
-  areStoredOverridesEqual,
-  buildAvailableMcpServers,
-  createSettingsMutationQueue,
-  diffEffectiveSettings,
-  hasLegacyPluginOptions,
-  importLegacyPluginOptions,
-  mergeEffectiveSettings,
-  mergeImportedOverrides,
-  pruneEmptyOverrides,
-  REFRESH_REQUIRED_SETTING_KEYS,
-  resolveQuotaBridgePortState,
-  resolveQuotaBridgeTokenState,
-  sanitizeStoredOverrides,
-  SETTINGS_MIGRATED_STORAGE_KEY,
-  SETTINGS_STORAGE_KEY,
-  toBridgeCodeModeOptions,
-  toBridgeMcpForwardOptions,
-  toPublicOverrides,
-  type OverridesMutationResult,
-  type StoredSettingsOverrides,
+  applyPatchToOverrides, applyResetToOverrides, areStoredOverridesEqual, buildAvailableMcpServers, createSettingsMutationQueue,
+  diffEffectiveSettings, hasLegacyPluginOptions, importLegacyPluginOptions, mergeEffectiveSettings, mergeImportedOverrides,
+  pruneEmptyOverrides, REFRESH_REQUIRED_SETTING_KEYS, resolveQuotaBridgePortState, resolveQuotaBridgeTokenState, sanitizeStoredOverrides,
+  SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY, toBridgeCodeModeOptions, toBridgeMcpForwardOptions, toPublicOverrides,
+  type OverridesMutationResult, type StoredSettingsOverrides,
 } from "./settings-store.js";
 
 const ACP_WORKFLOW_COMMANDS = [
-  { name: "agy-goal", acpCommand: "goal", description: "Run until the specified goal is completely finished (Antigravity native /goal)." },
-  { name: "plan", acpCommand: "plan", description: "Plan carefully before executing a task (Antigravity ACP)." },
-  { name: "grill-me", acpCommand: "grill-me", description: "Interview me to align on a plan (Antigravity ACP)." },
-  { name: "browser", acpCommand: "browser", description: "Invoke Antigravity's browser agent for web tasks (Antigravity ACP)." },
-  { name: "schedule", acpCommand: "schedule", description: "Run an instruction on a recurring schedule or one-time timer (Antigravity ACP)." },
-  { name: "teamwork", acpCommand: "teamwork", description: "Invoke a team of Antigravity agents for large projects (Antigravity ACP)." },
-  { name: "learn", acpCommand: "learn", description: "Reflect on recent successes or corrections to capture reusable skills or rules (Antigravity ACP)." },
-  { name: "boost", acpCommand: "boost", description: "Run Antigravity's multi-agent workflow for complex tasks (Antigravity ACP)." },
-  { name: "swarm", acpCommand: "swarm", description: "Run parallel Antigravity agents (Preview, uses high quota; Antigravity ACP)." },
+  ["agy-goal", "goal", "Run until the specified goal is completely finished (Antigravity native /goal)."],
+  ["plan", "plan", "Plan carefully before executing a task (Antigravity ACP)."],
+  ["grill-me", "grill-me", "Interview me to align on a plan (Antigravity ACP)."],
+  ["browser", "browser", "Invoke Antigravity's browser agent for web tasks (Antigravity ACP)."],
+  ["schedule", "schedule", "Run an instruction on a recurring schedule or one-time timer (Antigravity ACP)."],
+  ["teamwork", "teamwork", "Invoke a team of Antigravity agents for large projects (Antigravity ACP)."],
+  ["learn", "learn", "Reflect on recent successes or corrections to capture reusable skills or rules (Antigravity ACP)."],
+  ["boost", "boost", "Run Antigravity's multi-agent workflow for complex tasks (Antigravity ACP)."],
+  ["swarm", "swarm", "Run parallel Antigravity agents (Preview, uses high quota; Antigravity ACP)."],
 ] as const;
 
-interface CatalogModelReference {
-  readonly cost?: unknown;
-  readonly family?: string;
-  readonly time?: { readonly released?: unknown };
-}
+const AUTH_METHODS = [
+  { id: "oauth-personal", type: "external", label: "Google login (personal, via agy)" },
+  { id: "oauth-business", type: "external", label: "Google login (Enterprise / Workspace, via agy)" },
+  { type: "key", label: "Gemini API key" },
+  { id: "agent-platform", type: "external", label: "Vertex AI / Agent Platform (Application Default Credentials)" },
+] as const;
 
-function readCatalogEntry(models: unknown, key: string): CatalogModelReference | undefined {
+interface CatalogRef { readonly cost?: unknown; readonly family?: string; readonly time?: { readonly released?: unknown }; }
+const readCatalogEntry = (models: unknown, key: string): CatalogRef | undefined => {
   if (!models || typeof models !== "object") return undefined;
-  const candidate =
-    typeof (models as { get?: unknown }).get === "function"
-      ? (models as { get(key: string): unknown }).get(key)
-      : Object.hasOwn(models, key)
-        ? (models as Record<string, unknown>)[key]
-        : undefined;
-  return candidate && typeof candidate === "object" ? (candidate as CatalogModelReference) : undefined;
-}
+  const candidate = typeof (models as { get?: unknown }).get === "function" ? (models as { get(k: string): unknown }).get(key)
+    : Object.hasOwn(models, key) ? (models as Record<string, unknown>)[key] : undefined;
+  return candidate && typeof candidate === "object" ? (candidate as CatalogRef) : undefined;
+};
+const lookupCatalogModel = (models: unknown, id: string, allowVertexDefault?: boolean) =>
+  readCatalogEntry(models, id) ?? (allowVertexDefault && !id.includes("@") ? readCatalogEntry(models, `${id}@default`) : undefined);
+const inferFamily = (m: AcpDiscoveredModel, refFamily?: string) =>
+  m.family?.trim() || refFamily?.trim() || (/flash/i.test(m.id) ? "gemini-flash" : /haiku/i.test(m.id) ? "claude-haiku" : m.id);
 
-function lookupCatalogModel(
-  models: unknown,
-  modelId: string,
-  options?: { readonly allowVertexDefault?: boolean },
-): CatalogModelReference | undefined {
-  const exact = readCatalogEntry(models, modelId);
-  if (exact) return exact;
-  if (options?.allowVertexDefault && !modelId.includes("@")) {
-    return readCatalogEntry(models, `${modelId}@default`);
-  }
-  return undefined;
-}
+const validRel = (r?: CatalogRef) => {
+  const rel = r?.time?.released;
+  return typeof rel === "number" && Number.isFinite(rel) && rel > 0 ? rel : undefined;
+};
 
-function readCatalogReleasedTime(ref?: CatalogModelReference): number | undefined {
-  const released = ref?.time?.released;
-  return typeof released === "number" && Number.isFinite(released) && released > 0 ? released : undefined;
-}
-
-function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): string {
-  if (typeof model.family === "string" && model.family.trim()) return model.family;
-  if (typeof referenceFamily === "string" && referenceFamily.trim()) return referenceFamily;
-  if (/flash/i.test(model.id)) return "gemini-flash";
-  if (/haiku/i.test(model.id)) return "claude-haiku";
-  return model.id;
-}
-
-function buildModelEntries(
-  models: readonly AcpDiscoveredModel[],
-  bridgeGeneration: string,
-  options?: {
-    readonly pricingProviderId?: "google" | "google-vertex";
-    readonly pricingModels?: unknown;
-    readonly referenceModels?: unknown;
-  },
-): any[] {
-  const allowVertexDefault = options?.pricingProviderId === "google-vertex";
+function buildModelEntries(models: readonly AcpDiscoveredModel[], gen: string, opts?: { readonly pricingProviderId?: "google" | "google-vertex"; readonly pricingModels?: unknown; readonly referenceModels?: unknown }): any[] {
+  const vertex = opts?.pricingProviderId === "google-vertex";
   return models.map((m) => {
-    const context =
-      typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0
-        ? Math.trunc(m.contextLimit)
-        : defaultContextLimitForModel(m.id);
-    const pricingRef = lookupCatalogModel(options?.pricingModels, m.id, { allowVertexDefault });
-    const referenceRef =
-      !allowVertexDefault && options?.referenceModels === options?.pricingModels
-        ? pricingRef
-        : lookupCatalogModel(options?.referenceModels, m.id);
-    const referenceFamily =
-      (typeof pricingRef?.family === "string" && pricingRef.family.trim() ? pricingRef.family : undefined) ??
-      referenceRef?.family;
-    const released = readCatalogReleasedTime(pricingRef) ?? readCatalogReleasedTime(referenceRef) ?? 0;
+    const context = typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0 ? Math.trunc(m.contextLimit) : defaultContextLimitForModel(m.id);
+    const pricingRef = lookupCatalogModel(opts?.pricingModels, m.id, vertex);
+    const refRef = !vertex && opts?.referenceModels === opts?.pricingModels ? pricingRef : lookupCatalogModel(opts?.referenceModels, m.id);
     return {
-      id: m.id,
-      modelID: m.id,
-      providerID: ACP_PROVIDER_ID,
-      type: "chat",
-      family: inferModelFamily(m, referenceFamily),
-      name: m.name,
-      package: "aisdk:agy-client",
-      settings: {
-        opencodeAgyClientBridgeGeneration: bridgeGeneration,
-        cache: { warming: false },
-      },
+      id: m.id, modelID: m.id, providerID: ACP_PROVIDER_ID, type: "chat", name: m.name, package: "aisdk:agy-client",
+      family: inferFamily(m, pricingRef?.family?.trim() || refRef?.family),
+      settings: { opencodeAgyClientBridgeGeneration: gen, cache: { warming: false } },
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
-      variants: m.variants.map((v) => {
-        const effort = typeof v.thoughtLevel === "string" && v.thoughtLevel.trim() ? v.thoughtLevel.trim() : undefined;
-        return effort ? { id: v.id, settings: { effort } } : { id: v.id };
-      }),
-      time: { released },
+      variants: m.variants.map((v) => (v.thoughtLevel?.trim() ? { id: v.id, settings: { effort: v.thoughtLevel.trim() } } : { id: v.id })),
+      time: { released: validRel(pricingRef) ?? validRel(refRef) ?? 0 },
       cost: Array.isArray(pricingRef?.cost) ? pricingRef.cost : [],
       status: m.deprecated ? "deprecated" : "active",
       enabled: true,
@@ -170,97 +73,56 @@ function buildModelEntries(
   });
 }
 
+const extractProviderID = (model: unknown): string | undefined => {
+  if (typeof model === "string") { const i = model.trim().indexOf("/"); return i > 0 ? model.trim().slice(0, i).trim() || undefined : undefined; }
+  return model && typeof model === "object" && typeof (model as any).providerID === "string" ? (model as any).providerID.trim() || undefined : undefined;
+};
+const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
+const stripLocalReports = (input: any): boolean => {
+  if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
+  input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
+  return true;
+};
+const extractCommandArgs = (input: any): string =>
+  typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
+const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx: Plugin.Context) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts: Record<string, any> = (ctx.options ?? {}) as Record<string, any>;
-    const readStorage = async (key: string): Promise<unknown> => await ctx.storage.get(key).catch(() => undefined);
-    const writeStorage = async (key: string, value: unknown): Promise<void> => {
-      await ctx.storage.set(key, value as any);
-    };
-    const readExternalEnvQuotaPort = (): number | undefined =>
-      parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]);
+    const readStorage = async (key: string) => ctx.storage.get(key).catch(() => undefined);
+    const envQuotaPort = () => parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]);
 
-    let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(
-      await readStorage(SETTINGS_STORAGE_KEY),
-    );
-    const legacyPresent = hasLegacyPluginOptions(rawOpts);
-    const migratedMarker = await readStorage(SETTINGS_MIGRATED_STORAGE_KEY);
+    let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(await readStorage(SETTINGS_STORAGE_KEY));
+    const legacyPresent = hasLegacyPluginOptions(rawOpts), migratedMarker = await readStorage(SETTINGS_MIGRATED_STORAGE_KEY);
     let legacyOptionsNotice: string | undefined;
     const legacyWarnings: string[] = [];
     if (!migratedMarker && legacyPresent) {
       const { imported, warnings } = importLegacyPluginOptions(rawOpts);
       const merged = mergeImportedOverrides(storedOverrides, imported);
-      if (Object.keys(merged).length > 0) {
-        storedOverrides = merged;
-        await writeStorage(SETTINGS_STORAGE_KEY, merged);
-      }
-      await writeStorage(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 });
-      legacyOptionsNotice =
-        "Plugin options from opencode.json(c) were imported into Antigravity Settings. You can remove the options block from opencode.json(c); it is no longer read.";
+      if (Object.keys(merged).length > 0) { storedOverrides = merged; await ctx.storage.set(SETTINGS_STORAGE_KEY, merged as any); }
+      await ctx.storage.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 } as any);
+      legacyOptionsNotice = "Plugin options from opencode.json(c) were imported into Antigravity Settings. You can remove the options block from opencode.json(c); it is no longer read.";
       legacyWarnings.push(...warnings);
     } else if (legacyPresent) {
-      legacyOptionsNotice =
-        "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings and remove the options block from opencode.json(c).";
+      legacyOptionsNotice = "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings and remove the options block from opencode.json(c).";
     }
-    let effectiveSettings: AgyEffectiveSettings = mergeEffectiveSettings(
-      storedOverrides,
-      readExternalEnvQuotaPort(),
-    );
-    let settingsUpdatedAt = Date.now();
-    const getEffectiveTuiOptions = () => ({
-      enabled: true,
-      commands: effectiveSettings.tui.commands,
-      quotaIndicator: effectiveSettings.tui.quotaIndicator,
-      sidebar: effectiveSettings.tui.sidebar,
-    });
-    let stopped = false;
-    let bridgeRef: AgySessionBridge | undefined;
-    let openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
-    const transformRegistrations: Array<{ dispose(): Promise<void> }> = [];
-    transformRegistrations.push(
-      await ctx.mcp.transform((editor) => {
-        openCodeMcpServers = editor.list().map(([name, cfg]) => {
-          try {
-            return [name, structuredClone(cfg)] as const;
-          } catch {
-            return [name, cfg] as const;
-          }
-        });
-        if (bridgeRef && !stopped) {
-          void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
-        }
+    let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
+    let stopped = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
+    let websearchDisabled = false, todoToolEnabled = false;
+    const transforms: Array<{ dispose(): Promise<void> }> = [
+      await ctx.mcp.transform((ed) => {
+        openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
+        if (bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
       }),
-    );
-    let websearchDisabled = false;
-    transformRegistrations.push(
-      await ctx.websearch.transform((editor) => {
-        websearchDisabled = editor.default.get() === false;
-        if (bridgeRef && !stopped) {
-          void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
-        }
+      await ctx.websearch.transform((ed) => {
+        websearchDisabled = ed.default.get() === false;
+        if (bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
       }),
-    );
-    let todoToolEnabled = false;
-    transformRegistrations.push(
-      await ctx.tool.transform((editor) => {
-        todoToolEnabled = editor.list().some((tool) => tool.id === "todowrite" || tool.name === "todowrite");
-      }),
-    );
-    const extractProviderID = (model: unknown): string | undefined => {
-      if (typeof model === "string") {
-        const trimmed = model.trim();
-        const sep = trimmed.indexOf("/");
-        if (sep > 0) return trimmed.slice(0, sep).trim() || undefined;
-        return undefined;
-      }
-      if (model && typeof model === "object") {
-        const providerID = (model as { providerID?: unknown }).providerID;
-        if (typeof providerID === "string" && providerID.trim()) return providerID.trim();
-      }
-      return undefined;
-    };
+      await ctx.tool.transform((ed) => { todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite"); }),
+    ];
 
     const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
       const session = await Promise.resolve(ctx.session.get({ sessionID })).catch(() => undefined);
@@ -272,275 +134,121 @@ export default Plugin.define({
         const fromAgent = extractProviderID(agent?.data?.model);
         if (fromAgent) return fromAgent;
       }
-      const defaultModel = await Promise.resolve(ctx.model.default({ location: { directory: ctx.location.directory } })).catch(
-        () => undefined,
-      );
-      return extractProviderID(defaultModel?.data);
+      return extractProviderID((await Promise.resolve(ctx.model.default({ location: { directory: ctx.location.directory } })).catch(() => undefined))?.data);
     };
 
-    let subagentBroker: SubagentBroker | undefined;
-    let subagentWarning: string | undefined;
-    try {
-      subagentBroker = new SubagentBroker(ctx, ctx.location.directory, { resolveSessionProviderID });
-      await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
-    } catch (error) {
-      subagentWarning = error instanceof Error ? error.message : String(error);
-    }
+    let subagentBroker: SubagentBroker | undefined, subagentWarning: string | undefined;
+    try { subagentBroker = new SubagentBroker(ctx, ctx.location.directory, { resolveSessionProviderID }); await subagentBroker.hydrateReloadCancelledChildren().catch(() => {}); }
+    catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
-    type AgyRpcRegistration = {
-      readonly events: { readonly emit: (...args: any[]) => Promise<void> };
-      readonly dispose: () => Promise<void>;
-    };
-    let rpcRegistration: AgyRpcRegistration | undefined;
-    const emitQuotaUpdated = (
-      entries: readonly {
-        readonly name: string;
-        readonly percentRemaining: number;
-        readonly label: string;
-        readonly resetTimeIso?: string;
-      }[],
-      text: string,
-      updatedAt = Date.now(),
-    ): Promise<void> =>
-      rpcRegistration?.events
-        .emit("quota_updated", {
-          count: entries.length,
-          text,
-          entries: entries.map((entry) => ({
-            name: entry.name,
-            percentRemaining: entry.percentRemaining,
-            label: entry.label,
-            ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
-          })),
-          updatedAt,
-        })
-        .catch(() => {}) ?? Promise.resolve();
-    const emitStateChanged = (state: AgyBlockState): void => {
-      void rpcRegistration?.events.emit("state_changed", state).catch(() => {});
-    };
+    let rpcRegistration: { readonly events: { readonly emit: (...args: any[]) => Promise<void> }; readonly dispose: () => Promise<void> } | undefined;
+    const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
+      rpcRegistration?.events.emit("quota_updated", {
+        count: entries.length, text, updatedAt,
+        entries: entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) })),
+      }).catch(() => {}) ?? Promise.resolve();
 
-    const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
+    const bridgeConfig = () => ({
       authMethod: effectiveSettings.authMethod || undefined,
       codeMode: toBridgeCodeModeOptions(effectiveSettings),
       mcpForward: toBridgeMcpForwardOptions(effectiveSettings),
-      getOpenCodeMcpServers: () => openCodeMcpServers,
-      isWebsearchDisabled: () => websearchDisabled,
-      isTodoToolEnabled: () => todoToolEnabled,
-      subagentBroker,
-      subagentWarning,
-      resolveSessionProviderID,
-      onBlockStateChanged: emitStateChanged,
       skills: effectiveSettings.skills,
       worktrees: effectiveSettings.worktrees,
     });
-    bridgeRef = bridge;
-    if (legacyOptionsNotice) {
-      bridge.addStartupWarning("config", legacyOptionsNotice);
-    }
-    for (const warning of legacyWarnings) {
-      bridge.addStartupWarning("quota bridge", warning);
-    }
-    await bridge.hydrateCatalog().catch((err) => {
-      bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
+    const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
+      ...bridgeConfig(),
+      getOpenCodeMcpServers: () => openCodeMcpServers,
+      isWebsearchDisabled: () => websearchDisabled,
+      isTodoToolEnabled: () => todoToolEnabled,
+      subagentBroker, subagentWarning, resolveSessionProviderID,
+      onBlockStateChanged: (state: AgyBlockState) => { void rpcRegistration?.events.emit("state_changed", state).catch(() => {}); },
     });
+    bridgeRef = bridge;
+    if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
+    for (const w of legacyWarnings) bridge.addStartupWarning("quota bridge", w);
+    await bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err)));
     await bridge.refreshCodeModeWebsearchState().catch(() => {});
 
-    let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined;
-    let appliedQuotaBridgeExplicitToken: string | undefined;
-    let appliedQuotaBridgeExplicitPort: number | undefined;
-    const getExternalEnvQuotaToken = (): string | undefined => {
+    let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined, appliedQbToken: string | undefined, appliedQbPort: number | undefined;
+    const externalEnvQuotaToken = () => {
       const raw = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      if (!isValidQuotaBridgeToken(raw)) return undefined;
-      if (quotaBridgeHandle?.wroteEnvToken && raw === quotaBridgeHandle.token) return undefined;
-      return raw;
+      return !isValidQuotaBridgeToken(raw) || (quotaBridgeHandle?.wroteEnvToken && raw === quotaBridgeHandle.token) ? undefined : raw;
     };
-    const reconcileQuotaBridge = async (options?: { readonly recordStartupWarning?: boolean }): Promise<void> => {
-      const enabled = effectiveSettings.quotaBridge.enabled;
-      const externalEnvToken = getExternalEnvQuotaToken();
-      const tokenState = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken);
-      const desiredExplicitToken = externalEnvToken ? undefined : tokenState.effectiveToken;
-      const externalEnvPort = readExternalEnvQuotaPort();
-      const portState = resolveQuotaBridgePortState(storedOverrides, externalEnvPort);
-      const desiredExplicitPort =
-        externalEnvPort !== undefined ? undefined : portState.effectivePort > 0 ? portState.effectivePort : undefined;
-
-      if (!enabled) {
-        if (quotaBridgeHandle) {
-          const prev = quotaBridgeHandle;
-          quotaBridgeHandle = undefined;
-          appliedQuotaBridgeExplicitToken = undefined;
-          appliedQuotaBridgeExplicitPort = undefined;
-          await prev.close().catch(() => {});
-        }
-        bridge.setQuotaBridgeInfo({ enabled: false, active: false });
-        return;
-      }
-
-      const needsRestart =
-        !quotaBridgeHandle ||
-        !quotaBridgeHandle.active ||
-        appliedQuotaBridgeExplicitToken !== desiredExplicitToken ||
-        appliedQuotaBridgeExplicitPort !== desiredExplicitPort;
-      if (!needsRestart) return;
-
-      if (quotaBridgeHandle) {
-        const prev = quotaBridgeHandle;
-        quotaBridgeHandle = undefined;
-        appliedQuotaBridgeExplicitToken = undefined;
-        appliedQuotaBridgeExplicitPort = undefined;
-        await prev.close().catch(() => {});
-      }
+    const closeQuotaBridge = async () => {
+      if (!quotaBridgeHandle) return;
+      const prev = quotaBridgeHandle;
+      quotaBridgeHandle = appliedQbToken = appliedQbPort = undefined;
+      await prev.close().catch(() => {});
+    };
+    const reconcileQuotaBridge = async (opts?: { readonly recordStartupWarning?: boolean }) => {
+      if (!effectiveSettings.quotaBridge.enabled) { await closeQuotaBridge(); bridge.setQuotaBridgeInfo({ enabled: false, active: false }); return; }
+      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+      const desiredTok = extTok ? undefined : resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
+      const portVal = resolveQuotaBridgePortState(storedOverrides, extPort).effectivePort;
+      const desiredPort = extPort === undefined && portVal > 0 ? portVal : undefined;
+      if (quotaBridgeHandle?.active && appliedQbToken === desiredTok && appliedQbPort === desiredPort) return;
+      await closeQuotaBridge();
       if (stopped) return;
-
       try {
         const handle = await startAgyQuotaBridge({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: effectiveSettings.authMethod || undefined,
           getAuthMethod: () => effectiveSettings.authMethod || undefined,
-          resolveAuth: async () => {
-            const auth = await bridge.resolveAuth();
-            return { authMethod: auth.method, apiKey: auth.apiKey, identity: auth.identity };
-          },
-          getQuotaPauseReason: (identity) => bridge.checkGlobalBlockReason(identity),
+          resolveAuth: async () => { const a = await bridge.resolveAuth(); return { authMethod: a.method, apiKey: a.apiKey, identity: a.identity }; },
+          getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
           onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
-          onQuotaError: async (err) => {
-            const auth = await bridge.resolveAuth().catch(() => undefined);
-            bridge.recordUsageFailure(err, {
-              authMethod: auth?.method ?? (effectiveSettings.authMethod || undefined),
-              apiKey: auth?.apiKey,
-            });
-          },
-          port: desiredExplicitPort,
-          token: desiredExplicitToken,
+          onQuotaError: async (err) => { const a = await bridge.resolveAuth().catch(() => undefined); bridge.recordUsageFailure(err, { authMethod: a?.method ?? (effectiveSettings.authMethod || undefined), apiKey: a?.apiKey }); },
+          port: desiredPort, token: desiredTok,
         });
-        if (stopped) {
-          await handle.close().catch(() => {});
-          return;
-        }
-        quotaBridgeHandle = handle;
-        appliedQuotaBridgeExplicitToken = desiredExplicitToken;
-        appliedQuotaBridgeExplicitPort = desiredExplicitPort;
-        bridge.setQuotaBridgeInfo({
-          enabled: true,
-          active: handle.active,
-          port: handle.port,
-          url: handle.url,
-          requestedPort: handle.requestedPort,
-          ...(handle.requestedPort !== handle.port ? { fallback: true } : {}),
-        });
+        if (stopped) { await handle.close().catch(() => {}); return; }
+        quotaBridgeHandle = handle; appliedQbToken = desiredTok; appliedQbPort = desiredPort;
+        bridge.setQuotaBridgeInfo({ enabled: true, active: handle.active, port: handle.port, url: handle.url, requestedPort: handle.requestedPort, ...(handle.requestedPort !== handle.port ? { fallback: true } : {}) });
       } catch (err) {
-        if (options?.recordStartupWarning) {
-          bridge.addStartupWarning("quota bridge", scrubSecrets(err instanceof Error ? err.message : String(err)));
-        }
+        if (opts?.recordStartupWarning) bridge.addStartupWarning("quota bridge", errStr(err));
         bridge.setQuotaBridgeInfo({ enabled: true, active: false });
       }
     };
     await reconcileQuotaBridge({ recordStartupWarning: true });
 
-    let providerFallbackEnabled = false;
-
-    await ctx.integration.transform((editor: any) => {
-      editor.update(ACP_PROVIDER_ID, (integration: any) => {
-        integration.name = "Antigravity Client (ACP)";
-      });
-      editor.method.update({
-        integrationID: ACP_PROVIDER_ID,
-        method: { id: "oauth-personal", type: "external", label: "Google login (personal, via agy)" },
-      });
-      editor.method.update({
-        integrationID: ACP_PROVIDER_ID,
-        method: { id: "oauth-business", type: "external", label: "Google login (Enterprise / Workspace, via agy)" },
-      });
-      editor.method.update({
-        integrationID: ACP_PROVIDER_ID,
-        method: { type: "key", label: "Gemini API key" },
-      });
-      editor.method.update({
-        integrationID: ACP_PROVIDER_ID,
-        method: {
-          id: "agent-platform",
-          type: "external",
-          label: "Vertex AI / Agent Platform (Application Default Credentials)",
-        },
-      });
+    await ctx.integration.transform((ed: any) => {
+      ed.update(ACP_PROVIDER_ID, (intg: any) => { intg.name = "Antigravity Client (ACP)"; });
+      for (const method of AUTH_METHODS) ed.method.update({ integrationID: ACP_PROVIDER_ID, method });
     });
-    const migration = await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }));
-    providerFallbackEnabled = migration.fallbackEnabled;
-
+    let providerFallbackEnabled = (await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }))).fallbackEnabled;
     await bridge.resolveAuth().catch(() => {});
 
-    await ctx.provider.transform((editor: any) => {
-      const pricingProvider = bridge.getPricingProviderId();
-      const pricingModels = pricingProvider ? editor.get(pricingProvider)?.models : undefined;
-      const googleModels = pricingProvider === "google" ? pricingModels : editor.get("google")?.models;
-      if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
+    await ctx.provider.transform((ed: any) => {
+      const pp = bridge.getPricingProviderId(), pModels = pp ? ed.get(pp)?.models : undefined;
+      const gModels = pp === "google" ? pModels : ed.get("google")?.models;
+      if (ed.get(ACP_PROVIDER_ID)) ed.remove(ACP_PROVIDER_ID);
       const sourceConnection = bridge.getSourceConnection();
-      editor.add({
-        info: {
-          id: ACP_PROVIDER_ID,
-          name: "Antigravity Client (ACP)",
-          activation: providerFallbackEnabled ? "enabled" : "auto",
-          integrationID: ACP_PROVIDER_ID,
-          package: "aisdk:agy-client",
-        },
-        models: buildModelEntries(bridge.getModels(), bridgeGeneration, {
-          pricingProviderId: pricingProvider,
-          pricingModels,
-          referenceModels: googleModels,
-        }),
+      ed.add({
+        info: { id: ACP_PROVIDER_ID, name: "Antigravity Client (ACP)", activation: providerFallbackEnabled ? "enabled" : "auto", integrationID: ACP_PROVIDER_ID, package: "aisdk:agy-client" },
+        models: buildModelEntries(bridge.getModels(), bridgeGeneration, { pricingProviderId: pp, pricingModels: pModels, referenceModels: gModels }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });
       bridge.markCatalogApplied();
     });
-
     await bridge.syncConnectionHealth().catch(() => {});
 
-    await ctx.aisdk.hook("sdk", (input: any) => {
-      input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) };
-    }, { providerID: ACP_PROVIDER_ID });
-
-    const isLocalCommandReportMessage = (msg: any): boolean =>
-      msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
-
-    const stripLocalCommandReportMessages = (input: any): boolean => {
-      if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
-      input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-      return true;
-    };
-
-    const hasNonEmptyText = (messages: readonly any[]): boolean =>
-      messages.some(
-        (msg: any) =>
-          Array.isArray(msg?.content) &&
-          msg.content.some((part: any) => part?.type === "text" && typeof part.text === "string" && part.text.trim() !== ""),
-      );
-
-    await ctx.aisdk.hook("language", (input: any) => {
-      input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id));
-    }, { providerID: ACP_PROVIDER_ID });
+    await ctx.aisdk.hook("sdk", (input: any) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID });
+    await ctx.aisdk.hook("language", (input: any) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID });
 
     await ctx.session.hook("context", async (input: any) => {
-      stripLocalCommandReportMessages(input);
-      if (input.model?.providerID === ACP_PROVIDER_ID) {
-        flagAcpToolErrors(input.messages);
-        sanitizeForAcpModel(input.messages);
-        const sessionID = String(input.sessionID ?? "");
-        const agentID = String(input.agent ?? "build");
-        const cwd = sessionID ? bridge.getSessionCwd(sessionID) : undefined;
-        const instructions = extractOpenCodeInstructions(input.system, { cwd });
-        const skills = extractOpenCodeSkillEntries(input.system, input.messages);
-        const date = extractOpenCodeDate(input.system);
-        const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
-        bridge.setSessionAgent(sessionID, agentID);
-        bridge.setSessionInstructions(sessionID, instructions);
-        bridge.setSessionSkills(sessionID, skills);
-        bridge.setSessionDate(sessionID, date);
-        writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
-        input.system = [];
-        input.tools = {};
-      } else {
-        sanitizeForNonAcpModel(input.messages);
-      }
+      stripLocalReports(input);
+      if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
+      flagAcpToolErrors(input.messages);
+      sanitizeForAcpModel(input.messages);
+      const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
+      const instructions = extractOpenCodeInstructions(input.system, { cwd }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
+      const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
+      bridge.setSessionAgent(sid, agentID);
+      bridge.setSessionInstructions(sid, instructions);
+      bridge.setSessionSkills(sid, skills);
+      bridge.setSessionDate(sid, date);
+      writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
+      input.system = [];
+      input.tools = {};
     });
 
     await ctx.session.hook("model.request", async (input: any) => {
@@ -549,363 +257,166 @@ export default Plugin.define({
       input.headers["x-opencode-agent"] = input.agent;
       input.headers["x-opencode-variant"] = input.model?.variant ?? "";
       if (input.kind === "primary") {
-        const session = await Promise.resolve(ctx.session.get({ sessionID: input.sessionID })).catch(() => undefined);
-        const forkID = typeof session?.fork?.sessionID === "string" ? session.fork.sessionID.trim() : "";
+        const forkID = (await Promise.resolve(ctx.session.get({ sessionID: input.sessionID })).catch(() => undefined))?.fork?.sessionID?.trim();
         if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
       }
     }, { providerID: ACP_PROVIDER_ID });
 
-    await ctx.session.hook("compaction", (input: any) => {
-      stripLocalCommandReportMessages(input);
-    });
-
-    await ctx.session.hook("generate", (input: any) => {
-      stripLocalCommandReportMessages(input);
-    });
-
+    for (const h of ["compaction", "generate"] as const) await ctx.session.hook(h, (input: any) => { stripLocalReports(input); });
     await ctx.session.hook("title", (input: any) => {
-      if (stripLocalCommandReportMessages(input) && !hasNonEmptyText(input.messages) && input.result === undefined) {
-        input.result = "";
-      }
+      const hasText = input.messages.some((m: any) => Array.isArray(m?.content) && m.content.some((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() !== ""));
+      if (stripLocalReports(input) && !hasText && input.result === undefined) input.result = "";
     });
-
     await ctx.session.hook("title", (input: any) => {
       if (input.result !== undefined) return;
       const sid = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
-      const knownAcpTitle = bridge.getKnownAcpTitle(sid);
-      if (knownAcpTitle) {
-        input.result = knownAcpTitle;
-        return;
-      }
+      const known = bridge.getKnownAcpTitle(sid);
+      if (known) { input.result = known; return; }
       const fallback = summarizeTitleFromMessages(input.messages);
-      if (fallback) {
-        bridge.markAutoTitle(sid, fallback);
-        input.result = fallback;
-      }
+      if (fallback) { bridge.markAutoTitle(sid, fallback); input.result = fallback; }
     }, { providerID: ACP_PROVIDER_ID });
-
     await ctx.session.hook("compaction", async (input: any) => {
       if (input.result) return;
       const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "" }));
       input.result = res.compacted
         ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } } }
-        : {
-            summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.",
-            metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } },
-          };
+        : { summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
     }, { providerID: ACP_PROVIDER_ID });
-
-    await ctx.session.hook("retry", (input: any) => {
-      input.decision = { retry: false };
-    }, { providerID: ACP_PROVIDER_ID });
-
-    await ctx.session
-      .hook("experimental.idle", async (input: any) => {
-        const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
-        const bgCount = Array.isArray(input?.background) ? input.background.length : 0;
-        await bridge.retireIdleChildSession(sid, bgCount).catch(() => {});
-      })
-      .catch(() => {});
-
+    await ctx.session.hook("retry", (input: any) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID });
+    await ctx.session.hook("experimental.idle", async (input: any) => {
+      await bridge.retireIdleChildSession(typeof input?.sessionID === "string" ? input.sessionID : "", Array.isArray(input?.background) ? input.background.length : 0).catch(() => {});
+    }).catch(() => {});
     try {
-      await Promise.resolve(
-        ctx.session.hook("fork", async (input: any) => {
-          const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
-          if (!sid) return;
-          const session = await Promise.resolve(ctx.session.get({ sessionID: sid })).catch(() => undefined);
-          const fork = session?.fork;
-          if (!fork || typeof fork !== "object") return;
-          const parentID =
-            typeof fork.sessionID === "string" && fork.sessionID.trim()
-              ? fork.sessionID.trim()
-              : typeof fork.parentID === "string" && fork.parentID.trim()
-                ? fork.parentID.trim()
-                : "";
-          if (!parentID) return;
-          const boundary = fork.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined;
-          const dir = session?.location?.directory;
-          const cwd = typeof dir === "string" ? dir.trim() : "";
-          await bridge
-            .handleSessionForked(sid, {
-              parentID,
-              boundary,
-              ...(cwd ? { cwd } : {}),
-            })
-            .catch(() => {});
-        }),
-      ).catch(() => {});
+      await Promise.resolve(ctx.session.hook("fork", async (input: any) => {
+        const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+        if (!sid) return;
+        const sess = await Promise.resolve(ctx.session.get({ sessionID: sid })).catch(() => undefined);
+        const fork = sess?.fork;
+        const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
+        if (!parentID) return;
+        const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
+        await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
+      })).catch(() => {});
     } catch {}
-
-    const extractCommandArgs = (input: any): string =>
-      typeof input?.prompt?.text === "string"
-        ? input.prompt.text
-        : typeof input?.text === "string"
-          ? input.text
-          : typeof input?.arguments === "string"
-            ? input.arguments
-            : "";
 
     const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number }) => {
       const auth = await bridge.resolveAuth().catch(() => undefined);
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
-      if (block.kind !== "none") {
-        return {
-          ok: false as const,
-          blocked: true as const,
-          block,
-          message: block.message ?? "Antigravity quota check is paused.",
-        };
-      }
+      if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       try {
-        const snapshot = await fetchAgyQuotaStructured({
-          authMethod,
-          apiKey: auth?.apiKey,
-          agyVersion: bridge.getAgyVersion(),
-          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        });
-        const text = formatAgyQuotaBuckets(snapshot.buckets);
-        const entries = toQuotaV1Payload(snapshot.buckets).entries.map((entry) => ({
-          name: entry.name,
-          percentRemaining: entry.percentRemaining,
-          label: entry.label,
-          ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
-        }));
+        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        const text = formatAgyQuotaBuckets(snap.buckets);
+        const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };
       } catch (err) {
-        const block = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
-        const message = scrubSecrets(
-          err instanceof Error ? err.message : String(err),
-          auth?.apiKey ? [auth.apiKey] : undefined,
-        );
-        return { ok: false as const, blocked: false as const, block, message };
+        const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
+        return { ok: false as const, blocked: false as const, block: b, message: scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined) };
       }
     };
 
     const emitCommandOutput = async (sessionID: any, commandName: string, text: string, resolvedProviderID?: string) => {
-      if (typeof sessionID !== "string" || !sessionID) {
-        return;
-      }
-      const providerID = resolvedProviderID ?? (await resolveSessionProviderID(sessionID));
-      if (providerID === ACP_PROVIDER_ID) {
+      if (typeof sessionID !== "string" || !sessionID) return;
+      if ((resolvedProviderID ?? (await resolveSessionProviderID(sessionID))) === ACP_PROVIDER_ID) {
         bridge.setPendingCommandReply(sessionID, commandName, text);
-        try {
-          await ctx.session.synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true });
-          return;
-        } catch {
-          bridge.consumePendingCommandReply(sessionID);
-        }
+        try { await ctx.session.synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true }); return; }
+        catch { bridge.consumePendingCommandReply(sessionID); }
       }
       await Promise.resolve(ctx.session.wait({ sessionID })).catch(() => {});
-      const reportText = `/${commandName}\n\n${text}`;
-      const reportMeta = { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } };
-      await Promise.resolve(
-        ctx.session.prompt({ sessionID, text: reportText, metadata: reportMeta, delivery: "steer", resume: false }),
-      ).catch(() => {});
+      await Promise.resolve(ctx.session.prompt({ sessionID, text: `/${commandName}\n\n${text}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } }, delivery: "steer", resume: false })).catch(() => {});
     };
-    const forwardAcpWorkflowCommand = async (input: any, cmd: { readonly name: string; readonly acpCommand: string }) => {
-      const sessionID = input?.sessionID;
-      if (typeof sessionID !== "string" || !sessionID) return;
-      const providerID = await resolveSessionProviderID(sessionID);
-      if (providerID !== ACP_PROVIDER_ID) {
-        await emitCommandOutput(
-          sessionID,
-          cmd.name,
-          `/${cmd.name} requires an agy-client/* model. Switch this session's model to Antigravity to run /${cmd.acpCommand}.`,
-          providerID,
-        );
-        return;
-      }
-      const trimmedArgs = extractCommandArgs(input).trim();
-      const promptText = trimmedArgs ? `/${cmd.acpCommand} ${trimmedArgs}` : `/${cmd.acpCommand}`;
-      const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
-      const delivery = input?.delivery !== undefined ? { delivery: input.delivery } : {};
-      await ctx.session.prompt({ ...promptInput, sessionID, text: promptText, ...delivery }).catch(() => {});
-    };
-    await ctx.command.transform((editor: any) => {
-      editor.add({
-        name: "agy-status",
-        description: "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).",
-        execute: async (input: any) => {
-          await bridge.resolveAuth().catch(() => {});
-          const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim());
-          await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose }));
-        },
+
+    const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
+    await ctx.command.transform((ed: any) => {
+      const addCmd = (name: string, description: string, execute: (input: any) => Promise<void>) => ed.add({ name, description, execute });
+      addCmd("agy-status", "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).", async (input) => {
+        await bridge.resolveAuth().catch(() => {});
+        await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
-      editor.add({
-        name: "agy-quota",
-        description: "Show Antigravity model quota from agy usage.",
-        execute: async (input: any) => {
-          const result = await fetchAndBroadcastQuota();
-          const output = result.ok
-            ? result.text
-            : result.blocked
-              ? result.message
-              : `Failed to fetch Antigravity quota: ${result.message}`;
-          await emitCommandOutput(input?.sessionID, "agy-quota", output);
-        },
+      addCmd("agy-quota", "Show Antigravity model quota from agy usage.", async (input) => {
+        const r = await fetchAndBroadcastQuota();
+        await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
       });
-      editor.add({
-        name: "agy-refresh",
-        description: "Refresh the current session's Antigravity ACP session while preserving OpenCode chat history.",
-        execute: async (input: any) => {
-          if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
-          await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
-        },
+      addCmd("agy-refresh", "Refresh the current session's Antigravity ACP session while preserving OpenCode chat history.", async (input) => {
+        if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
+        await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
       });
-      for (const cmd of ACP_WORKFLOW_COMMANDS) {
-        if (typeof editor.get === "function" && editor.get(cmd.name)) continue;
-        editor.add({
-          name: cmd.name,
-          description: cmd.description,
-          execute: (input: any) => forwardAcpWorkflowCommand(input, cmd),
+      for (const { name, acpCommand, description } of commandTargets) {
+        if (typeof ed.get === "function" && ed.get(name)) continue;
+        addCmd(name, description, async (input) => {
+          const sid = input?.sessionID;
+          if (typeof sid !== "string" || !sid) return;
+          const prov = await resolveSessionProviderID(sid);
+          if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an agy-client/* model. Switch this session's model to Antigravity to run /${acpCommand}.`, prov); return; }
+          const args = extractCommandArgs(input).trim(), text = args ? `/${acpCommand} ${args}` : `/${acpCommand}`;
+          const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
+          await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});
         });
       }
     });
 
     const settingsMutationQueue = createSettingsMutationQueue();
-
-    const loadAvailableMcpServers = async (): Promise<AgyAvailableMcpServer[]> => {
-      const liveList = await Promise.resolve(ctx.mcp.list()).catch(() => undefined);
-      return buildAvailableMcpServers(openCodeMcpServers, liveList);
-    };
-
     const buildCurrentSettingsSnapshot = async (): Promise<AgySettingsSnapshot> => {
-      const externalEnvToken = getExternalEnvQuotaToken();
-      const externalEnvPort = readExternalEnvQuotaPort();
-      const tokenState = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken);
-      const portState = resolveQuotaBridgePortState(storedOverrides, externalEnvPort);
-      const availableMcpServers = await loadAvailableMcpServers();
+      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+      const liveList = await Promise.resolve(ctx.mcp.list()).catch(() => undefined);
       return {
-        effective: mergeEffectiveSettings(storedOverrides, externalEnvPort),
+        effective: mergeEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
-        quotaBridgeToken: tokenState.info,
-        quotaBridgePort: portState.info,
+        quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
+        quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
         ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
-        availableMcpServers,
+        availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList),
         updatedAt: settingsUpdatedAt,
       };
     };
 
-    const persistOverrides = async (nextOverrides: StoredSettingsOverrides): Promise<void> => {
-      const pruned = pruneEmptyOverrides(nextOverrides);
-      if (Object.keys(pruned).length === 0) {
-        await ctx.storage.remove(SETTINGS_STORAGE_KEY);
-        return;
-      }
-      await ctx.storage.set(SETTINGS_STORAGE_KEY, pruned as any);
-    };
-
-    const applyUpdatedOverrides = async (
-      nextOverridesRaw: StoredSettingsOverrides,
-    ): Promise<{ readonly snapshot: AgySettingsSnapshot; readonly requiresRefresh: boolean; readonly changedKeys: string[] }> => {
-      const externalEnvToken = getExternalEnvQuotaToken();
-      const externalEnvPort = readExternalEnvQuotaPort();
-      const prevEffective = effectiveSettings;
-      const prevToken = resolveQuotaBridgeTokenState(storedOverrides, externalEnvToken).effectiveToken;
-      const nextOverrides = pruneEmptyOverrides(nextOverridesRaw);
-      const nextEffective = mergeEffectiveSettings(nextOverrides, externalEnvPort);
-      const nextToken = resolveQuotaBridgeTokenState(nextOverrides, externalEnvToken).effectiveToken;
-      const changedKeys = diffEffectiveSettings(prevEffective, nextEffective, prevToken, nextToken);
-      const overridesChanged = !areStoredOverridesEqual(storedOverrides, nextOverrides);
-      const snapshotChanged = changedKeys.length > 0 || overridesChanged;
-
-      await persistOverrides(nextOverrides);
-      storedOverrides = nextOverrides;
-      effectiveSettings = nextEffective;
-      if (snapshotChanged) {
-        settingsUpdatedAt = Date.now();
-      }
-
-      const requiresRefresh = changedKeys.some((key) => REFRESH_REQUIRED_SETTING_KEYS.has(key));
-      if (requiresRefresh) {
-        await bridge.updateRuntimeConfig({
-          authMethod: effectiveSettings.authMethod || undefined,
-          codeMode: toBridgeCodeModeOptions(effectiveSettings),
-          mcpForward: toBridgeMcpForwardOptions(effectiveSettings),
-          skills: effectiveSettings.skills,
-          worktrees: effectiveSettings.worktrees,
-        });
-      }
-      if (
-        changedKeys.includes("quotaBridge.enabled") ||
-        changedKeys.includes("quotaBridge.token") ||
-        changedKeys.includes("quotaBridge.port")
-      ) {
-        await reconcileQuotaBridge();
-      }
-
-      const snapshot = await buildCurrentSettingsSnapshot();
-      if (snapshotChanged) {
-        await rpcRegistration?.events
-          .emit("settings_changed", {
-            ...snapshot,
-            requiresRefresh,
-            changedKeys,
-          })
-          .catch(() => {});
-      }
-      return { snapshot, requiresRefresh, changedKeys };
-    };
-
-    const runSettingsMutation = (
-      rpcContext: any,
-      computeNext: (current: StoredSettingsOverrides) => OverridesMutationResult,
-    ) =>
+    const runSettingsMutation = (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) =>
       settingsMutationQueue.enqueue(async () => {
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) {
-          return rpcContext.error("settings_error", applied.message, {
-            message: applied.message,
-            code: applied.code,
-          });
-        }
+        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
         try {
-          const { snapshot, requiresRefresh, changedKeys } = await applyUpdatedOverrides(applied.next);
-          return {
-            ...snapshot,
-            requiresRefresh,
-            changedKeys,
-          };
+          const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+          const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
+          const nextOv = pruneEmptyOverrides(applied.next), nextEff = mergeEffectiveSettings(nextOv, extPort);
+          const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
+          const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
+          const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
+          if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
+          else await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+          storedOverrides = nextOv; effectiveSettings = nextEff;
+          if (snapshotChanged) settingsUpdatedAt = Date.now();
+          const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
+          if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
+          if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
+          const snapshot = await buildCurrentSettingsSnapshot();
+          if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
+          return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {
-          const message = scrubSecrets(err instanceof Error ? err.message : String(err));
-          return rpcContext.error("settings_error", message, {
-            message,
-            code: "storage_failed",
-          });
+          const message = errStr(err);
+          return rpcCtx.error("settings_error", message, { message, code: "storage_failed" });
         }
       });
 
     try {
       rpcRegistration = await ctx.rpc.register(AgyRpc, {
         status: async (input: any) => {
-          const sessionID = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
-          const verbose = input?.verbose === true;
+          const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
           const auth = await bridge.resolveAuth().catch(() => undefined);
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
           return {
-            summary: bridge.getStatusSummary(sessionID, { verbose }),
-            markdown: bridge.getStatusMarkdown(sessionID, { verbose }),
-            ...(agyVersion ? { agyVersion } : {}),
-            modelCount: bridge.getModels().length,
-            activeSessionCount: bridge.getActiveSessionCount(),
-            apiKeyAuth: bridge.isApiKeyAuth(),
-            tui: getEffectiveTuiOptions(),
+            summary: bridge.getStatusSummary(sid, { verbose }), markdown: bridge.getStatusMarkdown(sid, { verbose }),
+            ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
+            activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
+            tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
             block,
           };
         },
-        quota: async (_input: any, rpcContext: any) => {
-          const result = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
-          if (!result.ok) {
-            return rpcContext.error("quota_failed", result.message, {
-              message: result.message,
-              kind: result.block.kind,
-              ...(result.block.untilMs !== undefined ? { untilMs: result.block.untilMs } : {}),
-            });
-          }
-          return { text: result.text, entries: result.entries };
+        quota: async (_input: any, rpcCtx: any) => {
+          const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
+          if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
+          return { text: r.text, entries: r.entries };
         },
         reset: async (input: any) => {
           const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
@@ -914,160 +425,89 @@ export default Plugin.define({
           await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
           return { reset: true, sessionID };
         },
-        getSettings: async () => {
-          return buildCurrentSettingsSnapshot();
-        },
-        updateSettings: async (input: any, rpcContext: any) =>
-          runSettingsMutation(rpcContext, (current) =>
-            applyPatchToOverrides(
-              current,
-              input as AgyUpdateSettingsInput,
-              getExternalEnvQuotaToken,
-              readExternalEnvQuotaPort,
-            ),
-          ),
-        resetSettings: async (input: any, rpcContext: any) =>
-          runSettingsMutation(rpcContext, (current) =>
-            applyResetToOverrides(current, input as AgyResetSettingsInput | undefined),
-          ),
+        getSettings: buildCurrentSettingsSnapshot,
+        updateSettings: (input: any, rpcCtx: any) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
+        resetSettings: (input: any, rpcCtx: any) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
       });
-    } catch (err) {
-      bridge.addStartupWarning("rpc", scrubSecrets(err instanceof Error ? err.message : String(err)));
-    }
+    } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
 
     const lifecycleAbort = new AbortController();
-    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
-    let disposePromise: Promise<void> | undefined;
-    const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined;
+    const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? (process.platform === "win32" ? path.resolve(d.trim()).toLowerCase() : path.resolve(d.trim())) : undefined;
+    const normWsId = (loc: any) => typeof (loc?.workspaceID ?? loc?.workspace) === "string" && (loc?.workspaceID ?? loc?.workspace).trim() ? (loc.workspaceID ?? loc.workspace).trim() : undefined;
+    const curDir = normLocDir(ctx.location?.directory), curWs = normWsId(ctx.location);
     const disposePlugin = (opts?: { readonly allowHandover?: boolean }): Promise<void> => {
       const allowHandover = opts?.allowHandover === true && !isTempDirectory(ctx.location?.directory);
-      if (disposePromise) {
-        if (opts?.allowHandover === false && typeof ctx.location?.directory === "string") {
-          return disposePromise.then(() => clearReloadHandoverForLocation(ctx.location.directory).catch(() => {}));
-        }
-        return disposePromise;
-      }
+      if (disposePromise) return opts?.allowHandover === false && typeof ctx.location?.directory === "string" ? disposePromise.then(() => clearReloadHandoverForLocation(ctx.location.directory).catch(() => {})) : disposePromise;
       stopped = true;
-      if (resumeTimer) clearTimeout(resumeTimer);
+      clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
         await settingsMutationQueue.drain();
-        for (const registration of transformRegistrations) {
-          await registration.dispose().catch(() => {});
-        }
+        for (const reg of transforms) await reg.dispose().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll({ allowHandover });
-        if (!allowHandover && typeof ctx.location?.directory === "string") {
-          await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
-        }
+        if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
         await quotaBridgeHandle?.close().catch(() => {});
       })();
       return disposePromise;
     };
-    const normalizeLocationDir = (dir: unknown): string | undefined => {
-      if (typeof dir !== "string" || !dir.trim()) return undefined;
-      const resolved = path.resolve(dir.trim());
-      return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-    };
-    const normalizeWorkspaceId = (loc: any): string | undefined => {
-      const raw = loc?.workspaceID ?? loc?.workspace;
-      return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
-    };
-    const currentLocationDir = normalizeLocationDir(ctx.location?.directory);
-    const currentWorkspaceId = normalizeWorkspaceId(ctx.location);
-    const matchesCurrentLocation = (eventLocation: any): boolean => {
-      if (!eventLocation || typeof eventLocation !== "object") return false;
-      const evtDir = normalizeLocationDir(eventLocation.directory);
-      if (!evtDir || !currentLocationDir || evtDir !== currentLocationDir) return false;
-      return normalizeWorkspaceId(eventLocation) === currentWorkspaceId;
-    };
+
+    const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
     void (async () => {
-      let attempt = 0;
-      while (!stopped && !lifecycleAbort.signal.aborted) {
+      for (let attempt = 0; !stopped && !lifecycleAbort.signal.aborted;) {
         let received = false;
         try {
           const events = ctx.event.subscribe({
             types: [
               "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
-              "credential.switched", "credential.updated",
-              "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
-              "session.model.selected", "session.agent.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
-              "session.revert.committed", "session.forked", "session.moved",
+              "credential.switched", "credential.updated", "session.execution.interrupted", "session.execution.failed",
+              "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
+              "session.revert.staged", "session.revert.cleared", "session.revert.committed", "session.forked", "session.moved",
               "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
             ],
             signal: lifecycleAbort.signal,
           });
           for await (const evt of events) {
             if (stopped || lifecycleAbort.signal.aborted) break;
+            received = true;
             if (evt.type === "location.shutdown") {
-              received = true;
-              if (matchesCurrentLocation(evt?.location)) {
-                void disposePlugin({ allowHandover: false });
-                break;
-              }
-              continue;
-            }
-            if (evt.type === "websearch.updated") {
-              received = true;
+              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false }); break; }
+            } else if (evt.type === "websearch.updated") {
               await bridge.refreshCodeModeWebsearchState().catch(() => {});
-              continue;
-            }
-            if (evt.type === "agent.updated" || evt.type === "model.updated" || evt.type === "provider.updated" || evt.type === "config.updated") {
-              received = true;
+            } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
               await subagentBroker?.handleEvent(evt).catch(() => {});
-              if (evt.type === "config.updated") {
-                await bridge.refreshCodeModeWebsearchState().catch(() => {});
-              }
-              continue;
-            }
-            if (evt.type === "mcp.status.changed") {
-              received = true;
+              if (evt.type === "config.updated") await bridge.refreshCodeModeWebsearchState().catch(() => {});
+            } else if (evt.type === "mcp.status.changed") {
               await bridge.reconcileCodeModeMcpClients().catch(() => {});
-              const serverName = typeof evt?.data?.server === "string" ? evt.data.server.trim() : "";
-              bridge.invalidateCodeModeMcpTools(serverName || undefined);
-              continue;
-            }
-            if (evt.type === "form.replied" || evt.type === "form.cancelled") {
-              received = true;
-              try {
-                bridge.handleFormEvent(evt);
-              } catch {}
-              continue;
-            }
-            if (evt.type === "credential.switched" || evt.type === "credential.updated") {
-              received = true;
-              const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
-              const activeConn = providerFallbackEnabled
-                ? await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined)
-                : undefined;
-              // The activation flip from `enabled` to `auto` changes the transform output, so reconcile it
-              // before the bridge reload and reuse that reload instead of issuing a second one.
+              bridge.invalidateCodeModeMcpTools((typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined);
+            } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
+              try { bridge.handleFormEvent(evt); } catch {}
+            } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
+              const activeConn = providerFallbackEnabled ? await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) : undefined;
               const activationChanged = providerFallbackEnabled && Boolean(activeConn);
               if (activationChanged) providerFallbackEnabled = false;
-              const reloadedByCredentialChange = await bridge.handleCredentialChanged(integrationID).catch(() => false);
-              if (activationChanged && !reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
-              continue;
+              const reloaded = await bridge.handleCredentialChanged(typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined).catch(() => false);
+              if (activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
+            } else {
+              const data = (evt as any)?.data, sid = data?.sessionID;
+              if (typeof sid !== "string" || !sid) continue;
+              try {
+                await subagentBroker?.handleEvent(evt);
+                const t = evt.type;
+                if (t === "session.deleted") await bridge.deleteSession(sid);
+                else if (t === "session.archived" || (t === "session.model.selected" && data?.model?.providerID !== ACP_PROVIDER_ID)) await bridge.disposeSessionProcess(sid);
+                else if (t === "session.renamed") bridge.handleSessionRenamed(sid, data?.title);
+                else if (t === "session.revert.staged" || t === "session.revert.cleared") bridge.markRevertStaged(sid, t === "session.revert.staged");
+                else if (t === "session.revert.committed") await bridge.handleRevertCommitted(sid);
+                else if (t === "session.forked") await bridge.handleSessionForked(sid, data);
+                else if (t === "session.moved") await bridge.handleSessionMoved(sid, data?.location?.directory);
+                else if ((t === "session.execution.interrupted" || t === "session.execution.failed") && bridge.hasSession(sid)) {
+                  await bridge.handleInterrupt(sid, t === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
+                }
+              } catch {}
             }
-            const sid = evt?.data?.sessionID;
-            if (typeof sid !== "string" || !sid) continue;
-            received = true;
-            try {
-              await subagentBroker?.handleEvent(evt);
-              if (evt.type === "session.deleted") await bridge.deleteSession(sid);
-              else if (evt.type === "session.archived") await bridge.disposeSessionProcess(sid);
-              else if (evt.type === "session.model.selected" && evt?.data?.model?.providerID !== ACP_PROVIDER_ID) {
-                await bridge.disposeSessionProcess(sid);
-              } else if (evt.type === "session.renamed") bridge.handleSessionRenamed(sid, evt?.data?.title);
-              else if (evt.type === "session.revert.staged") bridge.markRevertStaged(sid, true);
-              else if (evt.type === "session.revert.cleared") bridge.markRevertStaged(sid, false);
-              else if (evt.type === "session.revert.committed") await bridge.handleRevertCommitted(sid);
-              else if (evt.type === "session.forked") await bridge.handleSessionForked(sid, evt?.data);
-              else if (evt.type === "session.moved") await bridge.handleSessionMoved(sid, evt?.data?.location?.directory);
-              else if ((evt.type === "session.execution.interrupted" || evt.type === "session.execution.failed") && bridge.hasSession(sid)) {
-                await bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
-              }
-            } catch {}
           }
           if (received) attempt = 0;
         } catch {}
@@ -1076,27 +516,17 @@ export default Plugin.define({
         attempt = Math.min(attempt + 1, reconnectDelays.length - 1);
         await new Promise<void>((resolve) => {
           if (lifecycleAbort.signal.aborted) return resolve();
-          const timer = setTimeout(() => { lifecycleAbort.signal.removeEventListener("abort", finish); resolve(); }, ms);
-          const finish = () => { clearTimeout(timer); resolve(); };
-          timer.unref?.();
+          const finish = () => { clearTimeout(t); resolve(); };
+          const t = setTimeout(() => { lifecycleAbort.signal.removeEventListener("abort", finish); resolve(); }, ms);
+          t.unref?.();
           lifecycleAbort.signal.addEventListener("abort", finish, { once: true });
         });
       }
     })();
 
-    resumeTimer = setTimeout(() => {
-      if (stopped) return;
-      void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.resumeInterruptedTurns()]);
-    }, 300);
+    resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.resumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
-
-    if (bridge.canStartEmptyCatalogProbe()) {
-      queueMicrotask(() => {
-        if (stopped) return;
-        void bridge.maybeStartEmptyCatalogProbe().catch(() => {});
-      });
-    }
-
+    if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory) });
   },
 });

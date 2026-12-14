@@ -14,88 +14,61 @@ const MAX_GLOB_RESULTS = 1_000;
 const MAX_GREP_MATCHES = 1_000;
 const MAX_MCP_SEARCH_CALLS = 32;
 const GREP_CONCURRENCY = 12;
-
-const IGNORED_DIRS = [
-  ".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__",
-  ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv",
-];
-const IGNORED_GLOBS = IGNORED_DIRS.flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
-
-const CODE_MODE_ENV_KEYS = [
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS",
-  "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT",
-];
-
-const BINARY_EXTENSIONS = new Set([
-  ".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz",
-  ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png",
-  ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip",
-]);
+const IGNORED_GLOBS = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"]
+  .flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
+const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"];
+const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip"]);
+const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
+const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
 const readEnvNumber = (name, fallback, min, max) => {
   const value = Number(process.env[name]);
-  return process.env[name] !== undefined && Number.isFinite(value)
-    ? Math.min(max, Math.max(min, Math.floor(value)))
-    : fallback;
+  return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 };
-
 const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
-
-const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
+const boundedNumber = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
 function normalizeDiagnostic(raw) {
   const kind = typeof raw?.kind === "string" && DIAGNOSTIC_KINDS.has(raw.kind) ? raw.kind : "ExecutionFailure";
-  const message = formatError(raw?.message ?? raw);
-  const location =
-    raw?.location && typeof raw.location.line === "number" && Number.isFinite(raw.location.line) && typeof raw.location.column === "number" && Number.isFinite(raw.location.column)
-      ? { line: Math.trunc(raw.location.line), column: Math.trunc(raw.location.column) }
-      : undefined;
+  const loc = raw?.location && Number.isFinite(raw.location.line) && Number.isFinite(raw.location.column) && typeof raw.location.line === "number" && typeof raw.location.column === "number"
+    ? { line: Math.trunc(raw.location.line), column: Math.trunc(raw.location.column) }
+    : undefined;
   const suggestions = [];
   if (Array.isArray(raw?.suggestions)) {
     const seen = new Set();
-    for (const suggestion of raw.suggestions) {
-      if (typeof suggestion !== "string" || suggestion.length === 0) continue;
-      const scrubbed = formatError(suggestion);
-      if (!scrubbed || seen.has(scrubbed)) continue;
-      seen.add(scrubbed);
-      suggestions.push(scrubbed);
-      if (suggestions.length >= 6) break;
+    for (const s of raw.suggestions) {
+      if (typeof s !== "string" || !s) continue;
+      const scrubbed = formatError(s);
+      if (scrubbed && !seen.has(scrubbed)) {
+        seen.add(scrubbed);
+        if (suggestions.push(scrubbed) >= 6) break;
+      }
     }
   }
-  return { kind, message, ...(location ? { location } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
+  return { kind, message: formatError(raw?.message ?? raw), ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
 }
 
 function editDistance(a, b) {
-  const left = String(a ?? "");
-  const right = String(b ?? "");
-  if (left === right) return 0;
-  if (left.length === 0) return right.length;
-  if (right.length === 0) return left.length;
-  let previous = Array.from({ length: right.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= left.length; i += 1) {
-    const current = [i];
-    for (let j = 1; j <= right.length; j += 1) {
-      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
-      current.push(Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost));
-    }
-    previous = current;
+  const l = String(a ?? ""), r = String(b ?? "");
+  if (l === r) return 0;
+  if (!l.length || !r.length) return l.length || r.length;
+  let prev = Array.from({ length: r.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= l.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= r.length; j++) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (l[i - 1] === r[j - 1] ? 0 : 1)));
+    prev = cur;
   }
-  return previous[right.length];
+  return prev[r.length];
 }
 
 function suggestNames(target, candidates, max = 5) {
-  const text = typeof target === "string" ? target : String(target ?? "");
-  const lowered = text.toLowerCase();
-  const scored = [...new Set((candidates ?? []).filter((candidate) => typeof candidate === "string" && candidate.length > 0))].map((candidate) => {
-    const loweredCandidate = candidate.toLowerCase();
-    const rank = lowered && loweredCandidate.startsWith(lowered) ? 0 : lowered && loweredCandidate.includes(lowered) ? 1 : 2;
-    return { candidate, rank, distance: editDistance(text, candidate) };
+  const text = typeof target === "string" ? target : String(target ?? ""), lowered = text.toLowerCase();
+  const scored = [...new Set((candidates ?? []).filter((c) => typeof c === "string" && c.length > 0))].map((candidate) => {
+    const lc = candidate.toLowerCase();
+    return { candidate, rank: lowered && lc.startsWith(lowered) ? 0 : lowered && lc.includes(lowered) ? 1 : 2, distance: editDistance(text, candidate) };
   });
   scored.sort((x, y) => x.rank - y.rank || x.distance - y.distance || x.candidate.localeCompare(y.candidate));
-  return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((entry) => entry.candidate);
+  return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((e) => e.candidate);
 }
 
 class DiagnosticError extends Error {
@@ -108,38 +81,20 @@ class DiagnosticError extends Error {
   }
 }
 
-function assertObject(value, label) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object`);
-  return value;
-}
-
-function requiredString(input, key) {
-  if (typeof input[key] !== "string" || !input[key].trim()) throw new TypeError(`${key} must be a non-empty string`);
-  return input[key];
-}
-
-function optionalString(input, key) {
-  const value = input[key];
-  if (value !== undefined && typeof value !== "string") throw new TypeError(`${key} must be a string`);
-  return value;
-}
-
-const boundedNumber = (value, fallback, min, max) =>
-  typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
+const failInput = (msg) => { throw new TypeError(msg); };
+const assertObject = (v, label) => (!v || typeof v !== "object" || Array.isArray(v) ? failInput(`${label} must be an object`) : v);
+const requiredString = (input, key) => (typeof input[key] !== "string" || !input[key].trim() ? failInput(`${key} must be a non-empty string`) : input[key]);
+const optionalString = (input, key) => (input[key] !== undefined && typeof input[key] !== "string" ? failInput(`${key} must be a string`) : input[key]);
+const assertBoolean = (input, key, def) => { const v = input[key] ?? def; return typeof v !== "boolean" ? failInput(`${key} must be a boolean`) : v; };
 
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
   if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
 }
 
-function assertNoColonPath(candidate) {
-  const withoutDrivePrefix = String(candidate).replace(/^[A-Za-z]:(?:[\\/]|$)/, "");
-  if (withoutDrivePrefix.includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
-}
-
 async function resolveExistingPath(root, candidate) {
   if (typeof candidate !== "string" || !candidate.trim()) throw new TypeError("path must be a non-empty string");
-  assertNoColonPath(candidate);
+  if (String(candidate).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
   const absolute = path.resolve(root, candidate);
   if (!isPathInsideRoot(root, absolute)) throw new Error(`Path is outside the workspace: ${candidate}`);
   assertReadablePath(root, absolute);
@@ -153,9 +108,7 @@ export function normalizeGlobPattern(pattern) {
   if (typeof pattern !== "string" || !pattern.trim()) throw new TypeError("pattern must be a non-empty string");
   let normalized = pattern.trim().replaceAll("\\", "/");
   if (normalized.length > 4_096) throw new Error("Glob pattern exceeds 4096 characters");
-  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized)) {
-    throw new Error("Glob patterns must be relative to the workspace");
-  }
+  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized)) throw new Error("Glob patterns must be relative to the workspace");
   if (normalized.split("/").includes("..")) throw new Error("Glob patterns cannot contain '..'");
   while (normalized.startsWith("./")) normalized = normalized.slice(2);
   if (!normalized) throw new TypeError("pattern must be a non-empty string");
@@ -170,24 +123,15 @@ async function* iterateSafeFiles(root, start, pattern) {
     return;
   }
   if (!startStat.isDirectory()) return;
-
   for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
     const full = path.join(start, matchRel);
     let st;
-    try {
-      st = await fs.lstat(full);
-    } catch {
-      continue;
-    }
+    try { st = await fs.lstat(full); } catch { continue; }
     if (!st.isFile() || st.isSymbolicLink()) continue;
     const relative = path.relative(root, full);
     if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
     let real;
-    try {
-      real = await fs.realpath(full);
-    } catch {
-      continue;
-    }
+    try { real = await fs.realpath(full); } catch { continue; }
     if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
     yield { full, rel: relative.split(path.sep).join("/"), stat: st };
   }
@@ -196,51 +140,35 @@ async function* iterateSafeFiles(root, start, pattern) {
 async function readTextFile(root, absolute, maxFileBytes) {
   assertReadablePath(root, absolute);
   const stat = await fs.stat(absolute);
-  if (!stat.isFile()) throw new Error(`Path is not a file: ${path.relative(root, absolute)}`);
-  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${path.relative(root, absolute)}`);
+  const rel = path.relative(root, absolute);
+  if (!stat.isFile()) throw new Error(`Path is not a file: ${rel}`);
+  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${rel}`);
   const buffer = await fs.readFile(absolute);
-  if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${path.relative(root, absolute)}`);
+  if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${rel}`);
   return buffer.toString("utf8");
 }
 
 async function readTool(input, root, limits) {
   const absolute = await resolveExistingPath(root, requiredString(input, "path"));
-  const fullText = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes));
-  const lines = fullText.split(/\r?\n/);
-  const offset = boundedNumber(input.offset, 1, 1, 1_000_000);
-  const limit = boundedNumber(input.limit, 2_000, 1, 20_000);
+  const lines = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/);
+  const offset = boundedNumber(input.offset, 1, 1, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
   const selected = lines.slice(offset - 1, offset - 1 + limit);
-  return {
-    path: path.relative(root, absolute).split(path.sep).join("/"),
-    content: selected.join("\n"),
-    totalLines: lines.length,
-    truncated: offset - 1 + selected.length < lines.length,
-  };
+  return { path: path.relative(root, absolute).split(path.sep).join("/"), content: selected.join("\n"), totalLines: lines.length, truncated: offset - 1 + selected.length < lines.length };
 }
 
 async function globTool(input, root) {
-  const globPattern = normalizeGlobPattern(requiredString(input, "pattern"));
-  const searchPath = optionalString(input, "path") ?? ".";
-  const includeStats = input.includeStats ?? false;
-  if (typeof includeStats !== "boolean") throw new TypeError("includeStats must be a boolean");
+  const pattern = normalizeGlobPattern(requiredString(input, "pattern"));
+  const includeStats = assertBoolean(input, "includeStats", false);
   const sortBy = optionalString(input, "sortBy") ?? "path";
   if (sortBy !== "path" && sortBy !== "mtime") throw new TypeError("sortBy must be 'path' or 'mtime'");
-
-  const start = await resolveExistingPath(root, searchPath);
+  const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
   const entries = [];
   let truncated = false;
-  for await (const { rel, stat } of iterateSafeFiles(root, start, globPattern)) {
+  for await (const { rel, stat } of iterateSafeFiles(root, start, pattern)) {
     entries.push({ path: rel, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
-    if (entries.length >= MAX_GLOB_RESULTS) {
-      truncated = true;
-      break;
-    }
+    if (entries.length >= MAX_GLOB_RESULTS) { truncated = true; break; }
   }
-  entries.sort(
-    sortBy === "mtime"
-      ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path)
-      : (a, b) => a.path.localeCompare(b.path),
-  );
+  entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
   return { files: includeStats ? entries : entries.map((e) => e.path), truncated };
 }
 
@@ -249,62 +177,40 @@ async function grepTool(input, root, limits) {
   if (pattern.length > 1_000) throw new Error("Search pattern exceeds 1000 characters");
   const include = optionalString(input, "include");
   const includePattern = include === undefined ? "**/*" : normalizeGlobPattern(include);
-  const caseSensitive = input.caseSensitive ?? true;
-  if (typeof caseSensitive !== "boolean") throw new TypeError("caseSensitive must be a boolean");
-  const filesOnly = input.filesOnly ?? false;
-  if (typeof filesOnly !== "boolean") throw new TypeError("filesOnly must be a boolean");
-  const literal = input.literal ?? false;
-  if (typeof literal !== "boolean") throw new TypeError("literal must be a boolean");
-
+  const caseSensitive = assertBoolean(input, "caseSensitive", true);
+  const filesOnly = assertBoolean(input, "filesOnly", false);
+  const literal = assertBoolean(input, "literal", false);
   const contextLines = boundedNumber(input.contextLines, 0, 0, 5);
   const limit = boundedNumber(input.limit, 200, 1, MAX_GREP_MATCHES);
   const maxPerFile = input.maxMatchesPerFile === undefined ? limit : boundedNumber(input.maxMatchesPerFile, limit, 1, limit);
   const expr = new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern, caseSensitive ? "u" : "iu");
   const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
-
-  const matches = [];
-  const fileCounts = [];
+  const matches = [], fileCounts = [];
   let truncated = false;
 
   const processBatch = async (batch) => {
-    const readResults = await Promise.all(
-      batch.map(async ({ full, rel }) => {
-        try {
-          return { rel, text: await readTextFile(root, full, limits.maxFileBytes) };
-        } catch {
-          return undefined;
-        }
-      }),
-    );
-    for (const item of readResults) {
+    const items = await Promise.all(batch.map(async ({ full, rel }) => {
+      try { return { rel, text: await readTextFile(root, full, limits.maxFileBytes) }; } catch { return undefined; }
+    }));
+    for (const item of items) {
       if (!item || !expr.test(item.text)) continue;
       const lines = item.text.split(/\r?\n/);
       if (filesOnly) {
         const count = lines.reduce((n, line) => n + (expr.test(line) ? 1 : 0), 0);
-        if (count > 0) {
-          fileCounts.push({ path: item.rel, count });
-          if (fileCounts.length >= limit) {
-            truncated = true;
-            return true;
-          }
-        }
+        if (count > 0 && fileCounts.push({ path: item.rel, count }) >= limit) { truncated = true; return true; }
         continue;
       }
       let perFile = 0;
-      for (let i = 0; i < lines.length; i += 1) {
+      for (let i = 0; i < lines.length; i++) {
         if (!expr.test(lines[i])) continue;
         const entry = { path: item.rel, line: i + 1, text: scrubSecrets(lines[i]) };
         if (contextLines > 0) {
-          entry.before = lines.slice(Math.max(0, i - contextLines), i).map((line) => scrubSecrets(line));
-          entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map((line) => scrubSecrets(line));
+          entry.before = lines.slice(Math.max(0, i - contextLines), i).map((l) => scrubSecrets(l));
+          entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map((l) => scrubSecrets(l));
         }
         matches.push(entry);
-        perFile += 1;
-        if (matches.length >= limit) {
-          truncated = true;
-          return true;
-        }
-        if (perFile >= maxPerFile) break;
+        if (matches.length >= limit) { truncated = true; return true; }
+        if (++perFile >= maxPerFile) break;
       }
     }
     return false;
@@ -324,213 +230,117 @@ async function grepTool(input, root, limits) {
   return filesOnly ? { files: fileCounts, truncated } : { matches, truncated };
 }
 
-const NAMED_HTML_ENTITIES = {
-  "&nbsp;": " ",
-  "&amp;": "&",
-  "&lt;": "<",
-  "&gt;": ">",
-  "&quot;": '"',
-  "&#39;": "'",
-  "&apos;": "'",
-  "&ndash;": "-",
-  "&mdash;": "--",
-  "&hellip;": "...",
-  "&copy;": "(c)",
-  "&rarr;": "->",
-  "&larr;": "<-",
-};
-
 function decodeHtmlEntities(text) {
   return text
     .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
-    .replace(/&#(\d+);/g, (_m, c) => {
-      const code = Number(c);
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => {
-      const code = Number.parseInt(h, 16);
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    })
+    .replace(/&#(\d+);/g, (_m, c) => { const n = Number(c); return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ""; })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => { const n = Number.parseInt(h, 16); return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ""; })
     .replace(/\u00a0/g, " ");
 }
 
 function getHtmlAttr(attrs, name) {
-  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
-  const match = re.exec(attrs);
-  if (!match) return undefined;
-  return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "").trim();
+  const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i").exec(attrs);
+  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? "").trim() : undefined;
 }
 
 function resolveSafeMarkdownUrl(rawHref, baseUrl) {
-  const trimmed = typeof rawHref === "string" ? rawHref.trim() : "";
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("#")) return trimmed;
-  if (/^mailto:/i.test(trimmed)) return trimmed;
+  const t = typeof rawHref === "string" ? rawHref.trim() : "";
+  if (!t) return undefined;
+  if (t.startsWith("#") || /^mailto:/i.test(t)) return t;
   try {
-    const resolved = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
-    if (resolved.protocol === "http:" || resolved.protocol === "https:") return resolved.href;
-    return undefined;
+    const u = baseUrl ? new URL(t, baseUrl) : new URL(t);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : undefined;
   } catch {
     return undefined;
   }
 }
 
-function inlineCodeFence(text) {
-  const runs = text.match(/`+/g);
-  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
-  const fence = "`".repeat(maxRun + 1);
-  const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
-  return `${fence}${pad}${text}${pad}${fence}`;
-}
-
-function blockCodeFence(text, lang) {
-  const runs = text.match(/`{3,}/g);
-  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 2;
-  const fence = "`".repeat(maxRun + 1);
-  const cleanLang = typeof lang === "string" ? lang.replace(/[^a-z0-9_+#.-]/gi, "") : "";
-  const body = text.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-  return `\n\n${fence}${cleanLang}\n${body}\n${fence}\n\n`;
-}
-
 function convertInlineHtmlToMarkdown(fragment, baseUrl) {
-  let s = fragment;
-  const inlineCodes = [];
-  s = s.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
+  const codes = [];
+  let s = fragment.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
     const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
     if (!text) return "";
-    const idx = inlineCodes.length;
-    inlineCodes.push(inlineCodeFence(text));
-    return `\u0000IC${idx}\u0000`;
+    const maxRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
+    const fence = "`".repeat(maxRun + 1);
+    const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
+    codes.push(`${fence}${pad}${text}${pad}${fence}`);
+    return `\u0000IC${codes.length - 1}\u0000`;
   });
   s = s.replace(/<img\b([^>]*)>/gi, (_m, attrs) => {
     const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(/[\[\]]/g, "\\$&").trim();
     const src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
-    if (src && alt) return `![${alt}](${src})`;
-    return alt;
+    return src && alt ? `![${alt}](${src})` : alt;
   });
   s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs, inner) => {
     const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim();
     const href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
     if (!href) return label;
-    if (!label) return href;
-    if (label === href) return href;
-    const escapedLabel = label.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
-    return `[${escapedLabel}](${href})`;
+    return !label || label === href ? href : `[${label.replace(/\[/g, "\\[").replace(/\]/g, "\\]")}](${href})`;
   });
-  s = s.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_m, inner) => {
-    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
-    return text ? `**${text}**` : "";
-  });
-  s = s.replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_m, inner) => {
-    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
-    return text ? `*${text}*` : "";
-  });
-  s = s.replace(/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, (_m, inner) => {
-    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
-    return text ? `~~${text}~~` : "";
-  });
-  s = s.replace(/<br\s*\/?>/gi, "\n");
-  s = s.replace(/<[^>]+>/g, "");
-  s = decodeHtmlEntities(s);
-  s = s.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => inlineCodes[Number(i)] ?? "");
-  return s;
+  for (const [re, wrap] of [[/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, "**"], [/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, "*"], [/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, "~~"]]) {
+    s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
+  }
+  s = decodeHtmlEntities(s.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""));
+  return s.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => codes[Number(i)] ?? "");
 }
 
 function convertTableToMarkdown(tableHtml, baseUrl) {
-  const rows = [];
-  for (const rowMatch of tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
-    const cells = [];
-    for (const cellMatch of rowMatch[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
-      const text = convertInlineHtmlToMarkdown(cellMatch[2], baseUrl)
-        .replace(/\r?\n/g, " ")
-        .replace(/\s+/g, " ")
-        .replace(/\|/g, "\\|")
-        .trim();
-      cells.push(text);
-    }
-    if (cells.length > 0) rows.push(cells);
-  }
+  const rows = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)]
+    .map((rm) => [...rm[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((cm) =>
+      convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(/\r?\n/g, " ").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()))
+    .filter((cells) => cells.length > 0);
   if (rows.length === 0) return "";
-  const width = Math.max(...rows.map((r) => r.length));
-  const padRow = (r) => {
-    const padded = r.length < width ? [...r, ...Array(width - r.length).fill("")] : r;
-    return `| ${padded.join(" | ")} |`;
-  };
-  const header = padRow(rows[0]);
-  const sep = `| ${Array(width).fill("---").join(" | ")} |`;
-  const body = rows.slice(1).map(padRow);
-  return `\n\n${[header, sep, ...body].join("\n")}\n\n`;
+  const w = Math.max(...rows.map((r) => r.length));
+  const pad = (r) => `| ${(r.length < w ? [...r, ...Array(w - r.length).fill("")] : r).join(" | ")} |`;
+  return `\n\n${[pad(rows[0]), `| ${Array(w).fill("---").join(" | ")} |`, ...rows.slice(1).map(pad)].join("\n")}\n\n`;
 }
 
 export function htmlToMarkdown(html, baseUrl) {
   if (typeof html !== "string" || !html) return "";
-  let s = html.replace(/\r\n?/g, "\n");
-  s = s
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
-
   const placeholders = [];
-  const putPlaceholder = (value) => {
-    const idx = placeholders.length;
-    placeholders.push(value);
-    return `\n\n\u0000MD${idx}\u0000\n\n`;
-  };
-
-  s = s.replace(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi, (_m, codeAttrs, codeInner, preInner) => {
-    const attrs = codeAttrs ?? "";
-    const cls = getHtmlAttr(attrs, "class") ?? "";
-    const langMatch = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(cls);
-    const raw = decodeHtmlEntities((codeInner ?? preInner ?? "").replace(/<[^>]+>/g, ""));
-    return putPlaceholder(blockCodeFence(raw, langMatch?.[1]));
+  const put = (v) => `\n\n\u0000MD${placeholders.push(v) - 1}\u0000\n\n`;
+  let s = html.replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  s = s.replace(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi, (_m, ca, ci, pi) => {
+    const raw = decodeHtmlEntities((ci ?? pi ?? "").replace(/<[^>]+>/g, ""));
+    const lang = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(getHtmlAttr(ca ?? "", "class") ?? "")?.[1] ?? "";
+    const fence = "`".repeat(Math.max(2, ...(raw.match(/`{3,}/g) ?? []).map((r) => r.length)) + 1);
+    return put(`\n\n${fence}${lang.replace(/[^a-z0-9_+#.-]/gi, "")}\n${raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "")}\n${fence}\n\n`);
   });
-
   s = s.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (m) => {
     const md = convertTableToMarkdown(m, baseUrl);
-    return md ? putPlaceholder(md) : "";
+    return md ? put(md) : "";
   });
-
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level, inner) => {
-    const text = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim();
-    return text ? `\n\n${"#".repeat(Number(level))} ${text}\n\n` : "";
+  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, l, i) => {
+    const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(/\s+/g, " ").trim();
+    return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : "";
   });
-
-  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
-    const text = htmlToMarkdown(inner, baseUrl);
-    if (!text) return "";
-    const quoted = text.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
-    return putPlaceholder(`\n\n${quoted}\n\n`);
+  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, i) => {
+    const t = htmlToMarkdown(i, baseUrl);
+    return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : "";
   });
-
   s = s.replace(/<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, tag, inner) => {
-    const ordered = tag.toLowerCase() === "ol";
-    const items = [];
-    let index = 1;
-    for (const liMatch of inner.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
-      const text = convertInlineHtmlToMarkdown(liMatch[1], baseUrl)
-        .replace(/[ \t]+\n/g, "\n")
-        .replace(/\n[ \t]+/g, "\n")
-        .replace(/\n+/g, "\n  ")
-        .trim();
-      if (!text) continue;
-      items.push(ordered ? `${index}. ${text}` : `- ${text}`);
-      index += 1;
-    }
-    return items.length > 0 ? putPlaceholder(`\n\n${items.join("\n")}\n\n`) : "";
+    const ord = tag.toLowerCase() === "ol";
+    const items = [...inner.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]
+      .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl).replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n+/g, "\n  ").trim())
+      .filter(Boolean)
+      .map((t, idx) => (ord ? `${idx + 1}. ${t}` : `- ${t}`));
+    return items.length > 0 ? put(`\n\n${items.join("\n")}\n\n`) : "";
   });
-
-  s = s.replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n");
-  s = s.replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n");
-  s = s.replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n");
-  s = convertInlineHtmlToMarkdown(s, baseUrl);
-
-  s = s
+  s = convertInlineHtmlToMarkdown(
+    s
+      .replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n")
+      .replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n")
+      .replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n"),
+    baseUrl,
+  );
+  return s
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n[ \t]+/g, "\n")
     .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n");
-
-  s = s.replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "");
-  return s.replace(/\n{3,}/g, "\n\n").trim();
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function htmlToText(html) {
@@ -552,10 +362,16 @@ export function isPrivateIpv4(address) {
   if (b.length !== 4 || b.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
   const [x, y, z] = b;
   return (
-    x === 0 || x === 10 || x === 127 || x >= 224 ||
-    (x === 100 && y >= 64 && y <= 127) || (x === 169 && y === 254) ||
-    (x === 172 && y >= 16 && y <= 31) || (x === 192 && (y === 168 || y === 0 || (y === 88 && z === 99))) ||
-    (x === 198 && (y === 18 || y === 19 || y === 51)) || (x === 203 && y === 0)
+    x === 0 ||
+    x === 10 ||
+    x === 127 ||
+    x >= 224 ||
+    (x === 100 && y >= 64 && y <= 127) ||
+    (x === 169 && y === 254) ||
+    (x === 172 && y >= 16 && y <= 31) ||
+    (x === 192 && (y === 168 || y === 0 || (y === 88 && z === 99))) ||
+    (x === 198 && (y === 18 || y === 19 || y === 51)) ||
+    (x === 203 && y === 0)
   );
 }
 
@@ -564,32 +380,14 @@ export function isPrivateIpv6(address) {
   if (mapped) return isPrivateIpv4(mapped[1]);
   const halves = address.split("%")[0].split("::");
   if (halves.length > 2) return true;
-  const head = halves[0] ? halves[0].split(":") : [];
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-  if (halves.length === 1 && head.length !== 8) return true;
-  if (halves.length === 2 && head.length + tail.length >= 8) return true;
+  const head = halves[0] ? halves[0].split(":") : [], tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if ((halves.length === 1 && head.length !== 8) || (halves.length === 2 && head.length + tail.length >= 8)) return true;
   const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
   if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return true;
-  const bytes = groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 255]);
-  if (bytes.slice(0, 10).every((x) => x === 0) && bytes[10] === 255 && bytes[11] === 255) {
-    return isPrivateIpv4(bytes.slice(12).join("."));
-  }
-  return (
-    bytes.every((x) => x === 0) ||
-    (bytes.slice(0, 15).every((x) => x === 0) && bytes[15] === 1) ||
-    (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) ||
-    (bytes[0] & 0xfe) === 0xfc ||
-    bytes[0] === 0xff ||
-    (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) ||
-    bytes.slice(0, 12).every((x) => x === 0) ||
-    (bytes.slice(0, 8).every((x) => x === 0) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) ||
-    (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes.slice(4, 12).every((x) => x === 0)) ||
-    (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes[4] === 0x00 && bytes[5] === 0x01) ||
-    (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) ||
-    (bytes[0] === 0x20 && bytes[1] === 0x02) ||
-    (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) ||
-    (bytes[0] === 0x01 && bytes[1] === 0x00 && bytes.slice(2, 8).every((x) => x === 0))
-  );
+  const b = groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 255]);
+  if (b.slice(0, 10).every((x) => x === 0) && b[10] === 255 && b[11] === 255) return isPrivateIpv4(b.slice(12).join("."));
+  const z = (from, to) => b.slice(from, to).every((x) => x === 0);
+  return z(0, 16) || (z(0, 15) && b[15] === 1) || (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) || (b[0] & 0xfe) === 0xfc || b[0] === 0xff || (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) || z(0, 12) || (z(0, 8) && b[8] === 0xff && b[9] === 0xff && b[10] === 0 && b[11] === 0) || (b[0] === 0 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && z(4, 12)) || (b[0] === 0 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && b[4] === 0 && b[5] === 1) || (b[0] === 0xfe && (b[1] & 0xc0) === 0xc0) || (b[0] === 0x20 && b[1] === 2) || (b[0] === 0x20 && b[1] === 1 && b[2] === 0 && b[3] === 0) || (b[0] === 1 && b[1] === 0 && z(2, 8));
 }
 
 export function isPrivateAddress(address) {
@@ -606,36 +404,27 @@ export async function resolvePinnedTarget(rawUrl) {
     throw new Error(`webfetch blocked a local or private host: ${hostname}`);
   }
   const literalFamily = net.isIP(hostname);
-  const resolved = literalFamily
-    ? [{ address: hostname, family: literalFamily }]
-    : await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!resolved || resolved.length === 0) throw new Error(`webfetch could not resolve host: ${hostname}`);
+  const resolved = literalFamily ? [{ address: hostname, family: literalFamily }] : await dns.lookup(hostname, { all: true, verbatim: true });
+  if (!resolved?.length) throw new Error(`webfetch could not resolve host: ${hostname}`);
   if (resolved.some((e) => isPrivateAddress(e.address))) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
-  const [pinned] = resolved;
-  return { url, hostname, address: pinned.address, family: pinned.family };
+  return { url, hostname, address: resolved[0].address, family: resolved[0].family };
 }
 
-function firstHeaderValue(value) {
-  return Array.isArray(value) ? (typeof value[0] === "string" ? value[0] : undefined) : typeof value === "string" ? value : undefined;
-}
+const firstHeaderValue = (v) => (Array.isArray(v) ? (typeof v[0] === "string" ? v[0] : undefined) : typeof v === "string" ? v : undefined);
 
 export function requestPinnedTarget(target, headers, signal) {
   const isHttps = target.url.protocol === "https:";
   const options = {
-    method: "GET",
-    agent: false,
-    host: target.address,
-    family: target.family,
+    method: "GET", agent: false, host: target.address, family: target.family,
     port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
     path: `${target.url.pathname}${target.url.search}`,
-    headers: { ...headers, Host: target.url.host },
-    signal,
+    headers: { ...headers, Host: target.url.host }, signal,
     ...(isHttps && net.isIP(target.hostname) === 0 ? { servername: target.hostname } : {}),
   };
   return new Promise((resolve, reject) => {
-    const request = (isHttps ? https : http).request(options, resolve);
-    request.on("error", reject);
-    request.end();
+    const req = (isHttps ? https : http).request(options, resolve);
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -643,40 +432,27 @@ async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
   const format = optionalString(input, "format") ?? "markdown";
-  if (format !== "markdown" && format !== "text" && format !== "raw" && format !== "json") {
-    throw new TypeError("format must be one of 'markdown', 'text', 'raw', or 'json'");
-  }
+  if (format !== "markdown" && format !== "text" && format !== "raw" && format !== "json") throw new TypeError("format must be one of 'markdown', 'text', 'raw', or 'json'");
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
-  const acceptHeader =
-    format === "markdown"
-      ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1"
-      : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
+  const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let target = await resolvePinnedTarget(rawUrl);
-    let response;
-    for (let redirects = 0; redirects <= 5; redirects += 1) {
-      response = await requestPinnedTarget(target, { Accept: acceptHeader, "User-Agent": "code/0.7.1" }, controller.signal);
-      const location = firstHeaderValue(response.headers.location);
-      if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0) || !location) break;
+    let target = await resolvePinnedTarget(rawUrl), response;
+    for (let i = 0; i <= 5; i++) {
+      response = await requestPinnedTarget(target, { Accept: accept, "User-Agent": "code/0.7.1" }, controller.signal);
+      const loc = firstHeaderValue(response.headers.location);
+      if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0) || !loc) break;
       response.destroy();
-      if (redirects === 5) throw new Error("webfetch redirect limit exceeded");
-      target = await resolvePinnedTarget(new URL(location, target.url));
+      if (i === 5) throw new Error("webfetch redirect limit exceeded");
+      target = await resolvePinnedTarget(new URL(loc, target.url));
     }
-    const status = response.statusCode ?? 0;
-    const contentType = firstHeaderValue(response.headers["content-type"]) ?? "";
-    const chunks = [];
-    let received = 0;
-    let truncated = false;
-    const decoder = new TextDecoder();
+    const status = response.statusCode ?? 0, contentType = firstHeaderValue(response.headers["content-type"]) ?? "";
+    const chunks = [], decoder = new TextDecoder();
+    let received = 0, truncated = false;
     try {
       for await (const chunk of response) {
-        received += chunk.byteLength;
-        if (received > limits.maxFileBytes) {
-          truncated = true;
-          break;
-        }
+        if ((received += chunk.byteLength) > limits.maxFileBytes) { truncated = true; break; }
         chunks.push(decoder.decode(chunk, { stream: true }));
       }
       if (!truncated) chunks.push(decoder.decode());
@@ -690,179 +466,93 @@ async function webfetchTool(input, limits) {
     }
     if (format === "markdown" || format === "text") {
       if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
-      if (/json/i.test(contentType) && !truncated) {
-        try {
-          content = JSON.stringify(JSON.parse(content));
-        } catch {}
-      }
+      if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }
     }
-    if (maxChars !== undefined && content.length > maxChars) {
-      content = content.slice(0, maxChars);
-      truncated = true;
-    }
-    if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) {
-      content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
-      truncated = true;
-    }
+    if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
+    if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) { content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8"); truncated = true; }
     return { url: target.url.href, status, contentType, content, truncated };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function executeWorkspaceTool(name, rawInput, root, limits) {
-  const input = assertObject(rawInput, `${name} input`);
-  if (name === "read") return readTool(input, root, limits);
-  if (name === "glob") return globTool(input, root);
-  if (name === "grep") return grepTool(input, root, limits);
-  if (name === "webfetch") return webfetchTool(input, limits);
-  throw new Error(`Unknown tool: ${name}`);
-}
-
-function serializeResult(value, maxOutputBytes) {
-  let json;
-  try {
-    json = JSON.stringify(value);
-  } catch (error) {
-    throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: `Code Mode return value is not JSON-serializable: ${formatError(error)}` }));
-  }
-  if (json === undefined) return { result: null };
-  const bytes = Buffer.byteLength(json, "utf8");
-  if (bytes > maxOutputBytes) {
-    throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: `Code Mode result (${bytes} bytes) exceeds the ${maxOutputBytes}-byte output limit (filter or summarize in JS)` }));
-  }
-  return JSON.parse(json);
-}
-
 async function runCodeMode(options, hostBridge) {
   const root = await fs.realpath(options.workspaceRoot);
-  const limits = {
-    maxFileBytes: options.maxFileBytes,
-    maxOutputBytes: options.maxOutputBytes,
-    maxToolCalls: options.maxToolCalls,
-    timeoutMs: options.timeoutMs,
-  };
+  const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
   const logs = [];
-  let logBytes = 0;
-  let logsTruncated = false;
-  let toolCalls = 0;
-  let searchCalls = 0;
-
-  const recordConsole = (args) => {
-    const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
-    const size = Buffer.byteLength(rendered, "utf8");
-    if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) {
-      logs.push(rendered);
-      logBytes += size;
-    } else {
-      logsTruncated = true;
-    }
-  };
+  let logBytes = 0, logsTruncated = false, toolCalls = 0, searchCalls = 0;
 
   const invoke = async (name, inputJson) => {
     if (name === "__mcp_search") {
-      if (++searchCalls > MAX_MCP_SEARCH_CALLS) {
-        return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });
-      }
+      if (++searchCalls > MAX_MCP_SEARCH_CALLS) return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });
       try {
-        const input = inputJson === null ? {} : assertObject(JSON.parse(inputJson), "search input");
-        return JSON.stringify({ ok: true, value: await hostBridge.search(input) });
-      } catch (error) {
-        return JSON.stringify({ ok: false, kind: error instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(error) });
+        return JSON.stringify({ ok: true, value: await hostBridge.search(inputJson === null ? {} : assertObject(JSON.parse(inputJson), "search input")) });
+      } catch (e) {
+        return JSON.stringify({ ok: false, kind: e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(e) });
       }
     }
-    if (++toolCalls > limits.maxToolCalls) {
-      return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `Tool call limit exceeded (${limits.maxToolCalls})` });
-    }
+    if (++toolCalls > limits.maxToolCalls) return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `Tool call limit exceeded (${limits.maxToolCalls})` });
     try {
-      const input = inputJson === null ? {} : JSON.parse(inputJson);
-      const value = name === "__mcp_call" ? await hostBridge.call(input) : await executeWorkspaceTool(name, input, root, limits);
+      const input = assertObject(inputJson === null ? {} : JSON.parse(inputJson), `${name} input`);
+      const value = name === "__mcp_call" ? await hostBridge.call(input)
+        : name === "read" ? await readTool(input, root, limits)
+        : name === "glob" ? await globTool(input, root)
+        : name === "grep" ? await grepTool(input, root, limits)
+        : name === "webfetch" ? await webfetchTool(input, limits)
+        : (() => { throw new Error(`Unknown tool: ${name}`); })();
       const payload = JSON.stringify({ ok: true, value });
-      if (Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes) {
-        return JSON.stringify({ ok: false, kind: "Truncated", error: `Tool result exceeds the ${limits.maxOutputBytes}-byte output limit` });
-      }
-      return payload;
-    } catch (error) {
-      return JSON.stringify({ ok: false, kind: error instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(error) });
+      return Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes
+        ? JSON.stringify({ ok: false, kind: "Truncated", error: `Tool result exceeds the ${limits.maxOutputBytes}-byte output limit` })
+        : payload;
+    } catch (e) {
+      return JSON.stringify({ ok: false, kind: e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(e) });
     }
   };
 
-  const invokeTool = async (name, input) => {
-    const inputJson = input === undefined ? null : JSON.stringify(input);
-    const payload = JSON.parse(await invoke(name, inputJson ?? null));
+  const runStep = async (name, input) => {
+    const raw = input === undefined ? null : JSON.stringify(input);
+    const json = await invoke(name, raw ?? null);
+    const payload = JSON.parse(json);
     if (!payload.ok) throw Host.fail(payload.kind ?? "ToolFailure", payload.error);
     return payload.value;
   };
-  const makeTool = (name) => Host.fn(async ([input]) => invokeTool(name, input), { type: "async" });
-  const searchTool = Host.fn(async ([input]) => invokeTool("__mcp_search", input ?? {}), { type: "async" });
+  const makeTool = (name) => Host.fn(async ([input]) => runStep(name, input), { type: "async" });
+  const searchTool = Host.fn(async ([input]) => runStep("__mcp_search", input ?? {}), { type: "async" });
   const logTool = Host.fn((args) => {
-    recordConsole(args);
-    return undefined;
+    const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
+    const size = Buffer.byteLength(rendered, "utf8");
+    if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) { logs.push(rendered); logBytes += size; }
+    else logsTruncated = true;
   });
-  const builtinTools = {
-    read: makeTool("read"),
-    glob: makeTool("glob"),
-    grep: makeTool("grep"),
-    webfetch: makeTool("webfetch"),
-    search: searchTool,
-  };
+
+  const builtinTools = { read: makeTool("read"), glob: makeTool("glob"), grep: makeTool("grep"), webfetch: makeTool("webfetch"), search: searchTool };
   const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && !(s in builtinTools)));
-  const topLevelCandidates = [...Object.keys(builtinTools).map((k) => `tools.${k}`), ...[...mcpServerSet].map((s) => `tools.${s}`)];
+  const topCandidates = [...Object.keys(builtinTools), ...mcpServerSet].map((k) => `tools.${k}`);
   const toolsNs = Host.namespace({
-    keys: (callPath) => (callPath.length === 0 ? [...Object.keys(builtinTools), ...mcpServerSet] : []),
-    resolve: (callPath) => {
-      if (callPath.length === 1 && callPath[0] in builtinTools) return builtinTools[callPath[0]];
-      if (callPath.length === 1 && mcpServerSet.has(callPath[0])) {
-        return Host.fail(
-          "UnknownTool",
-          `tools.${callPath[0]} is an MCP namespace; call tools.${callPath[0]}.<tool>(args) or await search({ server: "${callPath[0]}" })`,
-          [`search({ server: "${callPath[0]}" })`],
-        );
-      }
-      if (callPath.length === 2 && mcpServerSet.has(callPath[0])) {
-        return Host.fn(async ([args]) => invokeTool("__mcp_call", { server: callPath[0], tool: callPath[1], args: args ?? {} }), { type: "async" });
-      }
-      const full = `tools.${callPath.join(".")}`;
-      const suggestions = [];
-      const seenSuggestions = new Set();
-      const addSuggestion = (suggestion) => {
-        if (typeof suggestion !== "string" || !suggestion || seenSuggestions.has(suggestion)) return;
-        seenSuggestions.add(suggestion);
-        suggestions.push(suggestion);
-      };
-      for (const key of suggestNames(callPath[0] ?? "", Object.keys(builtinTools))) addSuggestion(`tools.${key}`);
-      for (const candidate of suggestNames(full, topLevelCandidates)) addSuggestion(candidate);
-      if (mcpServerSet.has(callPath[0])) addSuggestion(`search({ server: "${callPath[0]}" })`);
-      return Host.fail("UnknownTool", `Unknown tool: ${full}`, suggestions);
+    keys: (p) => (p.length === 0 ? [...Object.keys(builtinTools), ...mcpServerSet] : []),
+    resolve: (p) => {
+      if (p.length === 1 && p[0] in builtinTools) return builtinTools[p[0]];
+      if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", `tools.${p[0]} is an MCP namespace; call tools.${p[0]}.<tool>(args) or await search({ server: "${p[0]}" })`, [`search({ server: "${p[0]}" })`]);
+      if (p.length === 2 && mcpServerSet.has(p[0])) return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: p[1], args: args ?? {} }), { type: "async" });
+      const full = `tools.${p.join(".")}`;
+      return Host.fail("UnknownTool", `Unknown tool: ${full}`, [...new Set([...suggestNames(p[0] ?? "", Object.keys(builtinTools)).map((k) => `tools.${k}`), ...suggestNames(full, topCandidates), ...(mcpServerSet.has(p[0]) ? [`search({ server: "${p[0]}" })`] : [])])]);
     },
   });
-  const consoleObj = { log: logTool, info: logTool, warn: logTool, error: logTool };
 
   const runtime = Runtime.make({
     limits: { timeoutMs: limits.timeoutMs },
     translate: { functions: "drop", promises: "await" },
-    globals: () => ({
-      tools: toolsNs,
-      search: searchTool,
-      console: consoleObj,
-    }),
+    globals: () => ({ tools: toolsNs, search: searchTool, console: { log: logTool, info: logTool, warn: logTool, error: logTool } }),
   });
   const outcome = await runtime.execute(options.code);
   if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated);
-  const payload = {
-    result: outcome.value === undefined ? null : outcome.value,
-    ...(logs.length > 0 ? { logs } : {}),
-    ...(logsTruncated ? { logsTruncated: true } : {}),
-  };
-  try {
-    return serializeResult(payload, limits.maxOutputBytes);
-  } catch (error) {
-    if (error instanceof DiagnosticError) {
-      if (logs.length > 0) error.logs = logs;
-      if (logsTruncated) error.logsTruncated = true;
-    }
-    throw error;
-  }
+  const payload = { result: outcome.value === undefined ? null : outcome.value, ...(logs.length > 0 ? { logs } : {}), ...(logsTruncated ? { logsTruncated: true } : {}) };
+  let json;
+  try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: `Code Mode return value is not JSON-serializable: ${formatError(error)}` }), logs, logsTruncated); }
+  if (json === undefined) return { result: null };
+  const bytes = Buffer.byteLength(json, "utf8");
+  if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: `Code Mode result (${bytes} bytes) exceeds the ${limits.maxOutputBytes}-byte output limit (filter or summarize in JS)` }), logs, logsTruncated);
+  return JSON.parse(json);
 }
 
 const writeNdjson = (msg, cb) => (cb ? process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8", cb) : process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8"));
@@ -882,42 +572,25 @@ function startCodeModeWorker() {
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
-  let nextHostId = 1;
+  let nextHostId = 1, runStarted = false;
   const pendingHost = new Map();
-  let runStarted = false;
-
-  const requestHost = (payload) =>
-    new Promise((resolve, reject) => {
-      const id = nextHostId++;
-      pendingHost.set(id, { resolve, reject });
-      writeNdjson({ ...payload, id });
-    });
+  const requestHost = (payload) => new Promise((resolve, reject) => { pendingHost.set(nextHostId, { resolve, reject }); writeNdjson({ ...payload, id: nextHostId++ }); });
+  const failPending = (reason) => { for (const entry of pendingHost.values()) entry.reject(new Error(reason)); pendingHost.clear(); };
   const hostBridge = {
-    search: (input) =>
-      requestHost({
-        type: "mcp_search",
-        ...(typeof input.query === "string" ? { query: input.query } : {}),
-        ...(typeof input.server === "string" ? { server: input.server } : {}),
-        ...(typeof input.namespace === "string" ? { namespace: input.namespace } : {}),
-        ...(typeof input.tool === "string" ? { tool: input.tool } : {}),
-        ...(typeof input.includeSchema === "boolean" ? { includeSchema: input.includeSchema } : {}),
-        ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
-      }),
+    search: (input) => requestHost({
+      type: "mcp_search",
+      ...(typeof input.query === "string" ? { query: input.query } : {}),
+      ...(typeof input.server === "string" ? { server: input.server } : {}),
+      ...(typeof input.namespace === "string" ? { namespace: input.namespace } : {}),
+      ...(typeof input.tool === "string" ? { tool: input.tool } : {}),
+      ...(typeof input.includeSchema === "boolean" ? { includeSchema: input.includeSchema } : {}),
+      ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
+    }),
     call: (input) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }),
   };
-  const failPending = (reason) => {
-    for (const entry of pendingHost.values()) entry.reject(new Error(reason));
-    pendingHost.clear();
-  };
 
-  process.stdout.on("error", (err) => {
-    if (err.code === "EPIPE") process.exit(0);
-    process.stderr.write(`Code Mode worker stdout error: ${formatError(err)}\n`);
-  });
-  process.stdin.on("error", (err) => {
-    if (err.code === "EPIPE") process.exit(0);
-    failPending(`Host stdin error: ${formatError(err)}`);
-  });
+  process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); process.stderr.write(`Code Mode worker stdout error: ${formatError(err)}\n`); });
+  process.stdin.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); failPending(`Host stdin error: ${formatError(err)}`); });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => failPending("Host closed worker stdin"));
@@ -929,52 +602,33 @@ function startCodeModeWorker() {
     const line = rawLine.trim();
     if (!line) return;
     let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
-    }
+    try { msg = JSON.parse(line); } catch { return; }
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "mcp_response" && typeof msg.id === "number") {
       const pending = pendingHost.get(msg.id);
       if (!pending) return;
       pendingHost.delete(msg.id);
-      if (msg.ok) pending.resolve(msg.value);
-      else pending.reject(new Error(typeof msg.error === "string" ? msg.error : "MCP call failed"));
+      if (msg.ok) pending.resolve(msg.value); else pending.reject(new Error(typeof msg.error === "string" ? msg.error : "MCP call failed"));
       return;
     }
     if (msg.type === "run" && !runStarted) {
       runStarted = true;
-      if (typeof msg.code !== "string") {
-        return writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () => process.exit(0));
-      }
-      if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) {
-        return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
-      }
-      const mcpServerNames = Array.isArray(msg.mcpServerNames)
-        ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0)
-        : [];
+      if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () => process.exit(0));
+      if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
+      const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
       void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge).then(
         (output) => writeNdjson({ type: "done", ok: true, output }, () => process.exit(0)),
         (error) => {
           const diagnostic = error instanceof DiagnosticError ? error.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
-          writeNdjson(
-            {
-              type: "done",
-              ok: false,
-              error: diagnostic.message,
-              diagnostic,
-              ...(error instanceof DiagnosticError && error.logs?.length ? { logs: error.logs } : {}),
-              ...(error instanceof DiagnosticError && error.logsTruncated ? { logsTruncated: true } : {}),
-            },
-            () => process.exit(0),
-          );
+          writeNdjson({
+            type: "done", ok: false, error: diagnostic.message, diagnostic,
+            ...(error instanceof DiagnosticError && error.logs?.length ? { logs: error.logs } : {}),
+            ...(error instanceof DiagnosticError && error.logsTruncated ? { logsTruncated: true } : {}),
+          }, () => process.exit(0));
         },
       );
     }
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startCodeModeWorker();
-}
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startCodeModeWorker();
