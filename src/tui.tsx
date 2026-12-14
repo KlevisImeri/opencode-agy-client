@@ -4,54 +4,16 @@ import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
-  AGY_COMMAND_DESCRIPTORS,
-  AGY_CONTROL_BY_ROW_ID,
-  AUTO_UPDATE_COMMAND_TITLES,
-  QUOTA_REFRESH_INTERVAL_MS,
-  SESSION_RESET_TOAST_MESSAGE,
-  applySettingsToTuiOptions,
-  areUtilityCommandsEnabled,
-  buildMcpServerPickerItems,
-  buildSettingsMenuRows,
-  createQuotaSequenceGuard,
-  extractBlockStateFromRpcError,
-  formatDialogCloseTitle,
-  formatQuotaBadge,
-  formatQuotaDialogMessage,
-  formatQuotaSidebar,
-  formatRpcError,
-  formatSettingsError,
-  formatUpdateAvailableMessage,
-  hasAnySettingsOverride,
-  hasOpencodeQuotaPlugin,
-  isBlockActive,
-  isSettingsCommandReachable,
-  nextBlockAlertState,
-  parseQuotaResponse,
-  parseSettingsChangedEvent,
-  parseSettingsSnapshot,
-  parseStatusResponse,
-  resolveTuiOptions,
-  runAgyUpdateFlow,
-  scheduleAutoUpdateCheck,
-  shouldRunAutoUpdateCheck,
-  shouldShowQuotaIndicator,
-  subscribeAgyRpcEvents,
-  subscribeServerReconnect,
-  toggleMcpServerInList,
-  validateQuotaBridgePortInput,
-  validateQuotaBridgeTokenInput,
-  type AgyMcpListKind,
-  type AgyTuiOptions,
-  type BlockAlertTransition,
-  type PluginUpdateStatus,
-  type QuotaBadgeLevel,
-  type QuotaBadgeView,
-  type QuotaEntryLike,
-  type QuotaSidebarAlert,
-  type QuotaSidebarRow,
-  type QuotaSidebarView,
-  type SettingsRowId,
+  AGY_COMMAND_DESCRIPTORS, AGY_CONTROL_BY_ROW_ID, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
+  applySettingsToTuiOptions, areUtilityCommandsEnabled, buildMcpServerPickerItems, buildSettingsMenuRows, createQuotaSequenceGuard,
+  extractBlockStateFromRpcError, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar,
+  formatRpcError, formatSettingsError, formatUpdateAvailableMessage, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
+  isBlockActive, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
+  parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
+  shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribeServerReconnect, toggleMcpServerInList,
+  validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
+  type AgyMcpListKind, type AgyTuiOptions, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
+  type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
 } from "./tui-helpers.js";
 
 const PROVIDER_ID = "agy-client";
@@ -64,27 +26,15 @@ const MCP_LIST_META: Record<AgyMcpListKind, { title: string; mode: "codeMode" | 
 };
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
-  "codeMode.mcpAllow": "codeModeAllow",
-  "codeMode.mcpDeny": "codeModeDeny",
-  "mcpForward.allow": "mcpForwardAllow",
-  "mcpForward.deny": "mcpForwardDeny",
+  "codeMode.mcpAllow": "codeModeAllow", "codeMode.mcpDeny": "codeModeDeny", "mcpForward.allow": "mcpForwardAllow", "mcpForward.deny": "mcpForwardDeny",
 };
 
 const MARKDOWN_SYNTAX_STYLES: Record<string, Record<string, boolean>> = {
   ...Object.fromEntries(["", ".1", ".2", ".3", ".4", ".5", ".6"].map((s) => [`markup.heading${s}`, { bold: true }])),
-  "markup.strong": { bold: true },
-  "markup.bold": { bold: true },
-  "markup.italic": { italic: true },
-  "markup.strikethrough": { strikethrough: true },
-  "markup.quote": { dim: true },
-  "markup.raw": { dim: true },
-  "markup.raw.inline": { dim: true },
-  "markup.link": { underline: true },
-  "markup.link.label": { underline: true },
-  "markup.link.url": { underline: true, dim: true },
-  "markup.list": { dim: true },
-  "punctuation.special": { dim: true },
-  "punctuation.delimiter": { dim: true },
+  "markup.strong": { bold: true }, "markup.bold": { bold: true }, "markup.italic": { italic: true }, "markup.strikethrough": { strikethrough: true },
+  "markup.quote": { dim: true }, "markup.raw": { dim: true }, "markup.raw.inline": { dim: true },
+  "markup.link": { underline: true }, "markup.link.label": { underline: true }, "markup.link.url": { underline: true, dim: true },
+  "markup.list": { dim: true }, "punctuation.special": { dim: true }, "punctuation.delimiter": { dim: true },
 };
 
 // Host supplies `@opentui/core` only at TUI runtime; dynamic import keeps plugin bundling clean.
@@ -125,10 +75,7 @@ export default Plugin.define({
     });
 
     if (initialBlock && isBlockActive(initialBlock)) {
-      updateQuotaState((draft) => {
-        draft.block = initialBlock;
-        draft.alert = initialBlock.message;
-      });
+      updateQuotaState((d) => { d.block = initialBlock; d.alert = initialBlock.message; });
     }
 
     const autoUpdateCheckEnabled = () => settingsSnapshot()?.effective.updates.autoCheck ?? true;
@@ -140,8 +87,7 @@ export default Plugin.define({
     async function ensureQuotaPluginChecked(): Promise<void> {
       if (checkedQuotaPlugin || disposed) return;
       checkedQuotaPlugin = true;
-      const location = context.location ?? context.data.location.default();
-      const listed = await context.client.plugin.list({ location }).catch(() => undefined);
+      const listed = await context.client.plugin.list({ location: context.location ?? context.data.location.default() }).catch(() => undefined);
       if (!disposed) setQuotaPluginActive(hasOpencodeQuotaPlugin(listed));
     }
 
@@ -160,49 +106,26 @@ export default Plugin.define({
     const initialSettings = parseSettingsSnapshot(initialSettingsRaw);
     if (initialSettings) applySettingsSnapshot(initialSettings);
 
-    function applyBlockAlert(transition: BlockAlertTransition): void {
-      updateQuotaState((draft) => {
-        draft.block = transition.block.kind === "none" ? undefined : transition.block;
-        draft.alert = transition.alert === "" ? undefined : transition.alert;
+    function setQuotaAlert(block: AgyBlockState | undefined, alert: string | undefined, entries?: readonly QuotaEntryLike[]): void {
+      updateQuotaState((d) => {
+        if (entries) d.entries = entries.map((e) => ({ ...e }));
+        d.block = !block || block.kind === "none" ? undefined : block;
+        d.alert = alert || undefined;
       });
     }
 
-    function applyQuota(entries: readonly QuotaEntryLike[]): void {
-      const cleared = nextBlockAlertState({ block: quotaState.block, alert: quotaState.alert }, { kind: "quota_updated" });
-      updateQuotaState((draft) => {
-        draft.entries = Array.isArray(entries) ? entries.map((e) => ({ ...e })) : [];
-        draft.block = cleared.block.kind === "none" ? undefined : cleared.block;
-        draft.alert = cleared.alert === "" ? undefined : cleared.alert;
-      });
-    }
-
-    function applyBlockState(block: AgyBlockState): void {
-      quotaSeq.invalidate();
-      applyBlockAlert(nextBlockAlertState({ block: quotaState.block, alert: quotaState.alert }, { kind: "state_changed", block }));
-    }
-
-    function applyQuotaError(err: unknown): void {
-      const block = extractBlockStateFromRpcError(err);
-      updateQuotaState((draft) => {
-        draft.block = block.kind === "cooldown" || block.kind === "tos_disabled" ? block : undefined;
-        draft.alert = block.message;
-      });
-    }
-
-    const currentSessionID = () => {
-      const route = context.ui.router.current();
-      return route?.type === "session" ? route.sessionID : undefined;
+    const applyBlockTransition = (ev: { readonly kind: "state_changed"; readonly block: AgyBlockState } | { readonly kind: "quota_updated" } | { readonly kind: "session_reset" }, entries?: readonly QuotaEntryLike[]) => {
+      const tr = nextBlockAlertState({ block: quotaState.block, alert: quotaState.alert }, ev);
+      setQuotaAlert(tr.block, tr.alert, entries);
+      return tr;
     };
 
+    const currentSessionID = () => { const r = context.ui.router.current(); return r?.type === "session" ? r.sessionID : undefined; };
     const currentLocation = (sessionID?: string) => {
       const resolved = sessionID ?? currentSessionID();
       return (resolved ? context.data.session.get(resolved)?.location : undefined) ?? context.location ?? context.data.location.default();
     };
-
-    const currentRpcOptions = (sessionID?: string) => {
-      const dir = currentLocation(sessionID)?.directory;
-      return dir ? { location: { directory: dir } } : undefined;
-    };
+    const currentRpcOptions = (sessionID?: string) => { const dir = currentLocation(sessionID)?.directory; return dir ? { location: { directory: dir } } : undefined; };
 
     async function refreshQuota(options?: { readonly force?: boolean }): Promise<void> {
       if (!options?.force && (refreshingCount > 0 || isQuotaPollingPaused())) return;
@@ -212,11 +135,12 @@ export default Plugin.define({
         const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(currentSessionID())));
         if (!quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
-        applyQuota(res.entries);
+        applyBlockTransition({ kind: "quota_updated" }, res.entries);
       } catch (err) {
         if (!quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
-        applyQuotaError(err);
+        const block = extractBlockStateFromRpcError(err);
+        setQuotaAlert(block.kind === "cooldown" || block.kind === "tos_disabled" ? block : undefined, block.message);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
       }
@@ -233,7 +157,8 @@ export default Plugin.define({
       } else {
         const block = parseStatusResponse(status).block;
         if (block) {
-          applyBlockState(block);
+          quotaSeq.invalidate();
+          applyBlockTransition({ kind: "state_changed", block });
           if (isBlockActive(block, Date.now())) return;
         }
       }
@@ -250,35 +175,32 @@ export default Plugin.define({
       context.ui.toast.show({ ...(title !== undefined ? { title } : {}), message, variant, ...(duration !== undefined ? { duration } : {}) });
 
     function currentBadge(): QuotaBadgeView | undefined {
-      if (!isQuotaIndicatorVisible()) return undefined;
       const model = context.ui.model.current();
-      if (model?.providerID !== PROVIDER_ID) return undefined;
-      return formatQuotaBadge(quotaState.entries, model.modelID, Date.now(), { block: quotaState.block, alert: quotaState.alert });
+      return !isQuotaIndicatorVisible() || model?.providerID !== PROVIDER_ID
+        ? undefined
+        : formatQuotaBadge(quotaState.entries, model.modelID, Date.now(), { block: quotaState.block, alert: quotaState.alert });
     }
 
     function currentSidebar(): QuotaSidebarView | undefined {
-      if (!tuiOpts().sidebar || context.ui.model.current()?.providerID !== PROVIDER_ID) return undefined;
-      return formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block });
+      return !tuiOpts().sidebar || context.ui.model.current()?.providerID !== PROVIDER_ID
+        ? undefined
+        : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block });
     }
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
         const scrollRef: { current: any } = { current: undefined };
-        context.keymap.layer(() => ({
-          mode: "modal",
-          commands: [
-            { bind: "up", title: "Scroll up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-1) },
-            { bind: "down", title: "Scroll down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(1) },
-            { bind: "k", title: "Scroll up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-1) },
-            { bind: "j", title: "Scroll down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(1) },
-            { bind: "pageup", title: "Page up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-12) },
-            { bind: "pagedown", title: "Page down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(12) },
-            { bind: "home", title: "Scroll to top", group: "Dialog", run: () => scrollRef.current?.scrollTo?.(0) },
-            { bind: "end", title: "Scroll to bottom", group: "Dialog", run: () => scrollRef.current?.scrollTo?.(scrollRef.current?.scrollHeight ?? 9999) },
-            { bind: "return", title: formatDialogCloseTitle(title), group: "Dialog", run: close },
-          ],
-        }));
+        const scrollBy = (d: number) => scrollRef.current?.scrollBy?.(d);
+        const scrollBinds: ReadonlyArray<readonly [string, string, () => void]> = [
+          ["up", "Scroll up", () => scrollBy(-1)], ["down", "Scroll down", () => scrollBy(1)],
+          ["k", "Scroll up", () => scrollBy(-1)], ["j", "Scroll down", () => scrollBy(1)],
+          ["pageup", "Page up", () => scrollBy(-12)], ["pagedown", "Page down", () => scrollBy(12)],
+          ["home", "Scroll to top", () => scrollRef.current?.scrollTo?.(0)],
+          ["end", "Scroll to bottom", () => scrollRef.current?.scrollTo?.(scrollRef.current?.scrollHeight ?? 9999)],
+          ["return", formatDialogCloseTitle(title), close],
+        ];
+        context.keymap.layer(() => ({ mode: "modal", commands: scrollBinds.map(([bind, t, run]) => ({ bind, title: t, group: "Dialog", run })) }));
 
         let mdNode: any;
         if (options?.markdown && markdownSyntaxStyle) {
@@ -288,9 +210,7 @@ export default Plugin.define({
             setProp(mdNode, "content", message);
             setProp(mdNode, "conceal", true);
             effect(() => setProp(mdNode, "fg", mutedColor()));
-          } catch {
-            mdNode = undefined;
-          }
+          } catch { mdNode = undefined; }
         }
 
         return (
@@ -319,7 +239,7 @@ export default Plugin.define({
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       try {
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
-        if (res.block) applyBlockState(res.block);
+        if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); }
         showTextDialog(title, res.markdown ?? res.summary, verbose ? "xlarge" : "large", { markdown: true });
       } catch (err) {
         toast(title, formatRpcError(err), "error");
@@ -330,15 +250,13 @@ export default Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID())));
-        if (quotaSeq.isLatest(seq)) {
-          lastRefreshedAt = Date.now();
-          applyQuota(res.entries);
-        }
+        if (quotaSeq.isLatest(seq)) { lastRefreshedAt = Date.now(); applyBlockTransition({ kind: "quota_updated" }, res.entries); }
         showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
       } catch (err) {
         if (quotaSeq.isLatest(seq)) {
           lastRefreshedAt = Date.now();
-          applyQuotaError(err);
+          const b = extractBlockStateFromRpcError(err);
+          setQuotaAlert(b.kind === "cooldown" || b.kind === "tos_disabled" ? b : undefined, b.message);
         }
         toast("Antigravity Quota", formatRpcError(err), "error");
       }
@@ -346,10 +264,7 @@ export default Plugin.define({
 
     async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
-      if (!sessionID) {
-        toast(undefined, "Open a session first to refresh its Antigravity ACP session.", "warning");
-        return;
-      }
+      if (!sessionID) { toast(undefined, "Open a session first to refresh its Antigravity ACP session.", "warning"); return; }
       try {
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         setRequiresRefresh(false);
@@ -370,18 +285,10 @@ export default Plugin.define({
           listPlugins: () => context.client.plugin.list(locInput),
           checkPlugin: (target) => context.client.plugin.check({ ...(location ? { location } : {}), target }),
           updatePlugin: (target) => context.client.plugin.update({ ...(location ? { location } : {}), targets: [target] }),
-          recordLastCheckedAt: async (nowMs) => {
-            await setUpdatePrefs((draft) => { draft.lastCheckedAt = nowMs; }).catch(() => undefined);
-          },
+          recordLastCheckedAt: async (nowMs) => { await setUpdatePrefs((d) => { d.lastCheckedAt = nowMs; }).catch(() => undefined); },
           showInfo: (m) => toast("Antigravity Updates", m, "info"),
-          showAutoUpdateAvailable: (v) =>
-            toast("Antigravity Update Available", `${formatUpdateAvailableMessage(v)} Run "Antigravity: Check for updates" to install.`, "info", 8000),
-          confirmInstall: async (v) =>
-            (await context.ui.dialog.confirm({
-              title: "Antigravity Update Available",
-              message: `${formatUpdateAvailableMessage(v)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`,
-              label: { confirm: "Install update", cancel: "Later" },
-            })) === true,
+          showAutoUpdateAvailable: (v) => toast("Antigravity Update Available", `${formatUpdateAvailableMessage(v)} Run "Antigravity: Check for updates" to install.`, "info", 8000),
+          confirmInstall: async (v) => (await context.ui.dialog.confirm({ title: "Antigravity Update Available", message: `${formatUpdateAvailableMessage(v)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`, label: { confirm: "Install update", cancel: "Later" } })) === true,
           showUpdating: () => toast("Antigravity Update", "Updating opencode-agy-client...", "info"),
           showUpdated: () => toast("Antigravity Update", "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.", "success"),
           showError: (m) => toast("Antigravity Updates", m, "error"),
@@ -412,20 +319,10 @@ export default Plugin.define({
         if (!snap) return;
         const list = (snap.effective[meta.section] as unknown as Record<string, readonly string[]>)[meta.key] ?? [];
         const items = buildMcpServerPickerItems(snap.availableMcpServers, list, meta.mode);
-        if (items.length === 0) {
-          toast(meta.title, "No OpenCode MCP servers discovered.", "info");
-          return;
-        }
+        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers discovered.", "info"); return; }
         const picked = await context.ui.dialog.select<string>({
-          title: meta.title,
-          placeholder: "Filter MCP servers...",
-          current: currentName,
-          options: items.map((item) => ({
-            value: item.name,
-            title: `${item.selected ? "[x] " : "[ ] "}${item.name}`,
-            footer: item.selected ? "Selected" : "Off",
-            description: item.detail,
-          })),
+          title: meta.title, placeholder: "Filter MCP servers...", current: currentName,
+          options: items.map((item) => ({ value: item.name, title: `${item.selected ? "[x] " : "[ ] "}${item.name}`, footer: item.selected ? "Selected" : "Off", description: item.detail })),
         });
         if (!picked || disposed) return;
         currentName = picked;
@@ -435,15 +332,8 @@ export default Plugin.define({
 
     async function confirmAndResetAll(): Promise<void> {
       const snap = settingsSnapshot();
-      if (!snap || !hasAnySettingsOverride(snap.overrides)) {
-        toast("Antigravity Settings", "Already using built-in defaults.", "info");
-        return;
-      }
-      const ok = await context.ui.dialog.confirm({
-        title: "Reset Antigravity Settings",
-        message: "Clear all saved Antigravity settings and revert to defaults?",
-        label: { confirm: "Reset", cancel: "Cancel" },
-      });
+      if (!snap || !hasAnySettingsOverride(snap.overrides)) { toast("Antigravity Settings", "Already using built-in defaults.", "info"); return; }
+      const ok = await context.ui.dialog.confirm({ title: "Reset Antigravity Settings", message: "Clear all saved Antigravity settings and revert to defaults?", label: { confirm: "Reset", cancel: "Cancel" } });
       if (!ok || disposed) return;
       try {
         const res = parseSettingsChangedEvent(await rpc.resetSettings({}, currentRpcOptions()));
@@ -453,6 +343,25 @@ export default Plugin.define({
       } catch (err) {
         if (!disposed) toast("Antigravity Settings", formatSettingsError(err), "error");
       }
+    }
+
+    async function editQuotaBridgePrompt(snap: AgySettingsSnapshot, field: "port" | "token"): Promise<void> {
+      if (field === "port") {
+        if (snap.quotaBridgePort.readOnly) { toast("Quota Bridge Port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info"); return; }
+        const raw = await context.ui.dialog.prompt({ title: "Quota Bridge Port", description: "Enter a localhost port (1-65535), or 0 for Auto.", value: snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "0" });
+        if (raw === undefined || disposed) return;
+        const parsed = validateQuotaBridgePortInput(raw);
+        if (parsed.ok === false) { toast("Quota Bridge Port", parsed.message, "error"); return; }
+        await commitSettingsPatch({ quotaBridge: { port: parsed.port === 0 ? null : parsed.port } }, parsed.port === 0 ? "Quota bridge port set to Auto." : `Quota bridge port set to ${parsed.port}.`);
+        return;
+      }
+      if (snap.quotaBridgeToken.readOnly) { toast("Quota Bridge Token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
+      const raw = await context.ui.dialog.prompt({ title: "Quota Bridge Access Token", description: "Enter at least 32 characters (no surrounding whitespace), or submit empty to clear.", placeholder: "Leave empty to clear saved token" });
+      if (raw === undefined || disposed) return;
+      if (raw.trim() === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); return; }
+      const parsed = validateQuotaBridgeTokenInput(raw);
+      if (parsed.ok === false) { toast("Quota Bridge Token", parsed.message, "error"); return; }
+      await commitSettingsPatch({ quotaBridge: { token: parsed.token } }, "Saved quota bridge token.");
     }
 
     async function openSettingsDialog(): Promise<void> {
@@ -476,112 +385,33 @@ export default Plugin.define({
         let category: string | undefined;
         const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string; category?: string }> = [];
         if (requiresRefresh() && currentSessionID()) {
-          options.push({
-            value: "refresh.now",
-            category: "Pending Session Refresh",
-            title: "Apply changes to active session",
-            footer: "Run /agy-refresh",
-            description: "Bridge or auth changes need an ACP session refresh in this chat.",
-          });
+          options.push({ value: "refresh.now", category: "Pending Session Refresh", title: "Apply changes to active session", footer: "Run /agy-refresh", description: "Bridge or auth changes need an ACP session refresh in this chat." });
         }
         for (const item of buildSettingsMenuRows(snap)) {
-          if (item.kind === "section") {
-            category = item.title;
-            continue;
-          }
-          options.push({
-            value: item.id,
-            title: `${item.label}${item.overridden ? " *" : ""}`,
-            footer: item.value,
-            description: item.description,
-            ...(category ? { category } : {}),
-          });
+          if (item.kind === "section") { category = item.title; continue; }
+          options.push({ value: item.id, title: `${item.label}${item.overridden ? " *" : ""}`, footer: item.value, description: item.description, ...(category ? { category } : {}) });
         }
 
         let triggerResetAll = false;
         const selected = await context.ui.dialog.select<DialogChoice>({
-          title: "Antigravity Settings",
-          placeholder: "Filter settings...",
-          current: currentRow,
-          options,
+          title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options,
           actions: [{ bind: "r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
         });
-
         if (disposed) return;
-        if (triggerResetAll) {
-          await confirmAndResetAll();
-          continue;
-        }
+        if (triggerResetAll) { await confirmAndResetAll(); continue; }
         if (!selected) return;
         currentRow = selected;
 
-        if (selected === "refresh.now") {
-          await runRefresh();
+        if (selected === "refresh.now") { await runRefresh(); continue; }
+        if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
+        if (selected === "reset.all") { await confirmAndResetAll(); continue; }
+        if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); continue; }
+        if (selected === "quotaBridge.port" || selected === "quotaBridge.token") {
+          await editQuotaBridgePrompt(snap, selected === "quotaBridge.port" ? "port" : "token");
           continue;
         }
-        if (selected === "updates.checkNow") {
-          await runCheckForUpdates({ manual: true });
-          return;
-        }
-        if (selected === "reset.all") {
-          await confirmAndResetAll();
-          continue;
-        }
-        if (selected === "quotaBridge.token.clear") {
-          await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token.");
-          continue;
-        }
-        if (selected === "quotaBridge.port") {
-          if (snap.quotaBridgePort.readOnly) {
-            toast("Quota Bridge Port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info");
-            continue;
-          }
-          const raw = await context.ui.dialog.prompt({
-            title: "Quota Bridge Port",
-            description: "Enter a localhost port (1-65535), or 0 for Auto.",
-            value: snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "0",
-          });
-          if (raw === undefined || disposed) continue;
-          const parsed = validateQuotaBridgePortInput(raw);
-          if (parsed.ok === false) {
-            toast("Quota Bridge Port", parsed.message, "error");
-            continue;
-          }
-          await commitSettingsPatch(
-            { quotaBridge: { port: parsed.port === 0 ? null : parsed.port } },
-            parsed.port === 0 ? "Quota bridge port set to Auto." : `Quota bridge port set to ${parsed.port}.`,
-          );
-          continue;
-        }
-        if (selected === "quotaBridge.token") {
-          if (snap.quotaBridgeToken.readOnly) {
-            toast("Quota Bridge Token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info");
-            continue;
-          }
-          const raw = await context.ui.dialog.prompt({
-            title: "Quota Bridge Access Token",
-            description: "Enter at least 32 characters (no surrounding whitespace), or submit empty to clear.",
-            placeholder: "Leave empty to clear saved token",
-          });
-          if (raw === undefined || disposed) continue;
-          if (raw.trim() === "") {
-            await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token.");
-            continue;
-          }
-          const parsed = validateQuotaBridgeTokenInput(raw);
-          if (parsed.ok === false) {
-            toast("Quota Bridge Token", parsed.message, "error");
-            continue;
-          }
-          await commitSettingsPatch({ quotaBridge: { token: parsed.token } }, "Saved quota bridge token.");
-          continue;
-        }
-
         const submenuKind = SUBMENU_KINDS[selected];
-        if (submenuKind) {
-          await openMcpPicker(submenuKind);
-          continue;
-        }
+        if (submenuKind) { await openMcpPicker(submenuKind); continue; }
 
         const ctrl = AGY_CONTROL_BY_ROW_ID.get(selected);
         if (!ctrl) continue;
@@ -590,10 +420,8 @@ export default Plugin.define({
           await commitSettingsPatch(ctrl.patch(next), ctrl.toastMessage?.(next));
         } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
           const picked = await context.ui.dialog.select<string>({
-            title: ctrl.tuiLabel,
-            placeholder: "Choose option...",
-            current: ctrl.readSelect(snap.effective),
-            options: ctrl.options.map((opt) => ({ value: opt.value, title: opt.label })),
+            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(snap.effective),
+            options: ctrl.options.map((o) => ({ value: o.value, title: o.label })),
           });
           if (picked !== undefined && !disposed) await commitSettingsPatch(ctrl.patchSelect(picked));
         }
@@ -601,11 +429,8 @@ export default Plugin.define({
     }
 
     const COMMAND_RUNNERS: Record<string, () => Promise<void>> = {
-      status: () => runStatus(false),
-      "status.verbose": () => runStatus(true),
-      quota: () => runQuota(),
-      refresh: () => runRefresh(),
-      "update.check": () => runCheckForUpdates({ manual: true }),
+      status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
+      refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
       "update.auto": async () => {
         const next = !autoUpdateCheckEnabled();
         await commitSettingsPatch({ updates: { autoCheck: next } }, next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.");
@@ -615,30 +440,18 @@ export default Plugin.define({
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        {
-          id: "agy-client.settings",
-          title: "Antigravity: Settings",
-          group: "Antigravity",
-          palette: true as const,
-          enabled: () => isSettingsCommandReachable(tuiOpts()),
-          run: () => openSettingsDialog(),
-        },
-        ...AGY_COMMAND_DESCRIPTORS.map((descriptor) => ({
-          id: `agy-client.${descriptor.id}`,
-          title: descriptor.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : descriptor.title,
-          group: descriptor.group,
-          palette: true as const,
-          enabled: () => areUtilityCommandsEnabled(tuiOpts()),
-          run: COMMAND_RUNNERS[descriptor.id]!,
+        { id: "agy-client.settings", title: "Antigravity: Settings", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
+        ...AGY_COMMAND_DESCRIPTORS.map((d) => ({
+          id: `agy-client.${d.id}`,
+          title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
+          group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id]!,
         })),
       ],
     }));
 
     const cleanups: Array<() => void> = [() => { disposed = true; }, () => quotaSeq.invalidate()];
     const shouldAutoUpdate = () => shouldRunAutoUpdateCheck({ autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt }, Date.now());
-    if (shouldAutoUpdate()) {
-      cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
-    }
+    if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
 
     cleanups.push(
       context.ui.slot({
@@ -646,14 +459,7 @@ export default Plugin.define({
         render: () => (
           <Show when={currentBadge()}>
             {(badge: () => QuotaBadgeView) => (
-              <box
-                flexDirection="row"
-                alignItems="center"
-                flexShrink={quotaPluginActive() ? 0 : undefined}
-                paddingLeft={quotaPluginActive() ? 2 : 0}
-                flexGrow={quotaPluginActive() ? 0 : 1}
-                justifyContent={quotaPluginActive() ? undefined : "flex-end"}
-              >
+              <box flexDirection="row" alignItems="center" flexShrink={quotaPluginActive() ? 0 : undefined} paddingLeft={quotaPluginActive() ? 2 : 0} flexGrow={quotaPluginActive() ? 0 : 1} justifyContent={quotaPluginActive() ? undefined : "flex-end"}>
                 <box flexDirection="row" flexShrink={0} onMouseUp={() => void runQuota()}>
                   <text fg={mutedColor()}>{badge().prefix}</text>
                   <text fg={quotaColor(badge().level)}>{badge().filled}</text>
@@ -687,9 +493,7 @@ export default Plugin.define({
                               <text fg={quotaColor(row.level)}>{row.filled}</text>
                               <text fg={mutedColor()}>{row.empty}</text>
                             </box>
-                            <Show when={row.resetText}>
-                              <text flexShrink={0} fg={mutedColor()}>{row.resetText}</text>
-                            </Show>
+                            <Show when={row.resetText}><text flexShrink={0} fg={mutedColor()}>{row.resetText}</text></Show>
                           </box>
                         </box>
                       )}
@@ -709,22 +513,18 @@ export default Plugin.define({
         ),
       }),
       subscribeAgyRpcEvents(context.data, {
-        onQuotaUpdated: (payload) => { quotaSeq.next(); lastRefreshedAt = payload.updatedAt; applyQuota(payload.entries); },
+        onQuotaUpdated: (p) => { quotaSeq.next(); lastRefreshedAt = p.updatedAt; applyBlockTransition({ kind: "quota_updated" }, p.entries); },
         onStateChanged: (block) => {
-          const transition = nextBlockAlertState({ block: quotaState.block, alert: quotaState.alert }, { kind: "state_changed", block });
           quotaSeq.invalidate();
-          applyBlockAlert(transition);
-          if (transition.notice) toast(transition.notice.title, transition.notice.message, transition.notice.transition === "blocked" ? "warning" : "success");
-          if (transition.resumed) {
-            lastRefreshedAt = 0;
-            if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota({ force: true });
-          }
+          const tr = applyBlockTransition({ kind: "state_changed", block });
+          if (tr.notice) toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success");
+          if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota({ force: true }); }
         },
         onSessionReset: (payload) => {
           const active = currentSessionID();
           if (payload.sessionID && active && payload.sessionID !== active) return;
           quotaSeq.invalidate();
-          applyBlockAlert(nextBlockAlertState({ block: quotaState.block, alert: quotaState.alert }, { kind: "session_reset" }));
+          applyBlockTransition({ kind: "session_reset" });
           lastRefreshedAt = 0;
           toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info");
         },
@@ -732,9 +532,7 @@ export default Plugin.define({
       }),
       subscribeServerReconnect(context.data, () => void syncAfterReconnect()),
       createRoot((dispose: () => void) => {
-        createEffect(() => {
-          if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota();
-        });
+        createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
         return dispose;
       }),
     );
@@ -743,10 +541,6 @@ export default Plugin.define({
     timer.unref?.();
     cleanups.push(() => clearInterval(timer));
 
-    return () => {
-      for (const cleanup of cleanups) {
-        try { cleanup(); } catch {}
-      }
-    };
+    return () => { for (const cleanup of cleanups) try { cleanup(); } catch {} };
   },
 });

@@ -4,34 +4,27 @@
 
 export {
   AGY_COMMAND_DESCRIPTORS,
-  AGY_PLUGIN_ID,
   AGY_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
-  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
   formatBlockTransitionNotice,
-  formatCompactCooldown as formatCompactDuration,
   formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,
   formatSettingsError,
-  formatUpToDateMessage,
   formatUpdateAvailableMessage,
   isBlockActive,
   isRecord,
   nextBlockAlertState,
   normalizeSingleLine,
-  parseBlockState,
-  parseQuotaEntries,
   parseQuotaResponse,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   parseStatusResponse,
-  quotaLevel,
   runAgyUpdateFlow,
   scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck,
@@ -39,35 +32,19 @@ export {
   validateQuotaBridgePortInput,
 } from "./tui-helpers.js";
 export {
-  AGY_SETTINGS_PAGE_ID,
-  AUTH_METHOD_SELECT_OPTIONS as AUTH_METHOD_OPTIONS,
-  GUI_PROVIDER_ID as PROVIDER_ID,
   MCP_ACCESS_SELECT_OPTIONS,
-  TUI_QUOTA_INDICATOR_SELECT_OPTIONS as TUI_QUOTA_INDICATOR_OPTIONS,
   applyMcpServerMode,
   buildMcpServerRows,
-  describeAvailableMcpServer,
   formatQuotaBridgePortDescription as describeQuotaBridgePort,
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
-  quotaIndicatorToSelectValue,
-  selectValueToQuotaIndicator,
 } from "./gui-helpers.js";
 export { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
 
 import { buildComposerPillView as buildGuiComposerPillView, type GuiComposerPillInput } from "./gui-helpers.js";
-import {
-  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
-  findAgyPluginInstall,
-  formatUpdateAvailableMessage,
-  isRecord,
-  normalizeSingleLine,
-  validateQuotaBridgeTokenInput,
-} from "./tui-helpers.js";
 import { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, findAgyPluginInstall, formatUpdateAvailableMessage, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput } from "./tui-helpers.js";
 
 export const STATE_CHANGED_EVENT = AGY_RPC_EVENT_TYPES.stateChanged;
-export const QUOTA_UPDATED_EVENT = AGY_RPC_EVENT_TYPES.quotaUpdated;
-export const SETTINGS_CHANGED_EVENT = AGY_RPC_EVENT_TYPES.settingsChanged;
 export const SESSION_RESET_EVENT = AGY_RPC_EVENT_TYPES.sessionReset;
 
 export function findAgyPluginInfo(plugins: unknown) {
@@ -105,21 +82,13 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
     (typeof response.text === "string" && normalizeSingleLine(response.text)) ||
     (typeof response.error === "string" && response.error) ||
     "Antigravity request failed.";
-  return (() => {
-    const err: Record<string, unknown> = { type: body && typeof body.type === "string" ? body.type : fallbackType, message: msg };
-    if (data !== undefined) err.data = data;
-    if (typeof response.status === "number") err.status = response.status;
-    throw err;
-  })();
+  const err: Record<string, unknown> = { type: body && typeof body.type === "string" ? body.type : fallbackType, message: msg };
+  if (data !== undefined) err.data = data;
+  if (typeof response.status === "number") err.status = response.status;
+  throw err;
 }
 
-const PILL_ACTION_IDS: Record<string, string> = {
-  status: "status",
-  "status-verbose": "statusVerbose",
-  quota: "quota",
-  refresh: "refreshSession",
-  update: "checkForUpdates",
-};
+const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {
   const view = buildGuiComposerPillView({
@@ -131,8 +100,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
     if (row.id === "alert") return { ...row, kind: "info" as const };
     if (row.id.startsWith("bucket-")) {
       const entry = input.entries[Number(row.id.slice(7))];
-      const percent =
-        entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
+      const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       return { ...row, ...(percent !== undefined ? { percent } : {}), kind: "info" as const };
     }
     return { ...row, kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };

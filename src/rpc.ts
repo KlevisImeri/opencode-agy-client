@@ -3,7 +3,24 @@ import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID } from "./rpc-events.js";
 
 export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
-export type AgyBlockKind = "cooldown" | "tos_disabled" | "none";
+const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
+const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
+const TOKEN_SOURCES = ["env", "storage", "none"] as const;
+const PORT_SOURCES = ["env", "storage", "default"] as const;
+const SETTINGS_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
+const MCP_TYPES = ["local", "remote", "unknown"] as const;
+const MCP_STATUSES = ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] as const;
+const SETTINGS_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed"] as const;
+
+export type AgyBlockKind = (typeof BLOCK_KINDS)[number];
+export type AgyAuthMethodSetting = (typeof AUTH_METHODS)[number];
+export type AgyQuotaIndicatorSetting = "auto" | boolean;
+export type AgyQuotaBridgeTokenSource = (typeof TOKEN_SOURCES)[number];
+export type AgyQuotaBridgePortSource = (typeof PORT_SOURCES)[number];
+export type AgySettingsSection = (typeof SETTINGS_SECTIONS)[number];
+export type AgyAvailableMcpServerType = (typeof MCP_TYPES)[number];
+export type AgyAvailableMcpServerStatus = (typeof MCP_STATUSES)[number];
+export type AgySettingsErrorCode = (typeof SETTINGS_ERROR_CODES)[number];
 
 export interface AgyBlockState {
   readonly kind: AgyBlockKind;
@@ -11,61 +28,10 @@ export interface AgyBlockState {
   readonly message?: string;
 }
 
-export type AgyAuthMethodSetting = "" | "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
-export type AgyQuotaIndicatorSetting = "auto" | boolean;
-export type AgyQuotaBridgeTokenSource = "env" | "storage" | "none";
-export type AgyQuotaBridgePortSource = "env" | "storage" | "default";
-export type AgySettingsSection =
-  | "tui"
-  | "gui"
-  | "updates"
-  | "codeMode"
-  | "skills"
-  | "worktrees"
-  | "quotaBridge"
-  | "authMethod"
-  | "mcpForward";
-export type AgyAvailableMcpServerType = "local" | "remote" | "unknown";
-export type AgyAvailableMcpServerStatus = "connected" | "pending" | "disabled" | "failed" | "needs_auth" | "unknown";
-export type AgySettingsErrorCode =
-  | "token_env_locked"
-  | "invalid_token"
-  | "port_env_locked"
-  | "invalid_port"
-  | "invalid_auth_method"
-  | "invalid_input"
-  | "storage_failed";
-
 export interface AgyTuiSettings {
   readonly quotaIndicator: AgyQuotaIndicatorSetting;
   readonly sidebar: boolean;
   readonly commands: boolean;
-}
-
-export interface AgyGuiSettings {
-  readonly quotaPill: boolean;
-  readonly commands: boolean;
-}
-
-export interface AgyUpdatesSettings {
-  readonly autoCheck: boolean;
-}
-
-export interface AgyCodeModeSettings {
-  readonly enabled: boolean;
-  readonly mcpAllow: readonly string[];
-  readonly mcpDeny: readonly string[];
-}
-
-export interface AgyMcpForwardSettings {
-  readonly enabled: boolean;
-  readonly allow: readonly string[];
-  readonly deny: readonly string[];
-}
-
-export interface AgyQuotaBridgeSettings {
-  readonly enabled: boolean;
-  readonly port: number;
 }
 
 export interface AgyQuotaBridgeTokenInfo {
@@ -83,26 +49,26 @@ export interface AgyQuotaBridgePortInfo {
 
 export interface AgyEffectiveSettings {
   readonly tui: AgyTuiSettings;
-  readonly gui: AgyGuiSettings;
-  readonly updates: AgyUpdatesSettings;
-  readonly codeMode: AgyCodeModeSettings;
+  readonly gui: { readonly quotaPill: boolean; readonly commands: boolean };
+  readonly updates: { readonly autoCheck: boolean };
+  readonly codeMode: { readonly enabled: boolean; readonly mcpAllow: readonly string[]; readonly mcpDeny: readonly string[] };
   readonly skills: boolean;
   readonly worktrees: boolean;
-  readonly quotaBridge: AgyQuotaBridgeSettings;
+  readonly quotaBridge: { readonly enabled: boolean; readonly port: number };
   readonly authMethod: AgyAuthMethodSetting;
-  readonly mcpForward: AgyMcpForwardSettings;
+  readonly mcpForward: { readonly enabled: boolean; readonly allow: readonly string[]; readonly deny: readonly string[] };
 }
 
 export interface AgySettingsOverrides {
   readonly tui?: Partial<AgyTuiSettings>;
-  readonly gui?: Partial<AgyGuiSettings>;
-  readonly updates?: Partial<AgyUpdatesSettings>;
-  readonly codeMode?: Partial<AgyCodeModeSettings>;
+  readonly gui?: Partial<AgyEffectiveSettings["gui"]>;
+  readonly updates?: Partial<AgyEffectiveSettings["updates"]>;
+  readonly codeMode?: Partial<AgyEffectiveSettings["codeMode"]>;
   readonly skills?: boolean;
   readonly worktrees?: boolean;
-  readonly quotaBridge?: Partial<AgyQuotaBridgeSettings> & { readonly hasTokenOverride?: boolean };
+  readonly quotaBridge?: Partial<AgyEffectiveSettings["quotaBridge"]> & { readonly hasTokenOverride?: boolean };
   readonly authMethod?: AgyAuthMethodSetting;
-  readonly mcpForward?: Partial<AgyMcpForwardSettings>;
+  readonly mcpForward?: Partial<AgyEffectiveSettings["mcpForward"]>;
 }
 
 export interface AgyAvailableMcpServer {
@@ -127,18 +93,14 @@ export interface AgySettingsSnapshot {
 
 export interface AgyUpdateSettingsInput {
   readonly tui?: Partial<AgyTuiSettings>;
-  readonly gui?: Partial<AgyGuiSettings>;
-  readonly updates?: Partial<AgyUpdatesSettings>;
-  readonly codeMode?: Partial<AgyCodeModeSettings>;
+  readonly gui?: Partial<AgyEffectiveSettings["gui"]>;
+  readonly updates?: Partial<AgyEffectiveSettings["updates"]>;
+  readonly codeMode?: Partial<AgyEffectiveSettings["codeMode"]>;
   readonly skills?: boolean;
   readonly worktrees?: boolean;
-  readonly quotaBridge?: {
-    readonly enabled?: boolean;
-    readonly port?: number | null;
-    readonly token?: string | null;
-  };
+  readonly quotaBridge?: { readonly enabled?: boolean; readonly port?: number | null; readonly token?: string | null };
   readonly authMethod?: AgyAuthMethodSetting;
-  readonly mcpForward?: Partial<AgyMcpForwardSettings>;
+  readonly mcpForward?: Partial<AgyEffectiveSettings["mcpForward"]>;
 }
 
 export interface AgyResetSettingsInput {
@@ -150,9 +112,6 @@ export interface AgySettingsChangedEvent extends AgySettingsSnapshot {
   readonly requiresRefresh: boolean;
   readonly changedKeys: readonly string[];
 }
-
-export type AgyUpdateSettingsResult = AgySettingsChangedEvent;
-export type AgyResetSettingsResult = AgySettingsChangedEvent;
 
 const str = { type: "string" } as const;
 const num = { type: "number" } as const;
@@ -169,26 +128,12 @@ const obj = <const P extends Record<string, unknown>, const R extends readonly s
     ? { readonly type: "object"; readonly properties: P; readonly required: R; readonly additionalProperties: false }
     : { readonly type: "object"; readonly properties: P; readonly additionalProperties: false };
 
-const QUOTA_ENTRY_SCHEMA = obj(
-  { name: str, percentRemaining: num, label: str, resetTimeIso: str },
-  ["name", "percentRemaining", "label"],
-);
-const BLOCK_KIND_SCHEMA = enu(["cooldown", "tos_disabled", "none"]);
+const QUOTA_ENTRY_SCHEMA = obj({ name: str, percentRemaining: num, label: str, resetTimeIso: str }, ["name", "percentRemaining", "label"]);
+const BLOCK_KIND_SCHEMA = enu(BLOCK_KINDS);
 const BLOCK_STATE_SCHEMA = obj({ kind: BLOCK_KIND_SCHEMA, untilMs: num, message: str }, ["kind"]);
 const QUOTA_INDICATOR_SCHEMA = { anyOf: [bool, enu(["auto"])] } as const;
 const QUOTA_BRIDGE_PORT_SCHEMA = { type: "number", minimum: 0, maximum: 65535 } as const;
-const AUTH_METHOD_SCHEMA = enu(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
-const SETTINGS_SECTION_SCHEMA = enu([
-  "tui",
-  "gui",
-  "updates",
-  "codeMode",
-  "skills",
-  "worktrees",
-  "quotaBridge",
-  "authMethod",
-  "mcpForward",
-]);
+const AUTH_METHOD_SCHEMA = enu(AUTH_METHODS);
 
 const TUI_PROPS = { quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool, commands: bool } as const;
 const GUI_PROPS = { quotaPill: bool, commands: bool } as const;
@@ -209,7 +154,7 @@ const EFFECTIVE_SETTINGS_SCHEMA = obj(
     authMethod: AUTH_METHOD_SCHEMA,
     mcpForward: obj(MCP_FORWARD_PROPS, ["enabled", "allow", "deny"]),
   },
-  ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"],
+  [...SETTINGS_SECTIONS],
 );
 
 const SETTINGS_OVERRIDES_SCHEMA = obj({
@@ -243,64 +188,26 @@ const UPDATE_SETTINGS_INPUT_SCHEMA = obj({
 const SETTINGS_SNAPSHOT_PROPERTIES = {
   effective: EFFECTIVE_SETTINGS_SCHEMA,
   overrides: SETTINGS_OVERRIDES_SCHEMA,
-  quotaBridgeToken: obj({ configured: bool, source: enu(["env", "storage", "none"]), readOnly: bool, masked: str }, [
-    "configured",
-    "source",
-    "readOnly",
-  ]),
-  quotaBridgePort: obj({ port: QUOTA_BRIDGE_PORT_SCHEMA, source: enu(["env", "storage", "default"]), readOnly: bool }, [
-    "port",
-    "source",
-    "readOnly",
-  ]),
+  quotaBridgeToken: obj({ configured: bool, source: enu(TOKEN_SOURCES), readOnly: bool, masked: str }, ["configured", "source", "readOnly"]),
+  quotaBridgePort: obj({ port: QUOTA_BRIDGE_PORT_SCHEMA, source: enu(PORT_SOURCES), readOnly: bool }, ["port", "source", "readOnly"]),
   legacyOptionsNotice: str,
   availableMcpServers: {
     type: "array",
     items: obj(
-      {
-        name: str,
-        type: enu(["local", "remote", "unknown"]),
-        status: enu(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]),
-        disabled: bool,
-        codemode: bool,
-        codeModeEligible: bool,
-        forwardEligible: bool,
-      },
+      { name: str, type: enu(MCP_TYPES), status: enu(MCP_STATUSES), disabled: bool, codemode: bool, codeModeEligible: bool, forwardEligible: bool },
       ["name", "type", "status", "codeModeEligible", "forwardEligible"],
     ),
   },
   updatedAt: num,
 } as const;
 
-const SETTINGS_SNAPSHOT_REQUIRED = [
-  "effective",
-  "overrides",
-  "quotaBridgeToken",
-  "quotaBridgePort",
-  "availableMcpServers",
-  "updatedAt",
-] as const;
-
+const SETTINGS_SNAPSHOT_REQUIRED = ["effective", "overrides", "quotaBridgeToken", "quotaBridgePort", "availableMcpServers", "updatedAt"] as const;
 const SETTINGS_SNAPSHOT_SCHEMA = obj(SETTINGS_SNAPSHOT_PROPERTIES, SETTINGS_SNAPSHOT_REQUIRED);
 const SETTINGS_MUTATION_RESULT_SCHEMA = obj(
   { ...SETTINGS_SNAPSHOT_PROPERTIES, requiresRefresh: bool, changedKeys: strArr },
   [...SETTINGS_SNAPSHOT_REQUIRED, "requiresRefresh", "changedKeys"],
 );
-const SETTINGS_ERROR_SCHEMA = obj(
-  {
-    message: str,
-    code: enu([
-      "token_env_locked",
-      "invalid_token",
-      "port_env_locked",
-      "invalid_port",
-      "invalid_auth_method",
-      "invalid_input",
-      "storage_failed",
-    ]),
-  },
-  ["message"],
-);
+const SETTINGS_ERROR_SCHEMA = obj({ message: str, code: enu(SETTINGS_ERROR_CODES) }, ["message"]);
 
 /** Plugin RPC surface for `opencode-agy-client`. */
 export const AgyRpc = Rpc.define({
@@ -316,11 +223,7 @@ export const AgyRpc = Rpc.define({
           modelCount: num,
           activeSessionCount: num,
           apiKeyAuth: bool,
-          tui: obj({ enabled: bool, commands: bool, quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool }, [
-            "enabled",
-            "commands",
-            "quotaIndicator",
-          ]),
+          tui: obj({ enabled: bool, commands: bool, quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool }, ["enabled", "commands", "quotaIndicator"]),
           block: BLOCK_STATE_SCHEMA,
         },
         ["summary", "modelCount", "activeSessionCount", "apiKeyAuth"],
@@ -329,9 +232,7 @@ export const AgyRpc = Rpc.define({
     quota: {
       input: obj({}),
       output: obj({ text: str, entries: { type: "array", items: QUOTA_ENTRY_SCHEMA } }, ["text", "entries"]),
-      errors: {
-        quota_failed: obj({ message: str, kind: BLOCK_KIND_SCHEMA, untilMs: num }, ["message"]),
-      },
+      errors: { quota_failed: obj({ message: str, kind: BLOCK_KIND_SCHEMA, untilMs: num }, ["message"]) },
     },
     reset: {
       input: obj({ sessionID: str }, ["sessionID"]),
@@ -344,18 +245,13 @@ export const AgyRpc = Rpc.define({
       errors: { settings_error: SETTINGS_ERROR_SCHEMA },
     },
     resetSettings: {
-      input: obj({ sections: { type: "array", items: SETTINGS_SECTION_SCHEMA }, keys: strArr }),
+      input: obj({ sections: { type: "array", items: enu(SETTINGS_SECTIONS) }, keys: strArr }),
       output: SETTINGS_MUTATION_RESULT_SCHEMA,
       errors: { settings_error: SETTINGS_ERROR_SCHEMA },
     },
   },
   events: {
-    quota_updated: {
-      schema: obj(
-        { count: num, text: str, entries: { type: "array", items: QUOTA_ENTRY_SCHEMA }, updatedAt: num },
-        ["count", "text", "entries", "updatedAt"],
-      ),
-    },
+    quota_updated: { schema: obj({ count: num, text: str, entries: { type: "array", items: QUOTA_ENTRY_SCHEMA }, updatedAt: num }, ["count", "text", "entries", "updatedAt"]) },
     state_changed: { schema: BLOCK_STATE_SCHEMA },
     session_reset: { schema: obj({ sessionID: str }, ["sessionID"]) },
     settings_changed: { schema: SETTINGS_MUTATION_RESULT_SCHEMA },
