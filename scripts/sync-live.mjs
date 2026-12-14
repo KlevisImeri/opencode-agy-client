@@ -1,20 +1,31 @@
 #!/usr/bin/env node
 // Syncs the sibling live OpenCode plugin worktree and restarts the OpenCode service.
-// Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
+// Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--no-rune] [--dry-run]
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const USAGE = `Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
+const USAGE = `Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--no-rune] [--dry-run]
 
 Options:
   --target <path>   Target live worktree path (default: $OPENCODE_AGY_LIVE_DIR, registered opencode-agy-client-live worktree, or ../opencode-agy-client-live)
   --working-tree    Copy uncommitted working-tree src/ and package.json into the live worktree
   --no-restart      Skip running opencode service restart
+  --no-rune         Skip linking the Rune Desktop plugin directory to <live-worktree>/src/rune
   --dry-run         Print planned actions without modifying the live worktree or running opencode service restart
   --help, -h        Print this usage and exit`;
 
@@ -169,11 +180,60 @@ function resolveLiveTarget({ targetArg, envLiveDir, repoRoot: currentRepoRoot, r
   return siblingFallback;
 }
 
+const RUNE_APP_ID = "rune-opencode";
+const RUNE_PLUGIN_ID = "opencode-agy-client";
+
+function resolveRuneDataDir() {
+  const dirsRoot = process.env.RUNE_DIRS_ROOT;
+  if (typeof dirsRoot === "string" && dirsRoot.trim() !== "") {
+    return path.resolve(dirsRoot.trim());
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA;
+    if (typeof appData !== "string" || appData.trim() === "") return undefined;
+    return path.join(appData.trim(), RUNE_APP_ID);
+  }
+  if (process.platform === "darwin") {
+    return path.join(homedir(), "Library", "Application Support", RUNE_APP_ID);
+  }
+  const xdgDataHome = process.env.XDG_DATA_HOME;
+  const dataHome =
+    typeof xdgDataHome === "string" && xdgDataHome.trim() !== ""
+      ? xdgDataHome.trim()
+      : path.join(homedir(), ".local", "share");
+  return path.join(dataHome, RUNE_APP_ID);
+}
+
+export function planRunePluginLink(liveTarget, runeDataDir) {
+  if (!runeDataDir || !existsSync(runeDataDir)) {
+    return { action: "skip", reason: "Rune data directory not found" };
+  }
+  const liveRuneSource = path.join(liveTarget, "src", "rune");
+  if (!existsSync(liveRuneSource)) {
+    return { action: "skip", reason: "live src/rune not found" };
+  }
+  const installedDir = path.join(runeDataDir, "plugins", RUNE_PLUGIN_ID);
+  let installedStats;
+  try {
+    installedStats = lstatSync(installedDir);
+  } catch {
+    installedStats = undefined;
+  }
+  if (
+    installedStats?.isSymbolicLink() &&
+    samePath(canonical(installedDir), canonical(liveRuneSource))
+  ) {
+    return { action: "noop", installedDir, liveRuneSource };
+  }
+  return { action: "link", installedDir, liveRuneSource };
+}
+
 function main() {
 // --- Parse flags ---------------------------------------------------------------
 let targetArg;
 let workingTree = false;
 let noRestart = false;
+let noRune = false;
 let dryRun = false;
 
 const argv = process.argv.slice(2);
@@ -193,6 +253,8 @@ for (let i = 0; i < argv.length; i += 1) {
     workingTree = true;
   } else if (arg === "--no-restart") {
     noRestart = true;
+  } else if (arg === "--no-rune") {
+    noRune = true;
   } else if (arg === "--dry-run") {
     dryRun = true;
   } else {
@@ -268,6 +330,18 @@ if (dryRun) {
   if (packageHasDependencies) {
     console.log(`dry-run: run npm install --no-package-lock in ${target}`);
   }
+  if (noRune) {
+    console.log("dry-run: Rune plugin link skipped (--no-rune)");
+  } else {
+    const runePlan = planRunePluginLink(target, resolveRuneDataDir());
+    if (runePlan.action === "noop") {
+      console.log(`Rune plugin already linked (${runePlan.installedDir} -> ${runePlan.liveRuneSource}).`);
+    } else if (runePlan.action === "link") {
+      console.log(`dry-run: link Rune plugin ${runePlan.installedDir} -> ${runePlan.liveRuneSource}`);
+    } else {
+      console.log(`dry-run: Rune plugin link skipped (${runePlan.reason})`);
+    }
+  }
   if (!noRestart) {
     console.log("dry-run: would run opencode service restart (skipped in dry-run)");
   } else {
@@ -292,6 +366,26 @@ if (workingTree) {
 if (existsSync(targetPackageJson) && hasDependencies(readFileSync(targetPackageJson, "utf8"))) {
   console.log(`Installing dependencies in ${target}`);
   checkResult(runNpm(["install", "--no-package-lock"], { cwd: target, stdio: "inherit" }), "npm install --no-package-lock");
+}
+
+// --- Link the Rune Desktop plugin --------------------------------------------------
+if (noRune) {
+  console.log("Skipping Rune plugin link (--no-rune).");
+} else {
+  const runePlan = planRunePluginLink(target, resolveRuneDataDir());
+  if (runePlan.action === "noop") {
+    console.log(`Rune plugin already linked (${runePlan.installedDir} -> ${runePlan.liveRuneSource}).`);
+  } else if (runePlan.action === "link") {
+    console.log(`Linking Rune plugin ${runePlan.installedDir} -> ${runePlan.liveRuneSource}`);
+    checkResult(
+      runInherit(process.execPath, [path.join(target, "scripts", "install-rune-plugin.mjs"), "--link"], {
+        cwd: target,
+      }),
+      "install-rune-plugin --link",
+    );
+  } else {
+    console.log(`Skipping Rune plugin link (${runePlan.reason}).`);
+  }
 }
 
 // --- Restart the OpenCode service --------------------------------------------------
