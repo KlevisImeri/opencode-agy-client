@@ -1288,9 +1288,9 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(pillWhileTos.rows[0].id).toBe("alert");
     expect(pillWhileTos.rows[0].detail).toBe("ToS");
 
-    // A blocked transition toasts once; repeating the same block state stays silent
+    // A blocked transition toasts once (ToS disables escalate to an error toast); repeating it stays silent
     expect(toasts.filter((t) => t.title === "Antigravity paused")).toHaveLength(1);
-    expect(toasts.at(-1)).toMatchObject({ title: "Antigravity paused", variant: "default" });
+    expect(toasts.at(-1)).toMatchObject({ title: "Antigravity paused", variant: "error" });
     remoteData.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
       type: AGY_RPC_EVENT_TYPES.stateChanged,
       data: { kind: "tos_disabled", message: "Antigravity disabled for ToS violation." },
@@ -2370,5 +2370,479 @@ describe("GUI entrypoint bundle and runtime contract", () => {
 
     abortController.abort();
     if (typeof cleanup === "function") cleanup();
+  });
+
+  type GuiTestDataStream = {
+    readonly listeners: Map<string, Set<(event: any) => void>>;
+    on(type: string, handler: (event: any) => void): () => void;
+    emit(type: string, event: any): void;
+    count(type: string): number;
+  };
+
+  function makeGuiTestDataStream(): GuiTestDataStream {
+    const listeners = new Map<string, Set<(event: any) => void>>();
+    return {
+      listeners,
+      on(type, handler) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(handler);
+        return () => {
+          set?.delete(handler);
+        };
+      },
+      emit(type, event) {
+        for (const handler of [...(listeners.get(type) ?? [])]) handler(event);
+      },
+      count(type) {
+        return listeners.get(type)?.size ?? 0;
+      },
+    };
+  }
+
+  type GuiTestBundle = {
+    readonly pluginDef: any;
+    readonly CommandToken: any;
+    readonly ComposerPillToken: any;
+    readonly SettingsPageToken: any;
+    flushKeyed(): void;
+  };
+
+  function loadGuiTestBundle(): GuiTestBundle {
+    const code = readFileSync(bundlePath, "utf8");
+    const CommandToken = { kind: "registry", id: "command" };
+    const ComposerPillToken = { kind: "registry", id: "composer-pill" };
+    const SettingsPageToken = { kind: "registry", id: "settings-page" };
+    type KeyedHook = {
+      source: () => unknown;
+      fn: (value: unknown) => void;
+      otherwise?: () => void;
+      equals?: (prev: unknown, next: unknown) => boolean;
+      lastKey: unknown;
+      hasKey: boolean;
+    };
+    const keyedHooks: KeyedHook[] = [];
+    const mockGuiSdk = {
+      Plugin: { define: (def: unknown) => def },
+      Command: CommandToken,
+      ComposerPill: ComposerPillToken,
+      SettingsPage: SettingsPageToken,
+      Store: {
+        global: (_schema: unknown, initial: unknown) => ({ initial }),
+      },
+      createKeyed(
+        source: () => unknown,
+        fn: (value: unknown) => void,
+        options?: { otherwise?: () => void; equals?: (prev: unknown, next: unknown) => boolean },
+      ) {
+        keyedHooks.push({
+          source,
+          fn,
+          otherwise: options?.otherwise,
+          equals: options?.equals,
+          lastKey: undefined,
+          hasKey: false,
+        });
+      },
+      createLatest() {
+        return { latest: undefined, loading: false, error: undefined };
+      },
+    };
+    const fakeModule = { exports: {} as Record<string, any> };
+    const fakeRequire = (id: string) => {
+      if (id === "@opencode/plugin/gui") return mockGuiSdk;
+      if (id === "@opencode/plugin/rpc") return { Rpc };
+      if (id === "effect") return { Schema };
+      if (id === "solid-js") {
+        return {
+          createComponent: (Comp: (props: any) => any, props: any) => Comp(props),
+        };
+      }
+      throw new Error(`Unexpected require in GUI bundle: ${id}`);
+    };
+    new Function("require", "exports", "module", code)(fakeRequire, fakeModule.exports, fakeModule);
+    return {
+      pluginDef: fakeModule.exports.default,
+      CommandToken,
+      ComposerPillToken,
+      SettingsPageToken,
+      flushKeyed() {
+        for (const hook of keyedHooks) {
+          const next = hook.source();
+          const isActive = next !== undefined && next !== null && next !== false;
+          if (!isActive) {
+            if (hook.hasKey) {
+              hook.hasKey = false;
+              hook.lastKey = undefined;
+              hook.otherwise?.();
+            }
+            continue;
+          }
+          if (hook.hasKey && (hook.lastKey === next || hook.equals?.(hook.lastKey, next))) continue;
+          hook.hasKey = true;
+          hook.lastKey = next;
+          hook.fn(next);
+        }
+      },
+    };
+  }
+
+  function makeGuiTestSettingsSnapshot(quotaPill: boolean) {
+    return {
+      effective: {
+        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
+        gui: { quotaPill, commands: true },
+        updates: { autoCheck: false },
+        codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
+        skills: true,
+        worktrees: true,
+        quotaBridge: { enabled: true, port: 0 },
+        authMethod: "",
+        mcpForward: { enabled: false, allow: [], deny: [] },
+      },
+      overrides: {},
+      quotaBridgeToken: { configured: false, source: "none", readOnly: false },
+      quotaBridgePort: { port: 0, source: "default", readOnly: false },
+      availableMcpServers: [],
+      updatedAt: 1000,
+    };
+  }
+
+  function createGuiTestHarness(input: {
+    readonly bundle: GuiTestBundle;
+    readonly client: any;
+    readonly data: GuiTestDataStream;
+    readonly session: any;
+    readonly model?: { providerID: string; modelID: string };
+    readonly ui?: Record<string, any>;
+  }) {
+    const toasts: any[] = [];
+    const commands: any[] = [];
+    const pills: any[] = [];
+    const settingsPages: any[] = [];
+    const alerts: any[] = [];
+    const openedDialogs: any[] = [];
+    const copiedTexts: string[] = [];
+    const memoryStores = new Map<string, any>();
+    const updatePrefsState = { autoCheck: false, lastCheckedAt: 0 };
+    const abort = new AbortController();
+    let session = input.session;
+    let model = input.model;
+    const screen = { composer: { model: () => model } };
+    const { CommandToken, ComposerPillToken, SettingsPageToken } = input.bundle;
+    const ctx: any = {
+      id: "opencode-agy-client",
+      options: {},
+      signal: abort.signal,
+      client: input.client,
+      icons: { antigravity: BRAND_ICON },
+      ui: input.ui,
+      stores: {
+        updatePrefs: {
+          get value() {
+            return updatePrefsState;
+          },
+          ready: () => true,
+          update: (mutate: (draft: any) => void) => mutate(updatePrefsState),
+          set: (next: any) => Object.assign(updatePrefsState, next),
+        },
+      },
+      sessions: { current: () => session, list: () => (session ? [session] : []) },
+      screen: { current: () => (session ? screen : undefined) },
+      servers: {
+        list: () => (session ? [session.server.id] : []),
+        get: (id: string) => (session && id === session.server.id ? session.server : undefined),
+      },
+      storage: {
+        memory: (key: string, { initial }: { initial: any }) => {
+          if (!memoryStores.has(key)) memoryStores.set(key, structuredClone(initial));
+          const store = memoryStores.get(key);
+          return [store, (mutate: (draft: any) => void) => mutate(store)] as const;
+        },
+      },
+      system: {
+        copy: async (text: string) => {
+          copiedTexts.push(text);
+        },
+      },
+      toast: {
+        show: (options: unknown) => {
+          toasts.push(options);
+          return { dismiss: () => {} };
+        },
+      },
+      dialogs: {
+        open: (render: (handle: { close: () => void }) => any) => {
+          const entry = { tree: render({ close: () => {} }), closed: false };
+          openedDialogs.push(entry);
+          return {
+            close: () => {
+              entry.closed = true;
+            },
+          };
+        },
+        alert: async (options: unknown) => {
+          alerts.push(options);
+        },
+        confirm: async () => true,
+      },
+      add: (registry: any, item: any) => {
+        if (registry === CommandToken) commands.push(item);
+        if (registry === ComposerPillToken) pills.push(item);
+        if (registry === SettingsPageToken) settingsPages.push(item);
+        return () => {};
+      },
+    };
+    const cleanup = input.bundle.pluginDef.setup(ctx);
+    return {
+      ctx,
+      screen,
+      toasts,
+      commands,
+      pills,
+      settingsPages,
+      alerts,
+      openedDialogs,
+      copiedTexts,
+      memoryStores,
+      abort,
+      cleanup,
+      setSession: (next: any) => {
+        session = next;
+      },
+      setModel: (next: { providerID: string; modelID: string } | undefined) => {
+        model = next;
+      },
+    };
+  }
+
+  test("state_changed pause/resume toasts stay independent of gui.quotaPill and never duplicate", async () => {
+    const bundle = loadGuiTestBundle();
+    const data = makeGuiTestDataStream();
+    let snapshot = makeGuiTestSettingsSnapshot(false);
+    const client = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        getSettings: async () => structuredClone(snapshot),
+        status: async () => ({ summary: "ok", markdown: "## ok", block: { kind: "none" } }),
+        quota: async () => ({ text: "quota", entries: [] }),
+        reset: async () => ({ reset: true }),
+      }),
+    };
+    const session = {
+      id: "ses_block_1",
+      key: "block-srv\nses_block_1",
+      directory: "D:\\block\\repo",
+      location: { directory: "D:\\block\\repo" },
+      server: { id: "block-srv", connected: true, client, data },
+    };
+    const harness = createGuiTestHarness({
+      bundle,
+      client,
+      data,
+      session,
+      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
+    });
+
+    bundle.flushKeyed();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Saved settings disable the pill: only the settings subscription stays attached.
+    expect(harness.pills[0].show({ session, screen: harness.screen })).toBeUndefined();
+    bundle.flushKeyed();
+    expect(data.count(AGY_RPC_EVENT_TYPES.stateChanged)).toBe(1);
+    expect(data.count(AGY_RPC_EVENT_TYPES.quotaUpdated)).toBe(0);
+
+    const quotaState = () => harness.memoryStores.get("agy-quota-state-v2");
+    const cooldownUntil = Date.now() + 120_000;
+    const pauseToasts = () => harness.toasts.filter((t) => t.title === "Antigravity paused");
+    const resumeToasts = () => harness.toasts.filter((t) => t.title === "Antigravity resumed");
+    expect(quotaState().refreshTick).toBe(0);
+
+    // A block transition still toasts with the pill off, and applies the block to shared state.
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "cooldown", untilMs: cooldownUntil, message: "cooldown active" },
+    });
+    expect(pauseToasts()).toHaveLength(1);
+    expect(harness.toasts.at(-1)).toEqual({
+      title: "Antigravity paused",
+      description: "Antigravity quota is paused for a cooldown.",
+      variant: "default",
+    });
+    expect(quotaState().blocks["block-srv"]).toEqual({
+      kind: "cooldown",
+      untilMs: cooldownUntil,
+      message: "cooldown active",
+    });
+
+    // Repeating the same block state stays silent.
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "cooldown", untilMs: cooldownUntil, message: "cooldown active" },
+    });
+    expect(pauseToasts()).toHaveLength(1);
+
+    // Unblocking toasts even with the pill off, and skips the pill refresh tick it cannot use.
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "none" },
+    });
+    expect(resumeToasts()).toHaveLength(1);
+    expect(harness.toasts.at(-1)).toMatchObject({ title: "Antigravity resumed", variant: "success" });
+    expect(quotaState().refreshTick).toBe(0);
+
+    // Turning the pill ON must not add a second state_changed subscription or duplicate toasts.
+    snapshot = makeGuiTestSettingsSnapshot(true);
+    data.emit(AGY_RPC_EVENT_TYPES.settingsChanged, {
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: { ...structuredClone(snapshot), requiresRefresh: false, changedKeys: ["gui.quotaPill"] },
+    });
+    bundle.flushKeyed();
+    expect(data.count(AGY_RPC_EVENT_TYPES.stateChanged)).toBe(1);
+    expect(data.count(AGY_RPC_EVENT_TYPES.quotaUpdated)).toBe(1);
+
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "cooldown active" },
+    });
+    expect(pauseToasts()).toHaveLength(2);
+
+    // Cooldown to ToS stays blocked: no toast, and no refresh tick while still blocked.
+    const ticksBeforeUnblock = quotaState().refreshTick;
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "tos_disabled", message: "disabled for ToS" },
+    });
+    expect(pauseToasts()).toHaveLength(2);
+    expect(quotaState().refreshTick).toBe(ticksBeforeUnblock);
+
+    // Unblocking with the pill ON refreshes the pill exactly once.
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "none" },
+    });
+    expect(resumeToasts()).toHaveLength(2);
+    expect(quotaState().refreshTick).toBe(ticksBeforeUnblock + 1);
+
+    // A ToS disable escalates to an error toast.
+    data.emit(AGY_RPC_EVENT_TYPES.stateChanged, {
+      type: AGY_RPC_EVENT_TYPES.stateChanged,
+      data: { kind: "tos_disabled", message: "disabled for ToS" },
+    });
+    expect(pauseToasts()).toHaveLength(3);
+    expect(harness.toasts.at(-1)).toMatchObject({ title: "Antigravity paused", variant: "error" });
+
+    harness.abort.abort();
+    if (typeof harness.cleanup === "function") harness.cleanup();
+  });
+
+  test("runStatus alert fallback shows the full markdown body when ctx.ui.Markdown is absent", async () => {
+    const bundle = loadGuiTestBundle();
+    const data = makeGuiTestDataStream();
+    const snapshot = makeGuiTestSettingsSnapshot(true);
+    const client = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        getSettings: async () => structuredClone(snapshot),
+        status: async () => ({
+          summary: "Summary only",
+          markdown: "## Full status\n- detail: known",
+          block: { kind: "none" },
+        }),
+        quota: async () => ({ text: "quota", entries: [] }),
+      }),
+    };
+    const session = {
+      id: "ses_status_1",
+      key: "status-srv\nses_status_1",
+      directory: "D:\\status\\repo",
+      location: { directory: "D:\\status\\repo" },
+      server: { id: "status-srv", connected: true, client, data },
+    };
+    const harness = createGuiTestHarness({
+      bundle,
+      client,
+      data,
+      session,
+      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
+      ui: {
+        Dialog: (props: any) => ({ kind: "Dialog", title: props.title }),
+        Button: (props: any) => ({ kind: "Button", children: props.children }),
+      },
+    });
+
+    await harness.commands[0].run();
+
+    expect(harness.openedDialogs).toHaveLength(0);
+    expect(harness.alerts).toEqual([
+      { title: "Antigravity Status", description: "## Full status\n- detail: known" },
+    ]);
+
+    harness.abort.abort();
+    if (typeof harness.cleanup === "function") harness.cleanup();
+  });
+
+  test("SettingsPage render returns a degraded-host notice instead of undefined", async () => {
+    const bundle = loadGuiTestBundle();
+    const data = makeGuiTestDataStream();
+    const snapshot = makeGuiTestSettingsSnapshot(true);
+    const client = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        getSettings: async () => structuredClone(snapshot),
+      }),
+    };
+    const session = {
+      id: "ses_legacy_1",
+      key: "legacy-srv\nses_legacy_1",
+      directory: "D:\\legacy\\repo",
+      location: { directory: "D:\\legacy\\repo" },
+      server: { id: "legacy-srv", connected: true, client, data },
+    };
+    const harness = createGuiTestHarness({
+      bundle,
+      client,
+      data,
+      session,
+      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
+    });
+    const notice = "Antigravity settings require a newer OpenCode Desktop version.";
+    const page = harness.settingsPages[0];
+    const mockMarkdown = (props: any) => ({ kind: "Markdown", text: props.text });
+
+    // No host Settings primitives at all: plain text notice instead of undefined.
+    harness.ctx.ui = undefined;
+    expect(page.render({})).toBe(notice);
+
+    // Markdown available but no Settings layout primitives: render the notice through Markdown.
+    harness.ctx.ui = { Markdown: mockMarkdown };
+    expect(page.render({})).toEqual({ kind: "Markdown", text: notice });
+
+    // Missing only SettingsRow also degrades cleanly.
+    harness.ctx.ui = {
+      Markdown: mockMarkdown,
+      SettingsLayout: (props: any) => ({ kind: "SettingsLayout", title: props.title }),
+      SettingsSection: (props: any) => ({ kind: "SettingsSection", title: props.title }),
+    };
+    expect(page.render({})).toEqual({ kind: "Markdown", text: notice });
+
+    harness.abort.abort();
+    if (typeof harness.cleanup === "function") harness.cleanup();
   });
 });

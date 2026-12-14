@@ -707,7 +707,7 @@ export default Plugin.define({
         if (!opened) {
           await ctx.dialogs.alert({
             title,
-            description: res.summary,
+            description: markdown,
           });
         }
       } catch (err) {
@@ -916,7 +916,7 @@ export default Plugin.define({
       }
     }
 
-    // Reconnect-aware settings_changed listener active whenever any server is connected.
+    // Reconnect-aware settings_changed, state_changed (block toasts), and session_reset listeners.
     createKeyed(
       () => resolveGuiSettingsServerConnection(ctx.sessions.current(), ctx.servers, ctx.client),
       (conn: GuiServerConnection) => {
@@ -932,6 +932,29 @@ export default Plugin.define({
             applySettingsSnapshot(event, {
               requiresRefresh: event.requiresRefresh,
             });
+          },
+          onStateChanged: (block) => {
+            if (subController.signal.aborted) return;
+            const now = Date.now();
+            const previousBlock = guiState.blocks?.[conn.serverId];
+            const wasBlocked = isBlockActive(previousBlock, now);
+            const transition = formatBlockTransitionNotice(previousBlock, block, now);
+            applyServerBlock(conn.serverId, block);
+            if (transition) {
+              ctx.toast.show({
+                title: transition.title,
+                description: transition.message,
+                variant:
+                  transition.transition === "blocked"
+                    ? block.kind === "tos_disabled"
+                      ? "error"
+                      : "default"
+                    : "success",
+              });
+            }
+            if (wasBlocked && !isBlockActive(block, now) && isQuotaPillEnabled()) {
+              bumpRefreshTick();
+            }
           },
           onSessionReset: (payload) => {
             if (subController.signal.aborted) return;
@@ -1149,23 +1172,6 @@ export default Plugin.define({
             quotaSeq.next();
             applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
           },
-          onStateChanged: (block) => {
-            if (subController.signal.aborted) return;
-            const previousBlock = guiState.blocks?.[conn.serverId];
-            const wasBlocked = isBlockActive(previousBlock, Date.now());
-            const transition = formatBlockTransitionNotice(previousBlock, block, Date.now());
-            applyServerBlock(conn.serverId, block);
-            if (transition) {
-              ctx.toast.show({
-                title: transition.title,
-                description: transition.message,
-                variant: transition.transition === "blocked" ? "default" : "success",
-              });
-            }
-            if (block.kind === "none" && wasBlocked) {
-              bumpRefreshTick();
-            }
-          },
         });
 
         const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
@@ -1291,7 +1297,8 @@ export default Plugin.define({
       render() {
         const ui = ctx.ui;
         if (!ui?.SettingsLayout || !ui?.SettingsSection || !ui?.SettingsRow) {
-          return undefined;
+          const notice = "Antigravity settings require a newer OpenCode Desktop version.";
+          return ui?.Markdown ? createComponent(ui.Markdown, { text: notice }) : notice;
         }
         if (!guiState.settingsSnapshot && !guiState.settingsLoading) {
           void fetchSettings(undefined, { silent: false });
