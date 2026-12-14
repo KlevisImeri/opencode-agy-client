@@ -35,6 +35,7 @@ import {
   formatUpdateAvailableMessage,
   formatUpToDateMessage,
   hasAnySettingsOverride,
+  hasOpencodeQuotaPlugin,
   isBlockActive,
   isSettingsCommandReachable,
   moveSelectableIndex,
@@ -44,7 +45,6 @@ import {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   resolveActiveBlockForBadge,
-  resolveLocalAutoCheckOption,
   resolveTuiOptions,
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
@@ -188,12 +188,9 @@ describe("subscribeServerReconnect", () => {
     expect(reconnects).toBe(2);
   });
 
-  test("returns a safe no-op cleanup when context.data or context.data.on is unavailable", () => {
+  test("returns a safe no-op cleanup when context.data is unavailable and tolerates a void unsubscribe", () => {
     let calls = 0;
     const cleanupUndefined = subscribeServerReconnect(undefined, () => {
-      calls += 1;
-    });
-    const cleanupMissingOn = subscribeServerReconnect({}, () => {
       calls += 1;
     });
     const cleanupVoidUnsub = subscribeServerReconnect(
@@ -209,7 +206,6 @@ describe("subscribeServerReconnect", () => {
 
     expect(calls).toBe(1);
     expect(() => cleanupUndefined()).not.toThrow();
-    expect(() => cleanupMissingOn()).not.toThrow();
     expect(() => cleanupVoidUnsub()).not.toThrow();
   });
 });
@@ -453,30 +449,9 @@ describe("structured RPC events and block state helpers", () => {
     }
     expect(resets).toEqual([{ sessionID: "ses_on" }]);
     disposeOn();
-
-    let listenHandler: ((event: { name?: string; details?: any }) => void) | undefined;
-    const listenResets: Array<{ sessionID?: string; directory?: string }> = [];
-    const disposeListen = subscribeAgyRpcEvents(
-      {
-        listen(handler) {
-          listenHandler = handler;
-          return () => {
-            listenHandler = undefined;
-          };
-        },
-      },
-      { onSessionReset: (payload) => listenResets.push(payload) },
-    );
-    listenHandler?.({
-      name: AGY_RPC_EVENT_TYPES.sessionReset,
-      details: { type: AGY_RPC_EVENT_TYPES.sessionReset, sessionID: "ses_listen", directory: "/repo" },
-    });
-    expect(listenResets).toEqual([{ sessionID: "ses_listen", directory: "/repo" }]);
-    disposeListen();
-    expect(listenHandler).toBeUndefined();
   });
 
-  test("subscribeAgyRpcEvents routes quota_updated and state_changed over shared data.on and data.listen", () => {
+  test("subscribeAgyRpcEvents routes quota_updated and state_changed over shared data.on", () => {
     const handlersByType = new Map<string, Set<(event: any) => void>>();
     let unsubCount = 0;
 
@@ -530,48 +505,53 @@ describe("structured RPC events and block state helpers", () => {
     disposeOn();
     disposeOn();
     expect(unsubCount).toBe(2);
-
-    // Fallback to data.listen when data.on is absent
-    let listenHandler: ((event: { name?: string; details?: any }) => void) | undefined;
-    const listenStates: AgyBlockState[] = [];
-    const disposeListen = subscribeAgyRpcEvents(
-      {
-        listen(handler) {
-          listenHandler = handler;
-          return () => {
-            listenHandler = undefined;
-          };
-        },
-      },
-      { onStateChanged: (s) => listenStates.push(s) },
-    );
-
-    listenHandler?.({
-      name: AGY_RPC_EVENT_TYPES.stateChanged,
-      details: { type: AGY_RPC_EVENT_TYPES.stateChanged, data: { kind: "none" } },
-    });
-    expect(listenStates).toEqual([{ kind: "none" }]);
-
-    disposeListen();
-    expect(listenHandler).toBeUndefined();
   });
 });
 
 describe("plugin update helpers", () => {
-  test("resolveLocalAutoCheckOption parses legacy options updates.autoCheck (startup no longer reads it)", () => {
-    expect(resolveLocalAutoCheckOption({ updates: { autoCheck: false } })).toBe(false);
-    expect(resolveLocalAutoCheckOption({ updates: { autoCheck: true }, tui: { sidebar: false } })).toBe(true);
-    expect(resolveLocalAutoCheckOption({ updates: {} })).toBeUndefined();
-    expect(resolveLocalAutoCheckOption({ updates: "no" })).toBeUndefined();
-    expect(resolveLocalAutoCheckOption({})).toBeUndefined();
-    expect(resolveLocalAutoCheckOption(undefined)).toBeUndefined();
-    expect(resolveLocalAutoCheckOption(false)).toBeUndefined();
-
-    // The parsed value still feeds the shared auto-check gate helper.
-    expect(shouldRunAutoUpdateCheck({ autoCheck: resolveLocalAutoCheckOption({ updates: { autoCheck: false } }) }, 1_000)).toBe(
-      false,
-    );
-    expect(shouldRunAutoUpdateCheck({ autoCheck: resolveLocalAutoCheckOption({}) }, 1_000)).toBe(true);
+  test("hasOpencodeQuotaPlugin reads typed plugin ids, package targets, and failed state", () => {
+    expect(
+      hasOpencodeQuotaPlugin({
+        data: [
+          { id: "opencode-quota", source: { type: "builtin" }, features: {}, state: { status: "active" } },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      hasOpencodeQuotaPlugin([
+        {
+          id: "other",
+          source: { type: "package", target: "opencode-quota@1.0.0" },
+          features: {},
+          state: { status: "active" },
+        },
+      ]),
+    ).toBe(true);
+    expect(
+      hasOpencodeQuotaPlugin({
+        data: [
+          {
+            id: "opencode-quota",
+            source: { type: "package", target: "opencode-quota@1.0.0" },
+            features: {},
+            state: { status: "failed", error: "boom" },
+          },
+        ],
+      }),
+    ).toBe(false);
+    // `enabled` is not a PluginInfo field; the source is authoritative.
+    expect(
+      hasOpencodeQuotaPlugin([
+        {
+          id: "other",
+          source: { type: "package", target: "opencode-quota@1.0.0" },
+          enabled: false,
+          features: {},
+          state: { status: "active" },
+        },
+      ]),
+    ).toBe(true);
+    expect(hasOpencodeQuotaPlugin([{ id: "x", name: "opencode-quota", package: "opencode-quota" }])).toBe(false);
   });
 
   test("findAgyPluginInstall detects package, local, other, and missing entries across { data } or arrays", () => {
@@ -648,6 +628,10 @@ describe("plugin update helpers", () => {
 
     expect(findAgyPluginInstall({ data: [] })).toEqual({ kind: "not_found" });
     expect(findAgyPluginInstall(undefined)).toEqual({ kind: "not_found" });
+    // Removed pre-type name/package fallbacks no longer match.
+    expect(
+      findAgyPluginInstall([{ id: "x", name: "opencode-agy-client", package: "opencode-agy-client" }]),
+    ).toEqual({ kind: "not_found" });
   });
 
   test("shouldRunAutoUpdateCheck respects toggle and 24-hour interval", () => {
@@ -1013,28 +997,6 @@ describe("TUI settings helpers", () => {
     expect(receivedOn[0]!.requiresRefresh).toBe(true);
     expect(receivedOn[0]!.effective.tui.sidebar).toBe(false);
     disposeOn();
-
-    // Subscribe via data.listen
-    let listenHandler: ((event: { name?: string; details?: any }) => void) | undefined;
-    const receivedListen: AgySettingsChangedEvent[] = [];
-    const disposeListen = subscribeAgyRpcEvents(
-      {
-        listen(handler) {
-          listenHandler = handler;
-          return () => {
-            listenHandler = undefined;
-          };
-        },
-      },
-      { onSettingsChanged: (event) => receivedListen.push(event) },
-    );
-    listenHandler?.({
-      name: AGY_RPC_EVENT_TYPES.settingsChanged,
-      details: { type: AGY_RPC_EVENT_TYPES.settingsChanged, data: payload },
-    });
-    expect(receivedListen).toHaveLength(1);
-    expect(receivedListen[0]!.effective.updates.autoCheck).toBe(false);
-    disposeListen();
   });
 
   test("buildSettingsMenuRows and moveSelectableIndex expose all settings and skip section headers", () => {
@@ -1266,50 +1228,38 @@ propTest(
 
 // --- Slice D #16: resolveTuiOptions and quota bar formatters PBT ---
 
-const arbitraryRawValue = gen.oneOf(
-  gen.constant(undefined),
-  gen.constant(null),
-  gen.bool(),
-  gen.int({ min: -2, max: 2 }),
-  gen.constantFrom("", "auto", "true", "false"),
-  gen.constant([] as unknown),
-);
-
-const arbitraryTuiRawOptions = gen.oneOf(
-  arbitraryRawValue,
-  gen.record({
-    tui: gen.oneOf(
-      arbitraryRawValue,
-      gen.record({
-        enabled: arbitraryRawValue,
-        commands: arbitraryRawValue,
-        quotaIndicator: arbitraryRawValue,
-        sidebar: arbitraryRawValue,
-      }),
-    ),
-  }),
-);
-
-propTest(
-  "resolveTuiOptions is total over arbitrary input shapes and enforces enabled-off cascade",
-  property(arbitraryTuiRawOptions, (raw) => {
-    const resolved = resolveTuiOptions(raw);
-    expect(typeof resolved.enabled).toBe("boolean");
-    expect(typeof resolved.commands).toBe("boolean");
-    expect(typeof resolved.sidebar).toBe("boolean");
-    expect(resolved.quotaIndicator === "auto" || typeof resolved.quotaIndicator === "boolean").toBe(true);
-    if (!resolved.enabled) {
-      expect(resolved.commands).toBe(false);
-      expect(resolved.quotaIndicator).toBe(false);
-      expect(resolved.sidebar).toBe(false);
-    }
-  })
-    .example([undefined])
-    .example([null])
-    .example([{ tui: false }])
-    .example([{ tui: { enabled: false, commands: true, quotaIndicator: true, sidebar: true } }])
-    .example([{ tui: { enabled: true, quotaIndicator: "invalid" } }]),
-);
+test("resolveTuiOptions normalizes raw tui options and the enabled-off cascade", () => {
+  expect(resolveTuiOptions(undefined)).toEqual({
+    enabled: true,
+    commands: true,
+    quotaIndicator: "auto",
+    sidebar: true,
+  });
+  expect(resolveTuiOptions({ tui: false })).toEqual({
+    enabled: false,
+    commands: false,
+    quotaIndicator: false,
+    sidebar: false,
+  });
+  expect(resolveTuiOptions({ tui: { enabled: false, commands: true, quotaIndicator: true, sidebar: true } })).toEqual({
+    enabled: false,
+    commands: false,
+    quotaIndicator: false,
+    sidebar: false,
+  });
+  expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({
+    enabled: true,
+    commands: true,
+    quotaIndicator: "auto",
+    sidebar: false,
+  });
+  expect(resolveTuiOptions({ tui: { quotaIndicator: "invalid" } })).toEqual({
+    enabled: true,
+    commands: true,
+    quotaIndicator: "auto",
+    sidebar: true,
+  });
+});
 
 const BASE_NOW_MS = 1_700_000_000_000;
 

@@ -25,6 +25,7 @@ import {
   type AgySettingsSnapshot,
   type AgyTuiSettings,
 } from "./rpc.js";
+import type { Plugin } from "@opencode/plugin";
 
 export type { AgyBlockState };
 
@@ -269,27 +270,60 @@ export function formatCompactCooldown(untilMs: number | undefined, nowMs = Date.
 
 /** Normalizes the raw `tui` option object into the flags the TUI entry acts on. */
 export function resolveTuiOptions(rawOptions: unknown): AgyTuiOptions {
-  const root = isRecord(rawOptions) ? rawOptions : {};
-  const rawTui = root.tui;
-  if (rawTui === false) return { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
+  const rawTui = isRecord(rawOptions) ? rawOptions.tui : undefined;
   const tui = isRecord(rawTui) ? rawTui : {};
-  const enabled = tui.enabled !== false;
-  const commands = enabled && tui.commands !== false;
-  const quotaIndicator: "auto" | boolean = !enabled
-    ? false
-    : typeof tui.quotaIndicator === "boolean"
-      ? tui.quotaIndicator
-      : "auto";
-  const sidebar = enabled && tui.sidebar !== false;
-  return { enabled, commands, quotaIndicator, sidebar };
+  const enabled = rawTui !== false && tui.enabled !== false;
+  return {
+    enabled,
+    commands: enabled && tui.commands !== false,
+    quotaIndicator: !enabled ? false : typeof tui.quotaIndicator === "boolean" ? tui.quotaIndicator : "auto",
+    sidebar: enabled && tui.sidebar !== false,
+  };
 }
 
-function pluginIdentity(plugin: Record<string, unknown>): string[] {
-  const values: unknown[] = [plugin.id, plugin.name, plugin.package];
-  if (isRecord(plugin.source)) {
-    values.push(plugin.source.package, plugin.source.target, plugin.source.path);
+// `@opencode/plugin` exposes the generated plugin-list types through its context, not as named re-exports.
+type PluginInfo = Awaited<ReturnType<Plugin.Context["plugin"]["list"]>>["data"][number];
+type PluginSource = PluginInfo["source"];
+
+function isPluginSource(value: unknown): value is PluginSource {
+  if (!isRecord(value)) return false;
+  switch (value.type) {
+    case "builtin":
+    case "sdk":
+      return true;
+    case "package":
+      return typeof value.target === "string";
+    case "local":
+      return typeof value.path === "string";
+    default:
+      return false;
   }
-  return values.filter((value): value is string => typeof value === "string");
+}
+
+type PluginEntry = Pick<PluginInfo, "id" | "source"> & { readonly state?: PluginInfo["state"] };
+
+function isPluginEntry(value: unknown): value is PluginEntry {
+  return isRecord(value) && isPluginSource(value.source);
+}
+
+function extractPluginList(plugins: unknown): PluginEntry[] {
+  const list = Array.isArray(plugins)
+    ? plugins
+    : isRecord(plugins) && Array.isArray(plugins.data)
+      ? plugins.data
+      : [];
+  return list.filter(isPluginEntry);
+}
+
+function pluginSourceIdentity(source: PluginSource): string[] {
+  switch (source.type) {
+    case "package":
+      return [source.target];
+    case "local":
+      return [source.path];
+    default:
+      return [];
+  }
 }
 
 /**
@@ -297,20 +331,10 @@ function pluginIdentity(plugin: Record<string, unknown>): string[] {
  * accepting either the `{ data }` response or a bare array.
  */
 export function hasOpencodeQuotaPlugin(plugins: unknown): boolean {
-  const list = Array.isArray(plugins)
-    ? plugins
-    : isRecord(plugins) && Array.isArray(plugins.data)
-      ? plugins.data
-      : [];
-  for (const plugin of list) {
-    if (typeof plugin === "string") {
-      if (QUOTA_PLUGIN_PATTERN.test(plugin)) return true;
-      continue;
-    }
-    if (!isRecord(plugin)) continue;
-    if (plugin.enabled === false || plugin.disabled === true) continue;
+  for (const plugin of extractPluginList(plugins)) {
     if (isRecord(plugin.state) && plugin.state.status === "failed") continue;
-    if (pluginIdentity(plugin).some((value) => QUOTA_PLUGIN_PATTERN.test(value))) return true;
+    const values = [plugin.id, ...pluginSourceIdentity(plugin.source)];
+    if (values.some((value) => typeof value === "string" && QUOTA_PLUGIN_PATTERN.test(value))) return true;
   }
   return false;
 }
@@ -649,18 +673,18 @@ export function createQuotaSequenceGuard(): QuotaSequenceGuard {
 }
 
 export interface ServerConnectedSource {
-  readonly on?: (type: "server.connected", handler: () => void) => (() => void) | void;
+  readonly on: (type: "server.connected", handler: () => void) => (() => void) | void;
 }
 
 /**
- * Subscribes to `server.connected` when supported by `context.data`, returning
- * an idempotent cleanup function that stops future callbacks after teardown.
+ * Subscribes to `server.connected` on the host's shared `context.data` stream,
+ * returning an idempotent cleanup function that stops future callbacks after teardown.
  */
 export function subscribeServerReconnect(
   data: ServerConnectedSource | undefined,
   onReconnect: () => void,
 ): () => void {
-  if (typeof data?.on !== "function") return () => {};
+  if (!data) return () => {};
   let active = true;
   const dispose = data.on("server.connected", () => {
     if (!active) return;
@@ -674,8 +698,7 @@ export function subscribeServerReconnect(
 }
 
 export interface RpcEventStreamSource {
-  readonly on?: (type: any, handler: (event: any) => void) => (() => void) | void;
-  readonly listen?: (handler: (event: { readonly name?: string; readonly details?: any }) => void) => (() => void) | void;
+  readonly on: (type: any, handler: (event: any) => void) => (() => void) | void;
 }
 
 interface AgyRpcEventHandlers {
@@ -722,38 +745,20 @@ export function subscribeAgyRpcEvents(
     if (payload) handlers.onSettingsChanged(payload);
   };
 
-  if (typeof data.on === "function") {
-    if (handlers.onQuotaUpdated) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
-      if (typeof dispose === "function") cleanups.push(dispose);
-    }
-    if (handlers.onStateChanged) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
-      if (typeof dispose === "function") cleanups.push(dispose);
-    }
-    if (handlers.onSessionReset) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
-      if (typeof dispose === "function") cleanups.push(dispose);
-    }
-    if (handlers.onSettingsChanged) {
-      const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
-      if (typeof dispose === "function") cleanups.push(dispose);
-    }
-  } else if (typeof data.listen === "function") {
-    const dispose = data.listen((entry) => {
-      if (!active) return;
-      const details = entry?.details;
-      const type = typeof details?.type === "string" ? details.type : entry?.name;
-      if (type === AGY_RPC_EVENT_TYPES.quotaUpdated) {
-        handleQuotaEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
-        handleStateEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.sessionReset) {
-        handleSessionResetEvent(details);
-      } else if (type === AGY_RPC_EVENT_TYPES.settingsChanged) {
-        handleSettingsEvent(details);
-      }
-    });
+  if (handlers.onQuotaUpdated) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
+    if (typeof dispose === "function") cleanups.push(dispose);
+  }
+  if (handlers.onStateChanged) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
+    if (typeof dispose === "function") cleanups.push(dispose);
+  }
+  if (handlers.onSessionReset) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.sessionReset, handleSessionResetEvent);
+    if (typeof dispose === "function") cleanups.push(dispose);
+  }
+  if (handlers.onSettingsChanged) {
+    const dispose = data.on(AGY_RPC_EVENT_TYPES.settingsChanged, handleSettingsEvent);
     if (typeof dispose === "function") cleanups.push(dispose);
   }
 
@@ -803,19 +808,20 @@ type AgyPluginInstallInfo =
 const AGY_TARGET_PATTERN = /^opencode-agy-client(?:@|$)/i;
 const AGY_LOCAL_PATH_PATTERN = /(?:^|[\\/])opencode-agy-client$/i;
 
-function extractPluginList(plugins: unknown): unknown[] {
-  if (Array.isArray(plugins)) return plugins;
-  if (isRecord(plugins) && Array.isArray(plugins.data)) return plugins.data;
-  return [];
-}
-
-function matchesAgyPluginEntry(entry: Record<string, unknown>): boolean {
+function matchesAgyPluginEntry(entry: PluginEntry): boolean {
   if (entry.id === AGY_PLUGIN_ID) return true;
-  if (!isRecord(entry.source)) return false;
-  const target = typeof entry.source.target === "string" ? entry.source.target.trim() : "";
-  if (target && AGY_TARGET_PATTERN.test(target)) return true;
-  const localPath = typeof entry.source.path === "string" ? entry.source.path.trim().replace(/[\\/]+$/, "") : "";
-  return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+  switch (entry.source.type) {
+    case "package": {
+      const target = entry.source.target.trim();
+      return Boolean(target && AGY_TARGET_PATTERN.test(target));
+    }
+    case "local": {
+      const localPath = entry.source.path.trim().replace(/[\\/]+$/, "");
+      return Boolean(localPath && AGY_LOCAL_PATH_PATTERN.test(localPath));
+    }
+    default:
+      return false;
+  }
 }
 
 /**
@@ -824,45 +830,31 @@ function matchesAgyPluginEntry(entry: Record<string, unknown>): boolean {
  */
 export function findAgyPluginInstall(plugins: unknown): AgyPluginInstallInfo {
   for (const item of extractPluginList(plugins)) {
-    if (!isRecord(item) || !matchesAgyPluginEntry(item)) continue;
-    const source = isRecord(item.source) ? item.source : undefined;
-    const sourceType = typeof source?.type === "string" && source.type.trim() ? source.type.trim() : undefined;
-    if (sourceType === "package") {
-      const target = typeof source?.target === "string" ? source.target.trim() : "";
+    if (!matchesAgyPluginEntry(item)) continue;
+    const source = item.source;
+    if (source.type === "package") {
+      const target = source.target.trim();
       if (target) {
-        const version = typeof source?.version === "string" && source.version.trim() ? source.version.trim() : undefined;
+        const version = typeof source.version === "string" && source.version.trim() ? source.version.trim() : undefined;
         return {
           kind: "package",
           target,
           ...(version ? { version } : {}),
-          outdated: source?.outdated === true,
-          updating: source?.updating === true,
+          outdated: source.outdated === true,
+          updating: source.updating === true,
         };
       }
     }
-    if (sourceType === "local") {
-      const localPath = typeof source?.path === "string" && source.path.trim() ? source.path.trim() : undefined;
+    if (source.type === "local") {
+      const localPath = source.path.trim() ? source.path.trim() : undefined;
       return {
         kind: "local",
         ...(localPath ? { path: localPath } : {}),
       };
     }
-    return {
-      kind: "other",
-      ...(sourceType ? { sourceType } : {}),
-    };
+    return { kind: "other", sourceType: source.type };
   }
   return { kind: "not_found" };
-}
-
-/**
- * Reads `updates.autoCheck` from a legacy plugin options object. Startup no longer reads
- * plugin options; `AgyRpc` settings values drive automatic update checks.
- */
-export function resolveLocalAutoCheckOption(rawOptions: unknown): boolean | undefined {
-  if (!isRecord(rawOptions)) return undefined;
-  const updates = isRecord(rawOptions.updates) ? rawOptions.updates : undefined;
-  return updates && typeof updates.autoCheck === "boolean" ? updates.autoCheck : undefined;
 }
 
 /**
