@@ -41,12 +41,6 @@ import {
 
 export const GUI_PROVIDER_ID = "agy-client";
 
-export interface AgyGuiOptions {
-  readonly enabled: boolean;
-  readonly commands: boolean;
-  readonly quotaPill: boolean;
-}
-
 export type GuiServerDataLike = RpcEventStreamSource & ServerConnectedSource;
 
 export interface GuiServerRefLike {
@@ -127,7 +121,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Extracts summary, optional Markdown, and optional structured block state from an `AgyRpc.status` response. */
+/**
+ * Validates an `AgyRpc.status` reply into summary, optional Markdown, and optional block state.
+ * JSON-Schema RPC methods type their output as `unknown`, so this is the decoding boundary.
+ */
 export function parseStatusResponse(raw: unknown): GuiStatusResponse {
   const record = isRecord(raw) ? raw : {};
   const summary = typeof record.summary === "string" ? record.summary.trim() : "";
@@ -140,26 +137,12 @@ export function parseStatusResponse(raw: unknown): GuiStatusResponse {
   };
 }
 
-/** Extracts typed quota text and entries from an `AgyRpc.quota` response payload. */
+/** Validates an `AgyRpc.quota` reply into typed text and quota entries. */
 export function parseQuotaResponse(raw: unknown): GuiQuotaResponse {
   const record = isRecord(raw) ? raw : {};
   const text = typeof record.text === "string" ? record.text : "";
   const entries = parseQuotaEntries(record.entries);
   return { text, entries };
-}
-
-/** Normalizes an optional `gui` options object into the flags the GUI entry acts on. */
-export function resolveGuiOptions(rawOptions: unknown): AgyGuiOptions {
-  const root = isRecord(rawOptions) ? rawOptions : {};
-  const rawGui = root.gui;
-  if (rawGui === false) {
-    return { enabled: false, commands: false, quotaPill: false };
-  }
-  const gui = isRecord(rawGui) ? rawGui : {};
-  const enabled = gui.enabled !== false;
-  const commands = enabled && gui.commands !== false;
-  const quotaPill = enabled && gui.quotaPill !== false;
-  return { enabled, commands, quotaPill };
 }
 
 /** Resolves the workspace directory for a mounted GUI session, preferring live `location.directory`. */
@@ -261,38 +244,35 @@ export function resolveGuiRpcTarget(
   };
 }
 
-const KEY_SEP = "\u0000";
-
-/**
- * Encodes a stable primitive key for `createLatest` so identical server/directory/tick
- * reads do not restart in-flight quota requests.
- */
-export function buildQuotaRequestKey(
-  providerID: string | undefined,
-  serverId: string | undefined,
-  directory: string | undefined,
-  refreshTick: number,
-): string | undefined {
-  if (providerID !== GUI_PROVIDER_ID) return undefined;
-  const server = typeof serverId === "string" && serverId.trim() !== "" ? serverId.trim() : "default";
-  const dir = typeof directory === "string" ? directory.trim() : "";
-  return `${server}${KEY_SEP}${dir}${KEY_SEP}${refreshTick}`;
-}
-
-/** Decodes a key produced by `buildQuotaRequestKey`. */
-export function parseQuotaRequestKey(key: string): {
+/** One quota read for `createLatest`, keyed by server, workspace directory, and refresh tick. */
+export interface GuiQuotaRequest {
   readonly serverId: string;
   readonly directory?: string;
   readonly refreshTick: number;
-} {
-  const [serverId = "default", rawDir = "", rawTick = "0"] = key.split(KEY_SEP);
-  const directory = rawDir.trim() || undefined;
-  const parsedTick = Number(rawTick);
+}
+
+/** Builds the quota request for the active Antigravity session. */
+export function resolveGuiQuotaRequest(
+  serverId: string | undefined,
+  directory: string | undefined,
+  refreshTick: number,
+): GuiQuotaRequest {
+  const server = typeof serverId === "string" && serverId.trim() !== "" ? serverId.trim() : "default";
+  const dir = typeof directory === "string" ? directory.trim() : "";
   return {
-    serverId: serverId || "default",
-    ...(directory ? { directory } : {}),
-    refreshTick: Number.isFinite(parsedTick) ? parsedTick : 0,
+    serverId: server,
+    ...(dir ? { directory: dir } : {}),
+    refreshTick,
   };
+}
+
+/** Equality comparator that keeps an unchanged quota request on its existing object identity. */
+export function isSameGuiQuotaRequest(previous: GuiQuotaRequest, next: GuiQuotaRequest): boolean {
+  return (
+    previous.serverId === next.serverId &&
+    previous.directory === next.directory &&
+    previous.refreshTick === next.refreshTick
+  );
 }
 
 /** Picks the freshest quota snapshot matching `serverId`. */
