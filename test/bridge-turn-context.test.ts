@@ -48,6 +48,22 @@ function writeSkill(directory: string, id: string): void {
   fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), `---\nname: ${id}\ndescription: ${id} description\n---\n\n# ${id}\n`);
 }
 
+/** Builds the `ctx.skill.list()` catalog OpenCode serves for the skills written under `.opencode/skills`. */
+function listSkillCatalog(directory: string) {
+  const root = path.join(directory, ".opencode", "skills");
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root).map((id) => {
+    const skillPath = path.join(root, id, "SKILL.md");
+    return {
+      id,
+      name: id,
+      description: `${id} description`,
+      path: skillPath,
+      content: fs.readFileSync(skillPath, "utf8"),
+    };
+  });
+}
+
 interface HarnessOptions {
   readonly agent?: AgentSystemApi;
   readonly beforeNewSession?: () => Promise<void>;
@@ -114,8 +130,11 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       permission: { assert: async () => {} },
       provider: { reload: async () => {} },
       session: {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
         context: async () => [],
+      },
+      skill: {
+        list: async () => ({ location: { directory }, data: listSkillCatalog(directory) }),
       },
       ...(options.agent ? { agent: options.agent } : {}),
     } as any,

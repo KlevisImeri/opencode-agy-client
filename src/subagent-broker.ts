@@ -1,16 +1,19 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import type { Plugin } from "@opencode/plugin";
 import { scrubSecrets } from "./binary.js";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
   RpcError,
+  assertCapabilityActive,
   canonicalizePath,
   dispatchMcpRpc,
   mcpTextResult,
   normalizePathKey,
-  unwrapSdkListOrUndefined,
+  readToolArguments,
+  revokeSessionCapability,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
@@ -55,46 +58,15 @@ interface SessionInfo {
   readonly time?: { readonly archived?: number };
 }
 
-interface SubagentContext {
+/** OpenCode v2 plugin services the subagent broker drives. */
+type SubagentContext = Pick<Plugin.Context, "session" | "permission" | "tool" | "agent" | "model"> & {
+  /** Broker state is JSON-serializable; `unknown` keeps call sites on their own struct types. */
   readonly storage?: {
     get(key: string): Promise<unknown>;
     set(key: string, value: unknown): Promise<void>;
     remove(key: string): Promise<void>;
   };
-  readonly session: {
-    get(input: { readonly sessionID: string }): Promise<SessionInfo>;
-    create(input: any): Promise<SessionInfo>;
-    prompt(input: any): Promise<unknown>;
-    synthetic?(input: {
-      readonly sessionID: string;
-      readonly text: string;
-      readonly description?: string;
-      readonly resume?: boolean;
-      readonly delivery?: "steer" | "queue";
-    }): Promise<unknown>;
-    wait(input: { readonly sessionID: string }): Promise<void>;
-    context(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
-    interrupt(input: { readonly sessionID: string }): Promise<void>;
-    remove(input: { readonly sessionID: string }): Promise<void>;
-    hook(name: "context", cb: (input: any) => void | Promise<void>): Promise<{ dispose(): Promise<void> | void }>;
-  };
-  readonly permission: {
-    assert(input: any): Promise<void>;
-    list(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
-    reply(input: any): Promise<void>;
-    hook(name: "evaluate", cb: (input: any) => void | Promise<void>): Promise<{ dispose(): Promise<void> | void }>;
-  };
-  readonly tool: {
-    hook(name: "execute.before", cb: (input: any) => void | Promise<void>): Promise<{ dispose(): Promise<void> | void }>;
-  };
-  readonly agent?: {
-    list(input: { readonly location: { readonly directory: string } }): Promise<{ readonly data: ReadonlyArray<any> }>;
-  };
-  readonly model?: {
-    list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<{ readonly data: ReadonlyArray<any> }>;
-    default?(input?: { readonly location?: { readonly directory?: string } }): Promise<{ readonly data: any }>;
-  };
-}
+};
 
 interface AgentPermissionRule {
   readonly action?: string;
@@ -667,13 +639,13 @@ export class SubagentBroker {
   }
 
   private assertCapabilityActive(capability: Capability): void {
-    if (this.disposed || this.mcpServer.disposed) {
-      throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
-    }
-    const current = this.mcpServer.capabilities.get(capability.sessionID);
-    if (!current || current.token !== capability.token) {
-      throw new SubagentFailure("REVOKED", "Subagent session access was revoked");
-    }
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
+    assertCapabilityActive(
+      this.mcpServer,
+      capability,
+      () => new SubagentFailure("DISPOSED", "Subagent broker has been shut down"),
+      () => new SubagentFailure("REVOKED", "Subagent session access was revoked"),
+    );
   }
 
   private async issueValidatedCapability(
@@ -757,7 +729,7 @@ export class SubagentBroker {
 
   /** Hydrates recently reload-interrupted child IDs immediately on startup so early parent notifications are suppressed before restore runs. */
   async hydrateReloadCancelledChildren(): Promise<void> {
-    if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
+    if (this.disposed || !this.ctx.storage) return;
     await this.hydrateReloadCancelledChildrenFrom(this.interruptedRunsStorageKey(), false);
     if (this.disposed) return;
     await this.hydrateReloadCancelledChildrenFrom(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, true);
@@ -824,16 +796,11 @@ export class SubagentBroker {
     let hasNonAgyChatModels = false;
     let listedModels = false;
     const [defaultRes, listRes] = await Promise.all([
-      typeof this.ctx.model?.default === "function"
-        ? Promise.resolve(this.ctx.model.default({ location: { directory: cwd } })).catch(() => undefined)
-        : Promise.resolve(undefined),
-      typeof this.ctx.model?.list === "function"
-        ? Promise.resolve(this.ctx.model.list({ location: { directory: cwd }, types: ["chat"] })).catch(() => undefined)
-        : Promise.resolve(undefined),
+      Promise.resolve(this.ctx.model.default({ location: { directory: cwd } })).catch(() => undefined),
+      Promise.resolve(this.ctx.model.list({ location: { directory: cwd }, types: ["chat"] })).catch(() => undefined),
     ]);
-    const rawDefault = isRecord(defaultRes) && "data" in defaultRes ? defaultRes.data : defaultRes;
-    defaultModel = parseModelObject(rawDefault);
-    const rawList = unwrapSdkListOrUndefined(listRes);
+    defaultModel = parseModelObject(defaultRes?.data);
+    const rawList = listRes?.data;
     if (rawList) {
       listedModels = true;
       for (const entry of rawList) {
@@ -857,37 +824,35 @@ export class SubagentBroker {
     const { defaultModel, hasNonAgyChatModels } = await this.resolveModelEnvironment(cwd);
     const subagents = new Map<string, SubagentTarget>();
     const primaryAgents = new Map<string, PrimaryAgentPolicy>();
-    if (typeof this.ctx.agent?.list === "function") {
-      try {
-        const res = await this.ctx.agent.list({ location: { directory: cwd } });
-        for (const entry of Array.isArray(res?.data) ? res.data : []) {
-          const id = typeof entry?.id === "string" ? entry.id.trim() : "";
-          if (!id || !AGENT_ID_PATTERN.test(id)) continue;
-          const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
-          if (entry.mode === "primary" || entry.mode === "all") {
-            const hasExplicitSubagentPolicy = permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent");
-            primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy });
-          }
-          if (entry.hidden === true) continue;
-          if (entry.mode === "primary") continue;
-
-          let model: SubagentModel | undefined;
-          if (isRecord(entry.model)) {
-            const providerID = typeof entry.model.providerID === "string" ? entry.model.providerID.trim() : "";
-            if (providerID.toLowerCase() === ACP_PROVIDER_ID) continue;
-            model = parseModelObject(entry.model);
-          }
-          model ??= defaultModel;
-          if (!model && !hasNonAgyChatModels) continue;
-          const deniesEdit = evaluateExplicitPermission(permissions, "edit", "*") === "deny";
-          const description = sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160);
-          subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || deniesEdit, description });
+    try {
+      const res = await this.ctx.agent.list({ location: { directory: cwd } });
+      for (const entry of res?.data ?? []) {
+        const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+        if (!id || !AGENT_ID_PATTERN.test(id)) continue;
+        const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
+        if (entry.mode === "primary" || entry.mode === "all") {
+          const hasExplicitSubagentPolicy = permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent");
+          primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy });
         }
-        const catalog: AgentCatalog = { subagents, primaryAgents };
-        this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: catalog });
-        return catalog;
-      } catch {}
-    }
+        if (entry.hidden === true) continue;
+        if (entry.mode === "primary") continue;
+
+        let model: SubagentModel | undefined;
+        if (isRecord(entry.model)) {
+          const providerID = typeof entry.model.providerID === "string" ? entry.model.providerID.trim() : "";
+          if (providerID.toLowerCase() === ACP_PROVIDER_ID) continue;
+          model = parseModelObject(entry.model);
+        }
+        model ??= defaultModel;
+        if (!model && !hasNonAgyChatModels) continue;
+        const deniesEdit = evaluateExplicitPermission(permissions, "edit", "*") === "deny";
+        const description = sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160);
+        subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || deniesEdit, description });
+      }
+      const catalog: AgentCatalog = { subagents, primaryAgents };
+      this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: catalog });
+      return catalog;
+    } catch {}
 
     return { subagents: new Map(), primaryAgents: new Map() };
   }
@@ -913,7 +878,7 @@ export class SubagentBroker {
   }
 
   async revokeSession(parentSessionID: string): Promise<void> {
-    this.mcpServer.capabilities.delete(parentSessionID);
+    revokeSessionCapability(this.mcpServer, parentSessionID);
     const runs = this.activeParentRuns(parentSessionID);
     if (runs.length > 0) {
       await Promise.allSettled(runs.map((run) => this.cancelRun(run, "REVOKED", "Subagent session access was revoked")));
@@ -1024,7 +989,7 @@ export class SubagentBroker {
           });
         }
       }
-      if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
+      if (persisted.length > 0 && this.ctx.storage) {
         await this.ctx.storage.set(this.interruptedRunsStorageKey(), { savedAt: Date.now(), runs: persisted }).catch(() => {});
       }
       await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false })));
@@ -1042,7 +1007,7 @@ export class SubagentBroker {
 
   /** Restores OpenCode subagent child sessions interrupted by a recent plugin unload within the recovery TTL. */
   async restoreInterruptedRuns(): Promise<void> {
-    if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
+    if (this.disposed || !this.ctx.storage) return;
     await this.restoreInterruptedRunsFrom(this.interruptedRunsStorageKey(), false);
     if (this.disposed) return;
     await this.restoreInterruptedRunsFrom(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, true);
@@ -1061,7 +1026,7 @@ export class SubagentBroker {
       !Array.isArray(raw.runs) ||
       raw.runs.length === 0
     ) {
-      if (typeof this.ctx.storage?.remove === "function") await this.ctx.storage.remove(storageKey).catch(() => {});
+      if (this.ctx.storage) await this.ctx.storage.remove(storageKey).catch(() => {});
       return;
     }
     const savedAt = raw.savedAt;
@@ -1071,10 +1036,10 @@ export class SubagentBroker {
     const persistRemaining = async (): Promise<void> => {
       if (this.disposed) return;
       if (remaining.length === 0) {
-        if (typeof this.ctx.storage?.remove === "function") await this.ctx.storage.remove(storageKey).catch(() => {});
+        if (this.ctx.storage) await this.ctx.storage.remove(storageKey).catch(() => {});
         return;
       }
-      if (typeof this.ctx.storage?.set === "function") {
+      if (this.ctx.storage) {
         await this.ctx.storage.set(storageKey, { savedAt, runs: remaining }).catch(() => {});
       }
     };
@@ -1225,7 +1190,7 @@ export class SubagentBroker {
         if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "Subagent broker has been shut down", capability.token);
 
         try {
-          const validated = this.validateInput(isRecord(rawArgs) ? { ...rawArgs, action: toolName } : { action: toolName });
+          const validated = this.validateInput({ ...(readToolArguments(rawArgs) ?? {}), action: toolName });
           if (validated.action === "cancel") {
             return this.formatMcpSuccessResult(await this.cancelSubagentRunsByRequest(capability, validated.sessionID));
           }

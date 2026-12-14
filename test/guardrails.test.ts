@@ -68,6 +68,24 @@ import {
 } from "../src/tui-helpers.js";
 import plugin from "../src/index.js";
 
+/**
+ * Fills the OpenCode v2 plugin services a partial test context omits, so `plugin.setup`
+ * always receives the transforms a real v2.5.1 host provides.
+ */
+function withPluginServices(ctx: any) {
+  return {
+    mcp: { transform: async () => ({ dispose: async () => {} }) },
+    websearch: { transform: async () => ({ dispose: async () => {} }) },
+    tool: { transform: async () => ({ dispose: async () => {} }) },
+    integration: {
+      transform: async () => ({ dispose: async () => {} }),
+      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+    },
+    command: { transform: async () => ({ dispose: async () => {} }) },
+    ...ctx,
+  };
+}
+
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
 const hexGroup = gen.int({ min: 0, max: 0xffff }).map((value) => value.toString(16));
@@ -529,7 +547,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const storage = createReloadTestStorage();
       const synthetic: any[] = [];
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
         wait: async () => {},
         synthetic: async (input: any) => {
           synthetic.push(input);
@@ -568,7 +586,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const locations: Record<string, string> = { ses_legacy_a: dirA, ses_legacy_b: dirB };
       const session = {
         get: async ({ sessionID }: any) => ({
-          data: { id: sessionID, model: { providerID: "agy-client" }, location: { directory: locations[sessionID] } },
+          id: sessionID, model: { providerID: "agy-client" }, location: { directory: locations[sessionID] },
         }),
         wait: async () => {},
         synthetic: async (input: any) => {
@@ -602,7 +620,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         signalWaitStarted = resolve;
       });
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
         wait: async () => {
           if (!blockWait) return;
           signalWaitStarted();
@@ -642,7 +660,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const events: string[] = [];
       const synthetic: any[] = [];
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
         wait: async () => {
           await delay(5);
           events.push("wait:resolved");
@@ -680,7 +698,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const synthetic: any[] = [];
       let attempts = 0;
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
         wait: async () => {},
         synthetic: async (input: any) => {
           attempts += 1;
@@ -710,7 +728,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const storage = createReloadTestStorage();
       let attempts = 0;
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
         wait: async () => {},
         synthetic: async () => {
           attempts += 1;
@@ -744,7 +762,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const synthetic: any[] = [];
       const resolved: string[] = [];
       const session = {
-        get: async ({ sessionID }: any) => ({ data: { id: sessionID, agent: "build" } }),
+        get: async ({ sessionID }: any) => ({ id: sessionID, agent: "build" }),
         wait: async () => {},
         synthetic: async (input: any) => {
           synthetic.push(input);
@@ -983,7 +1001,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
             storage,
             permission: { assert: async () => {} },
             provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }) },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
           } as any,
           directory,
           {
@@ -1098,7 +1116,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
             storage,
             permission: { assert: async () => {} },
             provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }) },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
           } as any,
           directory,
           {
@@ -1776,7 +1794,7 @@ describe("provider model registration", () => {
         },
       };
 
-      const cleanup = await plugin.setup(ctx);
+      const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         expect(addedProviders).toHaveLength(1);
         const models = addedProviders[0]?.models;
@@ -1838,7 +1856,7 @@ describe("provider model registration", () => {
         },
       };
 
-      const cleanup = await plugin.setup(ctx);
+      const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         expect(addedProviders).toHaveLength(1);
         for (const model of addedProviders[0].models) {
@@ -2013,7 +2031,7 @@ describe("synchronous session fork hook", () => {
       });
       let dispose: (() => Promise<void>) | undefined;
       try {
-        dispose = (await plugin.setup(ctx)) as () => Promise<void>;
+        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
         expect(capturedBridge).toBeDefined();
         const forkHooks = sessionHooks.get("fork") ?? [];
         expect(forkHooks.length).toBe(1);
@@ -2109,7 +2127,7 @@ describe("synchronous session fork hook", () => {
       let dispose: (() => Promise<void>) | undefined;
       let disposeThrowing: (() => Promise<void>) | undefined;
       try {
-        dispose = (await plugin.setup(ctx)) as () => Promise<void>;
+        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
         const forkHook = (sessionHooks.get("fork") ?? [])[0];
         expect(forkHook).toBeDefined();
 
@@ -2143,7 +2161,7 @@ describe("synchronous session fork hook", () => {
         expect(liveParent.forkCalls).toHaveLength(0);
         expect(closedParent.forkCalls).toHaveLength(0);
         expect([...storage.data.keys()].sort()).toEqual(
-          [SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY].sort(),
+          [SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY, "opencode-agy-client:integration-migrated:v1"].sort(),
         );
 
         // Plugin setup stays resilient if ctx.session.hook("fork", ...) rejects.
@@ -2153,7 +2171,7 @@ describe("synchronous session fork hook", () => {
           sessionsById: {},
           onForkHookRegister: () => Promise.reject(new Error("unsupported fork hook")),
         });
-        disposeThrowing = (await plugin.setup(throwingFixture.ctx)) as () => Promise<void>;
+        disposeThrowing = (await plugin.setup(withPluginServices(throwingFixture.ctx))) as () => Promise<void>;
       } finally {
         hydrateSpy.mockRestore();
         await disposeThrowing?.();
@@ -2402,7 +2420,7 @@ describe("Provider model limits and pricing lookup", () => {
           },
         };
 
-        const dispose = await (plugin as any).setup(ctx);
+        const dispose = await (plugin as any).setup(withPluginServices(ctx));
         try {
           expect(addedProvider).toBeDefined();
           return addedProvider.models as any[];
@@ -2569,7 +2587,7 @@ describe("Provider model limits and pricing lookup", () => {
           },
         };
 
-        const dispose = await (plugin as any).setup(ctx);
+        const dispose = await (plugin as any).setup(withPluginServices(ctx));
         try {
           expect(addedProvider).toBeDefined();
           return addedProvider.models as any[];
@@ -2866,7 +2884,7 @@ describe("quota error classification and bucket cooldown policy", () => {
             status: async () => {},
           },
         },
-        session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory: root } } }) },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
       };
       const bridge = new AgySessionBridge(ctx, root, {
         disableHandover: true,
@@ -3175,7 +3193,7 @@ describe("history checkpoint interrupted state", () => {
         storage,
         permission: { assert: async () => {} },
         provider: { reload: async () => {} },
-        session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }) },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
       } as any,
       directory,
       {
@@ -4606,7 +4624,7 @@ describe("TUI options and sidebar formatting", () => {
       },
     };
 
-    const dispose = await (plugin as any).setup(ctx);
+    const dispose = await (plugin as any).setup(withPluginServices(ctx));
     try {
       expect(registeredHandlers).toBeDefined();
 
@@ -4850,7 +4868,7 @@ describe("typed APICallError emission for hard upstream failures", () => {
         storage,
         permission: { assert: async () => {} },
         provider: { reload: async () => {} },
-        session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory: root } } }) },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
       };
       const bridge = new AgySessionBridge(ctx, root, {
         disableHandover: true,
@@ -4952,7 +4970,7 @@ describe("typed APICallError emission for hard upstream failures", () => {
           },
         },
       };
-      const cleanup = (await plugin.setup(ctx)) as (() => Promise<void>) | undefined;
+      const cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
       try {
         expect(typeof retryHook).toBe("function");
         const retryInput: any = {
@@ -5003,7 +5021,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
     };
   }
 
-  test("registers single persistent mcp transform, probes websearch transform lazily after setup, and reacts to config.updated without leaking", async () => {
+  test("registers one persistent mcp, websearch, and tool transform, tracks later host re-applies, and disposes each once", async () => {
     await withTempDir("agy-transforms-", async (root) => {
       const storage = createReloadTestStorage();
       const eventQueue = createPluginEventQueue();
@@ -5012,10 +5030,15 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       let mcpTransformCallback: ((editor: any) => void) | undefined;
       let websearchTransformCalls = 0;
       let websearchTransformDisposed = 0;
+      let websearchTransformCallback: ((editor: any) => void) | undefined;
       // Simulate real OpenCode plugin load order: opencode-agy-client setup() runs
       // BEFORE builtin opencode.config.websearch sets default=false.
       let websearchDefault: string | false | undefined = undefined;
       let websearchProvidersCalls = 0;
+      let toolTransformCalls = 0;
+      let toolTransformDisposed = 0;
+      let toolTransformCallback: ((editor: any) => void) | undefined;
+      let currentToolIds = ["read", "edit"];
       let registeredStatusHandler: ((input: any) => Promise<any>) | undefined;
       let currentMcpEntries: Array<readonly [string, any]> = [
         ["alpha", { type: "local", command: [process.execPath, "-e", ""] }],
@@ -5045,6 +5068,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         websearch: {
           transform: async (fn: (editor: any) => void) => {
             websearchTransformCalls += 1;
+            websearchTransformCallback = fn;
             fn({ default: { get: () => websearchDefault } });
             return {
               dispose: async () => {
@@ -5057,6 +5081,18 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
             return { data: [{ id: "tavily", name: "Tavily" }] };
           },
           query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        tool: {
+          transform: async (fn: (editor: any) => void) => {
+            toolTransformCalls += 1;
+            toolTransformCallback = fn;
+            fn({ list: () => currentToolIds.map((id) => ({ id, name: id })) });
+            return {
+              dispose: async () => {
+                toolTransformDisposed += 1;
+              },
+            };
+          },
         },
         rpc: {
           register: async (_def: any, handlers: any) => {
@@ -5081,19 +5117,24 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         },
       };
 
-      const cleanup = await plugin.setup(ctx);
+      const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         expect(mcpTransformCalls).toBe(1);
         expect(websearchTransformCalls).toBe(1);
-        expect(websearchTransformDisposed).toBe(1);
+        expect(toolTransformCalls).toBe(1);
+        expect(websearchTransformDisposed).toBe(0);
+        expect(toolTransformDisposed).toBe(0);
 
-        // Builtin opencode.config.websearch now loads AFTER setup() and sets default=false.
+        // Builtin opencode.config.websearch now loads AFTER setup() and re-applies the transform with default=false.
         websearchDefault = false;
+        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
+        await new Promise((r) => setTimeout(r, 25));
         const providersBeforeStatus = websearchProvidersCalls;
         const statusRes = await registeredStatusHandler!({ verbose: true });
         expect(statusRes.summary).not.toContain("websearch");
         expect(websearchProvidersCalls).toBe(providersBeforeStatus);
-        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
+        expect(websearchTransformCalls).toBe(1);
+        expect(websearchTransformDisposed).toBe(0);
 
         // Multiple mcp.status.changed events must NOT register additional ctx.mcp.transform callbacks.
         eventQueue.push({ type: "mcp.status.changed", data: { server: "alpha" } });
@@ -5101,25 +5142,29 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         await new Promise((r) => setTimeout(r, 25));
         expect(mcpTransformCalls).toBe(1);
 
-        // Enabling websearch in config.updated re-probes after config plugin and restores websearch.
+        // Re-applying the transform after the config plugin enables websearch restores the Code Mode tool.
         websearchDefault = "tavily";
-        const beforeEnable = websearchProvidersCalls;
-        eventQueue.push({ type: "config.updated", data: {} });
-        await new Promise((r) => setTimeout(r, 30));
-        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(beforeEnable + 1);
-        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
+        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
+        await new Promise((r) => setTimeout(r, 25));
         const statusEnabled = await registeredStatusHandler!({ verbose: true });
         expect(statusEnabled.summary).toContain("websearch");
+        expect(websearchTransformCalls).toBe(1);
 
-        // Disabling websearch again via config.updated hides websearch and skips providers lookup.
+        // Disabling websearch again re-applies the same registration and hides the tool without a providers lookup.
         websearchDefault = false;
         const beforeDisable = websearchProvidersCalls;
-        eventQueue.push({ type: "config.updated", data: {} });
-        await new Promise((r) => setTimeout(r, 30));
+        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
+        await new Promise((r) => setTimeout(r, 25));
         expect(websearchProvidersCalls).toBe(beforeDisable);
-        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
         const statusDisabledAgain = await registeredStatusHandler!({ verbose: true });
         expect(statusDisabledAgain.summary).not.toContain("websearch");
+        expect(websearchTransformCalls).toBe(1);
+
+        // The persistent tool transform tracks todowrite registration without extra registrations.
+        currentToolIds = ["read", "edit", "todowrite"];
+        toolTransformCallback?.({ list: () => currentToolIds.map((id) => ({ id, name: id })) });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(toolTransformCalls).toBe(1);
 
         // Re-running persistent mcp transform updates snapshot without leaking registrations.
         currentMcpEntries = [];
@@ -5131,7 +5176,8 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       }
 
       expect(mcpTransformDisposed).toBe(1);
-      expect(websearchTransformDisposed).toBe(websearchTransformCalls);
+      expect(websearchTransformDisposed).toBe(1);
+      expect(toolTransformDisposed).toBe(1);
     });
   });
 
@@ -5648,7 +5694,7 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
         },
       };
 
-      const cleanup = await plugin.setup(pluginCtx);
+      const cleanup = await plugin.setup(withPluginServices(pluginCtx));
       try {
         expect(subscribedTypes.length).toBeGreaterThan(0);
         expect(subscribedTypes[0]).toContain("session.agent.selected");
@@ -7096,7 +7142,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
     readonly directory: string;
     readonly rejection: unknown;
     readonly syntheticCalls: any[];
-    readonly withSynthetic?: boolean;
+    readonly syntheticError?: Error;
   }): AgySessionBridge {
     const ctx = {
       location: { directory: options.directory, project: { id: "proj_permission" } },
@@ -7109,13 +7155,10 @@ describe("OpenCode v2 permission rejection continuation", () => {
       provider: { reload: async () => {} },
       session: {
         get: async () => ({}),
-        ...(options.withSynthetic === false
-          ? {}
-          : {
-              synthetic: async (input: any) => {
-                options.syntheticCalls.push(input);
-              },
-            }),
+        synthetic: async (input: any) => {
+          options.syntheticCalls.push(input);
+          if (options.syntheticError) throw options.syntheticError;
+        },
       },
     } as any;
     return new AgySessionBridge(ctx, options.directory, {
@@ -7354,13 +7397,13 @@ describe("OpenCode v2 permission rejection continuation", () => {
     });
   });
 
-  test("skips the synthetic continuation when ctx.session.synthetic is unavailable", async () => {
-    await withTempDir("agy-perm-nosynth-", async (root) => {
+  test("swallows a failing synthetic continuation without crashing the turn or retrying it", async () => {
+    await withTempDir("agy-perm-synthetic-fail-", async (root) => {
       const syntheticCalls: any[] = [];
       const bridge = createPermissionBridge({
         directory: root,
         syntheticCalls,
-        withSynthetic: false,
+        syntheticError: new Error("synthetic unavailable"),
         rejection: {
           _tag: "Tool.Error",
           message: "Permission denied: edit",
@@ -7368,14 +7411,15 @@ describe("OpenCode v2 permission rejection continuation", () => {
         },
       });
       try {
-        const sessionID = "ses_permission_nosynth";
+        const sessionID = "ses_permission_synthetic_fail";
         installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
         const model = bridge.createLanguageModel("gemini-4-neon");
         const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as any)).stream);
+        await new Promise((resolve) => setTimeout(resolve, 10));
         expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toContain("OpenCode's permission policy denied edit");
-        expect(syntheticCalls).toHaveLength(0);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(bridge.hasSession(sessionID)).toBe(true);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

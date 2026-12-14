@@ -203,7 +203,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     );
   });
 
-  test("worktree_list normalizes array and { data } responses and rejects unexpected arguments", async () => {
+  test("worktree_list normalizes the WorktreeDomain array response and rejects unexpected arguments", async () => {
     await withTempDir("agy-worktree-list-", async (root) => {
       const first = path.join(root, "wt-a");
       const second = path.join(root, "wt-b");
@@ -223,9 +223,9 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const omitted = await callTool(server!, "worktree_list");
         expect(JSON.parse(omitted.content[0].text).worktrees.length).toBe(2);
 
-        current = { data: [{ directory: first, strategy: "root" }] };
-        const fromData = await callTool(server!, "worktree_list", {});
-        expect(JSON.parse(fromData.content[0].text)).toEqual({ worktrees: [{ directory: first, strategy: "root" }] });
+        current = { worktrees: [{ directory: first, strategy: "root" }] };
+        const nonArray = await callTool(server!, "worktree_list", {});
+        expect(JSON.parse(nonArray.content[0].text)).toEqual({ worktrees: [] });
 
         const unexpected = await callTool(server!, "worktree_list", { projectID: "other" });
         expect(unexpected.isError).toBe(true);
@@ -1072,21 +1072,14 @@ const worktreeItemGen = gen.oneOf(
 );
 
 propTest(
-  "normalizeRecordedWorktrees is idempotent, unwraps { data }, trims strategies, and drops malformed entries",
+  "normalizeRecordedWorktrees is idempotent, accepts the WorktreeDomain array, trims strategies, and drops malformed entries",
   property(
     gen.record({
       items: gen.array(worktreeItemGen, { minLength: 0, maxLength: 6 }),
-      wrapper: gen.constantFrom("array", "data", "malformed_null", "malformed_obj"),
+      wrapper: gen.constantFrom("array", "malformed_null", "malformed_obj"),
     }),
     ({ items, wrapper }) => {
-      const input =
-        wrapper === "array"
-          ? items
-          : wrapper === "data"
-            ? { data: items }
-            : wrapper === "malformed_null"
-              ? null
-              : { data: "not-an-array" };
+      const input = wrapper === "array" ? items : wrapper === "malformed_null" ? null : { data: "not-an-array" };
 
       const normalized = normalizeRecordedWorktrees(input);
 
@@ -1115,9 +1108,9 @@ propTest(
         }
       }
 
-      // Idempotency on both direct array and { data } wrapper
+      // Idempotency on the normalized array
       expect(normalizeRecordedWorktrees(normalized)).toEqual(normalized);
-      expect(normalizeRecordedWorktrees({ data: normalized })).toEqual(normalized);
+      expect(normalizeRecordedWorktrees({ data: normalized })).toEqual([]);
     },
   )
     .example([
@@ -1128,7 +1121,7 @@ propTest(
           null,
           { directory: "/wt/b", strategy: "   " },
         ],
-        wrapper: "data",
+        wrapper: "array",
       },
     ])
     .example([

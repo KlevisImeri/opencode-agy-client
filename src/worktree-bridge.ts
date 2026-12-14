@@ -1,16 +1,22 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
+  assertCapabilityActive,
   canonicalizePath,
   dispatchMcpRpc,
   mcpTextResult,
   normalizePathKey,
-  unwrapSdkList,
+  readToolArguments,
+  revokeSessionCapability,
+  validateMcpArgumentKeys,
+  validateMcpStringArg,
   type McpSessionCapability,
   type McpTextToolResult,
+  type ValidatedMcpInput,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
@@ -20,9 +26,6 @@ export const WORKTREE_TOOL_CREATE = "worktree_create";
 export const WORKTREE_TOOL_REMOVE = "worktree_remove";
 export const WORKTREE_TOOL_SESSION_MOVE = "session_move";
 
-const MAX_STRING_ARG_CHARS = 512;
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-
 const SESSION_MOVE_NOTE =
   "Session move is queued and takes effect after this turn completes. End this turn without running destination-dependent edits or commands so the next turn starts in the destination directory.";
 
@@ -30,39 +33,12 @@ const SESSION_MOVE_NOTE =
 export const isOpenCodeWorktreeToolName = (name: string): boolean =>
   /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
 
-/** Minimal `ctx.worktree` interface required to list, create, and remove OpenCode worktrees. */
-interface OpenCodeWorktreeApi {
-  list?(input: { readonly projectID: string }): Promise<any>;
-  refresh?(input: { readonly projectID: string }): Promise<void>;
-  create?(input: {
-    readonly projectID: string;
-    readonly name?: string;
-    readonly branch?: string;
-    readonly from?: string;
-    readonly directory?: string;
-  }): Promise<any>;
-  remove?(input: { readonly projectID: string; readonly directory: string; readonly force: boolean }): Promise<void>;
-}
-
-/** Minimal `ctx.session` interface required to move the current session. */
-interface OpenCodeSessionMoveApi {
-  move?(input: { readonly sessionID: string; readonly directory: string; readonly delivery?: "steer" | "queue" }): Promise<void>;
-}
-
-/** Host APIs the `opencode-worktree` server needs from the OpenCode plugin context. */
+/** Host APIs the `opencode-worktree` server needs from the OpenCode v2 plugin context. */
 export interface OpenCodeWorktreeHostContext {
   readonly projectID?: string;
-  readonly worktree?: OpenCodeWorktreeApi;
-  readonly session?: OpenCodeSessionMoveApi;
-  readonly permission?: {
-    assert(input: {
-      readonly sessionID: string;
-      readonly agent?: string;
-      readonly action: string;
-      readonly resources: readonly string[];
-      readonly metadata?: Record<string, unknown>;
-    }): Promise<void>;
-  };
+  readonly worktree?: Partial<Pick<Plugin.Context["worktree"], "list" | "refresh" | "create" | "remove">>;
+  readonly session?: Partial<Pick<Plugin.Context["session"], "move">>;
+  readonly permission?: Partial<Pick<Plugin.Context["permission"], "assert">>;
 }
 
 /**
@@ -90,8 +66,6 @@ export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string
   }
   return lines.join("\n");
 }
-
-type Validated<T> = { readonly value: T } | { readonly error: string };
 
 interface WorktreeSessionCapability extends McpSessionCapability {
   cwd: string;
@@ -198,40 +172,13 @@ function expandDirectory(raw: string, cwd: string): string {
   return path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 }
 
-function validateStringArg(raw: unknown, field: string): Validated<string> {
-  if (typeof raw !== "string") return { error: `Parameter "${field}" must be a string.` };
-  const value = raw.trim();
-  if (!value) return { error: `Parameter "${field}" must be a non-empty string.` };
-  if (value.length > MAX_STRING_ARG_CHARS) {
-    return { error: `Parameter "${field}" exceeds the ${MAX_STRING_ARG_CHARS}-character limit.` };
-  }
-  if (CONTROL_CHARS_RE.test(value)) return { error: `Parameter "${field}" contains control characters.` };
-  return { value };
-}
-
-function validateOptionalArgs<T extends string>(
-  args: Record<string, unknown>,
-  allowed: readonly T[],
-): Validated<Partial<Record<T, unknown>>> {
-  const unknownKey = Object.keys(args).find((key) => !allowed.includes(key as T));
-  if (unknownKey) {
-    return {
-      error: `Unknown argument "${unknownKey}". Accepted arguments: ${allowed.length > 0 ? allowed.join(", ") : "none"}.`,
-    };
-  }
-  return { value: args as Partial<Record<T, unknown>> };
-}
-
-function readArguments(raw: unknown): Validated<Record<string, unknown>> {
-  if (raw === undefined || raw === null) return { value: {} };
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    return { error: "Tool arguments must be a JSON object." };
-  }
-  return { value: raw as Record<string, unknown> };
+function readArguments(raw: unknown): ValidatedMcpInput<Record<string, unknown>> {
+  const args = readToolArguments(raw);
+  return args === undefined ? { error: "Tool arguments must be a JSON object." } : { value: args };
 }
 
 export function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
-  const items = unwrapSdkList(raw);
+  const items = Array.isArray(raw) ? raw : [];
   const out: RecordedWorktree[] = [];
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
@@ -298,15 +245,16 @@ export class WorktreeBridgeHost {
   }
 
   async revokeSession(sessionID: string): Promise<void> {
-    this.httpServer.capabilities.delete(sessionID);
+    revokeSessionCapability(this.httpServer, sessionID);
   }
 
   private assertCapabilityActive(cap: WorktreeSessionCapability): void {
-    if (this.httpServer.disposed) throw new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been shut down`);
-    const current = this.httpServer.capabilities.get(cap.sessionID);
-    if (!current || current.token !== cap.token) {
-      throw new Error("OpenCode worktree session access was revoked");
-    }
+    assertCapabilityActive(
+      this.httpServer,
+      cap,
+      () => new Error(`${WORKTREE_MCP_SERVER_NAME} MCP server has been shut down`),
+      () => new Error("OpenCode worktree session access was revoked"),
+    );
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
@@ -461,7 +409,7 @@ export class WorktreeBridgeHost {
   }
 
   private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
-    const parsed = validateOptionalArgs(args, ["refresh"] as const);
+    const parsed = validateMcpArgumentKeys(args, ["refresh"]);
     if ("error" in parsed) return fail(parsed.error);
     const refreshRaw = parsed.value.refresh;
     if (refreshRaw !== undefined && typeof refreshRaw !== "boolean") return fail('Parameter "refresh" must be a boolean.');
@@ -483,7 +431,7 @@ export class WorktreeBridgeHost {
   }
 
   private async callCreate(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
-    const parsed = validateOptionalArgs(args, ["name", "branch", "from", "directory"] as const);
+    const parsed = validateMcpArgumentKeys(args, ["name", "branch", "from", "directory"]);
     if ("error" in parsed) return fail(parsed.error);
     const create = this.openCodeCtx.worktree?.create;
     const projectID = this.projectID();
@@ -492,7 +440,7 @@ export class WorktreeBridgeHost {
     for (const field of ["name", "branch", "from", "directory"] as const) {
       const raw = parsed.value[field];
       if (raw === undefined) continue;
-      const validated = validateStringArg(raw, field);
+      const validated = validateMcpStringArg(raw, field);
       if ("error" in validated) return fail(validated.error);
       if (field === "directory") {
         const resolved = expandDirectory(validated.value, cap.cwd);
@@ -535,9 +483,9 @@ export class WorktreeBridgeHost {
   }
 
   private async callRemove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
-    const parsed = validateOptionalArgs(args, ["directory", "force"] as const);
+    const parsed = validateMcpArgumentKeys(args, ["directory", "force"]);
     if ("error" in parsed) return fail(parsed.error);
-    const directoryArg = validateStringArg(parsed.value.directory, "directory");
+    const directoryArg = validateMcpStringArg(parsed.value.directory, "directory");
     if ("error" in directoryArg) return fail(directoryArg.error);
     const forceRaw = parsed.value.force;
     if (forceRaw !== undefined && typeof forceRaw !== "boolean") return fail('Parameter "force" must be a boolean.');
@@ -613,9 +561,9 @@ export class WorktreeBridgeHost {
   }
 
   private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
-    const parsed = validateOptionalArgs(args, ["directory"] as const);
+    const parsed = validateMcpArgumentKeys(args, ["directory"]);
     if ("error" in parsed) return fail(parsed.error);
-    const directoryArg = validateStringArg(parsed.value.directory, "directory");
+    const directoryArg = validateMcpStringArg(parsed.value.directory, "directory");
     if ("error" in directoryArg) return fail(directoryArg.error);
     const move = this.openCodeCtx.session?.move;
     if (typeof move !== "function") return fail("session_move is unavailable in this OpenCode host.");

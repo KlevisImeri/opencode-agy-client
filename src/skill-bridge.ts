@@ -1,14 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Plugin, Skill } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
   RpcError,
+  assertCapabilityActive,
   dispatchMcpRpc,
   mcpTextResult,
   normalizePathKey,
-  unwrapSdkList,
+  readToolArguments,
+  revokeSessionCapability,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets } from "./security.mjs";
@@ -44,7 +47,7 @@ export interface OpenCodeSkillEntry {
   readonly description: string;
 }
 
-/** OpenCode skill resolved from `ctx.skill.list()` or an on-disk OpenCode skill root. */
+/** OpenCode skill advertised to the session and resolved from `ctx.skill.list()`. */
 export interface ResolvedOpenCodeSkill {
   readonly id: string;
   readonly name?: string;
@@ -54,21 +57,11 @@ export interface ResolvedOpenCodeSkill {
   readonly content?: string;
 }
 
-/** Minimal `ctx.skill` interface required to query registered OpenCode skills. */
-export interface OpenCodeSkillApi {
-  list?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-}
+/** `ctx.skill` surface required to query registered OpenCode skills. */
+export type OpenCodeSkillApi = Pick<Plugin.Context["skill"], "list">;
 
-/** Minimal `ctx.permission` interface required to verify explicit manual skill loads. */
-interface OpenCodeSkillPermissionApi {
-  assert?(input: {
-    readonly sessionID: string;
-    readonly agent?: string;
-    readonly action: string;
-    readonly resources: readonly string[];
-    readonly metadata?: Record<string, unknown>;
-  }): Promise<void>;
-}
+/** `ctx.permission` surface required to verify explicit manual skill loads. */
+type OpenCodeSkillPermissionApi = Pick<Plugin.Context["permission"], "assert">;
 
 /** Matches ACP or MCP tool names belonging to the `opencode-skill` server. */
 export const isOpenCodeSkillToolName = (name: string): boolean =>
@@ -178,24 +171,6 @@ function tryRealpathKey(p: string): string | undefined {
   }
 }
 
-function getOpenCodeSkillRoots(cwd: string, homeDir: string, env: NodeJS.ProcessEnv): string[] {
-  const rootKeys = new Set<string>();
-  const skillRoots: string[] = [];
-  for (const candidate of [
-    path.join(cwd, ".opencode", "skills"),
-    env.OPENCODE_CONFIG_DIR ? path.join(env.OPENCODE_CONFIG_DIR, "skills") : undefined,
-    env.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, "opencode", "skills") : undefined,
-    path.join(homeDir, ".config", "opencode", "skills"),
-  ]) {
-    if (!candidate) continue;
-    const key = normalizePathKey(candidate);
-    if (rootKeys.has(key)) continue;
-    rootKeys.add(key);
-    skillRoots.push(candidate);
-  }
-  return skillRoots;
-}
-
 function collectNativeSkillPaths(root: string, into: Map<string, string>): void {
   let names: string[];
   try {
@@ -262,17 +237,14 @@ function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: stri
   return normalizeComparableMarkdown(openCodeText) === normalizeComparableMarkdown(nativeText);
 }
 
-function parseCatalogSkill(item: unknown): ResolvedOpenCodeSkill | undefined {
-  if (!item || typeof item !== "object") return undefined;
-  const record = item as Record<string, unknown>;
-  const id = typeof record.id === "string" ? record.id.trim() : "";
+function toResolvedSkill(info: Skill.Info): ResolvedOpenCodeSkill | undefined {
+  const id = typeof info.id === "string" ? info.id.trim() : "";
   if (!isValidSkillId(id)) return undefined;
-  const skillPath = typeof record.path === "string" && record.path.trim() ? record.path.trim() : undefined;
-  const content = typeof record.content === "string" ? record.content : undefined;
-  if (content === undefined && !(skillPath && isExistingFile(skillPath))) return undefined;
-  const name = typeof record.name === "string" && record.name.trim() ? record.name.trim() : undefined;
-  const description = typeof record.description === "string" ? record.description.replace(/\s+/g, " ").trim() : "";
-  const autoinvoke = typeof record.autoinvoke === "boolean" ? record.autoinvoke : undefined;
+  const skillPath = typeof info.path === "string" && info.path.trim() ? info.path.trim() : undefined;
+  const content = typeof info.content === "string" ? info.content : undefined;
+  const name = typeof info.name === "string" && info.name.trim() ? info.name.trim() : undefined;
+  const description = typeof info.description === "string" ? info.description.replace(/\s+/g, " ").trim() : "";
+  const autoinvoke = typeof info.autoinvoke === "boolean" ? info.autoinvoke : undefined;
   return {
     id,
     ...(name ? { name } : {}),
@@ -283,98 +255,70 @@ function parseCatalogSkill(item: unknown): ResolvedOpenCodeSkill | undefined {
   };
 }
 
+async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promise<ResolvedOpenCodeSkill[]> {
+  const listed = await Promise.resolve(skillApi.list({ location: { directory: cwd } }));
+  const resolved: ResolvedOpenCodeSkill[] = [];
+  for (const info of listed.data) {
+    const parsed = toResolvedSkill(info as Skill.Info);
+    if (parsed) resolved.push(parsed);
+  }
+  return resolved;
+}
+
 /** Returns true when `ctx.skill.list()` contains at least one loadable `autoinvoke: false` OpenCode skill. */
 export async function hasManualOpenCodeSkills(cwd: string, skillApi?: OpenCodeSkillApi): Promise<boolean> {
-  if (typeof skillApi?.list !== "function") return false;
+  if (!skillApi) return false;
   try {
-    const raw = await Promise.resolve(skillApi.list({ location: { directory: cwd } }));
-    for (const item of unwrapSdkList(raw)) {
-      const parsed = parseCatalogSkill(item);
-      if (parsed?.autoinvoke === false) return true;
-    }
+    const catalog = await listCatalogSkills(cwd, skillApi);
+    return catalog.some((skill) => skill.autoinvoke === false);
   } catch {
     return false;
   }
-  return false;
 }
 
 /**
- * Resolves session-advertised OpenCode skills against `ctx.skill.list()`, with an on-disk fallback.
+ * Resolves session-advertised OpenCode skills against `ctx.skill.list()`.
  *
  * Preserves OpenCode's per-session/per-agent filtering by starting from `entries` advertised in `core/skill-guidance`.
  */
 export async function resolveOpenCodeSkills(
   entries: readonly OpenCodeSkillEntry[],
   cwd: string,
-  options?: {
-    readonly skillApi?: OpenCodeSkillApi;
-    readonly homeDir?: string;
-    readonly env?: NodeJS.ProcessEnv;
-  },
+  options?: { readonly skillApi?: OpenCodeSkillApi },
 ): Promise<ResolvedOpenCodeSkill[]> {
-  if (entries.length === 0) return [];
-  const homeDir = options?.homeDir ?? os.homedir();
-  const env = options?.env ?? process.env;
+  if (entries.length === 0 || !options?.skillApi) return [];
 
   const catalogById = new Map<string, ResolvedOpenCodeSkill>();
   const catalogByName = new Map<string, ResolvedOpenCodeSkill>();
-  if (typeof options?.skillApi?.list === "function") {
-    try {
-      const raw = await Promise.resolve(options.skillApi.list({ location: { directory: cwd } }));
-      for (const item of unwrapSdkList(raw)) {
-        const parsed = parseCatalogSkill(item);
-        if (!parsed) continue;
-        const idKey = normalizeSkillId(parsed.id);
-        if (!catalogById.has(idKey)) catalogById.set(idKey, parsed);
-        if (parsed.name) {
-          const nameKey = normalizeSkillId(parsed.name);
-          if (!catalogByName.has(nameKey)) catalogByName.set(nameKey, parsed);
-        }
-      }
-    } catch {
-      // Fall back to on-disk OpenCode skill roots when ctx.skill.list is unavailable.
+  let catalog: ResolvedOpenCodeSkill[];
+  try {
+    catalog = await listCatalogSkills(cwd, options.skillApi);
+  } catch {
+    return [];
+  }
+  for (const skill of catalog) {
+    const idKey = normalizeSkillId(skill.id);
+    if (!catalogById.has(idKey)) catalogById.set(idKey, skill);
+    if (skill.name) {
+      const nameKey = normalizeSkillId(skill.name);
+      if (!catalogByName.has(nameKey)) catalogByName.set(nameKey, skill);
     }
   }
 
-  const skillRoots = getOpenCodeSkillRoots(cwd, homeDir, env);
   const resolved: ResolvedOpenCodeSkill[] = [];
   for (const entry of entries) {
     const norm = normalizeSkillId(entry.id);
     const info = catalogById.get(norm) ?? catalogByName.get(norm);
-    if (info) {
-      if (info.autoinvoke === false) continue;
-      resolved.push({
-        id: entry.id,
-        ...(info.name ? { name: info.name } : {}),
-        description: entry.description || info.description,
-        ...(info.path ? { path: info.path } : {}),
-        ...(info.content !== undefined ? { content: info.content } : {}),
-      });
-      continue;
-    }
-
-    const fallbackPath = findFallbackSkillPath(skillRoots, entry.id);
-    if (!fallbackPath) continue;
-    resolved.push({ id: entry.id, description: entry.description, path: fallbackPath });
+    if (!info || info.autoinvoke === false) continue;
+    resolved.push({
+      id: entry.id,
+      ...(info.name ? { name: info.name } : {}),
+      description: entry.description || info.description,
+      ...(info.path ? { path: info.path } : {}),
+      ...(info.content !== undefined ? { content: info.content } : {}),
+    });
   }
   return resolved;
-}
-
-function findFallbackSkillPath(skillRoots: readonly string[], skillId: string): string | undefined {
-  for (const root of skillRoots) {
-    const candidate = path.resolve(root, skillId, "SKILL.md");
-    if (!isPathInsideRoot(path.resolve(root), candidate)) continue;
-    if (isExistingFile(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-function isExistingFile(filePath: string): boolean {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -390,13 +334,11 @@ export function buildOpenCodeSkillsInstructionBlock(
   options?: {
     readonly useMcp?: boolean;
     readonly homeDir?: string;
-    readonly env?: NodeJS.ProcessEnv;
   },
 ): string | undefined {
   if (skills.length === 0) return undefined;
   const useMcp = options?.useMcp !== false;
   const homeDir = options?.homeDir ?? os.homedir();
-  const env = options?.env ?? process.env;
 
   const nativePaths = new Map<string, string>();
   for (const nativeRoot of [
@@ -408,18 +350,13 @@ export function buildOpenCodeSkillsInstructionBlock(
     collectNativeSkillPaths(nativeRoot, nativePaths);
   }
 
-  const skillRoots = getOpenCodeSkillRoots(cwd, homeDir, env);
   const detailedLines: string[] = [];
   const mirroredIds: string[] = [];
 
   for (const raw of skills) {
     if ("autoinvoke" in raw && raw.autoinvoke === false) continue;
-    const hasResolvedFields = "path" in raw || "content" in raw;
-    let skill: ResolvedOpenCodeSkill = hasResolvedFields ? (raw as ResolvedOpenCodeSkill) : { id: raw.id, description: raw.description };
-    if (!skill.path && skill.content === undefined) {
-      const fallbackPath = findFallbackSkillPath(skillRoots, skill.id);
-      if (fallbackPath) skill = { ...skill, path: fallbackPath };
-    }
+    const skill: ResolvedOpenCodeSkill =
+      "path" in raw || "content" in raw ? (raw as ResolvedOpenCodeSkill) : { id: raw.id, description: raw.description };
     if (!useMcp && !skill.path) continue;
     if (useMcp && !skill.path && skill.content === undefined) continue;
 
@@ -690,15 +627,16 @@ export class SkillBridgeHost {
   }
 
   async revokeSession(sessionID: string): Promise<void> {
-    this.httpServer.capabilities.delete(sessionID);
+    revokeSessionCapability(this.httpServer, sessionID);
   }
 
   private assertCapabilityActive(cap: SkillSessionCapability): void {
-    if (this.httpServer.disposed) throw new Error(`${SKILL_MCP_SERVER_NAME} MCP server has been shut down`);
-    const current = this.httpServer.capabilities.get(cap.sessionID);
-    if (!current || current.token !== cap.token) {
-      throw new Error("OpenCode skill session access was revoked");
-    }
+    assertCapabilityActive(
+      this.httpServer,
+      cap,
+      () => new Error(`${SKILL_MCP_SERVER_NAME} MCP server has been shut down`),
+      () => new Error("OpenCode skill session access was revoked"),
+    );
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
@@ -714,13 +652,12 @@ export class SkillBridgeHost {
     rawId: string,
   ): Promise<{ readonly skill: ResolvedOpenCodeSkill } | { readonly error: string }> {
     const notAvailable = `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`;
-    if (!isValidSkillId(rawId) || typeof this.skillApi?.list !== "function") {
+    if (!isValidSkillId(rawId) || !this.skillApi) {
       return { error: notAvailable };
     }
-    let items: readonly any[];
+    let items: readonly ResolvedOpenCodeSkill[];
     try {
-      const raw = await Promise.resolve(this.skillApi.list({ location: { directory: cap.cwd } }));
-      items = unwrapSdkList(raw);
+      items = await listCatalogSkills(cap.cwd, this.skillApi);
     } catch {
       return { error: notAvailable };
     }
@@ -728,9 +665,8 @@ export class SkillBridgeHost {
     const targetNorm = normalizeSkillId(rawId);
     let byId: ResolvedOpenCodeSkill | undefined;
     let byName: ResolvedOpenCodeSkill | undefined;
-    for (const item of items) {
-      const parsed = parseCatalogSkill(item);
-      if (!parsed || parsed.autoinvoke !== false) continue;
+    for (const parsed of items) {
+      if (parsed.autoinvoke !== false) continue;
       if (!byId && normalizeSkillId(parsed.id) === targetNorm) {
         byId = parsed;
         break;
@@ -800,9 +736,7 @@ export class SkillBridgeHost {
         },
       ],
       callTool: async (toolName, rawArgs) => {
-        const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {};
+        const args = readToolArguments(rawArgs) ?? {};
         const allSkills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
         this.assertCapabilityActive(cap);
         const skills = allSkills.filter((s) => s.autoinvoke !== false);

@@ -69,18 +69,44 @@ export function canonicalizePath(value: string): string {
   }
 }
 
-/** Unwraps an OpenCode SDK list response (`[...]` or `{ data: [...] }`), returning `undefined` when neither is present. */
-export function unwrapSdkListOrUndefined<T = any>(raw: unknown): readonly T[] | undefined {
-  if (Array.isArray(raw)) return raw;
-  if (raw && typeof raw === "object" && Array.isArray((raw as { data?: unknown }).data)) {
-    return (raw as { data: readonly T[] }).data;
-  }
-  return undefined;
+/** Reads MCP tool arguments, returning `undefined` when the payload is not a JSON object. */
+export function readToolArguments(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return raw as Record<string, unknown>;
 }
 
-/** Unwraps an OpenCode SDK list response (`[...]` or `{ data: [...] }`), defaulting to `[]`. */
-export function unwrapSdkList<T = any>(raw: unknown): readonly T[] {
-  return unwrapSdkListOrUndefined<T>(raw) ?? [];
+/** One validated MCP tool argument, or the message reported to the caller. */
+export type ValidatedMcpInput<T> = { readonly value: T } | { readonly error: string };
+
+export const MCP_MAX_STRING_ARG_CHARS = 512;
+
+const MCP_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+/** Validates a trimmed, length-bounded, control-character-free string tool argument. */
+export function validateMcpStringArg(raw: unknown, field: string): ValidatedMcpInput<string> {
+  if (typeof raw !== "string") return { error: `Parameter "${field}" must be a string.` };
+  const value = raw.trim();
+  if (!value) return { error: `Parameter "${field}" must be a non-empty string.` };
+  if (value.length > MCP_MAX_STRING_ARG_CHARS) {
+    return { error: `Parameter "${field}" exceeds the ${MCP_MAX_STRING_ARG_CHARS}-character limit.` };
+  }
+  if (MCP_CONTROL_CHARS_RE.test(value)) return { error: `Parameter "${field}" contains control characters.` };
+  return { value };
+}
+
+/** Rejects tool arguments outside a tool's declared schema keys. */
+export function validateMcpArgumentKeys(
+  args: Record<string, unknown>,
+  allowed: readonly string[],
+): ValidatedMcpInput<Record<string, unknown>> {
+  const unknownKey = Object.keys(args).find((key) => !allowed.includes(key));
+  if (unknownKey) {
+    return {
+      error: `Unknown argument "${unknownKey}". Accepted arguments: ${allowed.length > 0 ? allowed.join(", ") : "none"}.`,
+    };
+  }
+  return { value: args };
 }
 
 /** Handles standard MCP initialization and lifecycle methods shared by HTTP MCP servers. */
@@ -145,6 +171,39 @@ export interface IssueCapabilityOptions<TCap extends McpSessionCapability> {
   readonly onBeforeRotate?: (existing: TCap) => Promise<void> | void;
   readonly tokenEncoding?: "hex" | "base64url";
   readonly create: (base: McpSessionCapability) => TCap;
+}
+
+/** Per-session capability registry shared by every isolated loopback MCP server. */
+export interface McpCapabilityRegistry<TCap extends McpSessionCapability> {
+  readonly disposed: boolean;
+  readonly capabilities: ReadonlyMap<string, TCap>;
+}
+
+/**
+ * Verifies a capability still owns its session slot on a live loopback MCP server.
+ *
+ * @param registry Server whose disposal state and capability map are checked.
+ * @param capability Capability carried by the current tool invocation.
+ * @param onDisposed Builds the error thrown after the server shut down.
+ * @param onRevoked Builds the error thrown after the session capability rotated or was revoked.
+ */
+export function assertCapabilityActive<TCap extends McpSessionCapability>(
+  registry: McpCapabilityRegistry<TCap>,
+  capability: TCap,
+  onDisposed: () => Error,
+  onRevoked: () => Error,
+): void {
+  if (registry.disposed) throw onDisposed();
+  const current = registry.capabilities.get(capability.sessionID);
+  if (!current || current.token !== capability.token) throw onRevoked();
+}
+
+/** Revokes one session's capability on an isolated loopback MCP server. */
+export function revokeSessionCapability<TCap extends McpSessionCapability>(
+  server: { readonly capabilities: Map<string, TCap> },
+  sessionID: string,
+): void {
+  server.capabilities.delete(sessionID);
 }
 
 interface LoopbackMcpHttpServerOptions<TCap extends McpSessionCapability> {

@@ -97,6 +97,16 @@ async function setupMockPlugin(params?: {
       },
       list: async () => ({ data: params?.mcpLiveList ?? [] }),
     },
+    websearch: {
+      transform: async () => ({ dispose: async () => {} }),
+    },
+    tool: {
+      transform: async () => ({ dispose: async () => {} }),
+    },
+    integration: {
+      transform: async () => ({ dispose: async () => {} }),
+      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+    },
     provider: {
       transform: async (fn: (editor: any) => void) => {
         fn({

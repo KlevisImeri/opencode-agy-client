@@ -212,21 +212,24 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
           cwd,
           {
             skillApi: {
-              list: async () => [
-                {
-                  id: "demo-skill",
-                  name: "Demo Skill",
-                  description: "Disk skill with companion files",
-                  path: skillMd,
-                  content: "# Demo Skill\nFollow references/guide.md.\n",
-                },
-                {
-                  id: "virtual-skill",
-                  name: "Virtual Skill",
-                  description: "Embedded skill",
-                  content: "Virtual body text",
-                },
-              ],
+              list: async () => ({
+                location: { directory: cwd },
+                data: [
+                  {
+                    id: "demo-skill",
+                    name: "Demo Skill",
+                    description: "Disk skill with companion files",
+                    path: skillMd,
+                    content: "# Demo Skill\nFollow references/guide.md.\n",
+                  },
+                  {
+                    id: "virtual-skill",
+                    name: "Virtual Skill",
+                    description: "Embedded skill",
+                    content: "Virtual body text",
+                  },
+                ],
+              }),
             },
           },
         ),
@@ -419,18 +422,24 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       expect(instrBlock).not.toContain("deploy-prod");
 
       // hasManualOpenCodeSkills detects loadable autoinvoke: false skills
-      expect(await hasManualOpenCodeSkills(root, { list: async () => catalog })).toBe(true);
-      expect(await hasManualOpenCodeSkills(root, { list: async () => [catalog[0], catalog[2]] })).toBe(false);
+      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: catalog }) })).toBe(
+        true,
+      );
+      expect(
+        await hasManualOpenCodeSkills(root, {
+          list: async () => ({ location: { directory: root }, data: [catalog[0], catalog[2]] }),
+        }),
+      ).toBe(false);
 
       const permissionRequests: any[] = [];
       let allowManual = true;
       const host = new SkillBridgeHost(
         async (_sessionID, cwd) =>
           resolveOpenCodeSkills([{ id: "advertised-skill", description: "Visible skill" }], cwd, {
-            skillApi: { list: async () => catalog },
+            skillApi: { list: async () => ({ location: { directory: cwd }, data: catalog }) },
           }),
         {
-          skillApi: { list: async () => ({ data: catalog }) },
+          skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
           permission: {
             assert: async (req) => {
               permissionRequests.push(req);
@@ -512,7 +521,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
 
       // Fails closed when permission.assert is unavailable
       const noPermHost = new SkillBridgeHost(() => [], {
-        skillApi: { list: async () => catalog },
+        skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
       });
       try {
         const server = await noPermHost.buildMcpServer("ses_noperm", root);
@@ -543,15 +552,18 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         },
         session: { get: async () => ({ agent: "plan", location: { directory: root } }), setTitle: async () => {} },
         skill: {
-          list: async () => [
-            {
-              id: "manual-only",
-              name: "Manual Only",
-              description: "Loaded only on explicit request",
-              autoinvoke: false,
-              content: "Manual body content",
-            },
-          ],
+          list: async () => ({
+            location: { directory: root },
+            data: [
+              {
+                id: "manual-only",
+                name: "Manual Only",
+                description: "Loaded only on explicit request",
+                autoinvoke: false,
+                content: "Manual body content",
+              },
+            ],
+          }),
         },
       };
 

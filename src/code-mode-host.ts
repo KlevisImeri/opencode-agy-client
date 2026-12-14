@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_MAX_FILE_BYTES,
@@ -29,7 +30,6 @@ import {
   dispatchMcpRpc,
   mcpTextResult,
   normalizePathKey,
-  unwrapSdkList,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
@@ -45,38 +45,11 @@ const MCP_IDLE_TIMEOUT_MS = 5 * 60_000;
 const REAPER_INTERVAL_MS = 60_000;
 const ALLOWED_MODEL_TYPES = new Set(["chat", "image", "video", "decision"]);
 
-interface CodeModeOpenCodeContext {
+/** OpenCode v2 plugin services Code Mode reads, all optional so a host can expose only what it supports. */
+type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission">> & {
   readonly projectID?: string;
-  readonly model?: {
-    list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<{ readonly data: ReadonlyArray<any> }>;
-  };
-  readonly provider?: {
-    list?(input?: { readonly location?: { readonly directory?: string } }): Promise<{ readonly data: ReadonlyArray<any> }>;
-  };
-  readonly worktree?: {
-    list?(input: { readonly projectID: string }): Promise<any>;
-  };
   readonly isWebsearchDisabled?: () => boolean;
-  readonly refreshWebsearchDisabled?: () => Promise<boolean>;
-  readonly needsWebsearchRefresh?: () => boolean;
-  readonly websearch?: {
-    providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-    query?(
-      input: { readonly location?: { readonly directory?: string }; readonly query: string; readonly providerID?: string },
-      requestOptions?: { readonly signal?: AbortSignal },
-    ): Promise<any>;
-  };
-  readonly permission?: {
-    assert?(input: {
-      readonly sessionID: string;
-      readonly agent?: string;
-      readonly action: string;
-      readonly resources: readonly string[];
-      readonly save?: readonly string[];
-      readonly metadata?: Record<string, unknown>;
-    }): Promise<void>;
-  };
-}
+};
 
 const MUTATING_TOOL_WORDS = new Set([
   "create", "delete", "del", "remove", "rm", "destroy", "purge", "truncate", "update", "write", "edit", "patch", "save",
@@ -566,9 +539,6 @@ export class CodeModeHost {
   /** Refreshes whether OpenCode websearch is enabled and has at least one available provider. */
   async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
     this.websearchStateInitialized = true;
-    if (typeof this.openCodeCtx?.refreshWebsearchDisabled === "function") {
-      await this.openCodeCtx.refreshWebsearchDisabled().catch(() => {});
-    }
     const ws = this.openCodeCtx?.websearch;
     const perm = this.openCodeCtx?.permission;
     if (
@@ -588,10 +558,9 @@ export class CodeModeHost {
         this.websearchProviders = [];
         return false;
       }
-      const list = unwrapSdkList(rawProviders);
       const providers: Array<{ readonly id: string; readonly name: string }> = [];
       const seen = new Set<string>();
-      for (const item of list) {
+      for (const item of rawProviders.data) {
         if (!item || typeof item !== "object") continue;
         const id = typeof item.id === "string" ? item.id.trim() : "";
         if (!id || seen.has(id)) continue;
@@ -721,7 +690,7 @@ export class CodeModeHost {
     if (!this.lastResolvedNodeBinary) {
       this.lastResolvedNodeBinary = resolveNodeBinary();
     }
-    if (!this.websearchStateInitialized || this.openCodeCtx?.needsWebsearchRefresh?.() === true) {
+    if (!this.websearchStateInitialized) {
       await this.refreshWebsearchState(resolvedCwd);
     }
     return this.server.issueSessionServer({
@@ -1045,8 +1014,7 @@ export class CodeModeHost {
     ]);
 
     const providerNames = new Map<string, string>();
-    const rawProviders = unwrapSdkList(providersRes);
-    for (const p of rawProviders) {
+    for (const p of providersRes?.data ?? []) {
       if (p && typeof p === "object" && typeof p.id === "string" && p.id.trim()) {
         providerNames.set(p.id.trim(), typeof p.name === "string" && p.name.trim() ? p.name.trim() : p.id.trim());
       }
@@ -1064,9 +1032,8 @@ export class CodeModeHost {
       readonly status: "alpha" | "beta" | "deprecated" | "active";
     }
 
-    const rawModels = unwrapSdkList(modelsRes);
     const normalized: PublicModelItem[] = [];
-    for (const entry of rawModels) {
+    for (const entry of modelsRes.data) {
       if (!entry || typeof entry !== "object" || entry.enabled === false) continue;
       const entryType = typeof entry.type === "string" ? entry.type : "chat";
       if (entryType !== modelType) continue;

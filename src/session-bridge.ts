@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +9,7 @@ import {
   type LanguageModelV3GenerateResult,
   type LanguageModelV3StreamResult,
 } from "@ai-sdk/provider";
+import type { Plugin } from "@opencode/plugin";
 import {
   AcpProcess,
   FALLBACK_MODELS,
@@ -165,100 +165,27 @@ export {
   type RecordedPermissionDenial,
 };
 
-interface BridgeStorage {
-  get(key: string): Promise<any>;
-  set(key: string, value: any): Promise<void>;
-  remove(key: string): Promise<void>;
-}
-
-export interface BridgeContext {
-  readonly location: { readonly directory: string; readonly project?: { readonly id: string } };
-  readonly storage: BridgeStorage;
-  readonly session: {
-    get(input: { readonly sessionID: string }): Promise<any>;
-    update?(input: { readonly sessionID: string; readonly title?: string }): Promise<any>;
-    context?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
-    move?(input: { readonly sessionID: string; readonly directory: string; readonly delivery?: "steer" | "queue" }): Promise<void>;
-    synthetic?(input: {
-      readonly sessionID: string;
-      readonly text: string;
-      readonly description?: string;
-      readonly resume?: boolean;
-      readonly delivery?: "steer" | "queue";
-    }): Promise<unknown>;
-    wait?(input: { readonly sessionID: string }): Promise<unknown>;
-    form?: {
-      create(input: {
-        readonly sessionID: string;
-        readonly title: string;
-        readonly fields: readonly any[];
-        readonly metadata?: Record<string, unknown>;
-      }): Promise<any>;
-      get?(input: { readonly sessionID: string; readonly formID: string }): Promise<any>;
-      cancel?(input: { readonly sessionID: string; readonly formID: string }): Promise<any>;
-    };
+/** OpenCode v2 plugin services the ACP bridge drives, taken from the official plugin context. */
+export type BridgeContext = Pick<
+  Plugin.Context,
+  | "location"
+  | "session"
+  | "permission"
+  | "provider"
+  | "model"
+  | "worktree"
+  | "integration"
+  | "agent"
+  | "websearch"
+  | "skill"
+> & {
+  /** Bridge state is JSON-serializable; `unknown` keeps call sites on their own struct types. */
+  readonly storage: {
+    get(key: string): Promise<any>;
+    set(key: string, value: unknown): Promise<void>;
+    remove(key: string): Promise<void>;
   };
-  readonly permission: {
-    assert(input: {
-      readonly sessionID: string;
-      readonly agent?: string;
-      readonly action: string;
-      readonly resources: readonly string[];
-      readonly save?: readonly string[];
-      readonly metadata?: Record<string, unknown>;
-    }): Promise<void>;
-    list?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
-    reply?(input: { readonly sessionID: string; readonly requestID: string; readonly decision: "once" | "always" | "reject"; readonly message?: string }): Promise<void>;
-  };
-  readonly provider: {
-    reload(): Promise<void>;
-    list?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-  };
-  readonly model?: {
-    list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<any>;
-    default?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-  };
-  readonly worktree?: {
-    list?(input: { readonly projectID: string }): Promise<any>;
-    create?(input: {
-      readonly projectID: string;
-      readonly name?: string;
-      readonly branch?: string;
-      readonly from?: string;
-      readonly directory?: string;
-    }): Promise<any>;
-    remove?(input: { readonly projectID: string; readonly directory: string; readonly force: boolean }): Promise<void>;
-  };
-  readonly integration?: {
-    readonly connect?: {
-      external?(input: {
-        readonly integrationID: string;
-        readonly methodID: string;
-        readonly label?: string;
-      }): Promise<void>;
-    };
-    readonly connection?: {
-      active?(integrationID: string): Promise<any>;
-      resolve?(connection: any): Promise<any>;
-      status?(input: {
-        readonly integrationID: string;
-        readonly connection: any;
-        readonly status?: { readonly status: "needs_auth"; readonly message?: string; readonly url?: string };
-      }): Promise<void>;
-    };
-  };
-  readonly agent?: {
-    get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
-  };
-  readonly websearch?: {
-    providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-    query?(
-      input: { readonly location?: { readonly directory?: string }; readonly query: string; readonly providerID?: string },
-      requestOptions?: { readonly signal?: AbortSignal },
-    ): Promise<any>;
-  };
-  readonly skill?: OpenCodeSkillApi;
-}
+};
 
 /** Resolved auth for the ACP bridge, from an OpenCode connection or fallback sources. */
 interface ResolvedBridgeAuth {
@@ -301,11 +228,7 @@ interface AgyBridgeOptions {
   readonly mcpForward?: McpForwardOptions;
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly isWebsearchDisabled?: () => boolean;
-  readonly refreshWebsearchDisabled?: () => Promise<boolean>;
-  readonly needsWebsearchRefresh?: () => boolean;
   readonly isTodoToolEnabled?: () => boolean;
-  readonly refreshTodoToolEnabled?: () => Promise<boolean>;
-  readonly needsTodoToolRefresh?: () => boolean;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
   readonly skills?: boolean;
@@ -1309,36 +1232,6 @@ function filterSettledBackgroundPrompt(
   return { suppressTurn: false, prompt: filteredPrompt };
 }
 
-// OpenCode 2.4.5 ctx.session.form.create omits Location.Service on form.created SSE events, so Desktop drops them until reload.
-function createSessionFormViaCli(
-  sessionID: string,
-  payload: { readonly title: string; readonly fields: unknown[]; readonly metadata: Record<string, unknown> },
-): Promise<string | undefined> {
-  if (!path.basename(process.execPath).toLowerCase().includes("opencode")) {
-    return Promise.resolve(undefined);
-  }
-  return new Promise((resolve) => {
-    execFile(
-      process.execPath,
-      ["api", "post", `/api/session/${encodeURIComponent(sessionID)}/form`, "--data", JSON.stringify(payload)],
-      { cwd: os.tmpdir(), windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          resolve(undefined);
-          return;
-        }
-        try {
-          const parsed = JSON.parse(String(stdout ?? ""));
-          const id = parsed?.data?.id ?? parsed?.id;
-          resolve(typeof id === "string" && id.trim() ? id.trim() : undefined);
-        } catch {
-          resolve(undefined);
-        }
-      },
-    );
-  });
-}
-
 /** Merges live discovered models with previously saved models, retaining vanished models as deprecated. */
 function mergeDiscoveredCatalog(
   live: readonly AcpDiscoveredModel[],
@@ -1584,8 +1477,6 @@ export class AgySessionBridge {
           provider: this.ctx.provider,
           worktree: this.ctx.worktree,
           isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled,
-          refreshWebsearchDisabled: this.bridgeOptions.refreshWebsearchDisabled,
-          needsWebsearchRefresh: this.bridgeOptions.needsWebsearchRefresh,
           websearch: this.ctx.websearch,
           permission: this.ctx.permission,
         },
@@ -1711,7 +1602,7 @@ export class AgySessionBridge {
       proc.rebindHandlers({
         onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
         onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-        onElicitationRequest: typeof this.ctx.session?.form?.create === "function" ? (params) => this.handleElicitationRequest(s, params) : undefined,
+        onElicitationRequest: (params) => this.handleElicitationRequest(s, params),
         onExit: (code, signal, tail) => this.handleProcExit(s, proc, code, signal, tail, false),
       });
     }
@@ -1788,7 +1679,7 @@ export class AgySessionBridge {
     if (connection) {
       let credential: any;
       try {
-        const resolvedCredential = await this.ctx.integration?.connection?.resolve?.(connection);
+        const resolvedCredential: any = await this.ctx.integration?.connection?.resolve?.(connection);
         credential = resolvedCredential?.credential ?? resolvedCredential;
       } catch {
         credential = undefined;
@@ -3101,9 +2992,7 @@ export class AgySessionBridge {
       const knownModelId = targetModelId ?? s.lastModelId;
       const wantSubagentsKnown = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
       const wantSkills =
-        this.isSkillBridgeEnabled() &&
-        (Boolean(s.openCodeSkills?.length) ||
-          (typeof this.ctx.permission?.assert === "function" && (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill))));
+        this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill)));
       assertActiveSession();
       if (s.startLock) continue;
       if (
@@ -3122,12 +3011,11 @@ export class AgySessionBridge {
         let sessionInfoModelId: string | undefined;
         let forkParentId: string | undefined;
         try {
-          const rawInfo = await this.ctx.session.get({ sessionID: s.sessionID });
-          const info = rawInfo?.data && typeof rawInfo.data === "object" ? rawInfo.data : rawInfo;
+          const info = await this.ctx.session.get({ sessionID: s.sessionID });
           if (!s.agentExplicit && typeof info?.agent === "string" && info.agent.trim()) s.agent = info.agent.trim();
-          const dir = info?.location?.directory ?? info?.directory;
+          const dir = info?.location?.directory;
           if (typeof dir === "string" && dir) s.cwd = dir;
-          const rawModel = info?.model?.id ?? info?.model?.modelID;
+          const rawModel = info?.model?.id;
           if (typeof rawModel === "string" && rawModel.trim()) sessionInfoModelId = rawModel.trim();
           const forkInfo = info?.fork;
           if (forkInfo?.boundary?.type === "through" && typeof forkInfo?.sessionID === "string" && forkInfo.sessionID.trim()) {
@@ -3147,9 +3035,7 @@ export class AgySessionBridge {
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
         const includeSkills =
-          this.isSkillBridgeEnabled() &&
-          (Boolean(s.openCodeSkills?.length) ||
-            (typeof this.ctx.permission?.assert === "function" && (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill))));
+          this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill)));
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
@@ -3190,7 +3076,7 @@ export class AgySessionBridge {
             mcpServers: mcp.servers,
             onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
             onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-            onElicitationRequest: typeof this.ctx.session?.form?.create === "function" ? (params) => this.handleElicitationRequest(s, params) : undefined,
+            onElicitationRequest: (params) => this.handleElicitationRequest(s, params),
             onExit: (code, signal, tail) => this.handleProcExit(s, proc, code, signal, tail, disposedByBridge),
           });
           if (warmProc) warmProc.setMcpServers(mcp.servers);
@@ -3374,7 +3260,7 @@ export class AgySessionBridge {
     const rawPermTitle = typeof params.toolCall?.title === "string" ? params.toolCall.title.trim() : "";
     const baseTitle = rawPermTitle && !(unwrapped && GENERIC_CALL_MCP_TITLE_RE.test(rawPermTitle)) ? rawPermTitle : effectiveName;
     const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
-    if (isInteractionPermissionRequest(params) && typeof this.ctx.session?.form?.create === "function") {
+    if (isInteractionPermissionRequest(params)) {
       const outcome = await this.handleElicitationRequest(
         s,
         {
@@ -3563,7 +3449,7 @@ export class AgySessionBridge {
     params: AcpElicitationRequestParams,
     options?: { readonly recordForQuestionTool?: boolean },
   ): Promise<AcpElicitationOutcome> {
-    if (this.disposed || typeof this.ctx.session?.form?.create !== "function" || (params.mode && params.mode !== "form")) {
+    if (this.disposed || (params.mode && params.mode !== "form")) {
       return { action: "cancel" };
     }
     const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params);
@@ -3574,21 +3460,18 @@ export class AgySessionBridge {
       source: ACP_PROVIDER_ID,
       ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
     };
-    let formID = (await createSessionFormViaCli(s.sessionID, { title, fields, metadata })) ?? "";
-    if (!formID) {
-      let created: any;
-      try {
-        created = await this.ctx.session.form.create({
-          sessionID: s.sessionID,
-          title,
-          fields,
-          metadata,
-        });
-      } catch {
-        return { action: "cancel" };
-      }
-      formID = String(created?.id ?? created?.data?.id ?? "");
+    let created: any;
+    try {
+      created = await this.ctx.session.form.create({
+        sessionID: s.sessionID,
+        title,
+        fields: fields as any,
+        metadata: metadata as any,
+      });
+    } catch {
+      return { action: "cancel" };
     }
+    const formID = String(created?.id ?? "");
     if (!formID) return { action: "cancel" };
 
     return new Promise<AcpElicitationOutcome>((resolve) => {
@@ -3639,29 +3522,24 @@ export class AgySessionBridge {
 
       timeoutTimer = setTimeout(() => {
         settleCancel();
-        if (typeof this.ctx.session?.form?.cancel === "function") {
-          void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID }).catch(() => {});
-        }
+        void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID }).catch(() => {});
       }, REVERSE_REQUEST_TIMEOUT_MS);
       timeoutTimer.unref?.();
 
-      if (typeof this.ctx.session?.form?.get === "function") {
-        pollTimer = setInterval(() => {
-          void this.ctx.session.form!
-            .get!({ sessionID: s.sessionID, formID })
-            .then((res) => {
-              const detail = res?.data ?? res;
-              const state = detail?.state;
-              if (state?.status === "answered" && state.answer && typeof state.answer === "object") {
-                settleAccept(state.answer as Record<string, unknown>);
-              } else if (state?.status === "cancelled") {
-                settleCancel();
-              }
-            })
-            .catch(() => {});
-        }, 3_000);
-        pollTimer.unref?.();
-      }
+      pollTimer = setInterval(() => {
+        void this.ctx.session.form
+          .get({ sessionID: s.sessionID, formID })
+          .then((detail) => {
+            const state = detail?.state;
+            if (state?.status === "answered" && state.answer && typeof state.answer === "object") {
+              settleAccept(state.answer as Record<string, unknown>);
+            } else if (state?.status === "cancelled") {
+              settleCancel();
+            }
+          })
+          .catch(() => {});
+      }, 3_000);
+      pollTimer.unref?.();
     });
   }
 
@@ -3685,9 +3563,7 @@ export class AgySessionBridge {
     const targets = [...this.pendingForms.values()].filter((e) => !sessionID || e.sessionID === sessionID);
     if (targets.length === 0) return;
     for (const entry of targets) entry.resolveCancel();
-    if (typeof this.ctx.session?.form?.cancel === "function") {
-      await Promise.allSettled(targets.map((e) => this.ctx.session.form!.cancel!({ sessionID: e.sessionID, formID: e.formID })));
-    }
+    await Promise.allSettled(targets.map((e) => this.ctx.session.form.cancel({ sessionID: e.sessionID, formID: e.formID })));
   }
 
   private handleProcExit(
@@ -3712,7 +3588,6 @@ export class AgySessionBridge {
   }
 
   private async rejectPendingPermissions(sessionID: string, reason: string): Promise<void> {
-    if (typeof this.ctx.permission?.list !== "function" || typeof this.ctx.permission?.reply !== "function") return;
     try {
       const pending = await this.ctx.permission.list({ sessionID });
       for (const req of Array.isArray(pending) ? pending : []) {
@@ -4018,8 +3893,7 @@ export class AgySessionBridge {
     if (!s?.proc || s.deleted || s.activeTurn || s.startLock || s.bufferedBackgroundResults?.length) return false;
     if (this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)) return false;
     if (!isTempDirectory(s.cwd)) {
-      const raw = await Promise.resolve(this.ctx.session?.get?.({ sessionID })).catch(() => undefined);
-      const info = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+      const info = await Promise.resolve(this.ctx.session.get({ sessionID })).catch(() => undefined);
       if (typeof info?.parentID !== "string" || !info.parentID.trim()) return false;
     }
     if (
@@ -4284,7 +4158,7 @@ export class AgySessionBridge {
       if (!data?.cwd) {
         try {
           const info = await this.ctx.session.get({ sessionID });
-          const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
+          const dir = info?.location?.directory;
           if (typeof dir === "string" && dir) cwd = dir;
         } catch {}
       }
@@ -4423,13 +4297,13 @@ export class AgySessionBridge {
   }
 
   private scheduleBatchFlush(s: BridgeSession): void {
-    if (s.batchFlushTimer || this.disposed || typeof this.ctx.session?.synthetic !== "function") return;
+    if (s.batchFlushTimer || this.disposed) return;
     s.batchFlushTimer = setTimeout(() => {
       s.batchFlushTimer = undefined;
       if (this.disposed || !s.bufferedBackgroundResults?.length) return;
       s.pendingBatchFlush = true;
       void this.ctx.session
-        .synthetic!({
+        .synthetic({
           sessionID: s.sessionID,
           text: BATCH_FLUSH_MARKER,
           description: "opencode-agy-client batch flush",
@@ -4637,7 +4511,7 @@ export class AgySessionBridge {
     readonly retryDelaysMs?: readonly number[];
     readonly jitterMaxMs?: number;
   }): Promise<void> {
-    if (this.disposed || typeof this.ctx.session?.synthetic !== "function") return;
+    if (this.disposed) return;
     const shared = {
       settleTimeoutMs: options?.settleTimeoutMs ?? 10_000,
       retryDelaysMs: options?.retryDelaysMs ?? [500, 1_500],
@@ -4658,8 +4532,7 @@ export class AgySessionBridge {
     },
   ): Promise<void> {
     const { settleTimeoutMs, retryDelaysMs, jitterMaxMs, claimLocationKey } = options;
-    const synthetic = this.ctx.session?.synthetic;
-    if (typeof synthetic !== "function") return;
+    const synthetic = this.ctx.session.synthetic;
     const raw = (await this.ctx.storage.get(storageKey).catch(() => undefined)) as
       | { savedAt?: unknown; sessions?: unknown }
       | undefined;
@@ -4698,10 +4571,9 @@ export class AgySessionBridge {
         if (jitterMs > 0 && !(await this.waitUnlessDisposed(jitterMs))) return;
         if (this.disposed) return;
       }
-      const info = await this.ctx.session.get({ sessionID }).catch(() => undefined);
-      const session = info?.data && typeof info.data === "object" ? info.data : info;
+      const session = await this.ctx.session.get({ sessionID }).catch(() => undefined);
       if (claimLocationKey !== undefined) {
-        const locatedDirectory = session?.location?.directory ?? session?.directory;
+        const locatedDirectory = session?.location?.directory;
         if (
           typeof locatedDirectory !== "string" ||
           !locatedDirectory.trim() ||
@@ -4713,7 +4585,7 @@ export class AgySessionBridge {
       const resolvedProvider = this.resolveSessionProviderID
         ? await this.resolveSessionProviderID(sessionID).catch(() => undefined)
         : undefined;
-      const providerID = resolvedProvider ?? session?.model?.providerID ?? info?.model?.providerID;
+      const providerID = resolvedProvider ?? session?.model?.providerID;
       if (!session || session.time?.archived || providerID !== ACP_PROVIDER_ID) {
         remaining.delete(sessionID);
         await persistRemaining();
@@ -5366,23 +5238,20 @@ export class AgySessionBridge {
   ): Promise<{ hasExternalHistory: boolean; trailingExternalAssistantCount: number; contextList?: ReadonlyArray<any> }> {
     if (!hasNonAcpAssistantHistory(prompt)) return { hasExternalHistory: false, trailingExternalAssistantCount: 0 };
     let contextList: ReadonlyArray<any> | undefined;
-    if (typeof this.ctx.session?.context === "function") {
-      try {
-        const raw = await this.ctx.session.context({ sessionID });
-        const list = Array.isArray(raw) ? raw : Array.isArray((raw as any)?.data) ? (raw as any).data : undefined;
-        if (list) {
-          contextList = list;
-          const assistants = list.filter((m: any) => m?.type === "assistant" && m.native?.localStatus !== true);
-          if (assistants.length > 0) {
-            const isAgy = (m: any) => m.native?.acp === true || m.model?.providerID === ACP_PROVIDER_ID;
-            if (!assistants.some((m: any) => !isAgy(m))) return { hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList };
-            let count = 0;
-            for (let i = assistants.length - 1; i >= 0 && !isAgy(assistants[i]); i--) count++;
-            return { hasExternalHistory: true, trailingExternalAssistantCount: count, contextList };
-          }
+    try {
+      const list = await this.ctx.session.context({ sessionID });
+      if (list) {
+        contextList = list;
+        const assistants = list.filter((m: any) => m?.type === "assistant" && m.native?.localStatus !== true);
+        if (assistants.length > 0) {
+          const isAgy = (m: any) => m.native?.acp === true || m.model?.providerID === ACP_PROVIDER_ID;
+          if (!assistants.some((m: any) => !isAgy(m))) return { hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList };
+          let count = 0;
+          for (let i = assistants.length - 1; i >= 0 && !isAgy(assistants[i]); i--) count++;
+          return { hasExternalHistory: true, trailingExternalAssistantCount: count, contextList };
         }
-      } catch {}
-    }
+      }
+    } catch {}
     const prior = extractPriorPromptMessages(prompt);
     let count = 0;
     for (let i = prior.length - 1; i >= 0; i--) {
@@ -5398,10 +5267,8 @@ export class AgySessionBridge {
   private async loadPriorMessagesFromContext(sessionID: string, preloadedList?: ReadonlyArray<any>): Promise<any[]> {
     let list = preloadedList;
     if (!list) {
-      if (typeof this.ctx.session?.context !== "function") return [];
       try {
-        const raw = await this.ctx.session.context({ sessionID });
-        list = Array.isArray(raw) ? raw : Array.isArray((raw as any)?.data) ? (raw as any).data : [];
+        list = await this.ctx.session.context({ sessionID });
       } catch {
         return [];
       }
@@ -5475,10 +5342,6 @@ export class AgySessionBridge {
         if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) {
           await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
         }
-        if (bridge.bridgeOptions.needsTodoToolRefresh?.() === true) {
-          await bridge.bridgeOptions.refreshTodoToolEnabled?.().catch(() => {});
-        }
-
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
@@ -5966,18 +5829,17 @@ export class AgySessionBridge {
                     !bridge.disposed &&
                     (mapped.unified === "stop" || rawFinish === "end_turn")
                   ) {
-                    const synthetic = bridge.ctx.session?.synthetic;
+                    const synthetic = bridge.ctx.session.synthetic;
                     const canAutoContinue =
                       !bridge.getGlobalBlockReason() &&
                       !bridge.cooldownForModel(modelID) &&
-                      typeof synthetic === "function" &&
                       (s.permissionAutoContinuesInUserTurn ?? 0) < 1;
                     if (canAutoContinue) {
                       s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
                       bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
                       void Promise.resolve()
                         .then(() =>
-                          synthetic!.call(bridge.ctx.session, {
+                          synthetic.call(bridge.ctx.session, {
                             sessionID,
                             text: buildPermissionContinuationPrompt(denial),
                             description:
