@@ -19,6 +19,7 @@ import {
   filterSettingsMenuItems,
   findAgyPluginInstall,
   formatBlockTransitionNotice,
+  formatDialogCloseTitle,
   formatAuthMethodLabel,
   formatBooleanLabel,
   formatCompactCooldown,
@@ -720,6 +721,20 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
     ...overrides,
   };
 }
+
+describe("formatDialogCloseTitle", () => {
+  test("names the closed dialog in the keymap close command", () => {
+    expect(formatDialogCloseTitle("Antigravity Status")).toBe("Close antigravity status");
+    expect(formatDialogCloseTitle("Antigravity Status (Verbose)")).toBe("Close antigravity status (verbose)");
+    expect(formatDialogCloseTitle("Antigravity Quota")).toBe("Close antigravity quota");
+  });
+
+  test("falls back to a generic label for empty or whitespace-only titles", () => {
+    expect(formatDialogCloseTitle("")).toBe("Close dialog");
+    expect(formatDialogCloseTitle("   ")).toBe("Close dialog");
+    expect(formatDialogCloseTitle("  Antigravity Status  ")).toBe("Close antigravity status");
+  });
+});
 
 describe("TUI settings helpers", () => {
   test("reachability keeps Antigravity: Settings available unless tui.enabled is false", () => {

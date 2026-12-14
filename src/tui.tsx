@@ -13,6 +13,7 @@ import {
   extractBlockStateFromRpcError,
   filterSettingsMenuItems,
   formatBlockTransitionNotice,
+  formatDialogCloseTitle,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatQuotaSidebar,
@@ -52,6 +53,45 @@ const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const AUTO_UPDATE_DELAY_MS = 1500;
 
+const MARKDOWN_SYNTAX_STYLES: Record<string, Record<string, boolean>> = {
+  "markup.heading": { bold: true },
+  "markup.heading.1": { bold: true },
+  "markup.heading.2": { bold: true },
+  "markup.heading.3": { bold: true },
+  "markup.heading.4": { bold: true },
+  "markup.heading.5": { bold: true },
+  "markup.heading.6": { bold: true },
+  "markup.strong": { bold: true },
+  "markup.bold": { bold: true },
+  "markup.italic": { italic: true },
+  "markup.strikethrough": { strikethrough: true },
+  "markup.quote": { dim: true },
+  "markup.raw": { dim: true },
+  "markup.raw.inline": { dim: true },
+  "markup.link": { underline: true },
+  "markup.link.label": { underline: true },
+  "markup.link.url": { underline: true, dim: true },
+  "markup.list": { dim: true },
+  "punctuation.special": { dim: true },
+  "punctuation.delimiter": { dim: true },
+};
+
+/**
+ * Builds the syntax style the OpenTUI markdown renderable requires, or returns
+ * undefined when the host runtime does not provide `@opentui/core`. The import
+ * stays dynamic because the TUI host, not this plugin, supplies that peer module.
+ */
+async function loadMarkdownSyntaxStyle(scene: unknown): Promise<unknown> {
+  if (!scene) return undefined;
+  try {
+    const mod: any = await import("@opentui/core");
+    if (typeof mod?.SyntaxStyle?.fromStyles !== "function") return undefined;
+    return mod.SyntaxStyle.fromStyles(MARKDOWN_SYNTAX_STYLES, scene);
+  } catch {
+    return undefined;
+  }
+}
+
 export default Plugin.define({
   id: "opencode-agy-client.tui",
   async setup(context) {
@@ -61,6 +101,7 @@ export default Plugin.define({
       ? resolveTuiOptions({ tui: serverStatus.tui })
       : { enabled: true, commands: true, quotaIndicator: "auto", sidebar: true };
     const initialBlock = parseBlockState(serverStatus?.block);
+    const markdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene);
 
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(initialOpts);
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
@@ -273,7 +314,12 @@ export default Plugin.define({
       return context.theme.text.muted ?? context.theme.text.base;
     }
 
-    function showTextDialog(title: string, message: string, size: "large" | "xlarge"): void {
+    function showTextDialog(
+      title: string,
+      message: string,
+      size: "large" | "xlarge",
+      options?: { readonly markdown?: boolean },
+    ): void {
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
         const scrollRef: { current: any } = { current: undefined };
@@ -293,7 +339,7 @@ export default Plugin.define({
               group: "Dialog",
               run: () => scrollRef.current?.scrollTo?.(scrollRef.current?.scrollHeight ?? 9999),
             },
-            { bind: "return", title: "Close status", group: "Dialog", run: close },
+            { bind: "return", title: formatDialogCloseTitle(title), group: "Dialog", run: close },
           ],
         }));
 
@@ -321,6 +367,20 @@ export default Plugin.define({
         insert(header, titleEl);
         insert(header, escEl);
 
+        function createMarkdownEl(): any | undefined {
+          if (!markdownSyntaxStyle) return undefined;
+          try {
+            const el = createElement("markdown");
+            setProp(el, "syntaxStyle", markdownSyntaxStyle);
+            setProp(el, "content", message);
+            setProp(el, "conceal", true);
+            effect(() => setProp(el, "fg", mutedColor()));
+            return el;
+          } catch {
+            return undefined;
+          }
+        }
+
         const body = createElement("scrollbox");
         scrollRef.current = body;
         const maxHeight = Math.max(8, (context.renderer?.height ?? 32) - 8);
@@ -328,11 +388,16 @@ export default Plugin.define({
         setProp(body, "contentOptions", { minHeight: 0 });
         setProp(body, "scrollbarOptions", { visible: true });
 
-        const msgEl = createElement("text");
-        setProp(msgEl, "wrapMode", "word");
-        effect(() => setProp(msgEl, "fg", mutedColor()));
-        insert(msgEl, message);
-        insert(body, msgEl);
+        const markdownEl = options?.markdown === true ? createMarkdownEl() : undefined;
+        if (markdownEl) {
+          insert(body, markdownEl);
+        } else {
+          const msgEl = createElement("text");
+          setProp(msgEl, "wrapMode", "word");
+          effect(() => setProp(msgEl, "fg", mutedColor()));
+          insert(msgEl, message);
+          insert(body, msgEl);
+        }
 
         const footer = createElement("box");
         setProp(footer, "flexDirection", "row");
@@ -388,6 +453,7 @@ export default Plugin.define({
           title,
           res?.markdown ?? res?.summary ?? "No Antigravity status summary returned.",
           verbose ? "xlarge" : "large",
+          { markdown: true },
         );
       } catch (err) {
         context.ui.toast.show({
@@ -419,7 +485,9 @@ export default Plugin.define({
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
       }
-      showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large");
+      showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", {
+        markdown: false,
+      });
     }
 
     async function runRefresh(): Promise<void> {
