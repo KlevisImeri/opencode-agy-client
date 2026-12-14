@@ -97,9 +97,7 @@ export default Plugin.define({
   async setup(context) {
     const rpc = context.client.rpc(AgyRpc);
     const serverStatus: any = await rpc.status({}).catch(() => undefined);
-    const initialOpts: AgyTuiOptions = serverStatus?.tui
-      ? resolveTuiOptions({ tui: serverStatus.tui })
-      : { enabled: true, commands: true, quotaIndicator: "auto", sidebar: true };
+    const initialOpts: AgyTuiOptions = resolveTuiOptions({ tui: serverStatus?.tui });
     const initialBlock = parseBlockState(serverStatus?.block);
     const markdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene);
 
@@ -118,10 +116,13 @@ export default Plugin.define({
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", {
       initial: {
-        autoCheck: true,
         lastCheckedAt: 0,
       },
     });
+
+    function autoUpdateCheckEnabled(): boolean {
+      return settingsSnapshot()?.effective.updates.autoCheck ?? true;
+    }
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
       initial: {
@@ -157,11 +158,6 @@ export default Plugin.define({
       }
       if (options?.requiresRefresh) {
         setRequiresRefresh(true);
-      }
-      if (snapshot.effective.updates.autoCheck !== updatePrefs.autoCheck) {
-        void setUpdatePrefs((draft) => {
-          draft.autoCheck = snapshot.effective.updates.autoCheck;
-        }).catch(() => undefined);
       }
     }
 
@@ -591,18 +587,20 @@ export default Plugin.define({
     }
 
     async function toggleAutoUpdateCheck(): Promise<void> {
-      const next = !updatePrefs.autoCheck;
+      const next = !autoUpdateCheckEnabled();
       const res = await rpc
         .updateSettings({ updates: { autoCheck: next } }, currentRpcOptions())
         .catch(() => undefined);
-      if (res) {
-        applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-      } else {
-        await setUpdatePrefs((draft) => {
-          draft.autoCheck = next;
-        });
-      }
       if (disposed) return;
+      if (!res) {
+        context.ui.toast.show({
+          title: "Antigravity Updates",
+          message: "Could not change automatic update checks.",
+          variant: "error",
+        });
+        return;
+      }
+      applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
       context.ui.toast.show({
         title: "Antigravity Updates",
         message: next
@@ -1697,7 +1695,7 @@ export default Plugin.define({
           },
           {
             id: "agy-client.update.auto",
-            title: updatePrefs.autoCheck
+            title: autoUpdateCheckEnabled()
               ? "Antigravity: Automatic update checks (On)"
               : "Antigravity: Automatic update checks (Off)",
             group: "Antigravity",
@@ -1719,9 +1717,16 @@ export default Plugin.define({
       () => quotaSeq.invalidate(),
     ];
 
-    if (shouldRunAutoUpdateCheck(updatePrefs, Date.now())) {
+    function shouldAutoUpdateCheck(): boolean {
+      return shouldRunAutoUpdateCheck(
+        { autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt },
+        Date.now(),
+      );
+    }
+
+    if (shouldAutoUpdateCheck()) {
       const autoUpdateTimer = setTimeout(() => {
-        if (!disposed && shouldRunAutoUpdateCheck(updatePrefs, Date.now())) {
+        if (!disposed && shouldAutoUpdateCheck()) {
           void runCheckForUpdates({ manual: false });
         }
       }, AUTO_UPDATE_DELAY_MS);
