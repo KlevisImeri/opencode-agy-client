@@ -32,7 +32,7 @@ import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type U
 import {
   PARENT_TRAVERSAL_RE, PERMISSION_CONTINUE_PREFIX, buildPermissionContinuationPrompt, buildPermissionStopNotice,
   classifyPermissionAssertError, deriveSafeShellSavePattern, isCodeModeToolName, isUnsafeWorkspacePath,
-  resolvePermissionDirectory, resolveWorktreeToolKind, type ClassifiedPermissionRejection, type PermissionRejectionKind, type RecordedPermissionDenial,
+  resolvePermissionDirectory, resolveWorktreeToolKind, type RecordedPermissionDenial,
 } from "./session-permissions.js";
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
@@ -47,10 +47,9 @@ import {
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
 
 export {
-  PERMISSION_CONTINUE_PREFIX, buildCodeModeInstructionBlock, buildPermissionContinuationPrompt, buildPermissionStopNotice,
-  classifyPermissionAssertError, createAcpApiCallError, deriveSafeShellSavePattern, deriveToolTitle, formatStatusMarkdown,
-  formatStatusPlain, mapAcpStopReason, normalizeToolDisplayName, toOpenCodeTodos, toUpstreamApiCallError, unwrapLazyMcpToolCall,
-  type AgyStatusSnapshot, type ClassifiedPermissionRejection, type PermissionRejectionKind, type RecordedPermissionDenial,
+  buildCodeModeInstructionBlock, createAcpApiCallError, deriveSafeShellSavePattern, deriveToolTitle, formatStatusMarkdown,
+  formatStatusPlain, mapAcpStopReason, normalizeToolDisplayName, toUpstreamApiCallError, unwrapLazyMcpToolCall,
+  type AgyStatusSnapshot,
 };
 
 export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
@@ -2035,7 +2034,7 @@ export class AgySessionBridge {
       if (i > 0 && opts.jitterMaxMs > 0) { const j = Math.floor(Math.random() * opts.jitterMaxMs); if (j > 0 && !(await this.waitAbortable(j))) return; }
       const session = await this.ctx.session.get({ sessionID }).catch(() => undefined);
       if (opts.claimLocationKey !== undefined) {
-        const dir = session?.location?.directory;
+        const dir = session?.location?.directory ?? (session as any)?.directory;
         if (typeof dir !== "string" || !dir.trim() || handoverLocationKey(dir) !== opts.claimLocationKey) continue;
       }
       const prov = (this.resolveSessionProviderID ? await this.resolveSessionProviderID(sessionID).catch(() => undefined) : undefined) ?? session?.model?.providerID;

@@ -6,7 +6,7 @@ export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error"
 
 const ACP_API_ERROR_URL = "acp://agy";
 
-export interface AcpApiCallErrorOptions {
+interface AcpApiCallErrorOptions {
   readonly message: string;
   readonly statusCode: number;
   readonly retryAfterSeconds?: number;

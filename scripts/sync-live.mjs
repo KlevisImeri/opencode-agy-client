@@ -204,7 +204,7 @@ function resolveRuneDataDir() {
   return path.join(dataHome, RUNE_APP_ID);
 }
 
-export function planRunePluginLink(liveTarget, runeDataDir) {
+function planRunePluginLink(liveTarget, runeDataDir) {
   if (!runeDataDir || !existsSync(runeDataDir)) {
     return { action: "skip", reason: "Rune data directory not found" };
   }

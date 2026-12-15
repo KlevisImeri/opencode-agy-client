@@ -59,7 +59,7 @@ export interface CodeModeStdioMcpTarget {
   readonly executionTimeoutMs?: number;
 }
 
-export interface CodeModeRemoteMcpTarget {
+interface CodeModeRemoteMcpTarget {
   readonly type: "remote";
   readonly name: string;
   readonly url: string;

@@ -5,8 +5,8 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 
-export const MCP_SERVER_VERSION = "0.7.1";
-export const MCP_MAX_STRING_ARG_CHARS = 512;
+export const MCP_SERVER_VERSION = "0.8.0";
+const MCP_MAX_STRING_ARG_CHARS = 512;
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MCP_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
@@ -25,7 +25,7 @@ export interface McpTextToolResult {
   readonly isError?: boolean;
 }
 
-export type ValidatedMcpInput<T> = { readonly value: T } | { readonly error: string };
+type ValidatedMcpInput<T> = { readonly value: T } | { readonly error: string };
 
 export interface McpSessionCapability {
   readonly sessionID: string;
@@ -33,7 +33,7 @@ export interface McpSessionCapability {
   readonly tokenHash: Buffer;
 }
 
-export type IssueCapabilityOptions<TCap extends McpSessionCapability> = {
+type IssueCapabilityOptions<TCap extends McpSessionCapability> = {
   readonly sessionID: string;
   readonly canReuse?: (existing: TCap) => boolean;
   readonly onBeforeRotate?: (existing: TCap) => Promise<void> | void;
@@ -41,7 +41,7 @@ export type IssueCapabilityOptions<TCap extends McpSessionCapability> = {
   readonly create: (base: McpSessionCapability) => TCap;
 };
 
-export interface McpCapabilityRegistry<TCap extends McpSessionCapability> {
+interface McpCapabilityRegistry<TCap extends McpSessionCapability> {
   readonly disposed: boolean;
   readonly capabilities: ReadonlyMap<string, TCap>;
 }

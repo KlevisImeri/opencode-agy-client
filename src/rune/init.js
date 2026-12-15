@@ -38,7 +38,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const state = {
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
         updateAvailable: false, updateStatus: "idle", quotaSessionId: "", quotaEntries: [],
-        quotaText: "", quotaUpdatedAt: 0, quotaLoading: false, block: { kind: "none" }, alert: "", connected: true,
+        quotaUpdatedAt: 0, quotaLoading: false, block: { kind: "none" }, alert: "", connected: true,
     };
 
     const fire = () => { if (!disposed) changed.Fire(); };
@@ -87,11 +87,10 @@ module.exports = plugin.defineWindow((ctx) => {
         return next;
     }
 
-    function applyQuota(sessionId, entries, text, updatedAt) {
+    function applyQuota(sessionId, entries, updatedAt) {
         applyBlockEvent({ kind: "quota_updated" });
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
-        state.quotaText = text;
         state.quotaUpdatedAt = updatedAt;
         fire();
     }
@@ -221,7 +220,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
             if (disposed) return;
             const now = System.Now();
-            applyQuota(session ? session.id : "", res.entries, res.text, now);
+            applyQuota(session ? session.id : "", res.entries, now);
             Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
         } catch (err) {
             if (disposed) return;
@@ -243,7 +242,7 @@ module.exports = plugin.defineWindow((ctx) => {
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
             if (disposed) return;
-            applyQuota(session.id, res.entries, res.text, System.Now());
+            applyQuota(session.id, res.entries, System.Now());
         } catch (err) {
             if (disposed) return;
             if (!showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
@@ -608,7 +607,7 @@ module.exports = plugin.defineWindow((ctx) => {
         { on: (type, handler) => { const conn = Server.OnEvent(type).Connect((e) => handler(e)); return () => { if (conn && typeof conn.Disconnect === "function") conn.Disconnect(); }; } },
         {
             onSettingsChanged: (event) => { if (!disposed) { state.settingsError = ""; commitSnapshot(event); fire(); } },
-            onQuotaUpdated: (p) => { if (!disposed) applyQuota(state.quotaSessionId, p.entries, p.text, p.updatedAt); },
+            onQuotaUpdated: (p) => { if (!disposed) applyQuota(state.quotaSessionId, p.entries, p.updatedAt); },
             onStateChanged: (nextBlock) => {
                 if (disposed) return;
                 const notice = applyBlock(nextBlock)?.notice;
@@ -629,7 +628,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (!targetsRouted && !(resetId !== "" && resetId === state.quotaSessionId)) return;
                 const cleared = applyBlockEvent({ kind: "session_reset" });
                 state.quotaEntries = [];
-                state.quotaText = "";
                 state.quotaUpdatedAt = 0;
                 state.quotaLoading = false;
                 fire();

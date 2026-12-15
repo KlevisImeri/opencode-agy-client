@@ -6,7 +6,7 @@ import { scrubSecrets } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
-export const PLUGIN_VERSION = "0.7.1";
+export const PLUGIN_VERSION = "0.8.0";
 const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
@@ -401,7 +401,7 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
-export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
+const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
 export interface PersistedHistoryWindow { readonly checkpoints: readonly HistoryCheckpoint[]; readonly prefixCount: number; readonly prefixDigest: string; readonly prefixMessages: number; }
 
 function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Array<{ index: number; hash: string }> {
@@ -490,7 +490,7 @@ export function decideHistorySync(
   return deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart)) ? { kind: "changed" } : { kind: "catch-up", deltaStart };
 }
 
-export interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: number; readonly history: readonly HistoryCheckpoint[]; }
+interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: number; readonly history: readonly HistoryCheckpoint[]; }
 
 export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly HistoryCheckpoint[], options?: { readonly includeFinalUserGroup?: boolean }): SafeSyncBoundary | undefined {
   if (!Array.isArray(saved) || saved.length === 0) return undefined;

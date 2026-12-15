@@ -29,10 +29,10 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 
 ```sh
 # npm
-opencode plugin add opencode-agy-client@0.7.1
+opencode plugin add opencode-agy-client@0.8.0
 
 # or GitHub
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.7.1
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.8.0
 ```
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
@@ -41,7 +41,7 @@ opencode plugin add github:bukanpeneliti/opencode-agy-client#0.7.1
 
 ![Antigravity Client (ACP) models in OpenCode Settings](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/models.png)
 
-To load from a local checkout, add `"./plugins/opencode-agy-client"` to `"plugins"` in `opencode.jsonc`.
+To load from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` to `"plugins"` in `opencode.jsonc`.
 
 <details>
 <summary>Copy-paste prompt: let your OpenCode agent install and verify the plugin</summary>
@@ -133,7 +133,7 @@ Code Mode runs batched read-only scripts in a sandboxed worker and returns compa
 Two separate allowlists control which OpenCode MCP servers an `agy` session can reach:
 
 - **Code Mode MCP Access** (`codeMode.mcpAllow`): Exposes OpenCode MCP servers inside the read-only Code Mode sandbox (tools that modify files or state are filtered out automatically). Empty by default.
-- **ACP MCP Forwarding** (`mcpForward.allow`): Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. Empty by default.
+- **ACP MCP Forwarding** (`mcpForward.allow`): Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. Empty by default. OAuth remote MCP servers are excluded from ACP MCP Forwarding.
 
 Use the exact MCP server names from your OpenCode config. Leave out servers already configured in `agy` (`agy mcp list`) to avoid duplicate server processes and extra prompt tokens.
 
@@ -197,13 +197,16 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | **Fallback authentication method** | cached login | Fallback ACP auth method when no OpenCode connection is set: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
 | **Code Mode bridge** | on | Enables the read-only Code Mode sandbox. |
 | **Code Mode MCP Access** | none | OpenCode MCP server names exposed read-only inside Code Mode. |
+| **Code Mode: Denied MCP servers** | none | OpenCode MCP servers excluded from Code Mode proxying. |
+| **Enable MCP forwarding** | on | Enables forwarding of allowlisted OpenCode MCP servers to ACP sessions. |
 | **ACP MCP Forwarding** | none | OpenCode MCP servers passed directly to Antigravity's built-in tool loop. |
+| **MCP Forward: Denied servers** | none | OpenCode MCP servers excluded from ACP forwarding. |
 | **Skills bridge** | on | Enables `opencode-skill`. |
 | **Worktrees bridge** | on | Enables `opencode-worktree`. |
-| **TUI command palette commands** | on | Shows Antigravity command-palette commands. |
+| **TUI command palette actions** | on | Shows Antigravity command-palette commands. |
 | **TUI quota badge** | Auto | Footer quota badge mode: Auto (hides when `opencode-quota` is active), On, or Off. |
-| **TUI sidebar panel** | on | Shows the sidebar quota and alert panel. |
-| **Desktop command palette commands** | on | Shows Antigravity command-palette commands in OpenCode Desktop. |
+| **TUI sidebar quota panel** | on | Shows the sidebar quota and alert panel. |
+| **Desktop command palette actions** | on | Shows Antigravity command-palette commands in OpenCode Desktop. |
 | **Desktop quota pill** | on | Shows the composer quota pill in OpenCode Desktop. |
 | **Automatic update checks** | on | Runs 24-hour background update checks in TUI and Desktop GUI. |
 | **Enable local quota bridge** | on | Serves the HTTP quota bridge on localhost (`127.0.0.1`) at `/quota`. |
@@ -287,7 +290,7 @@ Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` for ACP or `1.5.22+` for JSON quota output.
 - **Unknown authentication method warning**: Use `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
 - **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off the **Code Mode bridge** toggle in Antigravity Settings.
-- **Quota port collision (`(fallback port)` in `/agy-status verbose`)**: Change **Quota Bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
+- **Quota port collision (`(auto port fallback)` in `/agy-status verbose`)**: Change **Quota Bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
 - **Subagent model access errors**: Configure a non-`agy-client` model included in your OpenCode provider plan.
 
 </details>
@@ -305,7 +308,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 ## Update and uninstall
 
 - **Update**: Run `opencode plugin update`.
-- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.7.1`).
+- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.8.0`).
 - **Disable**: Prefix the plugin entry in `plugins` with `-`.
 - **Remove the Rune plugin**: Run `npm run install:rune -- --uninstall`.
 

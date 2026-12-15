@@ -4,7 +4,6 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
 import {
   AGY_COMMAND_DESCRIPTORS,
-  AUTH_METHOD_OPTIONS,
   AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   UPDATE_CHECK_INTERVAL_MS,
@@ -13,12 +12,9 @@ import {
   buildMcpServerPickerItems,
   buildSettingsMenuRows,
   createQuotaSequenceGuard,
-  cycleAuthMethod,
-  cycleQuotaIndicator,
   SESSION_RESET_TOAST_MESSAGE,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
-  filterSettingsMenuItems,
   findAgyPluginInstall,
   formatBlockTransitionNotice,
   formatDialogCloseTitle,
@@ -40,7 +36,6 @@ import {
   hasOpencodeQuotaPlugin,
   isBlockActive,
   isSettingsCommandReachable,
-  moveSelectableIndex,
   nextBlockAlertState,
   parseBlockState,
   parseQuotaUpdatedEventData,
@@ -827,33 +822,12 @@ describe("TUI settings helpers", () => {
     });
   });
 
-  test("cycles quotaIndicator and authMethod forward and backward with readable labels", () => {
-    expect(cycleQuotaIndicator("auto", 1)).toBe(true);
-    expect(cycleQuotaIndicator(true, 1)).toBe(false);
-    expect(cycleQuotaIndicator(false, 1)).toBe("auto");
-    expect(cycleQuotaIndicator("auto", -1)).toBe(false);
-
+  test("formats quotaIndicator and authMethod labels", () => {
     expect(formatQuotaIndicatorLabel("auto")).toBe("Auto");
     expect(formatQuotaIndicatorLabel(true)).toBe("On");
     expect(formatQuotaIndicatorLabel(false)).toBe("Off");
     expect(formatBooleanLabel(true)).toBe("On");
     expect(formatBooleanLabel(false)).toBe("Off");
-
-    let method = AUTH_METHOD_OPTIONS[0]!;
-    const visited: string[] = [method];
-    for (let i = 0; i < AUTH_METHOD_OPTIONS.length; i += 1) {
-      method = cycleAuthMethod(method, 1);
-      visited.push(method);
-    }
-    expect(visited).toEqual([
-      "",
-      "oauth-personal",
-      "oauth-business",
-      "gemini-api-key",
-      "agent-platform",
-      "",
-    ]);
-    expect(cycleAuthMethod("", -1)).toBe("agent-platform");
     expect(formatAuthMethodLabel("")).toBe("Auto (default)");
     expect(formatAuthMethodLabel("oauth-personal")).toBe("oauth-personal");
   });
@@ -1096,7 +1070,7 @@ describe("TUI settings helpers", () => {
     disposeOn();
   });
 
-  test("buildSettingsMenuRows and moveSelectableIndex expose all settings and skip section headers", () => {
+  test("buildSettingsMenuRows exposes all settings and marks overrides and read-only rows", () => {
     const snapWithoutOverride = makeSettingsSnapshot();
     expect(hasAnySettingsOverride(snapWithoutOverride.overrides)).toBe(false);
     const rows = buildSettingsMenuRows(snapWithoutOverride);
@@ -1124,15 +1098,6 @@ describe("TUI settings helpers", () => {
     expect(rowIds).toContain("mcpForward.allow");
     expect(rowIds).toContain("mcpForward.deny");
     expect(rowIds).toContain("reset.all");
-
-    // First item is a section header, so moving forward from -1 lands on index 1
-    const first = moveSelectableIndex(rows, -1, 1);
-    expect(first).toBe(1);
-    expect(rows[first]!.kind).toBe("row");
-
-    // Moving down across a section boundary skips section headers
-    const fourth = moveSelectableIndex(rows, first, 3);
-    expect(rows[fourth]!.kind).toBe("row");
 
     // When a stored token override exists, clear row is shown and overrides flag is true
     const snapWithTokenOverride = makeSettingsSnapshot({
@@ -1166,37 +1131,6 @@ describe("TUI settings helpers", () => {
       }),
     ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
     expect(envPortRow).toMatchObject({ value: "47922 (read-only)", disabled: true });
-  });
-
-  test("filterSettingsMenuItems narrows rows by id, label, value, or description and keeps matching sections", () => {
-    const rows = buildSettingsMenuRows(makeSettingsSnapshot());
-
-    expect(filterSettingsMenuItems(rows, "")).toBe(rows);
-    expect(filterSettingsMenuItems(rows, "   ")).toBe(rows);
-
-    const tokenFiltered = filterSettingsMenuItems(rows, "TOKEN");
-    const tokenRows = tokenFiltered.filter((item) => item.kind === "row");
-    expect(tokenRows.map((item) => (item.kind === "row" ? item.id : ""))).toEqual([
-      "quotaBridge.token",
-    ]);
-    expect(tokenFiltered[0]?.kind).toBe("section");
-    expect(tokenFiltered).toHaveLength(2);
-
-    // Descriptions participate, so "opencode-quota" matches the quota bridge rows only.
-    const bridgeFiltered = filterSettingsMenuItems(rows, "opencode-quota");
-    const bridgeRowIds = bridgeFiltered.filter((item) => item.kind === "row").map((item) => (item.kind === "row" ? item.id : ""));
-    expect(bridgeRowIds).toContain("quotaBridge.enabled");
-    expect(bridgeRowIds).not.toContain("skills");
-
-    // A section heading survives only once, directly above its first matching row.
-    const mcpFiltered = filterSettingsMenuItems(rows, "mcpForward");
-    const sectionTitles = mcpFiltered.filter((item) => item.kind === "section").map((item) => item.title);
-    expect(sectionTitles).toEqual(["MCP Servers"]);
-    expect(mcpFiltered.filter((item) => item.kind === "section")).toHaveLength(1);
-    expect(mcpFiltered[0]?.kind).toBe("section");
-
-    expect(filterSettingsMenuItems(rows, "no-such-setting")).toEqual([]);
-    expect(filterSettingsMenuItems([], "token")).toEqual([]);
   });
 
   test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {

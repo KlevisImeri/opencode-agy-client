@@ -555,8 +555,6 @@ function scheduleAutoUpdateCheck(check, options) {
   timer.unref?.();
   return () => clearTimeout(timer);
 }
-var QUOTA_INDICATOR_OPTIONS = ["auto", true, false];
-var AUTH_METHOD_OPTIONS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"];
 var SETTINGS_ERROR_CODES2 = /* @__PURE__ */ new Set([
   "token_env_locked",
   "invalid_token",
@@ -604,9 +602,6 @@ function parseSettingsChangedEvent(raw) {
   const payload = unwrapData(raw, "effective"), snapshot = payload ? parseSettingsSnapshot(payload) : undefined;
   return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: strArr2(payload.changedKeys) } : undefined;
 }
-var cycleIn = (arr, current, dir) => arr[(Math.max(0, arr.indexOf(current)) + dir + arr.length) % arr.length];
-var cycleQuotaIndicator = (cur, dir = 1) => cycleIn(QUOTA_INDICATOR_OPTIONS, cur, dir);
-var cycleAuthMethod = (cur, dir = 1) => cycleIn(AUTH_METHOD_OPTIONS, cur, dir);
 var formatQuotaIndicatorLabel = (v) => v === "auto" ? "Auto" : v ? "On" : "Off";
 var formatAuthMethodLabel = (v) => v === "" ? "Auto (default)" : v;
 function buildMcpServerRowEntries(availableServers, allow, deny, scope) {
@@ -742,8 +737,7 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     overridden: (o) => o.tui?.quotaIndicator !== undefined,
     patch: (next) => ({ tui: { quotaIndicator: next } }),
     patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
-    formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator),
-    cycle: (e, dir) => ({ tui: { quotaIndicator: cycleQuotaIndicator(e.tui.quotaIndicator, dir) } })
+    formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator)
   },
   sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
   sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette actions", "Command palette actions", "Register Antigravity commands in the TUI command palette.", "antigravity agy tui commands palette", { tuiDesc: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable." }),
@@ -767,8 +761,7 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     overridden: (o) => o.authMethod !== undefined,
     patch: (next) => ({ authMethod: next }),
     patchSelect: (v) => ({ authMethod: v }),
-    formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod),
-    cycle: (e, dir) => ({ authMethod: cycleAuthMethod(e.authMethod, dir) })
+    formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod)
   },
   sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "Enable MCP forwarding", "MCP forwarding to ACP", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp", { tuiDesc: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions." }),
   sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Enable local quota bridge", "Quota HTTP bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { tuiDesc: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).", toastMessage: (next) => next ? "Local quota bridge enabled." : "Local quota bridge disabled." })

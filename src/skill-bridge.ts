@@ -50,7 +50,7 @@ export interface ResolvedOpenCodeSkill {
   readonly content?: string;
 }
 
-export type OpenCodeSkillApi = Pick<Plugin.Context["skill"], "list">;
+type OpenCodeSkillApi = Pick<Plugin.Context["skill"], "list">;
 type OpenCodeSkillPermissionApi = Pick<Plugin.Context["permission"], "assert">;
 
 export const isOpenCodeSkillToolName = (name: string): boolean =>
@@ -155,7 +155,6 @@ function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill
 
 const readSmallUtf8 = (p: string) => { const r = readValidatedUtf8File(p); return "content" in r ? r.content : undefined; };
 const stripFrontmatter = (t: string) => t.replace(/\r\n/g, "\n").trim().replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isSensitiveCompanion = (rel: string) => isSensitiveRelativePath(rel, { blockGitDir: true, blockColonSegments: true });
 
 function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: string): boolean {

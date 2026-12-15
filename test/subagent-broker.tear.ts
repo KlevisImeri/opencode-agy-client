@@ -55,6 +55,10 @@ interface BrokerApp {
   nextRpcId: number;
   readonly store: Map<string, unknown>;
   readonly sessions: Map<string, any>;
+  readonly removedChildIDs: Set<string>;
+  readonly persistedBeforeDisposeChildIDs: Set<string>;
+  removedPersistedChildID: string | null;
+  removedSettledChildID: string | null;
   readonly knownChildren: string[];
   readonly driftedChildren: Set<string>;
   readonly agentDriftedChildren: Set<string>;
@@ -87,6 +91,8 @@ interface BrokerSnapshot {
   readonly capabilitiesSize: number;
   readonly orphanChildRun: boolean;
   readonly knownChildrenCount: number;
+  readonly removedPersistedChildID: string | null;
+  readonly removedSettledChildID: string | null;
 }
 
 type Action =
@@ -106,7 +112,8 @@ type Action =
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer" }
-  | { readonly op: "dispose" };
+  | { readonly op: "dispose" }
+  | { readonly op: "reloadAfterDispose" };
 
 type Reply =
   | { readonly op: "runNew"; readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }
@@ -143,7 +150,8 @@ type Reply =
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer" }
-  | { readonly op: "dispose" };
+  | { readonly op: "dispose" }
+  | { readonly op: "reloadAfterDispose"; readonly restoredCount: number };
 
 function yieldTick(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
@@ -220,6 +228,25 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     };
   };
 
+  const runChildPrompt = async (sessionID: string): Promise<void> => {
+    const child = app.sessions.get(sessionID) as ChildState | undefined;
+    if (!child) throw new Error(`session ${sessionID} not found`);
+    if (app.seededResumeChildIDs.has(sessionID)) app.promptedSeededChildIDs.add(sessionID);
+    if (child.model.providerID === "agy-client") {
+      app.driftedChildPrompted = true;
+    }
+    child.inFlightPrompts += 1;
+    app.maxConcurrentPromptsPerChild = Math.max(app.maxConcurrentPromptsPerChild, child.inFlightPrompts);
+    if (child.inFlightPrompts > 1) app.concurrentPromptChildID = sessionID;
+    await yieldTick();
+    await yieldTick();
+    if (child.outcome !== "interrupted") {
+      child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] });
+    }
+    child.inFlightPrompts -= 1;
+    flushWaiters(child);
+  };
+
   return {
     storage: {
       async get(key: string): Promise<unknown> {
@@ -269,22 +296,10 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         };
       },
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
-        const child = app.sessions.get(sessionID) as ChildState | undefined;
-        if (!child) throw new Error(`session ${sessionID} not found`);
-        if (app.seededResumeChildIDs.has(sessionID)) app.promptedSeededChildIDs.add(sessionID);
-        if (child.model.providerID === "agy-client") {
-          app.driftedChildPrompted = true;
-        }
-        child.inFlightPrompts += 1;
-        app.maxConcurrentPromptsPerChild = Math.max(app.maxConcurrentPromptsPerChild, child.inFlightPrompts);
-        if (child.inFlightPrompts > 1) app.concurrentPromptChildID = sessionID;
-        await yieldTick();
-        await yieldTick();
-        if (child.outcome !== "interrupted") {
-          child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "ok" }] });
-        }
-        child.inFlightPrompts -= 1;
-        flushWaiters(child);
+        await runChildPrompt(sessionID);
+      },
+      async synthetic({ sessionID }: { readonly sessionID: string }): Promise<void> {
+        await runChildPrompt(sessionID);
       },
       async wait({ sessionID }: { readonly sessionID: string }): Promise<void> {
         const child = app.sessions.get(sessionID) as ChildState | undefined;
@@ -308,7 +323,14 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         await yieldTick();
       },
       async remove({ sessionID }: { readonly sessionID: string }): Promise<void> {
+        app.removedChildIDs.add(sessionID);
         const child = app.sessions.get(sessionID) as ChildState | undefined;
+        if (app.persistedBeforeDisposeChildIDs.has(sessionID)) {
+          app.removedPersistedChildID ??= sessionID;
+        }
+        if (child && (child.inFlightPrompts === 0 || child.waiters.length === 0)) {
+          app.removedSettledChildID ??= sessionID;
+        }
         app.sessions.delete(sessionID);
         if (child) flushWaiters(child);
         await yieldTick();
@@ -387,6 +409,10 @@ function createBrokerApp(): BrokerApp {
     nextRpcId: 0,
     store: new Map(),
     sessions: new Map(),
+    removedChildIDs: new Set(),
+    persistedBeforeDisposeChildIDs: new Set(),
+    removedPersistedChildID: null,
+    removedSettledChildID: null,
     knownChildren: [],
     driftedChildren: new Set(),
     agentDriftedChildren: new Set(),
@@ -630,8 +656,53 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "probeRestrictedServer" };
     }
 
+    if (action.op === "reloadAfterDispose") {
+      let restoredCount = 0;
+      try {
+        for (const childSessionID of app.persistedBeforeDisposeChildIDs) {
+          if (!app.sessions.has(childSessionID)) app.removedPersistedChildID ??= childSessionID;
+        }
+        app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
+        app.disposed = false;
+        await app.broker.hydrateReloadCancelledChildren();
+        await app.broker.start();
+        app.cap = await app.broker.issueCapability("p1", process.cwd(), "build");
+        await app.broker.restoreInterruptedRuns();
+        for (const childSessionID of app.persistedBeforeDisposeChildIDs) {
+          if (!app.sessions.has(childSessionID)) app.removedPersistedChildID ??= childSessionID;
+        }
+        restoredCount = [...app.persistedBeforeDisposeChildIDs].filter((childSessionID) => app.sessions.has(childSessionID)).length;
+        app.persistedBeforeDisposeChildIDs.clear();
+      } catch (error) {
+        if (!app.disposed) throw error;
+      }
+      return { op: "reloadAfterDispose", restoredCount };
+    }
+
     app.disposed = true;
     await app.broker.dispose();
+    const storageKey = (app.broker as any).interruptedRunsStorageKey() as string;
+    const record = app.store.get(storageKey) as { runs?: unknown[] } | undefined;
+    const runs = Array.isArray(record?.runs) ? record.runs : [];
+    for (const item of runs) {
+      if (!item || typeof item !== "object") continue;
+      const run = item as any;
+      const childSessionID = run.childSessionID;
+      if (typeof childSessionID !== "string" || !childSessionID) continue;
+      const child = app.sessions.get(childSessionID) as ChildState | undefined;
+      const drifted =
+        child !== undefined &&
+        (child.parentID !== run.parentSessionID ||
+          child.agent !== run.agent ||
+          !run.model ||
+          child.model.providerID !== run.model.providerID ||
+          child.model.id !== run.model.id);
+      if (drifted) continue;
+      app.persistedBeforeDisposeChildIDs.add(childSessionID);
+      if (!app.sessions.has(childSessionID) || app.removedChildIDs.has(childSessionID)) {
+        app.removedPersistedChildID ??= childSessionID;
+      }
+    }
     return { op: "dispose" };
   },
   observe(app): BrokerSnapshot {
@@ -650,6 +721,8 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
     }
     return {
       disposed: app.disposed,
+      removedPersistedChildID: app.removedPersistedChildID,
+      removedSettledChildID: app.removedSettledChildID,
       hooksRegistered: app.hooksRegistered,
       maxConcurrentPromptsPerChild: app.maxConcurrentPromptsPerChild,
       concurrentPromptChildID: app.concurrentPromptChildID,
@@ -702,6 +775,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "toggleAgentListFault" }, 2));
     options.push(choice({ op: "probeRestrictedServer" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
+    if (snap.disposed) options.push(choice({ op: "reloadAfterDispose" }, 3));
     return options;
   },
   async act(w, action) {
@@ -759,6 +833,13 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
         `shell guard mismatches: ${reply.mismatches.join("; ")}`,
       );
     }
+    if (sent.action.op === "reloadAfterDispose" && reply.op === "reloadAfterDispose") {
+      assert(
+        Number.isInteger(reply.restoredCount) && reply.restoredCount >= 0,
+        "reload-after-dispose-restores-persisted-children",
+        `unexpected restored child count on reload: ${reply.restoredCount}`,
+      );
+    }
   },
   check(w) {
     const snap = w.snapshots.broker;
@@ -811,6 +892,16 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       !snap.restrictedGotServer,
       "restricted-agent-never-gets-subagent-server",
       "buildMcpServer returned an MCP server for restricted primary agent (or during ctx.agent.list() failure)",
+    );
+    assert(
+      snap.removedPersistedChildID === null,
+      "persisted-children-survive-dispose",
+      `persisted interrupted child session was removed or missing: ${snap.removedPersistedChildID}`,
+    );
+    assert(
+      snap.removedSettledChildID === null,
+      "settled-child-never-removed",
+      `session.remove was called for a settled child session: ${snap.removedSettledChildID}`,
     );
   },
 });

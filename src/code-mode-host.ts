@@ -22,7 +22,7 @@ import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 4, MAX_SEARCH_RESULTS = 50;
-export const BUILTIN_NAMESPACE = "builtin";
+const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
 const ALLOWED_MODEL_TYPES = new Set(["chat", "image", "video", "decision"]);
@@ -52,8 +52,8 @@ interface OpenCodeMcpToolMatch {
   readonly handlers: ReadonlyMap<string, RegisteredOpenCodeTool>;
 }
 interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
-export interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
-export interface CodeModeExecutionRecord {
+interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
+interface CodeModeExecutionRecord {
   readonly sessionID: string; readonly startedAt: number; readonly finishedAt: number; readonly ok: boolean; readonly durationMs: number;
   readonly toolCalls: readonly CodeModeToolCallRecord[]; readonly error?: string;
 }

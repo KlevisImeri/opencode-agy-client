@@ -116,7 +116,7 @@ if (existsSync(runeManifestPath)) {
     rel: "src/rune/plugin.toml",
     version: manifestVersion,
     count: manifestVersion === newVersion ? 0 : 1,
-    text: text.replace(`version = "${manifestVersion}"`, `version = "${newVersion}"`),
+    text: text.replace(/^(version[ \t]*=[ \t]*")([^"]*)(")/m, `$1${newVersion}$3`),
   };
 }
 

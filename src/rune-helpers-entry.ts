@@ -11,7 +11,6 @@ export {
   countSettingsOverrides,
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
-  formatBlockTransitionNotice,
   formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,
@@ -38,34 +37,13 @@ export {
   formatQuotaBridgePortDescription as describeQuotaBridgePort,
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
-export { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
-
 import { buildComposerPillView as buildGuiComposerPillView, type GuiComposerPillInput } from "./gui-helpers.js";
-import { AGY_RPC_EVENT_TYPES } from "./rpc-events.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, findAgyPluginInstall, formatUpdateAvailableMessage, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput } from "./tui-helpers.js";
-
-export const STATE_CHANGED_EVENT = AGY_RPC_EVENT_TYPES.stateChanged;
-export const SESSION_RESET_EVENT = AGY_RPC_EVENT_TYPES.sessionReset;
-
-export function findAgyPluginInfo(plugins: unknown) {
-  const install = findAgyPluginInstall(plugins);
-  if (install.kind !== "package") return install;
-  return {
-    kind: "package" as const,
-    target: install.target,
-    ...(install.version !== undefined ? { version: install.version } : {}),
-    outdated: install.outdated,
-    ...(install.updating ? { updating: true as const } : {}),
-  };
-}
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput } from "./tui-helpers.js";
 
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
     ? validateQuotaBridgeTokenInput(raw)
     : { ok: false as const, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
-
-export const formatUpdateAvailableHintMessage = (version?: string): string =>
-  `${formatUpdateAvailableMessage(version)} Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.`;
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;

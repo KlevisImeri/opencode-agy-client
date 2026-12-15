@@ -23,13 +23,13 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 
 1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
 2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`). This also restores an empty `## Unreleased` heading above the new release section in `CHANGELOG.md`.
-3. Run tests and the full gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), plus `npm run typecheck:gui`, `npm run build:gui`, and `bun build src/tui.tsx --no-bundle --target=bun` whenever UI, RPC, or shared helper files changed, then `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
+3. Run tests and the full gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), plus `npm run typecheck:gui`, `npm run build:gui`, `npm run build:rune`, `bun test test/rune-plugin.test.ts`, and `bun build src/tui.tsx --no-bundle --target=bun` whenever UI, RPC, or shared helper files changed, then `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
    - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules`. When it is missing, the gate warns and skips the typecheck, so install devDependencies before running the gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
    - `/agy-status verbose` shows the `agy` binary, auth, Code Mode worker, and quota bridge lines.
    - The prompted-session `/agy-quota` delivers the quota table.
    - One normal read prompt succeeds.
-   - `AgyRpc` `status` and `quota` calls return data. When testing TUI or Desktop GUI changes, also check the optional `./tui` commands, settings dialog, sidebar panel, and footer quota badge, and the `./gui-experimental` Desktop settings page, commands, and composer quota pill.
+   - `AgyRpc` `status` and `quota` calls return data. When testing TUI or Desktop GUI changes, also check the optional `./tui` commands, settings dialog, sidebar panel, and footer quota badge, and the `./gui-experimental` Desktop settings page, commands, and composer quota pill, and the Rune Desktop GUI (`src/rune/`) `Antigravity` settings page, commands, quota pill, and status and quota dialogs.
 5. Commit the release changes.
 6. Trigger the release by either path:
    - (a) Create an annotated tag: `git tag -a X.Y.Z -m "opencode-agy-client X.Y.Z"`, then push the tag from the maintainer terminal: `git push origin X.Y.Z`. Note: direct `git push origin <tag>` from the agent shell was rejected by shell configuration policy in this environment on 2026-12-07, so push the tag from your own terminal.
@@ -53,7 +53,7 @@ Each `## X.Y.Z` release body uses the OpenCode split-area format.
 - Detailed sections: name exact commands, options, or slugs; group related commits or PRs with trailing links; keep external contributor thanks (`Thanks @handle.`) in the detailed sections.
 - Extraction: run `node scripts/extract-release-notes.mjs X.Y.Z --out <notes>` so the GitHub Release body starts at the first `###` section and excludes the `## X.Y.Z` heading line.
 
-## Manual fallback (trusted publishing not yet configured)
+## Manual fallback (short-lived token staging)
 
 Trusted publishing is also stage-only now; this fallback differs only in credential source (a short-lived token stages instead of OIDC). The approval step is the same.
 

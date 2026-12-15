@@ -328,66 +328,6 @@ describe("Rune helper units", () => {
     expect(helpers.isBlockActive({ kind: "cooldown" }, NOW)).toBe(true);
   });
 
-  test("AGY_RPC_EVENT_TYPES matches the server RPC event names", () => {
-    expect(helpers.AGY_RPC_EVENT_TYPES).toEqual({
-      quotaUpdated: "rpc.agy-client.quota_updated",
-      stateChanged: "rpc.agy-client.state_changed",
-      sessionReset: "rpc.agy-client.session_reset",
-      settingsChanged: "rpc.agy-client.settings_changed",
-    });
-    expect(helpers.AGY_RPC_EVENT_TYPES.stateChanged).toBe(helpers.STATE_CHANGED_EVENT);
-    expect(helpers.AGY_RPC_EVENT_TYPES.sessionReset).toBe(helpers.SESSION_RESET_EVENT);
-  });
-
-  test("findAgyPluginInfo unwraps { location, data } plugin list responses", () => {
-    const entry = { id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } };
-    expect(helpers.findAgyPluginInfo({ location: { directory: "C:\\ws" }, data: [entry] })).toEqual({
-      kind: "package",
-      target: "opencode-agy-client",
-      outdated: false,
-    });
-    expect(helpers.findAgyPluginInfo({ data: { location: { directory: "C:\\ws" }, data: [entry] } })).toEqual({
-      kind: "package",
-      target: "opencode-agy-client",
-      outdated: false,
-    });
-    expect(helpers.findAgyPluginInfo([entry])).toEqual({ kind: "package", target: "opencode-agy-client", outdated: false });
-    expect(helpers.findAgyPluginInfo(undefined)).toEqual({ kind: "not_found" });
-  });
-
-  test("formatBlockTransitionNotice reports only real block start and clear transitions", () => {
-    expect(helpers.formatBlockTransitionNotice({ kind: "none" }, { kind: "none" }, NOW)).toBeUndefined();
-    expect(helpers.formatBlockTransitionNotice(undefined, { kind: "none" }, NOW)).toBeUndefined();
-    expect(
-      helpers.formatBlockTransitionNotice({ kind: "cooldown", untilMs: NOW + 1 }, { kind: "cooldown", untilMs: NOW + 5000 }, NOW),
-    ).toBeUndefined();
-    expect(helpers.formatBlockTransitionNotice({ kind: "none" }, { kind: "cooldown", untilMs: NOW + 45000 }, NOW)).toEqual({
-      transition: "blocked",
-      title: "Antigravity paused",
-      message: "Antigravity quota is paused for a cooldown.",
-    });
-    expect(helpers.formatBlockTransitionNotice({ kind: "none" }, { kind: "tos_disabled" }, NOW)).toEqual({
-      transition: "blocked",
-      title: "Antigravity paused",
-      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
-    });
-    expect(helpers.formatBlockTransitionNotice({ kind: "cooldown", untilMs: NOW + 45000 }, { kind: "none" }, NOW)).toEqual({
-      transition: "unblocked",
-      title: "Antigravity resumed",
-      message: "Antigravity quota requests are running again.",
-    });
-    expect(helpers.formatBlockTransitionNotice({ kind: "cooldown", untilMs: NOW - 1 }, { kind: "none" }, NOW)).toBeUndefined();
-  });
-
-  test("formatUpdateAvailableHintMessage adds the install command hint", () => {
-    expect(helpers.formatUpdateAvailableHintMessage("1.2.3")).toBe(
-      "An update is available for opencode-agy-client (current: 1.2.3). Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
-    );
-    expect(helpers.formatUpdateAvailableHintMessage(undefined)).toBe(
-      "An update is available for opencode-agy-client. Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.",
-    );
-  });
-
   test("buildComposerPillView renders healthy and low quota buckets", () => {
     const actions = {
       showStatus() {},

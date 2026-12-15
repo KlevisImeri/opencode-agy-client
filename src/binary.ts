@@ -223,7 +223,7 @@ export function isVersionAtLeast(raw: string | undefined, min: readonly [number,
   return Boolean(p && (p[0] > min[0] || (p[0] === min[0] && (p[1] > min[1] || (p[1] === min[1] && p[2] >= min[2])))));
 }
 
-export const stripRemainingSuffix = (value: string): string => value.replace(/\s+Remaining$/i, "");
+const stripRemainingSuffix = (value: string): string => value.replace(/\s+Remaining$/i, "");
 export const shortenQuotaGroup = (group: string, fallback = ""): string =>
   /gemini/i.test(group) ? "Gemini" : /claude|gpt/i.test(group) ? "Claude/GPT" : group.trim() || fallback;
 export const normalizeQuotaWindow = (window: string): string => {

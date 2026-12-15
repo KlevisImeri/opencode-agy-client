@@ -2,9 +2,54 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-15
+
+### Highlights
+
+- **Antigravity Settings UI and Storage Cutover**: Moves saved settings into durable `ctx.storage` with `AgyRpc` settings methods and events, adds `quotaBridge.port`, and adds native Desktop and TUI settings UIs. ([`c10f332`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c10f332), [`6fa2220`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6fa2220), [`a61fc8b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a61fc8b), [`c198fd7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c198fd7))
+- **OpenCode Rune Desktop GUI Plugin**: Adds the Rune Desktop plugin in `src/rune/` with an always-on `Antigravity` settings page, quota pill, six commands, dialogs, and local install and build scripts. ([`e6000bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e6000bf), [`f71ff4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f71ff4e), [`e6e50ce`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e6e50ce))
+- **Code Mode Tools, Remote MCP Proxy, and Telemetry**: Upgrades `read`, `glob`, `grep`, and adds read-only `fetch`, new `tools.opencode.*` discovery tools, remote and OAuth MCP proxying through `ctx.tool.list()`, ranked `search()`, and inner-call diagnostics. ([`60bce6a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60bce6a), [`73a73b7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/73a73b7))
+- **Client-Side 24-Hour Plugin Update Checks**: Adds automatic 24-hour npm update checks with manual check and automatic-update commands and settings across TUI, Desktop, and Rune UIs. ([`f91cc0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f91cc0a))
+- **Bridge Auto-Continue, Todo Mapping, and Hardening**: Auto-continues blocked and corrected permission denials, re-injects instructions after compaction, maps ACP steps to `todowrite`, adds tool-boundary checkpoints, and trips the server breaker on `agy usage` 403/429. ([`f4a44ec`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f4a44ec), [`7fb3770`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7fb3770), [`2e5e400`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e5e400), [`2be9f8a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2be9f8a))
+
 ### Upgrade notes
 
-- **`opencode.json(c)` plugin `options` are imported once and then ignored.** On startup, an existing `options` block is copied into Antigravity Settings (`ctx.storage`) and a migration marker is written, so later startups never re-import or overwrite saved settings. Remove the `options` block from `opencode.json(c)` after the first startup; stale options are reported in `/agy-status` and in the Settings notice. The quota bridge port is now configurable as **Quota Bridge port** in Antigravity Settings (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`, which takes precedence and locks the field read-only).
+- **`opencode.json(c)` plugin `options` are imported once and then ignored.** On startup, an existing `options` block is copied into Antigravity Settings (`ctx.storage`) and a migration marker is written, so later startups never re-import or overwrite saved settings. Remove the `options` block from `opencode.json(c)` after the first startup; stale options are reported in `/agy-status` and in the Settings notice. The quota bridge port is now configurable as **Quota Bridge port** in Antigravity Settings (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`, which takes precedence and locks the field read-only). ([`c198fd7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c198fd7))
+
+### Provider
+
+#### Improvements
+
+- Persisted runtime settings in `ctx.storage` with `ctx.storage > defaults` precedence, added `AgyRpc` `getSettings`, `updateSettings`, and `resetSettings` methods plus `settings_changed` events, and added `quotaBridge.port` with environment precedence and validation. ([`c10f332`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c10f332), [`c198fd7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c198fd7))
+- Added the native Electron `Antigravity` `SettingsPage` with an inline SVG icon and live `AgyRpc` settings sync, the interactive TUI `Antigravity: Settings` dialog, Markdown status dialog rendering, validation feedback, reset confirmation, and block and session-reset notices. ([`a61fc8b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a61fc8b), [`6fa2220`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6fa2220), [`ecc7321`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ecc7321), [`fe1b0e5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fe1b0e5), [`d2680fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d2680fd))
+- Added the OpenCode Rune Desktop GUI plugin under `src/rune/` (`plugin.toml`, `init.js`, icon, and generated `helpers.js`), with `npm run build:rune`, `npm run install:rune [-- --link | --uninstall]`, and automatic Rune plugin linking in `scripts/sync-live.mjs`. ([`e6000bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e6000bf), [`f71ff4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f71ff4e), [`e6e50ce`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e6e50ce), [`677fd84`](https://github.com/bukanpeneliti/opencode-agy-client/commit/677fd84))
+- Added client-side 24-hour plugin update checks for npm installs with automatic check scheduling, manual check and automatic-update toggle commands, and UI settings across TUI, Desktop, and Rune. ([`f91cc0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f91cc0a))
+- Added permission-denial auto-continuation for policy and corrected rejections, re-injected OpenCode instructions after native compaction clears tracked instruction state, and mapped ACP `steps` updates to OpenCode `todowrite` when the tool is enabled. ([`f4a44ec`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f4a44ec), [`7fb3770`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7fb3770))
+- Added tool-boundary history checkpointing, `ProviderRefresh.switched` instant-cache and active-connection guards, per-turn context passed via `providerOptions`, and preserved `toolError` and `toolAborted` flags across context hooks and handoffs. ([`2e5e400`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e5e400), [`0d4952d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0d4952d), [`46e86d4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/46e86d4), [`8de350c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8de350c))
+- Consolidated shared RPC, settings, and UI helpers across TUI, Desktop, and Rune entrypoints, removed dead shims and duplicate code, and replaced jargon in user-facing copy with plain language. ([`d3afc87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d3afc87), [`d3e6e39`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d3e6e39), [`01823d2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/01823d2))
+
+#### Bug fixes
+
+- Tripped the server cooldown and ToS breaker when `agy usage` fails with 403 or 429. ([`2be9f8a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2be9f8a))
+- Bounded `buildUsage` totals to the active context used value so context-usage reporting matches the current window. ([`6bd0275`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6bd0275))
+- Preserved the ACP session when an interrupted turn contains only completed tool calls, avoiding an unnecessary reset or handoff. ([`c84d302`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c84d302))
+- Closed audited cooldown, fork, history, quota, UI, and MCP invariant gaps across the server bridge, quota fetcher, UI helpers, and MCP transport and capability validation. ([`e0d3e8c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e0d3e8c), [`222a7fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/222a7fd), [`a894818`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a894818))
+- Fixed the TUI Settings filter clear key, dialog root wipe, and stale keymap layer, decoupled Electron block toasts from the quota pill with fallbacks, and retried transient unavailable Rune RPC calls on reconnect without duplicate toasts. ([`4a0da5c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4a0da5c), [`4262037`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4262037), [`3367ca9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3367ca9))
+
+### Code Mode
+
+#### Improvements
+
+- Upgraded built-in worker tools: `read` supports `lineNumbers`, `glob` supports `sortBy: "mtime"` full scans, `grep` supports streaming and `multiline` matching with `skippedFiles` counts, and read-only global `fetch(url, init?)` supports GET and HEAD with SSRF-safe target resolution. ([`60bce6a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60bce6a))
+- Added host-side `tools.opencode` discovery tools `model_default`, `vcs`, `references`, `skills` (hiding `autoinvoke: false`), and `agents`, plus remote and OAuth MCP proxying through `ctx.tool.list()` with the `StdioMcpProxyClient` fallback. ([`60bce6a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60bce6a))
+- Added field-weighted `search()` ranking with `offset` pagination, live and recent inner-call telemetry exposed through `getDiagnostics()` and diagnostics `completedCalls`, and the `"code mode"` display title for Code Mode tool calls. ([`60bce6a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60bce6a), [`73a73b7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/73a73b7))
+
+### Subagents
+
+#### Bug fixes
+
+- Added expected and observed agent names plus recovery hints to `AGENT_DRIFT` and not-allowed subagent errors. ([`33c96af`](https://github.com/bukanpeneliti/opencode-agy-client/commit/33c96af))
+- Preserved subagent child sessions during plugin-reload disposal and settled cancellations so interrupted background subagents restore and wake the parent session reliably, and cleared reload-cancellation suppression once restored runs succeed.
 
 ## 0.7.1 - 2026-12-12
 

@@ -24,8 +24,8 @@ const BUILTIN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   grep_search: "grep", find_by_name: "glob", list_dir: "glob", edit_file: "edit", replace_file_content: "edit",
   multi_replace_file_content: "edit", write_file: "write", write_to_file: "write", search_web: "websearch",
   read_url_content: "webfetch", ask_question: QUESTION_TOOL_DISPLAY_NAME, update_steps: "steps", exit_plan_mode: "plan handoff",
-  "mcp_opencode-subagent_run": "subagent", "mcp_opencode-delegate_run": "subagent",
-  "mcp_opencode-subagent_cancel": "subagent cancel", "mcp_opencode-delegate_cancel": "subagent cancel",
+  "mcp_opencode-subagent_run": "subagent",
+  "mcp_opencode-subagent_cancel": "subagent cancel",
   "mcp_opencode-skill_load": "skill", "mcp_opencode-skill_list": "skill list",
   "mcp_opencode-worktree_worktree_list": "worktree list", "mcp_opencode-worktree_worktree_create": "worktree create",
   "mcp_opencode-worktree_worktree_remove": "worktree remove", "mcp_opencode-worktree_session_move": "session move",
@@ -46,10 +46,10 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   return toWords(trimmed) || "tool";
 }
 
-export type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
 export interface NormalizedStep { readonly title: string; readonly status: NormalizedStepStatus; }
-export type NormalizedTodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
-export interface NormalizedTodo { readonly content: string; readonly status: NormalizedTodoStatus; }
+type NormalizedTodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+interface NormalizedTodo { readonly content: string; readonly status: NormalizedTodoStatus; }
 
 const STEP_ALIASES: Record<string, NormalizedStepStatus> = {
   done: "done", completed: "done", complete: "done", in_progress: "in_progress", "in-progress": "in_progress",

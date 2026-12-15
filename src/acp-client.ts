@@ -360,7 +360,7 @@ export class AcpProcess {
     const res = await this.request("initialize", {
       protocolVersion: 2,
       clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
-      clientInfo: { name: "opencode-agy-client", version: "0.7.1" },
+      clientInfo: { name: "opencode-agy-client", version: "0.8.0" },
     }, 15_000);
     if (res?.agentCapabilities && typeof res.agentCapabilities === "object") this._agentCapabilities = res.agentCapabilities;
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;

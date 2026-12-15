@@ -796,7 +796,7 @@ export class SubagentBroker {
       run.childSettled = run.succeeded = true;
       status = "completed";
     } catch (error) {
-      if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
+      if (run.childSessionID && !run.childSettled) await this.settleChild(run, { removeIfUnsettled: run.abortCode !== "DISPOSED" }).catch(() => {});
       const code = error instanceof SubagentFailure ? error.code : run.abortCode ?? "SUBAGENT_FAILED";
       if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED"].includes(code)) status = "cancelled";
     } finally {
@@ -1006,14 +1006,18 @@ export class SubagentBroker {
     if (!childID || run.childSettled) return;
     if (run.settlePromise) return run.settlePromise;
     run.settlePromise = (async () => {
+      const removeIfUnsettled = options?.removeIfUnsettled ?? run.abortCode !== "DISPOSED";
       await this.rejectPendingPermissions(childID, "Parent subagent run cancelled", undefined, 500);
       await this.withTimeout(Promise.resolve(this.ctx.session.interrupt({ sessionID: childID })), CHILD_INTERRUPT_MS).catch(() => {});
-      await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
-      if (options?.removeIfUnsettled !== false) {
+      const waitOutcome = await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
+      const settled = waitOutcome === true;
+      if (!settled && removeIfUnsettled) {
         await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
       }
       run.childSettled = true;
-    })();
+    })().finally(() => {
+      run.settlePromise = undefined;
+    });
     await run.settlePromise;
   }
 
@@ -1021,7 +1025,9 @@ export class SubagentBroker {
     this.runs.delete(run.runID);
     const parentSet = this.parentRuns.get(run.parentSessionID);
     if (parentSet) { parentSet.delete(run.runID); if (parentSet.size === 0) this.parentRuns.delete(run.parentSessionID); }
-    if (run.childSessionID && this.childRuns.get(run.childSessionID) === run) this.childRuns.delete(run.childSessionID);
+    if (run.childSessionID && run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
+    const claimedChildID = run.childSessionID ?? run.continueSessionID;
+    if (claimedChildID && this.childRuns.get(claimedChildID) === run) this.childRuns.delete(claimedChildID);
   }
 
   private async withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {

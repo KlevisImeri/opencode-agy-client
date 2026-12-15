@@ -43,13 +43,10 @@ var __export = (target, all) => {
 var exports_rune_helpers_entry = {};
 __export(exports_rune_helpers_entry, {
   AGY_COMMAND_DESCRIPTORS: () => AGY_COMMAND_DESCRIPTORS,
-  AGY_RPC_EVENT_TYPES: () => AGY_RPC_EVENT_TYPES,
   AGY_SETTINGS_CONTROL_ROWS: () => AGY_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS: () => AUTO_UPDATE_DELAY_MS,
   MCP_ACCESS_SELECT_OPTIONS: () => MCP_ACCESS_SELECT_OPTIONS,
   QUOTA_REFRESH_INTERVAL_MS: () => QUOTA_REFRESH_INTERVAL_MS,
-  SESSION_RESET_EVENT: () => SESSION_RESET_EVENT,
-  STATE_CHANGED_EVENT: () => STATE_CHANGED_EVENT,
   UPDATE_CHECK_INTERVAL_MS: () => UPDATE_CHECK_INTERVAL_MS,
   applyMcpServerMode: () => applyMcpServerMode,
   buildComposerPillView: () => buildComposerPillView2,
@@ -59,13 +56,10 @@ __export(exports_rune_helpers_entry, {
   describeQuotaBridgeToken: () => formatQuotaBridgeTokenDescription,
   extractPluginList: () => extractPluginList,
   extractRpcError: () => extractBlockStateFromRpcError,
-  findAgyPluginInfo: () => findAgyPluginInfo,
-  formatBlockTransitionNotice: () => formatBlockTransitionNotice,
   formatLocalInstallMessage: () => formatLocalInstallMessage,
   formatQuotaDialogMessage: () => formatQuotaDialogMessage,
   formatRpcError: () => formatRpcError,
   formatSettingsError: () => formatSettingsError,
-  formatUpdateAvailableHintMessage: () => formatUpdateAvailableHintMessage,
   formatUpdateAvailableMessage: () => formatUpdateAvailableMessage,
   isBlockActive: () => isBlockActive,
   isRecord: () => isRecord,
@@ -443,8 +437,6 @@ function scheduleAutoUpdateCheck(check, options) {
   timer.unref?.();
   return () => clearTimeout(timer);
 }
-var QUOTA_INDICATOR_OPTIONS = ["auto", true, false];
-var AUTH_METHOD_OPTIONS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"];
 var SETTINGS_ERROR_CODES = /* @__PURE__ */ new Set([
   "token_env_locked",
   "invalid_token",
@@ -492,9 +484,6 @@ function parseSettingsChangedEvent(raw) {
   const payload = unwrapData(raw, "effective"), snapshot = payload ? parseSettingsSnapshot(payload) : undefined;
   return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: strArr(payload.changedKeys) } : undefined;
 }
-var cycleIn = (arr, current, dir) => arr[(Math.max(0, arr.indexOf(current)) + dir + arr.length) % arr.length];
-var cycleQuotaIndicator = (cur, dir = 1) => cycleIn(QUOTA_INDICATOR_OPTIONS, cur, dir);
-var cycleAuthMethod = (cur, dir = 1) => cycleIn(AUTH_METHOD_OPTIONS, cur, dir);
 var formatQuotaIndicatorLabel = (v) => v === "auto" ? "Auto" : v ? "On" : "Off";
 var formatAuthMethodLabel = (v) => v === "" ? "Auto (default)" : v;
 function buildMcpServerRowEntries(availableServers, allow, deny, scope) {
@@ -630,8 +619,7 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     overridden: (o) => o.tui?.quotaIndicator !== undefined,
     patch: (next) => ({ tui: { quotaIndicator: next } }),
     patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
-    formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator),
-    cycle: (e, dir) => ({ tui: { quotaIndicator: cycleQuotaIndicator(e.tui.quotaIndicator, dir) } })
+    formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator)
   },
   sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
   sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette actions", "Command palette actions", "Register Antigravity commands in the TUI command palette.", "antigravity agy tui commands palette", { tuiDesc: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable." }),
@@ -655,8 +643,7 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     overridden: (o) => o.authMethod !== undefined,
     patch: (next) => ({ authMethod: next }),
     patchSelect: (v) => ({ authMethod: v }),
-    formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod),
-    cycle: (e, dir) => ({ authMethod: cycleAuthMethod(e.authMethod, dir) })
+    formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod)
   },
   sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "Enable MCP forwarding", "MCP forwarding to ACP", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp", { tuiDesc: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions." }),
   sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Enable local quota bridge", "Quota HTTP bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { tuiDesc: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).", toastMessage: (next) => next ? "Local quota bridge enabled." : "Local quota bridge disabled." })
@@ -771,22 +758,7 @@ function formatQuotaBridgePortDescription(portInfo) {
   return st === "stored" ? `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.` : "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
 }
 // src/rune-helpers-entry.ts
-var STATE_CHANGED_EVENT = AGY_RPC_EVENT_TYPES.stateChanged;
-var SESSION_RESET_EVENT = AGY_RPC_EVENT_TYPES.sessionReset;
-function findAgyPluginInfo(plugins) {
-  const install = findAgyPluginInstall(plugins);
-  if (install.kind !== "package")
-    return install;
-  return {
-    kind: "package",
-    target: install.target,
-    ...install.version !== undefined ? { version: install.version } : {},
-    outdated: install.outdated,
-    ...install.updating ? { updating: true } : {}
-  };
-}
 var validateQuotaBridgeToken = (raw) => typeof raw === "string" ? validateQuotaBridgeTokenInput(raw) : { ok: false, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
-var formatUpdateAvailableHintMessage = (version) => `${formatUpdateAvailableMessage(version)} Run Antigravity: Check for updates, or open Settings > Antigravity, to install it.`;
 function unwrapRpcPayload(method, response) {
   const fallbackType = `rpc.${method}`;
   if (!isRecord(response))

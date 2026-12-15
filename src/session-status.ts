@@ -1,8 +1,8 @@
 import { scrubSecrets, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { formatCooldownDuration, type QuotaBucket, type QuotaErrorKind } from "./prompt-guard.js";
 
-export type BridgeAuthSource = "connection" | "option" | "environment" | "cached-login";
-export type StatusCooldownBucket = "global" | QuotaBucket;
+type BridgeAuthSource = "connection" | "option" | "environment" | "cached-login";
+type StatusCooldownBucket = "global" | QuotaBucket;
 export interface AgyStatusFormatOptions { readonly verbose?: boolean; }
 type BridgeEntry<T = {}> = { readonly state: "disabled" } | { readonly state: "unavailable"; readonly warning: string } | ({ readonly state: "enabled" } & T);
 

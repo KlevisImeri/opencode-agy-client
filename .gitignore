@@ -6,3 +6,4 @@ dist/
 !.env.example
 *.log
 .tear-failures/
+release-notes.md

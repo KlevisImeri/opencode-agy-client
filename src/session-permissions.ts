@@ -18,7 +18,7 @@ export const isCodeModeToolName = (name: string): boolean =>
     canonicalizePluginMcpToolName(name),
   );
 
-export type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
+type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
 
 const WORKTREE_KIND_SUFFIXES: ReadonlyArray<readonly [string, WorktreeToolKind]> = [
   [`_${WORKTREE_TOOL_SESSION_MOVE}`, "session_move"],

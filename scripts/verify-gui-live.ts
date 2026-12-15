@@ -165,7 +165,6 @@ class LiveEventStream {
   private readonly listeners = new Map<string, Set<(event: any) => void>>();
   private readonly countsByType = new Map<string, number>();
   private readonly lastByType = new Map<string, any>();
-  private readonly eventLog: any[] = [];
   private readonly abortController = new AbortController();
   private loop: Promise<void> | undefined;
   connected = false;
@@ -195,10 +194,6 @@ class LiveEventStream {
 
   receivedTypes(): string[] {
     return [...this.countsByType.keys()].sort();
-  }
-
-  recentEvents(limit = 40): any[] {
-    return this.eventLog.slice(-limit).map((event) => ({ type: event?.type, data: event?.data }));
   }
 
   on(type: string, handler: (event: any) => void): () => void {
@@ -241,8 +236,6 @@ class LiveEventStream {
     if (type === "server.connected") this.connected = true;
     this.countsByType.set(type, this.count(type) + 1);
     this.lastByType.set(type, parsed);
-    this.eventLog.push(parsed);
-    if (this.eventLog.length > 1000) this.eventLog.splice(0, this.eventLog.length - 1000);
     const handlers = this.listeners.get(type);
     if (!handlers) return;
     for (const handler of [...handlers]) {

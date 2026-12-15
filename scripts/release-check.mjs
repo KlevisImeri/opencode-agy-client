@@ -128,7 +128,7 @@ if (typeof pkg.version === "string" && VERSION_RE.test(pkg.version) && !pkg.vers
 }
 
 if (pkg.private === true) {
-  fail('package.json "private" is not true (private packages cannot be published)');
+  fail('package.json "private" must not be true (private packages cannot be published)');
 } else {
   pass('package.json "private" is not true');
 }
@@ -143,6 +143,28 @@ if (pkg.exports && pkg.exports["."] === "./src/index.ts") {
   pass('package.json exports["."] === "./src/index.ts"');
 } else {
   fail('package.json exports["."] === "./src/index.ts"');
+}
+
+const exportEntries =
+  pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.entries(pkg.exports) : [];
+const exportProblems = [];
+if (exportEntries.length === 0) {
+  exportProblems.push("package.json exports must be a non-empty object");
+} else {
+  for (const [key, value] of exportEntries) {
+    if (typeof value !== "string" || !value.startsWith("./src/")) {
+      exportProblems.push(`exports[${JSON.stringify(key)}] must be a relative ./src/... path (got ${JSON.stringify(value)})`);
+      continue;
+    }
+    if (!existsSync(join(repoRoot, value))) {
+      exportProblems.push(`exports[${JSON.stringify(key)}] target does not exist on disk: ${value}`);
+    }
+  }
+}
+if (exportProblems.length === 0) {
+  pass(`package.json exports targets are relative ./src/... paths that exist (${exportEntries.length} entries)`);
+} else {
+  fail(`package.json exports targets are relative ./src/... paths that exist (${exportProblems.join("; ")})`);
 }
 
 if (typeof pkg.license === "string" && pkg.license.trim() !== "") {
@@ -195,6 +217,23 @@ if (foundList.length === 1 && foundList[0] === pkgVersion) {
 }
 for (const s of sites) {
   console.log(`  site ${s}`);
+}
+
+const readmePath = join(repoRoot, "README.md");
+if (!existsSync(readmePath)) {
+  fail("version sync: README.md exists for opencode-agy-client@x.y.z scan");
+} else {
+  const readmeText = readFileSync(readmePath, "utf8");
+  const readmeMatches = [...readmeText.matchAll(/opencode-agy-client@(\d+\.\d+\.\d+)/g)];
+  const readmeVersions = [...new Set(readmeMatches.map((m) => m[1]))].sort();
+  const mismatched = readmeVersions.filter((v) => v !== pkgVersion);
+  if (readmeMatches.length > 0 && mismatched.length === 0) {
+    pass(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (${readmeMatches.length} occurrence(s))`);
+  } else if (readmeMatches.length === 0) {
+    fail(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (found none)`);
+  } else {
+    fail(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (found {${readmeVersions.join(", ")}})`);
+  }
 }
 
 // --- 2b. Rune plugin manifest and Psychoscript sources ------------------------------
@@ -374,6 +413,21 @@ if (skipPack) {
           fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
         }
         const actual = new Set(packedFiles);
+        const exportsTargets = (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.values(pkg.exports) : [])
+          .filter((value) => typeof value === "string")
+          .map((value) => value.replace(/^\.\//, ""));
+        const missingExportsExpected = exportsTargets.filter((target) => !expected.has(target));
+        const missingExportsActual = exportsTargets.filter((target) => !actual.has(target));
+        if (exportsTargets.length === 0) {
+          fail("npm pack expected and actual files include every package.json exports target (no exports targets)");
+        } else if (missingExportsExpected.length === 0 && missingExportsActual.length === 0) {
+          pass(`npm pack expected and actual files include every package.json exports target (${exportsTargets.length} targets)`);
+        } else {
+          const details = [];
+          if (missingExportsExpected.length) details.push(`expected missing: ${missingExportsExpected.join(", ")}`);
+          if (missingExportsActual.length) details.push(`packed missing: ${missingExportsActual.join(", ")}`);
+          fail(`npm pack expected and actual files include every package.json exports target (${details.join("; ")})`);
+        }
         const missing = [...expected].filter((f) => !actual.has(f)).sort();
         const extra = [...actual].filter((f) => !expected.has(f)).sort();
         if (missing.length === 0) {

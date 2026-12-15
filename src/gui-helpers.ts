@@ -4,14 +4,12 @@
 
 import type { OpenCodeClient, RpcCallOptions } from "@opencode/client/promise";
 import type { ComposerPillRow, ComposerPillTone, ComposerPillView, IconName, SettingEntry, UiSelectOption } from "@opencode/plugin/gui";
-import { type AgyAuthMethodSetting, type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
+import { type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
   AGY_COMMAND_DESCRIPTORS,
   AGY_SETTINGS_CONTROL_ROWS,
-  AUTH_METHOD_SELECT_OPTIONS as SHARED_AUTH_METHOD_OPTIONS,
   AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
-  TUI_QUOTA_INDICATOR_SELECT_OPTIONS as SHARED_QUOTA_INDICATOR_OPTIONS,
   buildMcpServerRowEntries,
   formatBadgeReset,
   formatCompactCooldown,
@@ -35,7 +33,7 @@ import {
 } from "./tui-helpers.js";
 
 export { AGY_COMMAND_DESCRIPTORS, AGY_SETTINGS_CONTROL_ROWS, AUTO_UPDATE_COMMAND_TITLES, parseQuotaResponse, parseStatusResponse, quotaIndicatorToSelectValue, selectValueToQuotaIndicator };
-export type { AgyCommandDescriptor, AgyCommandSection, AgySettingsControlSpec, TuiQuotaIndicatorSelectValue } from "./tui-helpers.js";
+export type { AgySettingsControlSpec } from "./tui-helpers.js";
 
 export const GUI_PROVIDER_ID = "agy-client";
 type GuiServerDataLike = RpcEventStreamSource & ServerConnectedSource;
@@ -172,8 +170,6 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
 export const AGY_SETTINGS_PAGE_ID = "antigravity" as const;
 export type McpServerAccessMode = "default" | "allow" | "deny";
 
-export const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: readonly UiSelectOption<"auto" | "true" | "false">[] = SHARED_QUOTA_INDICATOR_OPTIONS;
-export const AUTH_METHOD_SELECT_OPTIONS: readonly UiSelectOption<AgyAuthMethodSetting>[] = SHARED_AUTH_METHOD_OPTIONS;
 export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessMode>[] = [
   { value: "default", label: "Default" },
   { value: "allow", label: "Allow" },
@@ -201,7 +197,7 @@ export function resolveGuiSettingsServerConnection(session: GuiSessionLike | und
   return undefined;
 }
 
-export function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
+function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
   const parts: string[] = [server.type, server.status];
   if (server.disabled === true) parts.push("disabled in config");
   if (scope === "codeMode") {

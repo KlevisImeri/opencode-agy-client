@@ -2,7 +2,7 @@ import type { AcpElicitationRequestParams, AcpPermissionRequestParams } from "./
 import { scrubSecrets } from "./binary.js";
 
 export interface ResolvedQuestionItem { readonly question: string; readonly answers: readonly string[]; }
-export interface FoldedOtherMeta { readonly otherKey: string; readonly optionValues: ReadonlySet<string>; readonly multi: boolean; }
+interface FoldedOtherMeta { readonly otherKey: string; readonly optionValues: ReadonlySet<string>; readonly multi: boolean; }
 
 const FORM_ALLOWED_STRING_FORMATS = new Set(["email", "uri", "date", "date-time"]);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
