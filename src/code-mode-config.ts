@@ -6,10 +6,12 @@ import { isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 export const CODE_MODE_SERVER_NAME = "code";
 export const CODE_MODE_TOOL_NAME = "execute";
+export const CODE_MODE_CANCEL_TOOL_NAME = "cancel";
 export const CODE_MODE_TIMEOUT_MS = 120_000;
+export const CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS = 170_000;
+export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const CODE_MODE_MAX_TOOL_CALLS = 64;
 const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
 
 interface AcpStdioMcpServer {

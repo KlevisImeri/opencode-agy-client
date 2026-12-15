@@ -31,7 +31,7 @@ import {
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
 import {
   PARENT_TRAVERSAL_RE, PERMISSION_CONTINUE_PREFIX, buildPermissionContinuationPrompt, buildPermissionStopNotice,
-  classifyPermissionAssertError, deriveSafeShellSavePattern, isCodeModeToolName, isUnsafeWorkspacePath,
+  canonicalizePluginMcpToolName, classifyPermissionAssertError, deriveSafeShellSavePattern, isCodeModeToolName, isUnsafeWorkspacePath,
   resolvePermissionDirectory, resolveWorktreeToolKind, type RecordedPermissionDenial,
 } from "./session-permissions.js";
 import {
@@ -686,7 +686,7 @@ export class AgySessionBridge {
   private ensureCodeModeHost(): CodeModeHost {
     return (this.codeModeHost ??= new CodeModeHost(
       this.defaultCwd, this.bridgeOptions.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
-      { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission, tool: this.ctx.tool, vcs: this.ctx.vcs, reference: this.ctx.reference, skill: this.ctx.skill, agent: this.ctx.agent },
+      { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission, tool: this.ctx.tool, vcs: this.ctx.vcs, reference: this.ctx.reference, skill: this.ctx.skill, agent: this.ctx.agent, session: this.ctx.session },
       (sid) => this.sessions.get(sid)?.agent,
     ));
   }
@@ -1465,7 +1465,7 @@ export class AgySessionBridge {
     const rawTool = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown"), rawKind = String(params.toolCall?.kind ?? "").toLowerCase();
     const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawTool, params.toolCall?.rawInput);
     const inputObj = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput) ? (effectiveInput as Record<string, unknown>) : undefined;
-    const codeMode = isCodeModeToolName(effectiveName), skillTool = isOpenCodeSkillToolName(effectiveName);
+    const codeMode = isCodeModeToolName(effectiveName) || /^(?:antigravity\.)?(?:mcp_)?code_cancel$/i.test(canonicalizePluginMcpToolName(effectiveName)), skillTool = isOpenCodeSkillToolName(effectiveName);
     const wtTool = isOpenCodeWorktreeToolName(effectiveName) ? resolveWorktreeToolKind(effectiveName) : undefined;
     const wtAction: Record<string, string> = { remove: "edit", list: "read", create: "antigravity.opencode_worktree", session_move: "antigravity.opencode_session_move" };
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };

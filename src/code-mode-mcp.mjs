@@ -14,7 +14,6 @@ const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 1_000;
 const MAX_GLOB_SCAN = 20_000;
 const MAX_GREP_MATCHES = 1_000;
-const MAX_MCP_SEARCH_CALLS = 32;
 const MAX_RECORDED_CALLS = 64;
 const FORBIDDEN_FETCH_HEADERS = new Set(["host", "authorization", "proxy-authorization", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te"]);
 const FETCH_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -27,6 +26,7 @@ const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownToo
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
 const readEnvNumber = (name, fallback, min, max) => { const value = Number(process.env[name]); return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback; };
+const readOptionalPositiveIntEnv = (name, max) => { const raw = process.env[name]; if (raw === undefined || !/^\s*\d+\s*$/.test(raw)) return undefined; const value = Number(raw); return Number.isFinite(value) && value > 0 ? Math.min(max, Math.floor(value)) : undefined; };
 const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 const boundedNumber = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
@@ -589,7 +589,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const root = await fs.realpath(options.workspaceRoot);
   const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
   const logs = [], recordedCalls = [];
-  let logBytes = 0, logsTruncated = false, toolCalls = 0, searchCalls = 0, nextCallId = 0;
+  let logBytes = 0, logsTruncated = false, toolCalls = 0, nextCallId = 0;
 
   const capSummaryObject = (obj, maxChars = 200) => {
     const json = JSON.stringify(obj) ?? "{}";
@@ -668,15 +668,14 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     const shaped = input ?? {};
     const tracked = beginCall(callToolName(name, shaped), summarizeCallInput(name, shaped));
     if (inputError) return failPayload(tracked, inputError instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(inputError));
+    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failPayload(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     if (name === "__mcp_search") {
-      if (++searchCalls > MAX_MCP_SEARCH_CALLS) return failPayload(tracked, "ToolCallLimitExceeded", "MCP search limit exceeded (" + MAX_MCP_SEARCH_CALLS + ")");
       try {
         const value = await hostBridge.search(input);
         endCall(tracked, "completed");
         return JSON.stringify({ ok: true, value });
       } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
     }
-    if (++toolCalls > limits.maxToolCalls) return failPayload(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     try {
       const value = name === "__mcp_call" ? await hostBridge.call(input)
         : name === "read" ? await readTool(input, root, limits)
@@ -685,7 +684,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
         : name === "webfetch" ? await webfetchTool(input, limits)
         : (() => { throw new Error("Unknown tool: " + name); })();
       const payload = JSON.stringify({ ok: true, value });
-      if (Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes) return failPayload(tracked, "Truncated", "Tool result exceeds the " + limits.maxOutputBytes + "-byte output limit");
+      if (Buffer.byteLength(payload, "utf8") > limits.maxFileBytes) return failPayload(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
       endCall(tracked, "completed");
       return payload;
     } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
@@ -694,7 +693,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const invokeFetch = async (rawUrl, init) => {
     const methodForSummary = isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined;
     const tracked = beginCall("fetch", compactSummary({ url: summaryString(rawUrl), method: methodForSummary }));
-    if (++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     try {
       const value = await fetchTool(rawUrl, init, limits);
       endCall(tracked, "completed");
@@ -759,8 +758,8 @@ function startCodeModeWorker() {
   const workspaceRoot = process.env.OPENCODE_AGY_CLIENT_WORKSPACE_ROOT;
   if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) { process.stderr.write("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n"); process.exit(1); }
   const limits = {
-    workspaceRoot, timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 120_000), maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
-    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024), maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
+    workspaceRoot, timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 900_000), maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
+    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024), maxToolCalls: readOptionalPositiveIntEnv("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 1_000),
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
@@ -803,7 +802,7 @@ function startCodeModeWorker() {
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
       let toolEventCount = 0;
-      const maxToolEvents = (limits.maxToolCalls + MAX_MCP_SEARCH_CALLS) * 2 + 16;
+      const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
       void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge, onToolEvent).then(
         ({ output, toolCalls }) => writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0)),

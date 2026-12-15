@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
-  CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_MAX_TOOL_CALLS, CODE_MODE_SERVER_NAME,
+  CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
+  CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, normalizeCodeModeOptions, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinary, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
@@ -21,7 +22,7 @@ import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
-const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 4, MAX_SEARCH_RESULTS = 50;
+const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -41,7 +42,7 @@ const SAFE_READ_ONLY_TOOL_WORDS = new Set([
   "health", "help", "docs", "schema", "diff", "log", "history", "tree", "grep", "glob", "ls", "cat", "head", "tail", "reverse",
 ]);
 
-type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission" | "tool" | "vcs" | "reference" | "skill" | "agent">> & { readonly projectID?: string; readonly isWebsearchDisabled?: () => boolean; };
+type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission" | "tool" | "vcs" | "reference" | "skill" | "agent" | "session">> & { readonly projectID?: string; readonly isWebsearchDisabled?: () => boolean; };
 type VcsAction = "get" | "base" | "status" | "branches" | "diff";
 type RegisteredOpenCodeTool = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number];
 interface SessionCapability extends McpSessionCapability { cwd: string; }
@@ -57,6 +58,12 @@ interface CodeModeExecutionRecord {
   readonly sessionID: string; readonly startedAt: number; readonly finishedAt: number; readonly ok: boolean; readonly durationMs: number;
   readonly toolCalls: readonly CodeModeToolCallRecord[]; readonly error?: string;
 }
+interface ActiveCodeModeJob {
+  readonly jobId: string;
+  readonly sessionID: string;
+  cancel: () => void;
+  backgrounded: boolean;
+}
 
 class CodeModeDiagnosticError extends Error {
   constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean, readonly toolCalls?: readonly CodeModeToolCallRecord[]) { super(diagnostic.message); this.name = "CodeModeDiagnosticError"; }
@@ -66,6 +73,13 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.byteLength <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && end < buffer.byteLength && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  return buffer.subarray(0, end).toString("utf8");
+}
 const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
 
 function scrubDeepValue(value: unknown, secrets?: Iterable<string>): unknown {
@@ -373,7 +387,8 @@ export class CodeModeHost {
   private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
-  private activeExecutions = 0; private executionSeq = 0; private mcpCallSeq = 0;
+  private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
+  private activeExecutions = 0; private executionSeq = 0; private jobSeq = 0; private mcpCallSeq = 0;
   private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }>();
@@ -491,10 +506,11 @@ export class CodeModeHost {
   async revokeSession(sessionID: string): Promise<void> {
     this.server.capabilities.delete(sessionID);
     this.rejectWaiters("Code Mode session was revoked", sessionID);
+    const jobs = [...this.activeJobs.values()].filter((job) => job.sessionID === sessionID);
+    for (const job of jobs) job.cancel();
     const workers = this.activeWorkers.get(sessionID);
-    if (!workers) return;
-    this.activeWorkers.delete(sessionID);
-    await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0)));
+    if (workers) { this.activeWorkers.delete(sessionID); await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0))); }
+    if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
   }
 
   private assertSessionCapabilityActive(cap: SessionCapability) { assertCapabilityActive(this.server, cap, () => new Error("Code Mode server has been shut down"), () => new Error("Code Mode session was revoked")); }
@@ -502,8 +518,9 @@ export class CodeModeHost {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down");
+    for (const job of [...this.activeJobs.values()]) job.cancel();
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
-    this.activeWorkers.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.openCodeToolListCache = undefined;
+    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.openCodeToolListCache = undefined;
     for (const lock of this.proxiedConnectLocks.values()) lock.stale = true; this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), serverDispose]).then(() => undefined);
     return this.disposePromise;
@@ -524,9 +541,23 @@ export class CodeModeHost {
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown"); ` +
       "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, text(), json() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
-      `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
-    inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" } }, ["code"]) },
+      `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
+      "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if the script is still running, it continues in the background without stopping and later notifies the session via <background-result kind=\"codemode\">. " +
+      "Pass timeout (positive integer milliseconds, clamped to 1000-170000) to change the foreground wait, or background: true to return a running job immediately. " +
+      "Background jobs can be stopped with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
+    inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
+      code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" },
+      timeout: intProp(1, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS, `Foreground wait in milliseconds before continuing in the background. Defaults to ${CODE_MODE_TIMEOUT_MS} (2 minutes); values are clamped to 1000-${CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS}.`),
+      background: boolProp("Start the script in the background and return a running job ID immediately. Defaults to false."),
+    }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  });
+
+  private buildCancelToolDefinition = () => ({
+    name: CODE_MODE_CANCEL_TOOL_NAME, title: "Cancel Code Mode Job",
+    description: "Cancel an active background Code Mode job belonging to this session. Terminates the job and suppresses its background completion notice.",
+    inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   });
 
   private formatToolResult(payload: unknown, isError = false) {
@@ -607,7 +638,7 @@ export class CodeModeHost {
     }
     const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean } = { promise: undefined as any, signature: sig, stale: false };
     const connectPromise = (async () => {
-      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd);
+      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
       this.proxiedClients.set(target.name, client); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
@@ -963,13 +994,23 @@ export class CodeModeHost {
     return client.callTool(toolName, input.args ?? {}, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs) ?? rem) : rem);
   }
 
-  private acquireExecutionSlot(sessionID: string): Promise<void> {
+  private acquireExecutionSlot(sessionID: string, abortSignal?: AbortSignal): Promise<void> {
     if (this.server.disposed) return Promise.reject(new Error("Code Mode server has been shut down"));
+    if (abortSignal?.aborted) return Promise.reject(new Error("Code Mode execution was cancelled"));
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) { this.activeExecutions += 1; return Promise.resolve(); }
     return new Promise((resolve, reject) => {
-      const entry = { sessionID, resolve: () => { entry.cleanup(); resolve(); }, reject: (err: Error) => { entry.cleanup(); reject(err); }, cleanup: () => clearTimeout(timer) };
-      const timer = setTimeout(() => { const idx = this.executionWaiters.indexOf(entry); if (idx !== -1) this.executionWaiters.splice(idx, 1); reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`)); }, CODE_MODE_TIMEOUT_MS);
-      timer.unref?.(); this.executionWaiters.push(entry);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const entry: { readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; cleanup: () => void } = {
+        sessionID, resolve: () => { entry.cleanup(); resolve(); }, reject: (err: Error) => { entry.cleanup(); reject(err); }, cleanup: () => {},
+      };
+      const removeWaiter = () => { const idx = this.executionWaiters.indexOf(entry); if (idx !== -1) this.executionWaiters.splice(idx, 1); };
+      const onAbort = () => { removeWaiter(); entry.reject(new Error("Code Mode execution was cancelled")); };
+      const cleanup = () => { if (timer) clearTimeout(timer); abortSignal?.removeEventListener("abort", onAbort); };
+      entry.cleanup = cleanup;
+      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`)); }, CODE_MODE_TIMEOUT_MS);
+      timer.unref?.();
+      this.executionWaiters.push(entry);
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -1003,52 +1044,119 @@ export class CodeModeHost {
     }
   }
 
-  private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal): Promise<unknown> {
+  private buildExecutionErrorPayload(error: unknown): Record<string, unknown> {
+    const secrets = this.collectProxiedEnvSecrets();
+    if (!(error instanceof CodeModeDiagnosticError)) return { error: formatError(error, secrets) };
+    const d = error.diagnostic;
+    return { error: formatError(error, secrets), kind: d.kind,
+      ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
+      ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
+      ...(error.toolCalls?.length ? { completedCalls: error.toolCalls.slice(-20) } : {}) };
+  }
+
+  private buildBackgroundResultText(jobId: string, body: string): string {
+    const open = `<background-result kind="codemode" jobId="${jobId}">`;
+    const close = "</background-result>";
+    const full = `${open}\n${body}\n${close}`;
+    if (Buffer.byteLength(full, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) return full;
+    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit]`;
+    const suffix = `${marker}\n${close}`;
+    const budget = Math.max(0, CODE_MODE_MAX_OUTPUT_BYTES - Buffer.byteLength(open + "\n", "utf8") - Buffer.byteLength(suffix, "utf8"));
+    return `${open}\n${truncateUtf8(body, budget)}${suffix}`;
+  }
+
+  private deliverBackgroundResult(cap: SessionCapability, jobId: string, err: Error | undefined, value: unknown): void {
+    const secrets = this.collectProxiedEnvSecrets();
+    const payload = err ? this.buildExecutionErrorPayload(err) : (value ?? null);
+    let body: string;
+    try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable" }); }
+    const text = this.buildBackgroundResultText(jobId, scrubSecrets(body, secrets));
+    const sessionApi = this.openCodeCtx?.session;
+    if (typeof sessionApi?.synthetic !== "function") return;
+    try {
+      void Promise.resolve(sessionApi.synthetic({ sessionID: cap.sessionID as any, text, description: "opencode-agy-client Code Mode background result", delivery: "queue", resume: true })).catch(() => {});
+    } catch {}
+  }
+
+  private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
     if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MB limit");
-    await this.acquireExecutionSlot(cap.sessionID);
+    await this.acquireExecutionSlot(cap.sessionID, abortSignal);
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
-    const mcpServerNames = this.getAllNamespaceNames(), deadlineMs = Date.now() + CODE_MODE_TIMEOUT_MS;
+    const mcpServerNames = this.getAllNamespaceNames(), deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
     const child = spawn(resolveNodeBinary(), [WORKER_PATH], {
       cwd: os.tmpdir(), windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
-      env: buildSanitizedEnv(process.env, { OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd), OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_TIMEOUT_MS),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(CODE_MODE_MAX_TOOL_CALLS) }) as NodeJS.ProcessEnv,
+      env: buildSanitizedEnv(process.env, { OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd), OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_BACKGROUND_TIMEOUT_MS),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES) }) as NodeJS.ProcessEnv,
     });
     child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);
+    const jobId = "cm-" + ++this.jobSeq;
 
-    return new Promise<unknown>((resolve, reject) => {
+    return new Promise<unknown>((resolveCallPromise, rejectCallPromise) => {
       const workerSet = this.activeWorkers.get(cap.sessionID) ?? new Set<ChildProcess>();
       this.activeWorkers.set(cap.sessionID, workerSet); workerSet.add(child);
-      let settled = false, stderrTail = "";
+      const jobAbort = new AbortController();
+      let workerSettled = false, callSettled = false, suppressed = false, stderrTail = "";
+      let foregroundTimer: ReturnType<typeof setTimeout> | undefined, backgroundTimer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort = () => {};
+
+      const job: ActiveCodeModeJob = {
+        jobId, sessionID: cap.sessionID, backgrounded: false,
+        cancel: () => {
+          suppressed = true;
+          if (!workerSettled) finish(new Error(job.backgrounded ? "Code Mode background job was cancelled" : "Code Mode execution was cancelled"));
+        },
+      };
+      this.activeJobs.set(jobId, job);
+
+      const resolveCall = (value: unknown) => { if (callSettled) return; callSettled = true; resolveCallPromise(value); };
+      const rejectCall = (err: Error) => { if (callSettled) return; callSettled = true; rejectCallPromise(err); };
+      const clearTimers = () => {
+        if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
+        if (backgroundTimer) { clearTimeout(backgroundTimer); backgroundTimer = undefined; }
+      };
 
       const finish = (err?: Error, value?: unknown, msgToolCalls?: unknown) => {
-        if (settled) return;
-        settled = true; clearTimeout(timeoutTimer); abortSignal.removeEventListener("abort", onAbort);
+        if (workerSettled) return;
+        workerSettled = true; clearTimers(); abortSignal.removeEventListener("abort", onAbort); jobAbort.abort();
         const set = this.activeWorkers.get(cap.sessionID);
         if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
+        if (this.activeJobs.get(jobId) === job) this.activeJobs.delete(jobId);
         const finishedAt = Date.now(), secrets = this.collectProxiedEnvSecrets(), fallbackCalls = this.sanitizeToolCalls([...executionCalls.values()], secrets);
         const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, secrets) : fallbackCalls, errorText = err ? formatError(err, secrets) : undefined;
         this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
         while (this.recentExecutions.length > 10) this.recentExecutions.shift();
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot(); void this.trackTermination(terminateProcessTree(child, 0));
-        if (err) reject(err); else resolve(value);
+        if (job.backgrounded && !suppressed) {
+          const current = this.server.capabilities.get(cap.sessionID);
+          if (!this.server.disposed && current && current.token === cap.token) this.deliverBackgroundResult(cap, jobId, err, value);
+        }
+        if (err) rejectCall(err); else resolveCall(value);
       };
 
-      const onAbort = () => finish(new Error("Code Mode execution was cancelled"));
+      const handoffToBackground = () => {
+        if (workerSettled || job.backgrounded) return;
+        job.backgrounded = true;
+        if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
+        abortSignal.removeEventListener("abort", onAbort);
+        backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
+        backgroundTimer.unref?.();
+        resolveCall({ status: "running", jobId, elapsedMs: Math.max(0, Date.now() - startedAt), message: `Code Mode script is running in the background (jobId: ${jobId}). You will be notified via <background-result kind="codemode"> when it finishes. Do not poll, sleep, or re-run it.` });
+      };
+
+      onAbort = () => { if (!job.backgrounded) finish(new Error("Code Mode execution was cancelled")); };
       abortSignal.addEventListener("abort", onAbort, { once: true });
-      const timeoutTimer = setTimeout(() => finish(new Error("Code Mode execution timed out after " + CODE_MODE_TIMEOUT_MS + "ms")), CODE_MODE_TIMEOUT_MS);
-      timeoutTimer.unref?.();
-      const writeLine = (payload: unknown) => { if (!settled && child.stdin.writable) { try { child.stdin.write(JSON.stringify(payload) + "\n"); } catch {} } };
+      const writeLine = (payload: unknown) => { if (!workerSettled && child.stdin.writable) { try { child.stdin.write(JSON.stringify(payload) + "\n"); } catch {} } };
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_OUTPUT_BYTES + "-byte output limit" });
-          else if (!settled && child.stdin.writable) child.stdin.write(line + "\n");
+          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_FILE_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
+          else if (!workerSettled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err) }); }
       };
-      const maxLineBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
+      const maxLineBytes = Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024);
       const stdoutParser = createNdjsonLineParser(
         (line) => {
           let msg: any;
@@ -1060,7 +1168,7 @@ export class CodeModeHost {
             const failure = isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
             return finish(failure, undefined, msg.toolCalls);
           }
-          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, abortSignal) : undefined;
+          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal) : undefined;
           if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err) }));
         },
         { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
@@ -1071,6 +1179,11 @@ export class CodeModeHost {
       child.on("exit", (code, signal) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : ""))));
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
       writeLine({ type: "run", code, mcpServerNames });
+      if (options.background) handoffToBackground();
+      else {
+        foregroundTimer = setTimeout(handoffToBackground, options.foregroundTimeoutMs);
+        foregroundTimer.unref?.();
+      }
     });
   }
 
@@ -1079,20 +1192,30 @@ export class CodeModeHost {
     return dispatchMcpRpc({
       serverName: CODE_MODE_SERVER_NAME, message,
       getInstructions: () => buildCodeModeInstructionBlock(proxiedNames, this.getOpenCodeToolNames()),
-      listTools: () => [this.buildToolDefinition(proxiedNames)],
+      listTools: () => [this.buildToolDefinition(proxiedNames), this.buildCancelToolDefinition()],
       callTool: async (toolName, args) => {
+        if (toolName === CODE_MODE_CANCEL_TOOL_NAME) {
+          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          const jobId = nonEmptyStr(args.jobId);
+          if (!jobId) throw new RpcError(-32602, "jobId must be a non-empty string");
+          const job = this.activeJobs.get(jobId);
+          if (!job || job.sessionID !== cap.sessionID) throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+          if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
+          job.cancel();
+          return this.formatToolResult({ jobId, cancelled: true });
+        }
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
         if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
-        try { return this.formatToolResult(await this.runInWorker(cap, args.code, abortSignal)); }
-        catch (error) {
-          if (!(error instanceof CodeModeDiagnosticError)) return this.formatToolResult({ error: formatError(error, this.collectProxiedEnvSecrets()) }, true);
-          const d = error.diagnostic;
-          return this.formatToolResult({ error: formatError(error, this.collectProxiedEnvSecrets()), kind: d.kind,
-            ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
-            ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
-            ...(error.toolCalls?.length ? { completedCalls: error.toolCalls.slice(-20) } : {}) }, true);
+        let foregroundTimeoutMs = CODE_MODE_TIMEOUT_MS;
+        if (args.timeout !== undefined) {
+          if (typeof args.timeout !== "number" || !Number.isInteger(args.timeout) || args.timeout <= 0) throw new RpcError(-32602, "timeout must be a positive integer");
+          foregroundTimeoutMs = Math.min(CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS, Math.max(1_000, args.timeout));
         }
+        if (args.background !== undefined && typeof args.background !== "boolean") throw new RpcError(-32602, "background must be a boolean");
+        const background = args.background === true;
+        try { return this.formatToolResult(await this.runInWorker(cap, args.code, abortSignal, { foregroundTimeoutMs, background })); }
+        catch (error) { return this.formatToolResult(this.buildExecutionErrorPayload(error), true); }
       },
     });
   }

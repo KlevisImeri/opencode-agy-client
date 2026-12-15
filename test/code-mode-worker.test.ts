@@ -453,7 +453,7 @@ function createWorkspaceFixture(): string {
   return root;
 }
 
-function startWorker(root: string): WorkerHandle {
+function startWorker(root: string, envOverrides: Record<string, string> = {}): WorkerHandle {
   const child = spawn(process.execPath, [WORKER_PATH], {
     env: {
       ...process.env,
@@ -461,7 +461,7 @@ function startWorker(root: string): WorkerHandle {
       OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(WORKER_MAX_OUTPUT_BYTES),
       OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "1024",
       OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: "5000",
-      OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: "64",
+      ...envOverrides,
     },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
@@ -547,11 +547,11 @@ function startWorker(root: string): WorkerHandle {
   };
 }
 
-async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>): Promise<void> {
+async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>, envOverrides: Record<string, string> = {}): Promise<void> {
   const root = createWorkspaceFixture();
   let worker: WorkerHandle | undefined;
   try {
-    worker = startWorker(root);
+    worker = startWorker(root, envOverrides);
     await run(worker, root);
   } finally {
     if (worker) {
@@ -741,9 +741,84 @@ describe("code-mode-mcp worker subprocess", () => {
         const exit = await worker.exited;
         expect(exit.timedOut).toBe(false);
         expect(done.ok).toBe(false);
-        const kind = done.diagnostic && done.diagnostic.kind;
-        expect(kind === "Truncated" || /output limit/i.test(String(done.error ?? ""))).toBe(true);
+        expect(done.diagnostic.kind).toBe("Truncated");
+        expect(String(done.error ?? "")).toContain("output limit");
         expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "intermediate tool results above maxOutputBytes but within maxFileBytes succeed when filtered to compact final output",
+    async () => {
+      await withWorkerFixture(
+        async (worker) => {
+          worker.send({
+            type: "run",
+            code: 'const r = await tools.read({ path: "large.txt" }); return { length: r.content.length, truncated: r.truncated };',
+          });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          expect(done.output.result).toEqual({ length: 1507, truncated: false });
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "1024",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "default unlimited tool calls allow more than 256 calls while tool events stay capped at 256",
+    async () => {
+      await withWorkerFixture(
+        async (worker) => {
+          worker.send({
+            type: "run",
+            code: 'let count = 0; for (let i = 0; i < 300; i += 1) { const r = await tools.glob({ pattern: "notes.txt" }); count += r.files.length; } return { count };',
+          });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          expect(done.output.result).toEqual({ count: 300 });
+          expect(done.toolCalls.length).toBe(64);
+          const toolEvents = worker.messages.filter((message) => message.type === "tool_event");
+          expect(toolEvents.length).toBe(256);
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "search allows more than 64 calls with the default unlimited worker settings",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          code: 'let count = 0; for (let i = 0; i < 70; i += 1) { const r = await search({ query: "q" + i }); count += r.hits; } return { count };',
+        });
+        for (let i = 0; i < 70; i += 1) {
+          const searchMessage = await worker.next((message) => message.type === "mcp_search");
+          worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: { hits: 1 } });
+        }
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual({ count: 70 });
+        const searchMessages = worker.messages.filter((message) => message.type === "mcp_search");
+        expect(searchMessages.length).toBe(70);
+        expect(done.toolCalls.length).toBe(64);
       });
     },
     WORKER_TEST_TIMEOUT_MS,
