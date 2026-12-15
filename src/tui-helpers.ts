@@ -208,7 +208,17 @@ function resolveQuotaWindowMs(entry?: QuotaEntryLike): number | undefined {
   return undefined;
 }
 
-export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
+export interface QuotaPaceAssessment {
+  readonly level: QuotaBadgeLevel;
+  readonly mode: "pace" | "static";
+  readonly expectedPct?: number;
+  readonly delta?: number;
+  readonly summary: string;
+  readonly tooltip: string;
+}
+
+export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaPaceAssessment {
+  const label = (entry?.label || entry?.name || "Quota").trim() || "Quota";
   if (entry) {
     const windowMs = resolveQuotaWindowMs(entry);
     const iso = optStr(entry.resetTimeIso);
@@ -216,17 +226,37 @@ export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now
       const resetMs = Date.parse(iso);
       if (Number.isFinite(resetMs)) {
         const remainingMs = resetMs - nowMs;
-        if (remainingMs <= 0) return "ok";
+        if (remainingMs <= 0) {
+          return { level: "ok", mode: "pace", expectedPct: 0, delta: pct, summary: "resetting", tooltip: `${label}: ${pct}% left (window resetting).` };
+        }
         const expectedPct = Math.max(0, Math.min(1, remainingMs / windowMs)) * 100;
         const delta = pct - expectedPct;
-        if ((delta <= -25 && pct < 75) || (pct <= 10 && delta < 0)) return "low";
-        if ((delta <= -10 && pct < 85) || (pct <= 15 && delta < 0)) return "warn";
-        return "ok";
+        const level: QuotaBadgeLevel = (delta <= -25 && pct < 75) || (pct <= 10 && delta < 0) ? "low" : (delta <= -10 && pct < 85) || (pct <= 15 && delta < 0) ? "warn" : "ok";
+        const expRound = Math.round(expectedPct);
+        const deltaRound = Math.round(delta);
+        const signed = deltaRound > 0 ? `+${deltaRound}%` : `${deltaRound}%`;
+        const tag = level === "low" ? "critical" : level === "warn" ? "behind" : deltaRound > 0 ? "ahead" : "on pace";
+        return { level, mode: "pace", expectedPct, delta, summary: `${tag} (${signed} vs ${expRound}% exp)`, tooltip: `${label}: ${pct}% left vs ${expRound}% expected (${signed}, ${tag}).` };
       }
     }
   }
-  return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+  const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+  const tag = level === "low" ? "critical (<=15%)" : level === "warn" ? "low (<=35%)" : "ok";
+  return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (static threshold: ${tag}).` };
 }
+
+export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
+  return describeQuotaPace(pct, entry, nowMs).level;
+}
+
+export const QUOTA_COLOR_LEGEND = [
+  "Pace colors (compared against linear remaining time in each 5h / 7d window):",
+  "  On pace / ahead : near or ahead of linear pace (or >=85% left) -> quote tone",
+  "  Behind          : >=10% behind linear pace (<85% left), or <=15% while behind -> code tone",
+  "  Critical        : >=25% behind linear pace (<75% left), or <=10% while behind -> heading tone",
+  "  Alerts          : active cooldown uses warning; ToS disabled uses danger",
+  "  Fallback        : buckets without a known 5h/7d reset window use static <=35% / <=15% thresholds",
+].join("\n");
 const buildBarCells = (pct: number, cells: number) => {
   const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -284,11 +314,12 @@ export const formatDialogCloseTitle = (title: string): string => title.trim() ? 
 export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fallbackText?: string, nowMs = Date.now()): string {
   const rows = normalizeQuotaEntries(entries).map((item) => {
     const { filled, empty } = buildBarCells(item.pct, 10);
-    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs) };
+    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs), pace: describeQuotaPace(item.pct, item.entry, nowMs).summary };
   });
   if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available.";
   const width = Math.max(...rows.map((r) => r.label.length));
-  return rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}`).join("\n");
+  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}  ·  ${r.pace}`);
+  return `${tableLines.join("\n")}\n\n${QUOTA_COLOR_LEGEND}`;
 }
 
 const truncateAlert = (line: string): string => (line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line);

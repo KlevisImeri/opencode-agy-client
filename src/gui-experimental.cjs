@@ -326,7 +326,8 @@ function resolveQuotaWindowMs(entry) {
     return 7 * 24 * 60 * 60 * 1000;
   return;
 }
-function quotaLevel(pct, entry, nowMs = Date.now()) {
+function describeQuotaPace(pct, entry, nowMs = Date.now()) {
+  const label = (entry?.label || entry?.name || "Quota").trim() || "Quota";
   if (entry) {
     const windowMs = resolveQuotaWindowMs(entry);
     const iso = optStr(entry.resetTimeIso);
@@ -334,20 +335,36 @@ function quotaLevel(pct, entry, nowMs = Date.now()) {
       const resetMs = Date.parse(iso);
       if (Number.isFinite(resetMs)) {
         const remainingMs = resetMs - nowMs;
-        if (remainingMs <= 0)
-          return "ok";
+        if (remainingMs <= 0) {
+          return { level: "ok", mode: "pace", expectedPct: 0, delta: pct, summary: "resetting", tooltip: `${label}: ${pct}% left (window resetting).` };
+        }
         const expectedPct = Math.max(0, Math.min(1, remainingMs / windowMs)) * 100;
         const delta = pct - expectedPct;
-        if (delta <= -25 && pct < 75 || pct <= 10 && delta < 0)
-          return "low";
-        if (delta <= -10 && pct < 85 || pct <= 15 && delta < 0)
-          return "warn";
-        return "ok";
+        const level = delta <= -25 && pct < 75 || pct <= 10 && delta < 0 ? "low" : delta <= -10 && pct < 85 || pct <= 15 && delta < 0 ? "warn" : "ok";
+        const expRound = Math.round(expectedPct);
+        const deltaRound = Math.round(delta);
+        const signed = deltaRound > 0 ? `+${deltaRound}%` : `${deltaRound}%`;
+        const tag = level === "low" ? "critical" : level === "warn" ? "behind" : deltaRound > 0 ? "ahead" : "on pace";
+        return { level, mode: "pace", expectedPct, delta, summary: `${tag} (${signed} vs ${expRound}% exp)`, tooltip: `${label}: ${pct}% left vs ${expRound}% expected (${signed}, ${tag}).` };
       }
     }
   }
-  return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+  const level = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+  const tag = level === "low" ? "critical (<=15%)" : level === "warn" ? "low (<=35%)" : "ok";
+  return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (static threshold: ${tag}).` };
 }
+function quotaLevel(pct, entry, nowMs = Date.now()) {
+  return describeQuotaPace(pct, entry, nowMs).level;
+}
+var QUOTA_COLOR_LEGEND = [
+  "Pace colors (compared against linear remaining time in each 5h / 7d window):",
+  "  On pace / ahead : near or ahead of linear pace (or >=85% left) -> quote tone",
+  "  Behind          : >=10% behind linear pace (<85% left), or <=15% while behind -> code tone",
+  "  Critical        : >=25% behind linear pace (<75% left), or <=10% while behind -> heading tone",
+  "  Alerts          : active cooldown uses warning; ToS disabled uses danger",
+  "  Fallback        : buckets without a known 5h/7d reset window use static <=35% / <=15% thresholds"
+].join(`
+`);
 var buildBarCells = (pct, cells) => {
   const n = Math.max(0, Math.min(cells, Math.round(pct / 100 * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -399,13 +416,16 @@ function formatResetCell(entry, roundedPct, nowMs, prefix = "resets in") {
 function formatQuotaDialogMessage(entries, fallbackText, nowMs = Date.now()) {
   const rows = normalizeQuotaEntries(entries).map((item) => {
     const { filled, empty } = buildBarCells(item.pct, 10);
-    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs) };
+    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs), pace: describeQuotaPace(item.pct, item.entry, nowMs).summary };
   });
   if (rows.length === 0)
     return fallbackText?.trim() || "No Antigravity quota data available.";
   const width = Math.max(...rows.map((r) => r.label.length));
-  return rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}`).join(`
-`);
+  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}  ·  ${r.pace}`);
+  return `${tableLines.join(`
+`)}
+
+${QUOTA_COLOR_LEGEND}`;
 }
 var truncateAlert = (line) => line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
 function formatSidebarAlert(rawAlert, block, nowMs = Date.now()) {
@@ -871,6 +891,7 @@ function buildComposerPillView(input) {
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}, ...capsule.tone ? { tone: capsule.tone } : {}, run: input.actions.showQuota },
+    ...input.actions.showQuotaColors ? [{ id: "quota-colors", label: "How colors work", icon: "info", run: input.actions.showQuotaColors }] : [],
     { id: "refresh", label: "Refresh ACP session", icon: "refresh", run: input.actions.refreshSession },
     ...input.actions.checkForUpdates ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download", tone: "success", run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates }] : []
   ];
@@ -1548,6 +1569,7 @@ var gui_default = import_gui.Plugin.define({
             showStatus: () => void runStatus(false, session),
             showVerboseStatus: () => void runStatus(true, session),
             showQuota: () => void runQuota(session),
+            showQuotaColors: () => openModal({ title: "Antigravity Quota Colors", size: "large", copyText: QUOTA_COLOR_LEGEND, renderBody: () => import_solid_js.createComponent(ctx.ui.Code, { content: QUOTA_COLOR_LEGEND, language: "text" }) }),
             refreshSession: () => void runRefresh(session),
             checkForUpdates: () => void runCheckForUpdates({ manual: true, session })
           }

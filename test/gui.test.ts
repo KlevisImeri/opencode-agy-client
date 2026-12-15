@@ -461,6 +461,47 @@ describe("GUI pure helpers", () => {
     });
   });
 
+  test("buildComposerPillView includes the How colors work action only when showQuotaColors is supplied", () => {
+    const showQuotaColors = () => {};
+    const base = {
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    };
+    const withoutColors = buildComposerPillView({
+      ...base,
+      actions: {
+        showStatus: () => {},
+        showVerboseStatus: () => {},
+        showQuota: () => {},
+        refreshSession: () => {},
+      },
+    });
+    expect(withoutColors!.rows?.some((row) => row.id === "quota-colors")).toBe(false);
+
+    const withColors = buildComposerPillView({
+      ...base,
+      actions: {
+        showStatus: () => {},
+        showVerboseStatus: () => {},
+        showQuota: () => {},
+        showQuotaColors,
+        refreshSession: () => {},
+      },
+    });
+    const rows = withColors!.rows ?? [];
+    const quotaIndex = rows.findIndex((row) => row.id === "quota");
+    expect(rows[quotaIndex + 1]).toEqual({
+      id: "quota-colors",
+      label: "How colors work",
+      icon: "info",
+      run: showQuotaColors,
+    });
+  });
+
   test("buildComposerPillView uses the declared icon for healthy and idle states while keeping alert semantics", () => {
     const actions = {
       showStatus: () => {},

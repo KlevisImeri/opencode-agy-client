@@ -555,7 +555,7 @@ module.exports = plugin.defineWindow((ctx) => {
             providerID: s.providerId, modelID: s.modelId, entries: state.quotaSessionId === s.id ? state.quotaEntries : [],
             loading: state.quotaLoading && state.quotaSessionId === s.id, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(),
-            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void runQuota(); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
+            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void runQuota(); }, showQuotaColors: () => { Dialog.Open("quota", { title: "Antigravity Quota Colors", description: "How Antigravity pace colors work", text: helpers.QUOTA_COLOR_LEGEND }); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
 
@@ -576,7 +576,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 ];
                 return ui.col({ key: "agy-pill-menu", w: "full", gap: 1, pad: 6 }, [
                     ...infoRows.map((row) =>
-                        ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4 }, [
+                        ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
                             ...(typeof row.percent === "number" ? [ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }), ui.text(row.label, { size: 11, truncate: true, grow: 1 })] : lead(row, 11)),
                             ...(row.detail !== undefined ? [row.id === "alert" && row.detail !== "" ? ui.badge({ text: row.detail }) : ui.text(row.detail, { size: 11, tabular: true, color: row.color || pillDetailColor(row.tone) })] : []),
                         ]),
@@ -628,8 +628,14 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddDialog({
         id: "quota", title: "Antigravity Quota", size: "large",
         render: (_view, props) => {
-            const text = helpers.isRecord(props.data) && typeof props.data.text === "string" ? props.data.text : "";
-            return renderTextDialog({ keyPrefix: "agy-quota", heading: "Antigravity Quota", description: "Remaining Antigravity model quota", body: ui.code({ content: text, language: "text", wrap: true }), copyText: text, copyTitle: "Copied Antigravity quota" });
+            const data = helpers.isRecord(props.data) ? props.data : {};
+            const text = typeof data.text === "string" ? data.text : "";
+            return renderTextDialog({
+                keyPrefix: "agy-quota",
+                heading: typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Quota",
+                description: typeof data.description === "string" && data.description !== "" ? data.description : "Remaining Antigravity model quota",
+                body: ui.code({ content: text, language: "text", wrap: true }), copyText: text, copyTitle: "Copied Antigravity quota",
+            });
         },
     });
 

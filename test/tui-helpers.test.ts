@@ -6,12 +6,14 @@ import {
   AGY_COMMAND_DESCRIPTORS,
   AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  QUOTA_COLOR_LEGEND,
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
   areUtilityCommandsEnabled,
   buildMcpServerPickerItems,
   buildSettingsMenuRows,
   createQuotaSequenceGuard,
+  describeQuotaPace,
   SESSION_RESET_TOAST_MESSAGE,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
@@ -415,6 +417,87 @@ describe("structured RPC events and block state helpers", () => {
     expect(quotaLevel(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toBe("warn");
     expect(quotaLevel(50, entry("Gemini 2.5 Pro", 50, now + 2 * H), now)).toBe("ok");
     expect(quotaLevel(50, undefined, now)).toBe("ok");
+  });
+
+  test("describeQuotaPace reports pace-aware and static assessments with summaries and tooltips", () => {
+    const H = 60 * 60 * 1000;
+    const D = 24 * H;
+    const now = Date.UTC(2026, 0, 1);
+    const entry = (label: string, pct: number, resetMs?: number): QuotaEntryLike => ({
+      name: "gemini",
+      label,
+      percentRemaining: pct,
+      ...(resetMs !== undefined ? { resetTimeIso: new Date(resetMs).toISOString() } : {}),
+    });
+
+    expect(describeQuotaPace(90, entry("Gemini 5h", 90, now + 2.5 * H), now)).toEqual({
+      level: "ok",
+      mode: "pace",
+      expectedPct: 50,
+      delta: 40,
+      summary: "ahead (+40% vs 50% exp)",
+      tooltip: "Gemini 5h: 90% left vs 50% expected (+40%, ahead).",
+    });
+    const behind = describeQuotaPace(50, entry("Weekly", 50, now + 5 * D), now);
+    expect(behind.level).toBe("warn");
+    expect(behind.mode).toBe("pace");
+    expect(behind.summary).toBe("behind (-21% vs 71% exp)");
+    expect(behind.tooltip).toBe("Weekly: 50% left vs 71% expected (-21%, behind).");
+    const critical = describeQuotaPace(40, entry("Weekly", 40, now + 6 * D), now);
+    expect(critical.level).toBe("low");
+    expect(critical.mode).toBe("pace");
+    expect(critical.summary).toBe("critical (-46% vs 86% exp)");
+    expect(critical.tooltip).toBe("Weekly: 40% left vs 86% expected (-46%, critical).");
+    expect(describeQuotaPace(80, entry("Gemini 5h", 80, now - 1000), now)).toEqual({
+      level: "ok",
+      mode: "pace",
+      expectedPct: 0,
+      delta: 80,
+      summary: "resetting",
+      tooltip: "Gemini 5h: 80% left (window resetting).",
+    });
+    expect(describeQuotaPace(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
+      level: "warn",
+      mode: "static",
+      summary: "low (<=35%)",
+      tooltip: "Gemini 2.5 Pro: 25% left (static threshold: low (<=35%)).",
+    });
+    expect(describeQuotaPace(15, entry("Gemini 2.5 Pro", 15), now)).toEqual({
+      level: "low",
+      mode: "static",
+      summary: "critical (<=15%)",
+      tooltip: "Gemini 2.5 Pro: 15% left (static threshold: critical (<=15%)).",
+    });
+    expect(describeQuotaPace(50, undefined, now)).toEqual({
+      level: "ok",
+      mode: "static",
+      summary: "ok",
+      tooltip: "Quota: 50% left (static threshold: ok).",
+    });
+  });
+
+  test("formatQuotaDialogMessage appends per-bucket pace summaries and the color legend", () => {
+    const H = 60 * 60 * 1000;
+    const now = Date.UTC(2026, 0, 1);
+    const message = formatQuotaDialogMessage(
+      [
+        {
+          name: "gemini",
+          label: "Gemini 5h",
+          percentRemaining: 90,
+          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
+        },
+        { name: "claude", label: "Claude", percentRemaining: 30 },
+      ],
+      "fallback",
+      now,
+    );
+    const [tablePart, legendPart] = message.split("\n\n");
+    expect(tablePart.split("\n")).toEqual([
+      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  ahead (+40% vs 50% exp)",
+      "Claude     ███░░░░░░░   30%  ·  low (<=35%)",
+    ]);
+    expect(legendPart).toBe(QUOTA_COLOR_LEGEND);
   });
 
   test("nextBlockAlertState keeps an active latch across session_reset and clears it on quota pushes", () => {
@@ -1408,12 +1491,14 @@ propTest(
     if (validCount === 0) {
       expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available.");
     } else {
-      const lines = dialog.split("\n");
+      const [tablePart, legendPart] = dialog.split("\n\n");
+      const lines = tablePart.split("\n");
       expect(lines).toHaveLength(validCount);
       for (const line of lines) {
         expect(line).toMatch(/[█░]{10}/);
         expect(line).toMatch(/\d{1,3}%/);
       }
+      expect(legendPart).toBe(QUOTA_COLOR_LEGEND);
     }
   })
     .example([

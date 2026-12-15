@@ -58,6 +58,7 @@ export interface GuiComposerPillInput {
     readonly showStatus: () => void;
     readonly showVerboseStatus: () => void;
     readonly showQuota: () => void;
+    readonly showQuotaColors?: () => void;
     readonly refreshSession: () => void;
     readonly checkForUpdates?: () => void;
   };
@@ -157,6 +158,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...(capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}), ...(capsule.tone ? { tone: capsule.tone } : {}), run: input.actions.showQuota },
+    ...(input.actions.showQuotaColors ? [{ id: "quota-colors", label: "How colors work", icon: "info" as IconName, run: input.actions.showQuotaColors }] : []),
     { id: "refresh", label: "Refresh ACP session", icon: "refresh", run: input.actions.refreshSession },
     ...(input.actions.checkForUpdates
       ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download" as IconName, tone: "success" as ComposerPillTone, run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download" as IconName, run: input.actions.checkForUpdates }]

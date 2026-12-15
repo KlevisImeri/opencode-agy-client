@@ -168,9 +168,9 @@ export default Plugin.define({
     const baseText = () => context.theme.text.base;
     const mutedColor = () => context.theme.text.muted;
     const quotaColor = (level: QuotaBadgeLevel) => {
-      if (level === "low") return context.theme.text.action.primary.base;
-      if (level === "warn") return context.theme.text.feedback.info.base;
-      return context.theme.text.muted;
+      if (level === "low") return context.theme.markdown.heading;
+      if (level === "warn") return context.theme.markdown.code;
+      return context.theme.markdown.blockQuote;
     };
     const alertColor = (level: "warn" | "low") => {
       if (level === "low") return context.theme.text.feedback.error.base;

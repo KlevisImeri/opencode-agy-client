@@ -6,10 +6,12 @@ export {
   AGY_COMMAND_DESCRIPTORS,
   AGY_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
+  QUOTA_COLOR_LEGEND,
   QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
   createQuotaSequenceGuard,
+  describeQuotaPace,
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
   formatLocalInstallMessage,
@@ -39,7 +41,7 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { buildComposerPillView as buildGuiComposerPillView, type GuiComposerPillInput } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, formatQuotaBadge, isRecord, normalizeSingleLine, quotaLevel, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatQuotaBadge, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
 
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
@@ -67,8 +69,8 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
   throw err;
 }
 
-const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
-const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "text-weak" | "status-info" | "accent" => (level === "low" ? "accent" : level === "warn" ? "status-info" : "text-weak");
+const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", "quota-colors": "showQuotaColors", refresh: "refreshSession", update: "checkForUpdates" };
+const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {
   const view = buildGuiComposerPillView({
@@ -83,8 +85,8 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
     if (row.id.startsWith("bucket-")) {
       const entry = input.entries[Number(row.id.slice(7))];
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
-      const level = entry && percent !== undefined ? quotaLevel(percent, entry, nowMs) : "ok";
-      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(level), kind: "info" as const };
+      const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
+      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}) };
     }
     if (row.id === "quota" && quotaBadge && !quotaBadge.isAlert) {
       return { ...row, color: quotaLevelToRuneColor(quotaBadge.level), kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
