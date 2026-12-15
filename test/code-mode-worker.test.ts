@@ -1,0 +1,794 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
+import {
+  fetchTool,
+  htmlToMarkdown,
+  htmlToText,
+  isPrivateAddress,
+  isPrivateIpv4,
+  isPrivateIpv6,
+  normalizeGlobPattern,
+  resolvePinnedTarget,
+} from "../src/code-mode-mcp.mjs";
+
+const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
+
+const validGlobCase = gen
+  .tuple(
+    gen.array(safeSegment, { minLength: 1, maxLength: 4 }),
+    gen.constantFrom("/", "\\"),
+    gen.bool(),
+    gen.constantFrom("", " ", "\t", "  "),
+  )
+  .map(([parts, sep, dotPrefix, pad]) => {
+    const body = parts.join(sep);
+    const raw = pad + (dotPrefix ? "./" + body : body) + pad;
+    const normalized = parts.join("/").replace(/\\/g, "/");
+    const expected = normalized.includes("/") ? normalized : "**/" + normalized;
+    return { kind: "valid", raw, expected };
+  });
+
+const invalidGlobCase = gen.oneOf(
+  gen.array(gen.constantFrom("src", "lib", "*.ts"), { minLength: 0, maxLength: 3 }).map((parts) => {
+    const all = [...parts.slice(0, 1), "..", ...parts.slice(1)];
+    return { kind: "throw", raw: all.join("/"), contains: ".." };
+  }),
+  gen
+    .array(gen.constantFrom("src", "lib", "*.ts"), { minLength: 1, maxLength: 3 })
+    .map((parts) => ({ kind: "throw", raw: "/" + parts.join("/"), contains: "relative" })),
+  gen
+    .tuple(gen.constantFrom("C", "D", "z"), gen.array(gen.constantFrom("src", "*.ts"), { minLength: 1, maxLength: 2 }), gen.constantFrom("/", "\\"))
+    .map(([drive, parts, sep]) => ({ kind: "throw", raw: drive + ":" + sep + parts.join(sep), contains: "relative" })),
+  gen
+    .tuple(gen.int({ min: 4097, max: 4097 }), gen.constantFrom("a", "b", "*"))
+    .map(([length, ch]) => ({ kind: "throw", raw: ch.repeat(length), contains: "4096" })),
+  gen.constantFrom("", "   ", "\t\n").map((raw) => ({ kind: "throw", raw, contains: "non-empty" })),
+  gen.oneOf(gen.constant(null), gen.constant(undefined), gen.constant(42), gen.array(gen.constant("a"), { maxLength: 2 })).map((raw) => ({
+    kind: "throw",
+    raw,
+    contains: "non-empty",
+  })),
+);
+
+propTest(
+  "normalizeGlobPattern normalizes relative separators and rejects traversal, absolute, oversized, and empty patterns",
+  property(gen.oneOf(validGlobCase, invalidGlobCase), (item) => {
+    if (item.kind === "valid") {
+      const out = normalizeGlobPattern(item.raw);
+      expect(out).toBe(item.expected);
+      expect(out).not.toContain("\\");
+      expect(out.startsWith("/")).toBe(false);
+      expect(out.split("/")).not.toContain("..");
+      expect(out).not.toMatch(/^[A-Za-z]:\//);
+      expect(() => normalizeGlobPattern(out)).not.toThrow();
+      expect(normalizeGlobPattern(out)).toBe(out);
+    } else {
+      let caught: unknown;
+      try {
+        normalizeGlobPattern(item.raw as any);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(String((caught as Error).message)).toContain(item.contains);
+    }
+  }),
+);
+
+const marker = gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 8 });
+const tagName = gen.constantFrom("script", "style", "head", "noscript", "template", "svg");
+
+propTest(
+  "htmlToMarkdown and htmlToText strip script/style/head payloads without leaking hidden text",
+  property(marker, tagName, marker, (hiddenToken, tag, keptToken) => {
+    const hidden = "hid" + hiddenToken;
+    const kept = "vis" + keptToken;
+    const hiddenHtml = tag === "head" ? "<head><title>" + hidden + "</title><style>x{}</style></head>" : "<" + tag + ">" + hidden + "</" + tag + ">";
+    const html = "<p>" + kept + "</p>" + hiddenHtml + "<p>visible</p>";
+    const md = htmlToMarkdown(html, "https://example.com/");
+    expect(md).toContain(kept);
+    expect(md).toContain("visible");
+    expect(md).not.toContain(hidden);
+    expect(md).not.toContain("<" + tag);
+    const text = htmlToText(html);
+    expect(text).toContain(kept);
+    expect(text).toContain("visible");
+    if (tag === "script" || tag === "style") expect(text).not.toContain(hidden);
+    expect(text).not.toContain("<");
+  }),
+);
+
+const hrefCase = gen
+  .tuple(
+    gen.string({ charset: "alphanumeric", minLength: 3, maxLength: 8 }),
+    gen.constantFrom(
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      "data:text/html,<b>x</b>",
+      "vbscript:msgbox(1)",
+      "https://example.com/a/b?x=1",
+      "http://EXAMPLE.com/Path",
+      "/relative/path",
+      "../up.html",
+      "#section-2",
+      "mailto:user@example.com",
+    ),
+  )
+  .map(([label, href]) => ({ label: "link" + label, href }));
+
+propTest(
+  "htmlToMarkdown filters unsafe link/image URLs and resolves safe relative links",
+  property(hrefCase, ({ label, href }) => {
+    const baseUrl = "https://base.example/dir/page.html";
+    const md = htmlToMarkdown('<p>before <a href="' + href + '">' + label + '</a> after <img alt="pic" src="' + href + '"> end</p>', baseUrl);
+    expect(md).toContain(label);
+    expect(md).toContain("before");
+    expect(md).toContain("after");
+    let expectedHref: string | undefined;
+    if (href.startsWith("#") || /^mailto:/i.test(href)) expectedHref = href.trim();
+    else {
+      try {
+        const resolved = new URL(href.trim(), baseUrl);
+        if (resolved.protocol === "http:" || resolved.protocol === "https:") expectedHref = resolved.href;
+      } catch {
+        expectedHref = undefined;
+      }
+    }
+    if (expectedHref !== undefined) {
+      expect(md).toContain(expectedHref);
+      expect(md).toContain("](" + expectedHref + ")");
+      expect(md).toContain("![pic](" + expectedHref + ")");
+    } else {
+      expect(md).not.toContain(href.trim());
+      expect(md).not.toMatch(/javascript:/i);
+      expect(md).not.toContain("data:");
+      expect(md).not.toContain("vbscript:");
+      expect(md).not.toContain("![pic]");
+    }
+  }),
+);
+
+const entityToken = gen.constantFrom("a", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "&#x41;", "&#65;", "&ndash;", "&rarr;");
+const entityDecoded: Record<string, string> = {
+  a: "a",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+  "&#x41;": "A",
+  "&#65;": "A",
+  "&ndash;": "-",
+  "&rarr;": "->",
+};
+
+propTest(
+  "htmlToMarkdown and htmlToText decode named and numeric entities consistently",
+  property(gen.array(entityToken, { minLength: 1, maxLength: 6 }), (tokens) => {
+    const encoded = tokens.join("");
+    const expected = tokens.map((token) => entityDecoded[token]).join("");
+    const html = "<p>X" + encoded + "Y</p>";
+    expect(htmlToMarkdown(html)).toContain(expected);
+    expect(htmlToText(html)).toContain(expected);
+    expect(htmlToText("<p>a&nbsp;b</p>")).toBe("a b");
+  }),
+);
+
+propTest(
+  "htmlToMarkdown neutralizes literal NUL placeholder tokens without unresolved sentinels or throws",
+  property(marker, gen.constantFrom(0, 1, 2, 999), marker, (left, index, right) => {
+    const literal = "\u0000MD" + index + "\u0000";
+    const plain = htmlToMarkdown("<p>" + left + " " + literal + " " + right + "</p>");
+    expect(plain).not.toContain("\u0000");
+    expect(plain).toContain(left);
+    expect(plain).toContain(right);
+    const withBlock = htmlToMarkdown("<p>" + left + " " + literal + " " + right + "</p><pre>code" + left + "</pre>");
+    expect(withBlock).not.toContain("\u0000");
+    expect(withBlock).toContain(left);
+    expect(withBlock).toContain(right);
+    expect(withBlock).toContain("code" + left);
+    const encodedLiteral = htmlToMarkdown("<p>" + left + " &#0;MD" + index + "&#0; " + right + "</p><pre>c</pre>");
+    expect(encodedLiteral).not.toContain("\u0000");
+    expect(encodedLiteral).toContain(left);
+    expect(encodedLiteral).toContain(right);
+  }),
+);
+
+const tableCell = gen.constantFrom("a", "b c", "x|y", "d&amp;e", "&#65;", "");
+const tableDecode: Record<string, string> = {
+  a: "a",
+  "b c": "b c",
+  "x|y": "x\\|y",
+  "d&amp;e": "d&e",
+  "&#65;": "A",
+  "": "",
+};
+
+propTest(
+  "htmlToMarkdown converts tables with padded rows and escaped pipes",
+  property(
+    gen.array(gen.array(tableCell, { minLength: 1, maxLength: 3 }), { minLength: 1, maxLength: 4 }),
+    (rows) => {
+      const html =
+        "<table>" +
+        rows
+          .map((row, r) => "<tr>" + row.map((cell) => "<" + (r === 0 ? "th" : "td") + ">" + cell + "</" + (r === 0 ? "th" : "td") + ">").join("") + "</tr>")
+          .join("") +
+        "</table>";
+      const md = htmlToMarkdown(html, "https://example.com/");
+      const width = Math.max(...rows.map((row) => row.length));
+      expect(md).toContain("| " + Array(width).fill("---").join(" | ") + " |");
+      const tableLines = md.split("\n").filter((line) => line.startsWith("| "));
+      expect(tableLines.length).toBe(rows.length + 1);
+      for (const line of tableLines) {
+        expect(line.endsWith(" |")).toBe(true);
+      }
+      for (const row of rows) {
+        for (const cell of row) {
+          const decoded = tableDecode[cell] ?? cell;
+          if (decoded !== "") expect(md).toContain(decoded);
+        }
+      }
+    },
+  ),
+);
+
+const ipv4Literal = gen
+  .tuple(
+    gen.constantFrom(0, 1, 10, 100, 127, 169, 172, 192, 198, 203, 8, 93, 224, 255),
+    gen.int({ min: 0, max: 255 }),
+    gen.int({ min: 0, max: 255 }),
+    gen.int({ min: 0, max: 255 }),
+  )
+  .map(([a, b, c, d]) => a + "." + b + "." + c + "." + d);
+
+const ipv6Literal = gen.oneOf(
+  gen.constantFrom(
+    "::",
+    "::1",
+    "fe80::1",
+    "fc00::abcd",
+    "fd12:3456::1",
+    "ff02::1",
+    "2001:db8::1",
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+  ),
+  gen.int({ min: 0, max: 255 }).map((d) => "::ffff:192.168.1." + d),
+  gen.constantFrom("999.1.1.1", "1.2.3", "not-an-ip", "", "12345::1", "fe80::gggg"),
+);
+
+propTest(
+  "isPrivateAddress agrees with isPrivateIpv4/isPrivateIpv6 and fails closed on non-IP strings",
+  property(gen.oneOf(ipv4Literal, ipv6Literal), (addr) => {
+    const family = net.isIP(addr);
+    const expected = family === 4 ? isPrivateIpv4(addr) : family === 6 ? isPrivateIpv6(addr) : true;
+    expect(isPrivateAddress(addr)).toBe(expected);
+    if (family === 0) expect(isPrivateAddress(addr)).toBe(true);
+  }),
+);
+
+const resolvedUrlCase = gen.oneOf(
+  gen.constantFrom("ftp://example.com/x", "file:///c:/x", "ws://example.com/x").map((raw) => ({ raw, rejection: "protocol" })),
+  gen.constantFrom("http://user:pass@example.com/", "https://user@example.com/").map((raw) => ({ raw, rejection: "credentials" })),
+  gen
+    .tuple(
+      gen.constantFrom("localhost", "LOCALHOST", "app.localhost", "printer.local", "svc.internal", "API.LOCAL."),
+      gen.constantFrom("http", "https"),
+      gen.constantFrom("", ":8080"),
+    )
+    .map(([host, scheme, port]) => ({ raw: scheme + "://" + host + port + "/path", rejection: "local-host" })),
+  gen
+    .oneOf(
+      gen.constantFrom("127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255", "0.0.0.0", "100.64.0.1", "224.0.0.1"),
+      gen.constantFrom("[::1]", "[fe80::1]", "[fc00::1]", "[::ffff:127.0.0.1]", "[2001:db8::1]"),
+    )
+    .map((host) => ({ raw: "http://" + host + ":9/x", rejection: "private-address" })),
+  gen.constantFrom("1.1.1.1", "8.8.8.8", "93.184.216.34").map((host) => ({ raw: "https://" + host + ":443/a", rejection: "allowed" })),
+);
+
+propTest(
+  "resolvePinnedTarget rejects non-http, credentialed, reserved hostnames, and private literals without DNS",
+  property(resolvedUrlCase, async (item) => {
+    if (item.rejection === "allowed") {
+      const target = await resolvePinnedTarget(item.raw);
+      expect(target.hostname).toBe(new URL(item.raw).hostname);
+      expect(target.address).toBe(target.hostname);
+      expect(target.family).toBe(4);
+      return;
+    }
+    let caught: unknown;
+    try {
+      await resolvePinnedTarget(item.raw);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const message = String((caught as Error).message);
+    if (item.rejection === "protocol") expect(message).toContain("only supports http and https");
+    if (item.rejection === "credentials") expect(message).toContain("cannot contain credentials");
+    if (item.rejection === "local-host") expect(message).toContain("blocked a local or private host");
+    if (item.rejection === "private-address") expect(message).toContain("blocked a private address");
+  }),
+);
+
+const fetchValidationCase = gen.oneOf(
+  gen
+    .oneOf(gen.constant(""), gen.constant("   "), gen.constant(42), gen.constant(null), gen.array(gen.constant("x"), { maxLength: 1 }))
+    .map((rawUrl) => ({ rawUrl, init: undefined, typeError: true, contains: "non-empty string" })),
+  gen
+    .constantFrom("bad", 5, [], null)
+    .map((init) => ({ rawUrl: "http://127.0.0.1:9/", init, typeError: true, contains: "plain object" })),
+  gen
+    .constantFrom(5, null, {}, [])
+    .map((method) => ({ rawUrl: "http://127.0.0.1:9/", init: { method }, typeError: true, contains: "method must be a string" })),
+  gen
+    .constantFrom("POST", "put", "Delete", "PATCH", "OPTIONS", "TRACE", "CONNECT", "")
+    .map((method) => ({ rawUrl: "http://127.0.0.1:9/", init: { method }, typeError: true, contains: "only supports GET and HEAD" })),
+  gen
+    .constantFrom("", "payload", 0, false, {}, [1])
+    .map((body) => ({ rawUrl: "http://127.0.0.1:9/", init: { body }, typeError: true, contains: "request body" })),
+  gen
+    .constantFrom("sometimes", "manual ", 3, null, true)
+    .map((redirect) => ({ rawUrl: "http://127.0.0.1:9/", init: { redirect }, typeError: true, contains: "redirect" })),
+  gen
+    .constantFrom("host", "HOST", "Authorization", "proxy-authorization", "Cookie", "connection", "Content-Length", "transfer-encoding", "Upgrade", "TE")
+    .map((header) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { [header]: "v" } }, typeError: true, contains: "does not allow" })),
+  gen
+    .constantFrom("", "   ", "bad header", "bad:header", "caf\u00e9")
+    .map((header) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { [header]: "v" } }, typeError: true, contains: "header" })),
+  gen
+    .constantFrom(5, null, {}, [])
+    .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "must be a string" })),
+  gen
+    .constantFrom("a\r\nb", "a\nb", "a\rb")
+    .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "invalid character" })),
+  gen
+    .constantFrom("string", 5, null, [])
+    .map((headers) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers }, typeError: true, contains: "plain object" })),
+  gen
+    .constantFrom("http://127.0.0.1:9/", "http://[::1]:9/", "http://10.0.0.1:9/", "https://192.168.1.1/")
+    .map((rawUrl) => ({ rawUrl, init: {}, typeError: false, contains: "blocked a private address" })),
+  gen
+    .constantFrom("http://localhost:9/", "http://svc.local/", "https://box.internal/", "http://foo.localhost/")
+    .map((rawUrl) => ({ rawUrl, init: {}, typeError: false, contains: "blocked a local or private host" })),
+);
+
+const FETCH_LIMITS = { maxFileBytes: 1024, maxOutputBytes: 1024, maxToolCalls: 4, timeoutMs: 5_000 };
+
+propTest(
+  "fetchTool rejects invalid methods, bodies, headers, redirects, and private targets before any network request",
+  property(fetchValidationCase, async (item) => {
+    let caught: unknown;
+    try {
+      await fetchTool(item.rawUrl as any, item.init as any, FETCH_LIMITS as any);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeDefined();
+    expect(caught instanceof TypeError).toBe(item.typeError);
+    expect(String((caught as Error).message)).toContain(item.contains);
+  }),
+);
+
+describe("code-mode-mcp pure helpers", () => {
+  test("explicit challenge cases", () => {
+    expect(normalizeGlobPattern(" ./src\\*.ts ")).toBe("src/*.ts");
+    expect(normalizeGlobPattern("*.ts")).toBe("**/*.ts");
+    expect(() => normalizeGlobPattern("../secret")).toThrow("..");
+    expect(() => normalizeGlobPattern("C:/abs/path")).toThrow("relative");
+    expect(() => normalizeGlobPattern("a".repeat(4097))).toThrow("4096");
+    const md = htmlToMarkdown(
+      '<head><title>hidden</title></head><p><a href="javascript:alert(1)">bad</a> <a href="data:text/html,x">data</a> &amp; &#65;</p><table><tr><th>K</th></tr><tr><td>a|b</td></tr></table>',
+      "https://example.com/",
+    );
+    expect(md).not.toContain("hidden");
+    expect(md).not.toContain("javascript:");
+    expect(md).not.toContain("data:");
+    expect(md).toContain("bad data & A");
+    expect(md).toContain("| K |\n| --- |\n| a\\|b |");
+  });
+});
+
+const WORKER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "code-mode-mcp.mjs");
+const WORKER_MAX_OUTPUT_BYTES = 1024;
+const WORKER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
+const WORKER_OVER_LIMIT_EXTRA = 65_536;
+const WORKER_MESSAGE_TIMEOUT_MS = 4_000;
+const WORKER_TEST_TIMEOUT_MS = 15_000;
+
+const READ_GLOB_GREP_CODE = [
+  "const out = {};",
+  'out.read = await tools.read({ path: "notes.txt", offset: 1, limit: 3, lineNumbers: true });',
+  'out.glob = await tools.glob({ pattern: "*.txt" });',
+  'out.grep = await tools.grep({ pattern: "needle", contextLines: 1, maxMatchesPerFile: 1 });',
+  'out.multi = await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, contextLines: 1, maxMatchesPerFile: 1 });',
+  "out.envErr = null;",
+  'try { await tools.read({ path: ".env" }); } catch (e) { out.envErr = String(e && e.message || e); }',
+  "return out;",
+].join("\n");
+
+interface WorkerMessage {
+  readonly [key: string]: any;
+}
+
+interface WorkerExit {
+  readonly code: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+}
+
+interface WorkerHandle {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly messages: WorkerMessage[];
+  next(predicate: (message: WorkerMessage) => boolean, timeoutMs?: number): Promise<WorkerMessage>;
+  send(message: unknown): void;
+  sendRaw(payload: string): Promise<void>;
+  readonly exited: Promise<WorkerExit>;
+}
+
+function createWorkspaceFixture(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-worker-test-"));
+  try {
+    fs.writeFileSync(path.join(root, "notes.txt"), "alpha\nneedle one\nbeta\nneedle two\ngamma\n", "utf8");
+    fs.writeFileSync(path.join(root, "multi.txt"), "begin\nfoo\nbar\nend\n", "utf8");
+    fs.writeFileSync(path.join(root, "binary.dat"), Buffer.from([0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65, 0, 1, 2]));
+    fs.writeFileSync(path.join(root, "image.png"), "needle");
+    fs.writeFileSync(path.join(root, "large.txt"), "needle " + "x".repeat(1500), "utf8");
+    fs.writeFileSync(path.join(root, ".env"), "SECRET=needle\n", "utf8");
+  } catch (error) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+  return root;
+}
+
+function startWorker(root: string): WorkerHandle {
+  const child = spawn(process.execPath, [WORKER_PATH], {
+    env: {
+      ...process.env,
+      OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: root,
+      OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(WORKER_MAX_OUTPUT_BYTES),
+      OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "1024",
+      OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: "5000",
+      OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: "64",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false,
+  });
+  const messages: WorkerMessage[] = [];
+  const queued: WorkerMessage[] = [];
+  const waiters: Array<{ predicate: (message: WorkerMessage) => boolean; resolve: (message: WorkerMessage) => void }> = [];
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let message: WorkerMessage;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    messages.push(message);
+    const index = waiters.findIndex((waiter) => waiter.predicate(message));
+    if (index >= 0) {
+      const [waiter] = waiters.splice(index, 1);
+      waiter!.resolve(message);
+    } else {
+      queued.push(message);
+    }
+  });
+  child.stderr.on("data", () => {});
+  child.stdin.on("error", () => {});
+
+  const exited = new Promise<WorkerExit>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number | null, signal: string | null, timedOut: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ code, signal, timedOut });
+    };
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish(null, null, true);
+    }, WORKER_MESSAGE_TIMEOUT_MS);
+    child.on("exit", (code, signal) => finish(code, signal, false));
+    child.on("error", () => finish(null, null, false));
+  });
+
+  function next(predicate: (message: WorkerMessage) => boolean, timeoutMs = WORKER_MESSAGE_TIMEOUT_MS): Promise<WorkerMessage> {
+    const index = queued.findIndex(predicate);
+    if (index >= 0) return Promise.resolve(queued.splice(index, 1)[0]!);
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter = {
+        predicate,
+        resolve: (message: WorkerMessage) => {
+          if (timer) clearTimeout(timer);
+          resolve(message);
+        },
+      };
+      timer = setTimeout(() => {
+        const waiterIndex = waiters.indexOf(waiter);
+        if (waiterIndex >= 0) waiters.splice(waiterIndex, 1);
+        reject(new Error("worker message timeout"));
+      }, timeoutMs);
+      waiters.push(waiter);
+    });
+  }
+
+  return {
+    child,
+    messages,
+    next,
+    send(message) {
+      child.stdin.write(JSON.stringify(message) + "\n", "utf8");
+    },
+    sendRaw(payload) {
+      return new Promise((resolve) => {
+        child.stdin.write(payload + "\n", "utf8", () => resolve());
+      });
+    },
+    exited,
+  };
+}
+
+async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>): Promise<void> {
+  const root = createWorkspaceFixture();
+  let worker: WorkerHandle | undefined;
+  try {
+    worker = startWorker(root);
+    await run(worker, root);
+  } finally {
+    if (worker) {
+      try {
+        worker.child.kill("SIGKILL");
+      } catch {}
+      await worker.exited;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe("code-mode-mcp worker subprocess", () => {
+  test(
+    "read, glob, grep, multiline context, limits, skipped files, and sensitive path denial",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: READ_GLOB_GREP_CODE });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.read.path).toBe("notes.txt");
+        expect(result.read.content).toBe("1: alpha\n2: needle one\n3: beta");
+        expect(result.read.totalLines).toBe(6);
+        expect(result.read.truncated).toBe(true);
+        expect(result.glob.files).toEqual(["large.txt", "multi.txt", "notes.txt"]);
+        expect(result.grep.matches.length).toBe(1);
+        expect(result.grep.matches[0].path).toBe("notes.txt");
+        expect(result.grep.matches[0].line).toBe(2);
+        expect(result.grep.matches[0].text).toBe("needle one");
+        expect(result.grep.matches[0].before).toEqual(["alpha"]);
+        expect(result.grep.matches[0].after).toEqual(["beta"]);
+        expect(result.grep.skippedFiles).toBe(3);
+        expect(result.multi.matches.length).toBe(1);
+        expect(result.multi.matches[0].path).toBe("multi.txt");
+        expect(result.multi.matches[0].line).toBe(2);
+        expect(result.multi.matches[0].text).toBe("foo\nbar");
+        expect(result.multi.matches[0].before).toEqual(["begin"]);
+        expect(result.multi.matches[0].after).toEqual(["end"]);
+        expect(typeof result.envErr).toBe("string");
+        expect(result.envErr).toContain("sensitive file");
+        expect(result.envErr).toContain(".env");
+        expect(
+          worker.messages.some(
+            (message) => message.type === "tool_event" && message.tool === "read" && message.status === "error",
+          ),
+        ).toBe(true);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "host-proxied MCP success returns the result and call summary",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await tools.mcp.echo({ value: 7 });",
+        });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 7 } });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result.echoed).toBe(7);
+        expect(Array.isArray(done.toolCalls)).toBe(true);
+        expect(done.toolCalls.length).toBe(1);
+        expect(done.toolCalls[0].tool).toBe("mcp.echo");
+        expect(done.toolCalls[0].status).toBe("completed");
+        const calls = worker.messages.filter((message) => message.type === "mcp_call");
+        expect(calls.length).toBe(1);
+        expect(calls[0].server).toBe("mcp");
+        expect(calls[0].tool).toBe("echo");
+        expect(calls[0].args.value).toBe(7);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "host-proxied MCP error surfaces the failure message",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await tools.mcp.echo({ value: 7 });",
+        });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        worker.send({
+          type: "mcp_response",
+          id: call.id,
+          ok: false,
+          kind: "ToolFailure",
+          error: "host exploded",
+        });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(false);
+        expect(typeof done.error).toBe("string");
+        expect(done.error).toContain("host exploded");
+        const calls = worker.messages.filter((message) => message.type === "mcp_call");
+        expect(calls.length).toBe(1);
+        expect(calls[0].server).toBe("mcp");
+        expect(calls[0].tool).toBe("echo");
+        expect(calls[0].args.value).toBe(7);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "host-proxied out-of-order MCP responses preserve Promise.all order",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await Promise.all([tools.mcp.echo({ n: 1 }), tools.mcp.echo({ n: 2 })]);",
+        });
+        const first = await worker.next((message) => message.type === "mcp_call");
+        const second = await worker.next((message) => message.type === "mcp_call");
+        const calls = [first, second].sort((a, b) => Number(a.args?.n) - Number(b.args?.n));
+        const replies: { n?: number; id?: number }[] = [];
+        for (const call of [...calls].reverse()) {
+          replies.push({ n: call.args?.n, id: call.id });
+          worker.send({ type: "mcp_response", id: call.id, ok: true, value: { n: call.args?.n } });
+        }
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(replies.length).toBe(2);
+        expect(replies[0]!.n).toBe(2);
+        expect(replies[1]!.n).toBe(1);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual([{ n: 1 }, { n: 2 }]);
+        const emittedCalls = worker.messages.filter((message) => message.type === "mcp_call");
+        expect(emittedCalls.length).toBe(2);
+        expect(emittedCalls.every((call) => call.server === "mcp" && call.tool === "echo")).toBe(true);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "duplicate run message is ignored by the single-run gate",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await tools.mcp.echo({ first: true });",
+        });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return 'SECOND';" });
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { first: true } });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        const doneMessages = worker.messages.filter((message) => message.type === "done");
+        expect(exit.timedOut).toBe(false);
+        expect(doneMessages.length).toBe(1);
+        expect(done.ok).toBe(true);
+        expect(done.output?.result?.first).toBe(true);
+        expect(done.output.result).not.toBe("SECOND");
+        expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "maxOutputBytes rejects oversized execution output",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "return 'x'.repeat(2048);" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(done.ok).toBe(false);
+        const kind = done.diagnostic && done.diagnostic.kind;
+        expect(kind === "Truncated" || /output limit/i.test(String(done.error ?? ""))).toBe(true);
+        expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "MAX_INPUT_BYTES oversized line is rejected",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        const prefix = JSON.stringify({ type: "run", code: "return 1;" });
+        const paddingLength =
+          WORKER_MAX_INPUT_BYTES + WORKER_OVER_LIMIT_EXTRA + 1024 - Buffer.byteLength(prefix, "utf8");
+        await worker.sendRaw(prefix + " ".repeat(Math.max(1, paddingLength)));
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(done.ok).toBe(false);
+        expect(typeof done.error).toBe("string");
+        expect(done.error).toContain("exceeded limit");
+        expect(exit.code).toBe(1);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "stdin close mid-host-call fails the pending run without hanging",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await tools.mcp.echo({ value: 1 });",
+        });
+        await worker.next((message) => message.type === "mcp_call");
+        worker.child.stdin.end();
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(done.ok).toBe(false);
+        expect(typeof done.error).toBe("string");
+        expect(done.error).toMatch(/closed worker stdin/i);
+        expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});
