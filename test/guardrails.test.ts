@@ -4998,7 +4998,7 @@ describe("TUI options and sidebar formatting", () => {
       pct: 35,
       pctText: "35%",
       resetText: "in 2d 2h",
-      level: "warn",
+      level: "ok",
     });
     expect(view?.rows[2]).toMatchObject({
       label: "Claude/GPT 5h",

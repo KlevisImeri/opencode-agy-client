@@ -168,9 +168,15 @@ export default Plugin.define({
     const baseText = () => context.theme.text.base;
     const mutedColor = () => context.theme.text.muted;
     const quotaColor = (level: QuotaBadgeLevel) => {
-      const f = context.theme.text.feedback;
-      return level === "low" ? f.error.base : level === "warn" ? f.warning.base : f.info.base;
+      if (level === "low") return context.theme.text.action.primary.base;
+      if (level === "warn") return context.theme.text.feedback.info.base;
+      return context.theme.text.muted;
     };
+    const alertColor = (level: "warn" | "low") => {
+      if (level === "low") return context.theme.text.feedback.error.base;
+      return context.theme.text.feedback.warning.base;
+    };
+    const badgeColor = (b: QuotaBadgeView) => (b.isAlert && b.level !== "ok" ? alertColor(b.level) : quotaColor(b.level));
     const toast = (title: string | undefined, message: string, variant: "info" | "success" | "warning" | "error", duration?: number) =>
       context.ui.toast.show({ ...(title !== undefined ? { title } : {}), message, variant, ...(duration !== undefined ? { duration } : {}) });
 
@@ -462,9 +468,9 @@ export default Plugin.define({
               <box flexDirection="row" alignItems="center" flexShrink={quotaPluginActive() ? 0 : undefined} paddingLeft={quotaPluginActive() ? 2 : 0} flexGrow={quotaPluginActive() ? 0 : 1} justifyContent={quotaPluginActive() ? undefined : "flex-end"}>
                 <box flexDirection="row" flexShrink={0} onMouseUp={() => void runQuota()}>
                   <text fg={mutedColor()}>{badge().prefix}</text>
-                  <text fg={quotaColor(badge().level)}>{badge().filled}</text>
+                  <text fg={badgeColor(badge())}>{badge().filled}</text>
                   <text fg={mutedColor()}>{badge().empty}</text>
-                  <text fg={quotaColor(badge().level)}>{badge().pctText}</text>
+                  <text fg={badgeColor(badge())}>{badge().pctText}</text>
                   <text fg={mutedColor()}>{badge().resetText}</text>
                 </box>
               </box>
@@ -503,7 +509,7 @@ export default Plugin.define({
                 <Show when={view().alert}>
                   {(alert: () => QuotaSidebarAlert) => (
                     <box paddingTop={view().rows.length > 0 ? 1 : 0}>
-                      <text wrapMode="word" fg={quotaColor(alert().level)}>{alert().text}</text>
+                      <text wrapMode="word" fg={alertColor(alert().level)}>{alert().text}</text>
                     </box>
                   )}
                 </Show>

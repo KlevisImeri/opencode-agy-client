@@ -19,7 +19,6 @@ import {
   parseQuotaResponse,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
-  quotaLevel,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
@@ -125,8 +124,7 @@ export function selectServerQuotaEntries(
   );
 }
 
-export const quotaLevelToPillTone = (level: QuotaBadgeLevel): ComposerPillTone => (level === "low" ? "danger" : level === "warn" ? "warning" : "success");
-const quotaLevelToPillIcon = (level: QuotaBadgeLevel): IconName => (level === "low" ? "circle-exclamation" : level === "warn" ? "warning" : "status");
+export const quotaLevelToPillTone = (_level: QuotaBadgeLevel): ComposerPillTone | undefined => undefined;
 export const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
 export const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
 
@@ -140,7 +138,9 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
   const idleIcon: IconName = input.idleIcon ?? "status";
 
   const capsule = quotaBadge
-    ? { label: formatGuiPillLabel(quotaBadge), icon: quotaBadge.level === "ok" ? idleIcon : quotaLevelToPillIcon(quotaBadge.level), tone: quotaLevelToPillTone(quotaBadge.level), quotaDetail: formatGuiQuotaRowDetail(quotaBadge) }
+    ? quotaBadge.isAlert
+      ? { label: formatGuiPillLabel(quotaBadge), icon: (quotaBadge.level === "low" ? "circle-exclamation" : "warning") as IconName, tone: (quotaBadge.level === "low" ? "danger" : "warning") as ComposerPillTone, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) }
+      : { label: formatGuiPillLabel(quotaBadge), icon: idleIcon, tone: undefined, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) }
     : sidebarAlert || input.hasError
       ? { label: "AGY", icon: "warning" as IconName, tone: "warning" as ComposerPillTone, quotaDetail: "unavailable" }
       : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
@@ -151,10 +151,9 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     ...(sidebarAlert
       ? [{ id: "alert", label: sidebarAlert.text, icon: (sidebarAlert.level === "low" ? "circle-exclamation" : "warning") as IconName, tone: (sidebarAlert.level === "low" ? "danger" : "warning") as ComposerPillTone, ...(alertDetail ? { detail: alertDetail } : {}) }]
       : []),
-    ...normalizeQuotaEntries(input.entries).map((item) => {
-      const level = quotaLevel(item.pct);
-      return { id: `bucket-${item.index}`, label: item.label, icon: quotaLevelToPillIcon(level), tone: quotaLevelToPillTone(level), detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}` };
-    }),
+    ...normalizeQuotaEntries(input.entries).map((item) => ({
+      id: `bucket-${item.index}`, label: item.label, icon: "status" as IconName, detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`,
+    })),
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...(capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}), ...(capsule.tone ? { tone: capsule.tone } : {}), run: input.actions.showQuota },

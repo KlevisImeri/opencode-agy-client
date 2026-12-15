@@ -318,7 +318,36 @@ function selectModelEntries(entries, modelID) {
   const filtered = entries.filter((e) => re.test(`${e.label ?? ""} ${e.name ?? ""}`));
   return filtered.length > 0 ? filtered : entries;
 }
-var quotaLevel = (pct) => pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+function resolveQuotaWindowMs(entry) {
+  const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
+  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text))
+    return 5 * 60 * 60 * 1000;
+  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text))
+    return 7 * 24 * 60 * 60 * 1000;
+  return;
+}
+function quotaLevel(pct, entry, nowMs = Date.now()) {
+  if (entry) {
+    const windowMs = resolveQuotaWindowMs(entry);
+    const iso = optStr(entry.resetTimeIso);
+    if (windowMs !== undefined && iso) {
+      const resetMs = Date.parse(iso);
+      if (Number.isFinite(resetMs)) {
+        const remainingMs = resetMs - nowMs;
+        if (remainingMs <= 0)
+          return "ok";
+        const expectedPct = Math.max(0, Math.min(1, remainingMs / windowMs)) * 100;
+        const delta = pct - expectedPct;
+        if (delta <= -25 && pct < 75 || pct <= 10 && delta < 0)
+          return "low";
+        if (delta <= -10 && pct < 85 || pct <= 15 && delta < 0)
+          return "warn";
+        return "ok";
+      }
+    }
+  }
+  return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+}
 var buildBarCells = (pct, cells) => {
   const n = Math.max(0, Math.min(cells, Math.round(pct / 100 * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -352,10 +381,10 @@ function resolveActiveBlockForBadge(alertInput, nowMs = Date.now()) {
 function formatQuotaBadge(entries, modelID, nowMs = Date.now(), alertInput) {
   const active = resolveActiveBlockForBadge(alertInput, nowMs);
   if (active) {
-    return active.kind === "tos_disabled" ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low" } : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn" };
+    return active.kind === "tos_disabled" ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true } : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   }
   const lowest = normalizeQuotaEntries(selectModelEntries(Array.isArray(entries) ? entries : [], modelID)).reduce((best, cur) => !best || cur.remaining < best.remaining ? cur : best, undefined);
-  return lowest ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct) } : undefined;
+  return lowest ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) } : undefined;
 }
 function formatResetCell(entry, roundedPct, nowMs, prefix = "resets in") {
   const iso = optStr(entry.resetTimeIso);
@@ -818,8 +847,6 @@ var isSameGuiQuotaRequest = (a, b) => a.serverId === b.serverId && a.directory =
 function selectServerQuotaEntries(serverId, fetched, manual, ...extra) {
   return [fetched, manual, ...extra].filter((s) => s !== undefined && s.serverId === serverId).sort((a, b) => b.updatedAt - a.updatedAt)[0]?.entries ?? [];
 }
-var quotaLevelToPillTone = (level) => level === "low" ? "danger" : level === "warn" ? "warning" : "success";
-var quotaLevelToPillIcon = (level) => level === "low" ? "circle-exclamation" : level === "warn" ? "warning" : "status";
 var formatGuiPillLabel = (badge) => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
 var formatGuiQuotaRowDetail = (badge) => `${badge.pctText.trim()}${badge.resetText}`;
 function buildComposerPillView(input) {
@@ -831,14 +858,16 @@ function buildComposerPillView(input) {
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
   const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
   const idleIcon = input.idleIcon ?? "status";
-  const capsule = quotaBadge ? { label: formatGuiPillLabel(quotaBadge), icon: quotaBadge.level === "ok" ? idleIcon : quotaLevelToPillIcon(quotaBadge.level), tone: quotaLevelToPillTone(quotaBadge.level), quotaDetail: formatGuiQuotaRowDetail(quotaBadge) } : sidebarAlert || input.hasError ? { label: "AGY", icon: "warning", tone: "warning", quotaDetail: "unavailable" } : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
+  const capsule = quotaBadge ? quotaBadge.isAlert ? { label: formatGuiPillLabel(quotaBadge), icon: quotaBadge.level === "low" ? "circle-exclamation" : "warning", tone: quotaBadge.level === "low" ? "danger" : "warning", quotaDetail: formatGuiQuotaRowDetail(quotaBadge) } : { label: formatGuiPillLabel(quotaBadge), icon: idleIcon, tone: undefined, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) } : sidebarAlert || input.hasError ? { label: "AGY", icon: "warning", tone: "warning", quotaDetail: "unavailable" } : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
   const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
   const rows = [
     ...sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? "danger" : "warning", ...alertDetail ? { detail: alertDetail } : {} }] : [],
-    ...normalizeQuotaEntries(input.entries).map((item) => {
-      const level = quotaLevel(item.pct);
-      return { id: `bucket-${item.index}`, label: item.label, icon: quotaLevelToPillIcon(level), tone: quotaLevelToPillTone(level), detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}` };
-    }),
+    ...normalizeQuotaEntries(input.entries).map((item) => ({
+      id: `bucket-${item.index}`,
+      label: item.label,
+      icon: "status",
+      detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`
+    })),
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}, ...capsule.tone ? { tone: capsule.tone } : {}, run: input.actions.showQuota },

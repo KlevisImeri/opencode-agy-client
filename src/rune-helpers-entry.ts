@@ -39,7 +39,7 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { buildComposerPillView as buildGuiComposerPillView, type GuiComposerPillInput } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput } from "./tui-helpers.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, formatQuotaBadge, isRecord, normalizeSingleLine, quotaLevel, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
 
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
@@ -68,6 +68,7 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
 }
 
 const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
+const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "text-weak" | "status-info" | "accent" => (level === "low" ? "accent" : level === "warn" ? "status-info" : "text-weak");
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {
   const view = buildGuiComposerPillView({
@@ -75,19 +76,26 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
     actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
   });
   if (!view) return undefined;
+  const nowMs = input.nowMs ?? Date.now();
+  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, { block: input.block, alert: input.alert });
   const rows = view.rows.map((row) => {
     if (row.id === "alert") return { ...row, kind: "info" as const };
     if (row.id.startsWith("bucket-")) {
       const entry = input.entries[Number(row.id.slice(7))];
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
-      return { ...row, ...(percent !== undefined ? { percent } : {}), kind: "info" as const };
+      const level = entry && percent !== undefined ? quotaLevel(percent, entry, nowMs) : "ok";
+      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(level), kind: "info" as const };
+    }
+    if (row.id === "quota" && quotaBadge && !quotaBadge.isAlert) {
+      return { ...row, color: quotaLevelToRuneColor(quotaBadge.level), kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
     }
     return { ...row, kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
   });
+  const capsuleTone = view.tone !== undefined ? view.tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" as const : undefined;
   return {
     label: view.label,
     ...(view.icon !== undefined ? { icon: view.icon } : {}),
-    ...(view.tone !== undefined ? { tone: view.tone } : {}),
+    ...(capsuleTone !== undefined ? { tone: capsuleTone } : {}),
     ...(view.title !== undefined ? { title: view.title } : {}),
     rows: input.actions ? rows : rows.filter((row) => row.kind === "info"),
   };

@@ -39,6 +39,7 @@ import {
   nextBlockAlertState,
   parseBlockState,
   parseQuotaUpdatedEventData,
+  quotaLevel,
   parseSessionResetEvent,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
@@ -331,6 +332,7 @@ describe("structured RPC events and block state helpers", () => {
 
     const normal = formatQuotaBadge(cached, "gemini-3-pro", now);
     expect(normal?.level).toBe("ok");
+    expect(normal?.isAlert).toBeUndefined();
     expect(normal?.pctText).toBe(" 80%");
 
     const cooldown = formatQuotaBadge(cached, "gemini-3-pro", now, {
@@ -344,6 +346,7 @@ describe("structured RPC events and block state helpers", () => {
       pctText: " paused",
       resetText: " · 2m",
       level: "warn",
+      isAlert: true,
     });
 
     const tos = formatQuotaBadge(cached, "gemini-3-pro", now, {
@@ -357,6 +360,7 @@ describe("structured RPC events and block state helpers", () => {
       pctText: " disabled",
       resetText: "",
       level: "low",
+      isAlert: true,
     });
 
     // Works even when no cached entries exist yet
@@ -382,6 +386,35 @@ describe("structured RPC events and block state helpers", () => {
     });
     expect(sidebarExpired?.alert).toBeUndefined();
     expect(sidebarExpired?.rows).toHaveLength(1);
+  });
+
+  test("quotaLevel applies pace-aware 3-tier thresholds against 5h and Weekly windows and falls back to static thresholds", () => {
+    const H = 60 * 60 * 1000;
+    const D = 24 * H;
+    const now = Date.UTC(2026, 0, 1);
+    const entry = (label: string, pct: number, resetMs?: number): QuotaEntryLike => ({
+      name: "gemini",
+      label,
+      percentRemaining: pct,
+      ...(resetMs !== undefined ? { resetTimeIso: new Date(resetMs).toISOString() } : {}),
+    });
+
+    expect(quotaLevel(12, entry("Gemini 5h", 12, now + 15 * 60 * 1000), now)).toBe("ok");
+    expect(quotaLevel(50, entry("Weekly", 50, now + 5 * D), now)).toBe("warn");
+    expect(quotaLevel(40, entry("Weekly", 40, now + 6 * D), now)).toBe("low");
+    expect(quotaLevel(88, entry("Weekly", 88, now + 6.9 * D), now)).toBe("ok");
+    expect(quotaLevel(0, entry("Gemini 5h", 0, now + H), now)).toBe("low");
+    expect(quotaLevel(80, entry("Gemini 5h", 80, now - 1000), now)).toBe("ok");
+    expect(quotaLevel(80, entry("Gemini 5h", 80, now), now)).toBe("ok");
+
+    expect(quotaLevel(15, entry("Weekly", 15), now)).toBe("low");
+    expect(quotaLevel(16, entry("Weekly", 16), now)).toBe("warn");
+    expect(quotaLevel(35, entry("Weekly", 35), now)).toBe("warn");
+    expect(quotaLevel(36, entry("Weekly", 36), now)).toBe("ok");
+    expect(quotaLevel(10, entry("Gemini 2.5 Pro", 10, now + 2 * H), now)).toBe("low");
+    expect(quotaLevel(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toBe("warn");
+    expect(quotaLevel(50, entry("Gemini 2.5 Pro", 50, now + 2 * H), now)).toBe("ok");
+    expect(quotaLevel(50, undefined, now)).toBe("ok");
   });
 
   test("nextBlockAlertState keeps an active latch across session_reset and clears it on quota pushes", () => {
@@ -1346,7 +1379,7 @@ propTest(
       const badgePct = Number(badge.pctText.trim().slice(0, -1));
       expect(badgePct).toBeGreaterThanOrEqual(0);
       expect(badgePct).toBeLessThanOrEqual(100);
-      expect(badge.level).toBe(badgePct <= 15 ? "low" : badgePct <= 35 ? "warn" : "ok");
+      expect(["ok", "warn", "low"]).toContain(badge.level);
       expect(`${badge.prefix}${badge.pctText}${badge.resetText}`).not.toContain("NaN");
       expect(`${badge.prefix}${badge.pctText}${badge.resetText}`).not.toContain("Infinity");
     }

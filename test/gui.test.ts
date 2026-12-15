@@ -251,7 +251,7 @@ describe("GUI pure helpers", () => {
     expect(geminiView).toBeDefined();
     expect(geminiView!.label).toBe("AGY 85% · 2h15m");
     expect(geminiView!.icon).toBe("status");
-    expect(geminiView!.tone).toBe("success");
+    expect(geminiView!.tone).toBeUndefined();
     expect(geminiView!.title).toBe("Antigravity");
     expect(geminiView!.rows?.map((r) => r.id)).toEqual([
       "bucket-0",
@@ -261,19 +261,17 @@ describe("GUI pure helpers", () => {
       "quota",
       "refresh",
     ]);
-    // Per-bucket rows are read-only (no run handler) with per-bucket tone and detail
+    // Per-bucket rows are read-only (no run handler) with neutral status icon and detail
     expect(geminiView!.rows?.[0]).toEqual({
       id: "bucket-0",
       label: "Gemini 3 Pro",
       icon: "status",
-      tone: "success",
       detail: "85% · 2h15m",
     });
     expect(geminiView!.rows?.[1]).toEqual({
       id: "bucket-1",
       label: "Claude / GPT",
-      icon: "warning",
-      tone: "warning",
+      icon: "status",
       detail: "28% · 30m",
     });
     expect(geminiView!.rows?.[4]?.detail).toBe("85% · 2h15m");
@@ -353,7 +351,8 @@ describe("GUI pure helpers", () => {
       actions,
     });
     expect(expiredCooldownView!.label).toBe("AGY 85% · 2h15m");
-    expect(expiredCooldownView!.tone).toBe("success");
+    expect(expiredCooldownView!.tone).toBeUndefined();
+    expect(expiredCooldownView!.icon).toBe("status");
     expect(expiredCooldownView!.rows?.some((r) => r.id === "alert")).toBe(false);
 
     const claudeView = buildComposerPillView({
@@ -366,8 +365,8 @@ describe("GUI pure helpers", () => {
       actions,
     });
     expect(claudeView!.label).toBe("AGY 28% · 30m");
-    expect(claudeView!.tone).toBe("warning");
-    expect(claudeView!.icon).toBe("warning");
+    expect(claudeView!.tone).toBeUndefined();
+    expect(claudeView!.icon).toBe("status");
 
     const lowView = buildComposerPillView({
       providerID: GUI_PROVIDER_ID,
@@ -378,11 +377,11 @@ describe("GUI pure helpers", () => {
       nowMs: NOW_MS,
       actions,
     });
-    expect(lowView!.tone).toBe("danger");
-    expect(lowView!.icon).toBe("circle-exclamation");
-    expect(quotaLevelToPillTone("ok")).toBe("success");
-    expect(quotaLevelToPillTone("warn")).toBe("warning");
-    expect(quotaLevelToPillTone("low")).toBe("danger");
+    expect(lowView!.tone).toBeUndefined();
+    expect(lowView!.icon).toBe("status");
+    expect(quotaLevelToPillTone("ok")).toBeUndefined();
+    expect(quotaLevelToPillTone("warn")).toBeUndefined();
+    expect(quotaLevelToPillTone("low")).toBeUndefined();
     expect(
       formatGuiPillLabel({
         prefix: "AGY ",
@@ -484,10 +483,12 @@ describe("GUI pure helpers", () => {
       idleIcon: BRAND_ICON,
     });
     expect(healthy!.icon).toBe(BRAND_ICON);
-    expect(healthy!.tone).toBe("success");
-    // Per-bucket rows keep their own status icons and tones
+    expect(healthy!.tone).toBeUndefined();
+    // Per-bucket rows stay neutral with status icons and no tone
     expect(healthy!.rows?.find((r) => r.id === "bucket-0")?.icon).toBe("status");
-    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.icon).toBe("warning");
+    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.icon).toBe("status");
+    expect(healthy!.rows?.find((r) => r.id === "bucket-0")?.tone).toBeUndefined();
+    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.tone).toBeUndefined();
 
     const fallback = buildComposerPillView({
       ...base,
@@ -523,7 +524,8 @@ describe("GUI pure helpers", () => {
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(warnView!.icon).toBe("warning");
+    expect(warnView!.icon).toBe(BRAND_ICON);
+    expect(warnView!.tone).toBeUndefined();
 
     const lowView = buildComposerPillView({
       ...base,
@@ -532,7 +534,8 @@ describe("GUI pure helpers", () => {
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(lowView!.icon).toBe("circle-exclamation");
+    expect(lowView!.icon).toBe(BRAND_ICON);
+    expect(lowView!.tone).toBeUndefined();
 
     const errorView = buildComposerPillView({
       ...base,

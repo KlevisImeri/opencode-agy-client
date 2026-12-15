@@ -19,7 +19,7 @@ export interface AgyTuiOptions { readonly enabled: boolean; readonly commands: b
 export type QuotaBadgeLevel = "ok" | "warn" | "low";
 export interface QuotaEntryLike { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string; }
 export interface QuotaUpdatedEventPayload { readonly entries: readonly QuotaEntryLike[]; readonly text: string; readonly updatedAt: number; }
-export interface QuotaBadgeView { readonly prefix: string; readonly filled: string; readonly empty: string; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
+export interface QuotaBadgeView { readonly prefix: string; readonly filled: string; readonly empty: string; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; readonly isAlert?: boolean; }
 export interface QuotaSidebarRow { readonly key: string; readonly label: string; readonly filled: string; readonly empty: string; readonly pct: number; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
 export interface QuotaSidebarAlert { readonly level: "warn" | "low"; readonly text: string; }
 export interface QuotaSidebarView { readonly title: string; readonly rows: readonly QuotaSidebarRow[]; readonly alert?: QuotaSidebarAlert; }
@@ -201,7 +201,32 @@ function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string
   return filtered.length > 0 ? filtered : entries;
 }
 
-export const quotaLevel = (pct: number): QuotaBadgeLevel => (pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok");
+function resolveQuotaWindowMs(entry?: QuotaEntryLike): number | undefined {
+  const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
+  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return 5 * 60 * 60 * 1000;
+  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return 7 * 24 * 60 * 60 * 1000;
+  return undefined;
+}
+
+export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
+  if (entry) {
+    const windowMs = resolveQuotaWindowMs(entry);
+    const iso = optStr(entry.resetTimeIso);
+    if (windowMs !== undefined && iso) {
+      const resetMs = Date.parse(iso);
+      if (Number.isFinite(resetMs)) {
+        const remainingMs = resetMs - nowMs;
+        if (remainingMs <= 0) return "ok";
+        const expectedPct = Math.max(0, Math.min(1, remainingMs / windowMs)) * 100;
+        const delta = pct - expectedPct;
+        if ((delta <= -25 && pct < 75) || (pct <= 10 && delta < 0)) return "low";
+        if ((delta <= -10 && pct < 85) || (pct <= 15 && delta < 0)) return "warn";
+        return "ok";
+      }
+    }
+  }
+  return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+}
 const buildBarCells = (pct: number, cells: number) => {
   const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -234,14 +259,14 @@ export function formatQuotaBadge(entries: readonly QuotaEntryLike[], modelID?: s
   const active = resolveActiveBlockForBadge(alertInput, nowMs);
   if (active) {
     return active.kind === "tos_disabled"
-      ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low" }
-      : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn" };
+      ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
+      : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   }
   const lowest = normalizeQuotaEntries(selectModelEntries(Array.isArray(entries) ? entries : [], modelID)).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
     (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
   );
   return lowest
-    ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct) }
+    ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) }
     : undefined;
 }
 
@@ -285,7 +310,7 @@ export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, now
 export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number }): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
   const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => ({
-    key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: formatResetCell(item.entry, item.pct, nowMs, "in"), level: quotaLevel(item.pct),
+    key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: formatResetCell(item.entry, item.pct, nowMs, "in"), level: quotaLevel(item.pct, item.entry, nowMs),
   }));
   const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;

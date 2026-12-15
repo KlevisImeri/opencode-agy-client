@@ -347,9 +347,9 @@ describe("Rune helper units", () => {
     expect(healthy.label).toBe("AGY 82%");
     expect(healthy.title).toBe("Antigravity");
     expect(healthy.icon).toBe("antigravity");
-    expect(healthy.tone).toBe("success");
+    expect(healthy.tone).toBeUndefined();
     expect(healthy.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", tone: "success", percent: 82, detail: "82%", kind: "info" },
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "82%", color: "text-weak", percent: 82, kind: "info" },
       { id: "status", label: "Show status", icon: "info", kind: "action", actionId: "status", run: actions.showStatus },
       {
         id: "status-verbose",
@@ -364,7 +364,7 @@ describe("Rune helper units", () => {
         label: "Show quota",
         icon: "speed-test",
         detail: "82%",
-        tone: "success",
+        color: "text-weak",
         kind: "action",
         actionId: "quota",
         run: actions.showQuota,
@@ -395,10 +395,10 @@ describe("Rune helper units", () => {
       idleIcon: "antigravity",
     });
     expect(low.label).toBe("AGY 5%");
-    expect(low.tone).toBe("danger");
-    expect(low.icon).toBe("circle-exclamation");
+    expect(low.tone).toBe("accent");
+    expect(low.icon).toBe("antigravity");
     expect(low.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "circle-exclamation", tone: "danger", percent: 5, detail: "5%", kind: "info" },
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "5%", color: "accent", percent: 5, kind: "info" },
     ]);
 
     const otherProvider = helpers.buildComposerPillView({ providerID: "opencode", entries: [], nowMs: NOW });
@@ -1815,7 +1815,7 @@ describe("Rune host runtime", () => {
 
     let pillView = harness.composerPills[0].show({ sessionId: "s2" });
     expect(pillView.label).toBe("AGY 82%");
-    expect(pillView.tone).toBe("success");
+    expect(pillView.tone).toBeUndefined();
     expect(pillView.rows.map((row: any) => row.id)).toEqual([
       "bucket-0",
       "status",
@@ -1891,12 +1891,12 @@ describe("Rune host runtime", () => {
     const bucketRow = findByKey(menu, "agy-pill-row-bucket-0");
     expect(bucketRow.props).toMatchObject({ w: "full", align: "center", justify: "between", px: 8, py: 4 });
     const circle = collectNodes(bucketRow).find((node) => node.type === "progressCircle");
-    expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "status-success" });
+    expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "text-weak" });
     expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
     const bucketTexts = collectNodes(bucketRow).filter((node) => node.type === "text");
     expect(bucketTexts.map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "82%"]);
     expect(bucketTexts[0].props).toMatchObject({ size: 11, truncate: true, grow: 1 });
-    expect(bucketTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "status-success" });
+    expect(bucketTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "text-weak" });
     expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
 
     const menuTexts = collectNodes(menu)
@@ -1934,6 +1934,47 @@ describe("Rune host runtime", () => {
     const badge = collectNodes(alertRow).find((node) => node.type === "badge");
     expect(badge?.props).toEqual({ text: "paused · 45s" });
     expect(collectNodes(alertRow).some((node) => node.type === "progressCircle")).toBe(false);
+  });
+
+  test("ComposerPill maps pace-aware Weekly bucket levels to the 3-tier non-status palette", async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const weeklyEntries = [
+      {
+        name: "gemini-weekly-a",
+        label: "Weekly A",
+        percentRemaining: 50,
+        resetTimeIso: new Date(NOW + 5 * day).toISOString(),
+      },
+      {
+        name: "gemini-weekly-b",
+        label: "Weekly B",
+        percentRemaining: 40,
+        resetTimeIso: new Date(NOW + 6 * day).toISOString(),
+      },
+    ];
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: weeklyEntries, text: "" }));
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const pillView = pill.show({ sessionId: "s2" });
+    expect(pillView.tone).toBe("accent");
+    expect(pillView.rows[0]).toMatchObject({ id: "bucket-0", color: "status-info", percent: 50 });
+    expect(pillView.rows[1]).toMatchObject({ id: "bucket-1", color: "accent", percent: 40 });
+
+    const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
+    const rowA = findByKey(menu, "agy-pill-row-bucket-0");
+    const rowB = findByKey(menu, "agy-pill-row-bucket-1");
+    const circleA = collectNodes(rowA).find((node) => node.type === "progressCircle");
+    const circleB = collectNodes(rowB).find((node) => node.type === "progressCircle");
+    expect(circleA?.props.progress).toBe("status-info");
+    expect(circleB?.props.progress).toBe("accent");
+    expect(collectNodes(rowA).filter((node) => node.type === "text")[1]?.props.color).toBe("status-info");
+    expect(collectNodes(rowB).filter((node) => node.type === "text")[1]?.props.color).toBe("accent");
   });
 
   test("ComposerPill renderMenu action rows close the popover and run their action", async () => {
