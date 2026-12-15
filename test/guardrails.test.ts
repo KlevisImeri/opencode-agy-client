@@ -1,6 +1,7 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { APICallError } from "@ai-sdk/provider";
@@ -31,7 +32,15 @@ import {
   isCodeModeToolName,
   resolveWorktreeToolKind,
 } from "../src/session-permissions.js";
-import { deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
+import {
+  deriveCodeModeSummary,
+  formatCodeModeToolOutput,
+  normalizeToolInput,
+  serializeCappedToolInput,
+  toOpenCodeTodos,
+  truncateToolOutput,
+  type NormalizedStep,
+} from "../src/session-tools.js";
 import {
   AgySessionBridge,
   COOLDOWN_MAX_MS,
@@ -56,8 +65,21 @@ import { fingerprintPromptGroups, summarizeTitleFromMessages } from "../src/prom
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
-import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
-import { startAgyQuotaBridge } from "../src/quota-bridge.js";
+import {
+  AgyNotFoundError,
+  buildAgySpawnEnv,
+  clearAgyQuotaCache,
+  fetchAgyQuotaStructured,
+  getLastSeenAgyQuota,
+  isVersionAtLeast,
+  parseSemver,
+  resolveAgyBinary,
+  resolveAgyBinaryDiagnostic,
+  resolveAuthMethodDetailed,
+  shouldFallbackToPlainAgyUsage,
+  type AgyQuotaBucket,
+} from "../src/binary.js";
+import { startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 import { AgyRpc } from "../src/rpc.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 import {
@@ -9195,6 +9217,797 @@ describe("OpenCode v2 permission rejection continuation", () => {
         expect(storage.data.has(`opencode-agy-client:instructions:${sessionID}`)).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tear Property-Based Tests — Track C Round 1 Pure Functions
+// ---------------------------------------------------------------------------
+
+const pbtSemverValidGen = gen
+  .tuple(
+    gen.int({ min: 0, max: 50 }),
+    gen.int({ min: 0, max: 50 }),
+    gen.int({ min: 0, max: 50 }),
+    gen.constantFrom("", "v", "V"),
+    gen.constantFrom("", "-beta.1", "+build.7"),
+    gen.constantFrom("", " ", "\t"),
+    gen.constantFrom("", " ", "\n"),
+  )
+  .map(([major, minor, patch, prefix, suffix, lead, trail]) => ({
+    raw: `${lead}${prefix}${major}.${minor}.${patch}${suffix}${trail}`,
+    parts: [major, minor, patch] as readonly [number, number, number],
+  }));
+
+const pbtSemverInvalidGen = gen.constantFrom(
+  undefined as string | undefined,
+  "",
+  "   ",
+  "1",
+  "1.2",
+  "1.2.",
+  ".1.2.3",
+  "1 .2.3",
+  "abc",
+  "version 1.2.3",
+  "1.2.x",
+  "-1.2.3",
+);
+
+propTest(
+  "parseSemver and isVersionAtLeast implement prefix semver parsing and total-order comparison",
+  property(
+    gen.record({ valid: pbtSemverValidGen, other: pbtSemverValidGen, invalid: pbtSemverInvalidGen }),
+    ({ valid, other, invalid }) => {
+      expect(parseSemver(valid.raw)).toEqual(valid.parts);
+      expect(parseSemver(invalid)).toBeUndefined();
+      expect(isVersionAtLeast(valid.raw, valid.parts)).toBe(true);
+      expect(isVersionAtLeast(invalid, [0, 0, 0])).toBe(false);
+      expect(parseSemver(other.raw)).toEqual(other.parts);
+      const a = valid.parts;
+      const b = other.parts;
+      const cmp = a[0] !== b[0] ? a[0] - b[0] : a[1] !== b[1] ? a[1] - b[1] : a[2] - b[2];
+      expect(isVersionAtLeast(valid.raw, other.parts)).toBe(cmp >= 0);
+      expect(isVersionAtLeast(other.raw, valid.parts)).toBe(cmp <= 0);
+    },
+  )
+    .example([
+      {
+        valid: { raw: " v1.5.22-beta.1 ", parts: [1, 5, 22] },
+        other: { raw: "1.5.22", parts: [1, 5, 22] },
+        invalid: "1.2.x",
+      },
+    ])
+    .example([
+      {
+        valid: { raw: "2.0.0", parts: [2, 0, 0] },
+        other: { raw: "1.99.99", parts: [1, 99, 99] },
+        invalid: undefined,
+      },
+    ]),
+);
+
+const pbtAuthKnownSet = new Set(["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+
+const pbtAuthMethodInputGen = gen.oneOf(
+  gen.constant(undefined as string | undefined),
+  gen.constantFrom("", "   ", "oauth-personal ", " gemini-api-key ", "unknown-method", "OAUTH-PERSONAL"),
+  gen.constantFrom("oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"),
+);
+
+propTest(
+  "resolveAuthMethodDetailed resolves configured options, platform-aware environment values, and warnings",
+  property(
+    gen.record({
+      configuredMethod: pbtAuthMethodInputGen,
+      envKeyMode: gen.constantFrom("none", "exact", "lower"),
+      envKnown: gen.bool(),
+      envKnownValue: gen.constantFrom("oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"),
+      envUnknownValue: gen.constantFrom("bogus", "oauth-unknown"),
+      envValuePadding: gen.constantFrom("", "  "),
+      platform: gen.constantFrom("win32", "linux", "darwin"),
+    }),
+    ({ configuredMethod, envKeyMode, envKnown, envKnownValue, envUnknownValue, envValuePadding, platform }) => {
+      const env: NodeJS.ProcessEnv = {};
+      if (envKeyMode !== "none") {
+        const key = envKeyMode === "exact" ? "ANTIGRAVITY_ACP_AUTH_METHOD" : "antigravity_acp_auth_method";
+        env[key] = `${envValuePadding}${envKnown ? envKnownValue : envUnknownValue}${envValuePadding}`;
+      }
+      const configuredTrim = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
+      const envRaw =
+        envKeyMode === "none"
+          ? undefined
+          : envKeyMode === "exact"
+            ? env.ANTIGRAVITY_ACP_AUTH_METHOD
+            : platform === "win32"
+              ? env.antigravity_acp_auth_method
+              : undefined;
+      const envVal = (envRaw ?? "").trim();
+      let warning: string | undefined;
+      let expected: { method?: string; source: string; warning?: string };
+      if (configuredTrim && pbtAuthKnownSet.has(configuredTrim)) {
+        expected = { method: configuredTrim, source: "option" };
+      } else {
+        if (configuredTrim) warning = `Unknown authMethod "${configuredTrim}" ignored; using cached agy login.`;
+        if (envVal && pbtAuthKnownSet.has(envVal)) {
+          expected = { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
+        } else {
+          if (envVal) warning ??= `Unknown authMethod "${envVal}" ignored; using cached agy login.`;
+          expected = { source: "cached-login", ...(warning ? { warning } : {}) };
+        }
+      }
+      expect(resolveAuthMethodDetailed(configuredMethod, env, platform as NodeJS.Platform)).toEqual(expected);
+    },
+  ),
+);
+
+propTest(
+  "buildAgySpawnEnv scrubs credentials by platform and auth method and always strips the quota bridge token",
+  property(
+    gen.record({
+      platform: gen.constantFrom("win32", "linux", "darwin"),
+      configuredMethod: pbtAuthMethodInputGen,
+      envMethod: pbtAuthMethodInputGen,
+      envMethodKey: gen.constantFrom("exact", "lower"),
+      apiKey: gen.constantFrom(undefined as string | undefined, "", "   ", "fake-key", "  fake-key  ", "key;with=chars"),
+    }),
+    ({ platform, configuredMethod, envMethod, envMethodKey, apiKey }) => {
+      const source: Record<string, string | undefined> = {
+        PATH: "C:\\bin",
+        SAFE: "keep",
+        GEMINI_API_KEY: "src-gemini",
+        GOOGLE_API_KEY: "src-google",
+        GOOGLE_APPLICATION_CREDENTIALS: "src-creds",
+        OPENCODE_AGY_QUOTA_BRIDGE_TOKEN: "src-quota-token",
+      };
+      if (platform === "win32") {
+        source.gemini_api_key = "lower-gemini";
+        source.google_api_key = "lower-google";
+        source.google_application_credentials = "lower-creds";
+        source.OpenCode_Agy_Quota_Bridge_Token = "mixed-quota-token";
+      }
+      const envKey = envMethodKey === "lower" ? "antigravity_acp_auth_method" : "ANTIGRAVITY_ACP_AUTH_METHOD";
+      if (envMethod !== undefined) source[envKey] = envMethod;
+      const snapshot = { ...source };
+
+      const configuredTrim = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
+      const envRaw =
+        envMethod === undefined
+          ? undefined
+          : envMethodKey === "exact" || platform === "win32"
+            ? source[envKey]
+            : undefined;
+      const envVal = (envRaw ?? "").trim();
+      const method =
+        (configuredTrim && pbtAuthKnownSet.has(configuredTrim) ? configuredTrim : undefined) ??
+        (envVal && pbtAuthKnownSet.has(envVal) ? envVal : undefined);
+
+      const expected: Record<string, string | undefined> = { ...source };
+      const remove = (name: string) => {
+        for (const key of Object.keys(expected)) {
+          if ((platform === "win32" ? key.toUpperCase() : key) === name) delete expected[key];
+        }
+      };
+      remove("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
+      if (method !== "gemini-api-key") {
+        remove("GEMINI_API_KEY");
+        remove("GOOGLE_API_KEY");
+        if (method !== "agent-platform") remove("GOOGLE_APPLICATION_CREDENTIALS");
+      }
+      if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
+        remove("GEMINI_API_KEY");
+        expected.GEMINI_API_KEY = apiKey.trim();
+      }
+
+      const actual = buildAgySpawnEnv(source, platform as NodeJS.Platform, configuredMethod, apiKey);
+      expect(actual).toEqual(expected);
+      expect(source).toEqual(snapshot);
+      expect(
+        Object.keys(actual).some(
+          (key) => (platform === "win32" ? key.toUpperCase() : key) === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+        ),
+      ).toBe(false);
+      expect(actual.PATH).toBe("C:\\bin");
+      expect(actual.SAFE).toBe("keep");
+      if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
+        expect(actual.GEMINI_API_KEY).toBe(apiKey.trim());
+        if (platform === "win32") {
+          expect(Object.keys(actual).filter((key) => key.toUpperCase() === "GEMINI_API_KEY")).toEqual(["GEMINI_API_KEY"]);
+        }
+      } else if (method !== "gemini-api-key") {
+        expect(
+          Object.keys(actual).some((key) => (platform === "win32" ? key.toUpperCase() : key) === "GEMINI_API_KEY"),
+        ).toBe(false);
+      }
+    },
+  ),
+);
+
+const pbtFallbackMessageGen = gen.constantFrom(
+  { message: "unknown flag: --json", expected: true },
+  { message: "unknown option --json", expected: true },
+  { message: "unknown argument --json", expected: true },
+  { message: "unrecognized flag --json", expected: true },
+  { message: "unrecognized option --json", expected: true },
+  { message: "unrecognized argument --json", expected: true },
+  { message: "flag provided but not defined: -json", expected: true },
+  { message: "invalid flag --json", expected: true },
+  { message: "invalid option --json", expected: true },
+  { message: "--json is not supported", expected: true },
+  { message: "--json not supported", expected: true },
+  { message: "--json flag unsupported", expected: true },
+  { message: "--json is unknown", expected: true },
+  { message: "--json is not recognized", expected: true },
+  { message: "", expected: false },
+  { message: "hello world", expected: false },
+  { message: "RESOURCE_EXHAUSTED (code 429)", expected: false },
+  { message: "Permission denied (code 403)", expected: false },
+  { message: "unauthenticated: sign in", expected: false },
+  { message: "agy usage --json timed out after 30000ms", expected: false },
+  { message: "agy usage --json terminated by signal SIGTERM", expected: false },
+  { message: "agy usage --json stdout exceeded 1048576 bytes", expected: false },
+  { message: "unknown model key", expected: false },
+  { message: "invalid argument --json", expected: false },
+  { message: "unknown flags: --json", expected: false },
+  { message: "JSON parse error", expected: false },
+  { message: "flag", expected: false },
+  { message: "provided but not defined", expected: false },
+);
+
+propTest(
+  "shouldFallbackToPlainAgyUsage matches unsupported flag errors only and never for AgyNotFoundError",
+  property(
+    gen.record({
+      kind: gen.constantFrom("error", "string", "undefined", "null", "object", "agynotfound"),
+      pair: pbtFallbackMessageGen,
+    }),
+    ({ kind, pair }) => {
+      let input: unknown;
+      let expected = pair.expected;
+      if (kind === "error") input = new Error(pair.message);
+      else if (kind === "string") input = pair.message;
+      else if (kind === "undefined") {
+        input = undefined;
+        expected = false;
+      } else if (kind === "null") {
+        input = null;
+        expected = false;
+      } else if (kind === "object") {
+        input = { message: pair.message };
+        expected = false;
+      } else {
+        input = new AgyNotFoundError(pair.message);
+        expected = false;
+      }
+      expect(shouldFallbackToPlainAgyUsage(input)).toBe(expected);
+    },
+  ),
+);
+
+const pbtQuotaV1BucketSpecGen = gen.record({
+  group: gen.constantFrom("Gemini 3 Pro", "GEMINI", "claude", "Claude / GPT", "Custom", "Custom (2)", "  Custom  ", "   ", ""),
+  window: gen.constantFrom("5 Hour Remaining", "Five Hour", "5h", "Weekly Remaining", "Weekly limit", "Custom", "", "  "),
+  percent: gen.oneOf(
+    gen.int({ min: -50, max: 150 }),
+    gen.constantFrom(NaN, Infinity, -Infinity, 0, 0.4, 49.5, 50.5, 100),
+  ),
+  resetTimeIso: gen.constantFrom(null as string | null, "", "2026-12-12T05:00:00.000Z", "not-a-date"),
+});
+
+propTest(
+  "toQuotaV1Payload caps at 100 entries, clamps percents, deduplicates names, and passes reset timestamps through",
+  property(
+    gen.record({
+      mode: gen.constantFrom("random", "bulk", "collision-duplicates", "collision-squat", "collision-fallback"),
+      buckets: gen.array(pbtQuotaV1BucketSpecGen, { minLength: 0, maxLength: 7 }),
+      bulkCount: gen.constantFrom(99, 100, 101, 120),
+    }),
+    ({ mode, buckets: specs, bulkCount }) => {
+      let buckets: AgyQuotaBucket[];
+      let expectedNames: string[] | undefined;
+      if (mode === "bulk") {
+        buckets = Array.from({ length: bulkCount }, (_, index) => ({
+          group: "Custom",
+          window: `w${index}`,
+          percentRemaining: (index * 7) % 140,
+          ...(index === 0 ? { resetTimeIso: "2026-12-12T05:00:00.000Z" } : {}),
+        }));
+      } else if (mode === "collision-duplicates") {
+        buckets = [
+          { group: "Custom", window: "", percentRemaining: 10 },
+          { group: "Custom", window: "", percentRemaining: 20 },
+          { group: "Custom", window: "", percentRemaining: 30 },
+        ];
+        expectedNames = ["Custom", "Custom (2)", "Custom (3)"];
+      } else if (mode === "collision-squat") {
+        buckets = [
+          { group: "Custom", window: "", percentRemaining: 10 },
+          { group: "Custom (2)", window: "", percentRemaining: 20 },
+          { group: "Custom", window: "", percentRemaining: 30 },
+        ];
+        expectedNames = ["Custom", "Custom (2)", "Custom (3)"];
+      } else if (mode === "collision-fallback") {
+        buckets = [
+          { group: "   ", window: "   ", percentRemaining: 10 },
+          { group: "", window: "", percentRemaining: 20 },
+        ];
+        expectedNames = ["Quota", "Quota (2)"];
+      } else {
+        buckets = specs.map((spec) => ({
+          group: spec.group,
+          window: spec.window,
+          percentRemaining: spec.percent,
+          ...(spec.resetTimeIso !== null ? { resetTimeIso: spec.resetTimeIso } : {}),
+        }));
+      }
+      const payload = toQuotaV1Payload(buckets);
+      expect(payload.version).toBe("quota-v1");
+      const limited = buckets.slice(0, 100);
+      expect(payload.entries.length).toBe(limited.length);
+      const names = payload.entries.map((entry) => entry.name);
+      expect(new Set(names).size).toBe(names.length);
+      if (expectedNames) expect(names).toEqual(expectedNames);
+      limited.forEach((bucket, index) => {
+        const entry = payload.entries[index];
+        expect(entry.kind).toBe("percent");
+        expect(entry.resultType).toBe("quota");
+        expect(entry.label).toBe(entry.name);
+        expect(entry.name.length).toBeGreaterThan(0);
+        const expectedPct = Number.isFinite(bucket.percentRemaining)
+          ? Math.min(100, Math.max(0, bucket.percentRemaining))
+          : 0;
+        expect(entry.percentRemaining).toBe(expectedPct);
+        expect(entry.percentRemaining).toBeGreaterThanOrEqual(0);
+        expect(entry.percentRemaining).toBeLessThanOrEqual(100);
+        if (bucket.resetTimeIso !== undefined) {
+          expect("resetTimeIso" in entry).toBe(true);
+          expect(entry.resetTimeIso).toBe(bucket.resetTimeIso);
+        } else {
+          expect("resetTimeIso" in entry).toBe(false);
+        }
+      });
+    },
+  ),
+);
+
+const pbtCmOutputCaseGen = gen.record({
+  variant: gen.constantFrom(
+    "error",
+    "resultString",
+    "resultObject",
+    "resultNull",
+    "fallbackString",
+    "fallbackObject",
+    "hugeResult",
+  ),
+  isError: gen.bool(),
+  kind: gen.constantFrom("", "CodeModeError"),
+  lines: gen.constantFrom(0, 1, 3),
+  withLogs: gen.bool(),
+  logsTruncated: gen.bool(),
+  withLocation: gen.bool(),
+  withSuggestions: gen.bool(),
+  secret: gen
+    .string({ charset: "alphanumeric", minLength: 12, maxLength: 16 })
+    .map((token) => ({ token, raw: `ghp_${token}` })),
+});
+
+propTest(
+  "formatCodeModeToolOutput formats structured results/errors, scrubs secrets, and caps output length",
+  property(pbtCmOutputCaseGen, (c) => {
+    const logsField = c.withLogs
+      ? { logs: [`log ${c.secret.raw}`, "second"], ...(c.logsTruncated ? { logsTruncated: true } : {}) }
+      : {};
+    let raw: unknown;
+    let isError = c.isError;
+    if (c.variant === "error") {
+      raw = {
+        error: `boom ${c.secret.raw}`,
+        kind: c.kind,
+        ...(c.withLocation ? { location: { line: 3, column: 4 } } : {}),
+        ...(c.withSuggestions ? { suggestions: ["read", "  ", "grep"] } : {}),
+        ...(c.lines > 0
+          ? { completedCalls: Array.from({ length: c.lines }, () => ({ tool: "read", status: "completed", durationMs: 12 })) }
+          : {}),
+        ...logsField,
+      };
+    } else if (c.variant === "resultString") {
+      raw = { result: `value ${c.secret.raw}`, ...logsField };
+      isError = false;
+    } else if (c.variant === "resultObject") {
+      raw = { result: { nested: `obj ${c.secret.raw}`, n: 42 }, ...logsField };
+      isError = false;
+    } else if (c.variant === "resultNull") {
+      raw = { result: null, ...logsField };
+      isError = false;
+    } else if (c.variant === "fallbackString") {
+      raw = `raw ${c.secret.raw}`;
+      isError = false;
+    } else if (c.variant === "fallbackObject") {
+      raw = { other: `val ${c.secret.raw}` };
+      isError = false;
+    } else {
+      raw = { result: `value ${c.secret.raw} ${"x".repeat(70_000)}` };
+      isError = false;
+    }
+
+    const out = formatCodeModeToolOutput(raw, isError);
+    expect(typeof out).toBe("string");
+    expect(out.length).toBeLessThanOrEqual(65_536);
+    expect(out).not.toContain(c.secret.token);
+    expect(out).not.toContain(c.secret.raw);
+    if (!(c.variant === "resultNull" && !c.withLogs)) expect(out).toContain("[REDACTED]");
+
+    const logVariants = ["error", "resultString", "resultObject", "resultNull"];
+    if (logVariants.includes(c.variant)) {
+      if (c.withLogs) {
+        expect(out).toContain("Logs:\n");
+        if (c.logsTruncated) expect(out).toContain("...[logs truncated]");
+        else expect(out).not.toContain("...[logs truncated]");
+      } else {
+        expect(out).not.toContain("Logs:\n");
+      }
+    }
+
+    if (c.variant === "error") {
+      if (c.kind) expect(out.startsWith(`[${c.kind}] boom`)).toBe(true);
+      else expect(out.startsWith("boom")).toBe(true);
+      if (c.withLocation) expect(out).toContain("(line 3, col 4)");
+      else expect(out).not.toContain("(line ");
+      if (c.withSuggestions) expect(out).toContain("Suggestions: read, grep");
+      else expect(out).not.toContain("Suggestions:");
+      if (c.lines > 0) {
+        expect(out).toContain("Completed calls:\n- read (completed, 12ms)");
+      } else {
+        expect(out).not.toContain("Completed calls:");
+      }
+    } else if (c.variant === "resultString") {
+      expect(out).toContain("value");
+    } else if (c.variant === "resultObject") {
+      expect(out).toContain('"nested"');
+      expect(out).toContain("42");
+    } else if (c.variant === "resultNull") {
+      if (!c.withLogs) expect(out).toBe("null");
+    } else if (c.variant === "fallbackString") {
+      expect(out.startsWith("raw ")).toBe(true);
+    } else if (c.variant === "fallbackObject") {
+      expect(out).toContain('"other"');
+      expect(out).toContain("val");
+    } else {
+      expect(out.length).toBe(65_536);
+      expect(out.endsWith("\n...[truncated by agy-client at 65536 chars]")).toBe(true);
+    }
+  }),
+);
+
+propTest(
+  "truncateToolOutput preserves short text and truncates longer text to exactly the output cap with suffix",
+  property(
+    gen.record({
+      len: gen.oneOf(
+        gen.constantFrom(0, 1, 10, 5, 65_535, 65_536, 65_537, 70_000, 131_072),
+        gen.int({ min: 0, max: 70_000 }),
+      ),
+      unit: gen.constantFrom("a", "é", "🚀"),
+    }),
+    ({ len, unit }) => {
+      const text = unit.repeat(Math.ceil(len / unit.length)).slice(0, len);
+      expect(text.length).toBe(len);
+      const out = truncateToolOutput(text);
+      if (len <= 65_536) {
+        expect(out).toBe(text);
+      } else {
+        const suffix = "\n...[truncated by agy-client at 65536 chars]";
+        expect(out.length).toBe(65_536);
+        expect(out.endsWith(suffix)).toBe(true);
+        expect(out.startsWith(text.slice(0, 65_536 - suffix.length))).toBe(true);
+        expect(out).toBe(`${text.slice(0, 65_536 - suffix.length)}${suffix}`);
+      }
+    },
+  ),
+);
+
+const pbtCappedStringGen = gen.oneOf(
+  gen.constantFrom(
+    "plain",
+    'quote"back\\slash',
+    "ghp_1234567890abcdef123456",
+    "line1\nline2",
+    "😀".repeat(2_000),
+    "x".repeat(6_000),
+  ),
+  gen
+    .tuple(gen.constantFrom("a", '"', "\\", "é", "🚀"), gen.int({ min: 1, max: 600 }))
+    .map(([ch, count]) => ch.repeat(count)),
+);
+
+const pbtCappedPayloadGen = gen.oneOf(
+  pbtCappedStringGen,
+  gen.record({ text: pbtCappedStringGen, nested: gen.record({ value: pbtCappedStringGen }) }),
+  gen.array(pbtCappedStringGen, { minLength: 0, maxLength: 4 }),
+  gen.record({ a: pbtCappedStringGen, b: pbtCappedStringGen }),
+);
+
+propTest(
+  "serializeCappedToolInput honors maxChars, yields valid JSON when maxChars >= 2, and scrubs secrets by default",
+  property(
+    gen.record({
+      payload: pbtCappedPayloadGen,
+      maxChars: gen.oneOf(
+        gen.constantFrom(0, 1, 2, 8, 17, 18, 19, 31, 32, 33, 64, 100, 128, 255, 256, 512, 1024, 2048, 8192, 65_536),
+        gen.int({ min: 0, max: 4_096 }),
+      ),
+      scrubMode: gen.constantFrom("default", "true", "false"),
+    }),
+    ({ payload, maxChars, scrubMode }) => {
+      const max = Math.max(0, Math.trunc(maxChars));
+      const options = { maxChars, ...(scrubMode === "default" ? {} : { scrub: scrubMode === "true" }) };
+      const out = serializeCappedToolInput(payload, options);
+      expect(typeof out).toBe("string");
+      expect(out.length).toBeLessThanOrEqual(max);
+      if (max >= 2) expect(() => JSON.parse(out)).not.toThrow();
+      else expect(out).toBe("");
+      const scrubEffective = scrubMode !== "false";
+      if (scrubEffective) expect(out).not.toContain("ghp_1234567890abcdef123456");
+      if (!scrubEffective && JSON.stringify(payload).length <= max) {
+        expect(out).toBe(JSON.stringify(payload));
+      }
+      expect(serializeCappedToolInput(payload, options)).toBe(out);
+    },
+  ),
+);
+const jsonUsage = (group: string) =>
+  JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: group,
+            buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }],
+          },
+        ],
+      },
+    },
+  });
+
+describe("binary quota cache", () => {
+  let prevAgyBin: string | undefined;
+  beforeEach(() => {
+    prevAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    clearAgyQuotaCache();
+  });
+  afterEach(() => {
+    clearAgyQuotaCache();
+    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = prevAgyBin;
+  });
+
+  test("caches successes and failures until TTL expiry and never caches AgyNotFoundError", async () => {
+    let now = 1_000_000;
+    let calls = 0;
+    const base = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now };
+    const runner = async () => {
+      calls += 1;
+      return jsonUsage("Gemini");
+    };
+    const first = await fetchAgyQuotaStructured({ ...base, usageRunner: runner });
+    expect(first.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 75, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
+    expect(await fetchAgyQuotaStructured({ ...base, usageRunner: runner })).toBe(first);
+    expect(calls).toBe(1);
+    now += 1000;
+    await fetchAgyQuotaStructured({ ...base, usageRunner: runner });
+    expect(calls).toBe(2);
+
+    clearAgyQuotaCache();
+    let failCalls = 0;
+    const failingRunner = async () => {
+      failCalls += 1;
+      throw new Error("RESOURCE_EXHAUSTED (code 429)");
+    };
+    const failBase = { ...base, apiKey: "beta-key", usageRunner: failingRunner };
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    expect(failCalls).toBe(1);
+    now += 500;
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    expect(failCalls).toBe(2);
+
+    clearAgyQuotaCache();
+    let notFoundCalls = 0;
+    const notFoundRunner = async () => {
+      notFoundCalls += 1;
+      throw new AgyNotFoundError("agy");
+    };
+    const notFoundBase = { ...base, apiKey: "gamma-key", usageRunner: notFoundRunner };
+    await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
+    await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
+    expect(notFoundCalls).toBe(2);
+  });
+
+  test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
+    let now = 2_000_000;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let coalescedCalls = 0;
+    const coalescedRunner = async () => {
+      coalescedCalls += 1;
+      await gate;
+      return jsonUsage("Gemini");
+    };
+    const coalescedBase = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 5000, nowMs: () => now, usageRunner: coalescedRunner };
+    const p1 = fetchAgyQuotaStructured(coalescedBase);
+    const p2 = fetchAgyQuotaStructured(coalescedBase);
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(coalescedCalls).toBe(1);
+    expect(r2).toBe(r1);
+
+    clearAgyQuotaCache();
+    let seq = 0;
+    const isolatedRunner = async () => jsonUsage(`Gemini #${++seq}`);
+    const isolatedBase = { ...coalescedBase, usageRunner: isolatedRunner };
+    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" });
+    expect(await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" })).toBe(authA);
+    const authB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "gemini-api-key", apiKey: "alpha-key" });
+    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "beta-key" });
+    expect(seq).toBe(3);
+    expect(authA.buckets[0].group).toBe("Gemini #1");
+    expect(authB.buckets[0].group).toBe("Gemini #2");
+    expect(keyB.buckets[0].group).toBe("Gemini #3");
+    const lastSeen = (authMethod: string, apiKey: string) =>
+      getLastSeenAgyQuota({ authMethod, apiKey, nowMs: now, maxAgeMs: 1000 })?.snapshot;
+    expect(lastSeen("oauth-personal", "alpha-key")).toBe(authA);
+    expect(lastSeen("gemini-api-key", "alpha-key")).toBe(authB);
+    expect(lastSeen("oauth-personal", "beta-key")).toBe(keyB);
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "other-fp", nowMs: now, maxAgeMs: 1000 })).toBeUndefined();
+  });
+
+  test("falls back from --json to plain TSV on unsupported flag errors", async () => {
+    const calls: string[][] = [];
+    const usageRunner = async (args: readonly string[]) => {
+      calls.push([...args]);
+      if (args.includes("--json")) throw new Error("unknown flag: --json");
+      return "Gemini\t5 Hour Remaining\t42\t2026-12-12T05:00:00Z\n";
+    };
+    const snapshot = await fetchAgyQuotaStructured({ authMethod: "oauth-personal", agyVersion: "1.6.0", cacheTtlMs: 0, nowMs: () => 1_000, usageRunner });
+    expect(calls).toEqual([["usage", "--json"], ["usage"]]);
+    expect(snapshot.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 42, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
+  });
+
+  test("getLastSeenAgyQuota honors maxAgeMs and evicts stale entries", async () => {
+    const now = 3_000_000;
+    await fetchAgyQuotaStructured({ authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", usageRunner: async () => jsonUsage("Gemini"), nowMs: () => now });
+    const fresh = getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1000, maxAgeMs: 1000 });
+    expect(fresh?.fetchedAtMs).toBe(now);
+    expect(fresh?.ageMs).toBe(1000);
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1001, maxAgeMs: 1000 })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 500, maxAgeMs: 1000 })).toBeUndefined();
+  });
+});
+
+describe("quota bridge standalone scenarios", () => {
+  const TOKEN = "q".repeat(40);
+
+  test("fixed port fallback reports the requested port and binds an ephemeral port", async () => {
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = blocker.address();
+    const blockedPort = typeof addr === "object" && addr ? addr.port : 0;
+    let handle: AgyQuotaBridgeHandle | undefined;
+    try {
+      handle = await startAgyQuotaBridge({
+        getAgyVersion: () => "1.6.0",
+        getQuotaPauseReason: () => undefined,
+        token: TOKEN,
+        port: blockedPort,
+        cwd: path.join(os.tmpdir(), "__agy_quota_bridge_fixed_fallback_missing__"),
+        timeoutMs: 200,
+      });
+      expect(handle.requestedPort).toBe(blockedPort);
+      expect(handle.port).not.toBe(blockedPort);
+      expect(handle.port).toBeGreaterThan(0);
+      expect(handle.active).toBe(true);
+      expect(handle.url).toBe(`http://127.0.0.1:${handle.port}/quota`);
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  test("success path returns quota-v1 and suppresses onQuotaFetched after close", async () => {
+    await withTempDir("agy-quota-bridge-success-", async (tempDir) => {
+      const markerPath = path.join(tempDir, "started");
+      const delayPath = path.join(tempDir, "delay");
+      const usageScript = [
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        'const dir = process.cwd();',
+        'fs.writeFileSync(path.join(dir, "started"), "1");',
+        'let delay = 0;',
+        'try { delay = Number(fs.readFileSync(path.join(dir, "delay"), "utf8").trim() || "0"); } catch {}',
+        'const payload = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }] }] } } });',
+        'setTimeout(() => { process.stdout.write(payload); process.exit(0); }, Number.isFinite(delay) ? delay : 0);',
+      ].join("\n");
+      fs.writeFileSync(path.join(tempDir, "usage"), usageScript, "utf8");
+      fs.writeFileSync(delayPath, "0", "utf8");
+      const prevAgyBin = process.env.AGY_BIN;
+      let successHandle: AgyQuotaBridgeHandle | undefined;
+      let activeCallbacks = 0;
+      let afterCloseCallbacks = 0;
+      let totalCallbacks = 0;
+      let lastEntries: readonly unknown[] = [];
+      try {
+        clearAgyQuotaCache();
+        process.env.AGY_BIN = process.execPath;
+        successHandle = await startAgyQuotaBridge({
+          getAgyVersion: () => "1.6.0",
+          getAuthMethod: () => "gemini-api-key",
+          resolveAuth: async () => ({ authMethod: "gemini-api-key", apiKey: "tear-success-key" }),
+          getQuotaPauseReason: () => undefined,
+          onQuotaFetched: (payload) => {
+            totalCallbacks += 1;
+            if (successHandle?.active) {
+              activeCallbacks += 1;
+              lastEntries = payload.entries;
+            } else {
+              afterCloseCallbacks += 1;
+            }
+          },
+          cwd: tempDir,
+          token: TOKEN,
+          port: 0,
+          timeoutMs: 1500,
+          cacheTtlMs: 0,
+        });
+        const res = await fetch(successHandle.url, { headers: { Authorization: `Bearer ${TOKEN}` } });
+        const body = (await res.json().catch(() => undefined)) as any;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(res.status).toBe(200);
+        expect(body?.version).toBe("quota-v1");
+        expect(body?.entries).toHaveLength(1);
+        expect(body.entries[0]?.percentRemaining).toBe(75);
+        expect({ activeCallbacks, totalCallbacks, lastEntries: lastEntries.length, afterCloseCallbacks }).toEqual({
+          activeCallbacks: 1,
+          totalCallbacks: 1,
+          lastEntries: 1,
+          afterCloseCallbacks: 0,
+        });
+
+        fs.writeFileSync(delayPath, "180", "utf8");
+        fs.rmSync(markerPath, { force: true });
+        const lateFetch = fetch(successHandle.url, { headers: { Authorization: `Bearer ${TOKEN}` } }).catch(() => undefined);
+        const deadline = Date.now() + 2000;
+        let started = false;
+        while (Date.now() < deadline) {
+          if (fs.existsSync(markerPath)) {
+            started = true;
+            break;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        }
+        expect(started).toBe(true);
+        await successHandle.close();
+        await lateFetch;
+        await new Promise<void>((resolve) => setTimeout(resolve, 260));
+        expect({ activeCallbacks, totalCallbacks, afterCloseCallbacks }).toEqual({
+          activeCallbacks: 1,
+          totalCallbacks: 1,
+          afterCloseCallbacks: 0,
+        });
+        expect(successHandle.active).toBe(false);
+      } finally {
+        if (successHandle) await successHandle.close().catch(() => {});
+        if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+        else process.env.AGY_BIN = prevAgyBin;
+        clearAgyQuotaCache();
       }
     });
   });

@@ -369,19 +369,19 @@ export function getLastSeenAgyQuota(options?: {
 export async function fetchAgyQuotaStructured(options?: {
   readonly authMethod?: string; readonly apiKey?: string; readonly cwd?: string; readonly timeoutMs?: number;
   readonly agyVersion?: string; readonly cacheTtlMs?: number; readonly failureCacheTtlMs?: number;
-  readonly usageRunner?: (args: readonly string[]) => Promise<string>;
+  readonly usageRunner?: (args: readonly string[]) => Promise<string>; readonly nowMs?: () => number;
 }): Promise<AgyQuotaSnapshot> {
   const binary = resolveAgyBinary(process.env), authMethod = options?.authMethod;
   const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
-  const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS;
+  const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS, nowMs = options?.nowMs ?? Date.now;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
   const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey));
 
   const cached = cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
-  if (cached) { if (cached.expiresAtMs > Date.now()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
+  if (cached) { if (cached.expiresAtMs > nowMs()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
   const failed = agyQuotaFailureCache.get(cacheKey);
-  if (failed) { if (failed.expiresAtMs > Date.now()) throw new Error(failed.message); agyQuotaFailureCache.delete(cacheKey); }
+  if (failed) { if (failed.expiresAtMs > nowMs()) throw new Error(failed.message); agyQuotaFailureCache.delete(cacheKey); }
   const inFlight = agyQuotaInFlight.get(cacheKey);
   if (inFlight) return inFlight;
 
@@ -392,13 +392,13 @@ export async function fetchAgyQuotaStructured(options?: {
         try { const out = await runUsage(["usage", "--json"]); buckets = parseAgyUsageJson(out) ?? parseAgyUsageTsv(out); }
         catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
       } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
-      const snapshot: AgyQuotaSnapshot = { buckets }, now = Date.now();
+      const snapshot: AgyQuotaSnapshot = { buckets }, now = nowMs();
       agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
       agyQuotaFailureCache.delete(cacheKey);
       if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
       return snapshot;
     } catch (err) {
-      if (!(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: Date.now() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
+      if (!(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
       throw err;
     }
   })();

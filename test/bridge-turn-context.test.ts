@@ -595,3 +595,513 @@ describe("buildUsage context accounting", () => {
     });
   });
 });
+
+
+// ---------------------------------------------------------------------------
+// Isolated bridge lifecycle scenarios
+// ---------------------------------------------------------------------------
+
+const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+interface LifecycleProc {
+  readonly id: number;
+  readonly sessionID: string;
+  isClosed: boolean;
+  disposed: boolean;
+}
+
+interface LifecycleForm {
+  readonly sessionID: string;
+  readonly id: string;
+  status: "pending" | "cancelled" | "answered";
+  answer?: Record<string, unknown>;
+}
+
+function createLifecycleHarness(directory: string) {
+  const storage = createStorage();
+  const liveProcs = new Map<number, LifecycleProc & Record<string, any>>();
+  let nextProcId = 0;
+  let nextFormId = 0;
+  let formsCreated = 0;
+  const forms = new Map<string, LifecycleForm>();
+  const formsCancelled: Array<{ readonly sessionID: string; readonly formID: string }> = [];
+  const promptHooks = new Map<string, (blocks: ReadonlyArray<any>) => Promise<void>>();
+  const scriptedUpdates = new Map<string, any[]>();
+
+  const createProc = (procOptions: any): any => {
+    const id = ++nextProcId;
+    const sessionID: string = procOptions?.env?.OPENCODE_SESSION_ID ?? "";
+    const handlers: any = {
+      onUpdate: procOptions?.onUpdate,
+      onPermissionRequest: procOptions?.onPermissionRequest,
+      onElicitationRequest: procOptions?.onElicitationRequest,
+      onExit: procOptions?.onExit,
+    };
+    let exitEmitted = false;
+    const proc: LifecycleProc & Record<string, any> = {
+      id,
+      sessionID,
+      isClosed: false,
+      disposed: false,
+      agentVersion: undefined,
+      supportsEmbeddedContext: () => true,
+      supportsImage: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      supportsCloseSession: () => true,
+      initialize: async () => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return { agentInfo: { version: "1.6.0" } };
+      },
+      authenticateIfConfigured: async () => false,
+      withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+      newSession: async () => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
+      },
+      resumeSession: async (sessionId: string) => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" }, resumedFrom: sessionId };
+      },
+      forkSession: async (sessionId: string) => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" }, forkedFrom: sessionId };
+      },
+      setConfigOption: async () => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return { configOptions: [] };
+      },
+      setModel: async () => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        return {};
+      },
+      prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
+        await yieldTick();
+        if (proc.isClosed) throw new Error("proc closed");
+        const hook = promptHooks.get(sessionID);
+        if (hook) {
+          promptHooks.delete(sessionID);
+          await hook(blocks ?? []);
+        }
+        if (proc.isClosed) throw new Error("proc closed");
+        const scripted = scriptedUpdates.get(sessionID);
+        if (scripted) {
+          scriptedUpdates.delete(sessionID);
+          for (const update of scripted) handlers.onUpdate?.(`acp-${id}`, update);
+          return { stopReason: "end_turn" };
+        }
+        handlers.onUpdate?.(`acp-${id}`, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "pong" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      notifyCancel: () => {},
+      closeSession: async () => ({}),
+      setMcpServers: (servers: readonly unknown[]) => {
+        proc.mcpServers = servers;
+      },
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      dispose: async () => {
+        proc.disposed = true;
+        proc.isClosed = true;
+        liveProcs.delete(id);
+        if (!exitEmitted) {
+          exitEmitted = true;
+          handlers.onExit?.(0, null, "");
+        }
+      },
+    };
+    liveProcs.set(id, proc);
+    return proc;
+  };
+
+  const ctx = {
+    location: { directory },
+    storage,
+    session: {
+      get: async () => undefined,
+      form: {
+        create: async (input: any) => {
+          await yieldTick();
+          const id = `form-${++nextFormId}`;
+          formsCreated += 1;
+          forms.set(id, { sessionID: String(input.sessionID), id, status: "pending" });
+          return { id };
+        },
+        get: async (input: any) => {
+          await yieldTick();
+          const form = forms.get(String(input.formID));
+          if (!form) return undefined;
+          return { state: { status: form.status, ...(form.answer ? { answer: form.answer } : {}) } };
+        },
+        cancel: async (input: any) => {
+          await yieldTick();
+          const form = forms.get(String(input.formID));
+          if (form) form.status = "cancelled";
+          formsCancelled.push({ sessionID: String(input.sessionID), formID: String(input.formID) });
+          return {};
+        },
+      },
+    },
+    worktree: { list: async () => [] },
+    agent: {
+      get: async () => {
+        await yieldTick();
+        return undefined;
+      },
+    },
+    skill: {
+      list: async () => {
+        await yieldTick();
+        return [];
+      },
+    },
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+  } as any;
+
+  const broker = {
+    isEnabled: true,
+    hasActiveRuns: () => false,
+    ownsChildSession: (_parentID: string, childID: string) => childID.startsWith("child-"),
+    hasOtherActiveRuns: () => false,
+    consumeSettledChildIds: () => new Set<string>(),
+    buildMcpServer: async () => undefined,
+    revokeSession: async () => {},
+    getStatusInfo: () => undefined,
+  };
+
+  const makeBridge = (overrides: Record<string, unknown> = {}) =>
+    new AgySessionBridge(ctx, directory, {
+      codeMode: { enabled: false },
+      disableHandover: true,
+      subagentBroker: broker as any,
+      createProc,
+      ...overrides,
+    } as any);
+
+  return {
+    makeBridge,
+    storage,
+    liveProcs,
+    formsCancelled,
+    promptHooks,
+    scriptedUpdates,
+    get formsCreated() {
+      return formsCreated;
+    },
+  };
+}
+
+async function runLifecycleTurn(bridge: AgySessionBridge, sessionID: string, text = "ping") {
+  const parts: any[] = [];
+  let rawFinish = "missing_finish";
+  try {
+    const result = await bridge.createLanguageModel("gemini-4-neon").doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      headers: primaryHeaders(sessionID, "build"),
+    } as any);
+    const reader = result.stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+      if (value?.type === "error") rawFinish = `error:${String(value.error?.message ?? value.error).slice(0, 120)}`;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    rawFinish = /Session was deleted|plugin was disposed/i.test(msg) ? "aborted" : `throw:${msg.slice(0, 120)}`;
+  }
+  return { rawFinish, parts };
+}
+
+describe("isolated bridge lifecycle scenarios", () => {
+  test("compactSession clears state, skips active and blocked turns, and settles during dispose race", async () => {
+    await withTempDir("agy-compact-lifecycle-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge();
+      const sid = "ses_compact_lifecycle";
+      let releaseGate: (() => void) | undefined;
+      try {
+        expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+        const s = (bridge as any).sessions.get(sid);
+        expect(s).toBeDefined();
+        const store = harness.storage.data;
+        const seedState = async (tag: string) => {
+          s.historyCheckpoints = [{ hash: `${tag}-h1`, role: "user" }];
+          s.historyInterrupted = true;
+          s.historyPrefix = { count: 1, digest: `${tag}-digest`, messages: 1 };
+          s.injectedAgentInstructions = "build";
+          s.injectedOpenCodeInstructionsHash = `${tag}-hash`;
+          store.set(`opencode-agy-client:history:${sid}`, { checkpoints: s.historyCheckpoints, interrupted: true });
+          store.set(`opencode-agy-client:agent:${sid}`, "build");
+          store.set(`opencode-agy-client:instructions:${sid}`, `${tag}-hash`);
+        };
+        const hasPersistedState = () =>
+          store.has(`opencode-agy-client:history:${sid}`) &&
+          store.has(`opencode-agy-client:agent:${sid}`) &&
+          store.has(`opencode-agy-client:instructions:${sid}`);
+        const hasState = () =>
+          s.historyCheckpoints !== undefined &&
+          s.historyInterrupted === true &&
+          s.historyPrefix !== undefined &&
+          s.injectedAgentInstructions === "build" &&
+          s.injectedOpenCodeInstructionsHash !== undefined;
+
+        await seedState("initial");
+        const compacted = await bridge.compactSession(sid);
+        expect(compacted.compacted).toBe(true);
+        expect(s.historyCheckpoints).toBeUndefined();
+        expect(s.historyInterrupted).toBeUndefined();
+        expect(s.historyPrefix).toBeUndefined();
+        expect(s.injectedAgentInstructions).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
+        expect(hasPersistedState()).toBe(false);
+
+        let startedResolve!: () => void;
+        const startedP = new Promise<void>((resolve) => {
+          startedResolve = resolve;
+        });
+        const activeReleaseP = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        harness.promptHooks.set(sid, async () => {
+          startedResolve();
+          await activeReleaseP;
+        });
+        const turnP = runLifecycleTurn(bridge, sid, "active race");
+        await startedP;
+        await seedState("active");
+        const activeCompact = await bridge.compactSession(sid);
+        expect(activeCompact.compacted).toBe(false);
+        expect(hasState()).toBe(true);
+        expect(hasPersistedState()).toBe(true);
+        releaseGate?.();
+        releaseGate = undefined;
+        expect((await turnP).rawFinish).toBe("end_turn");
+
+        await seedState("blocked");
+        bridge.recordUsageFailure("PERMISSION_DENIED: simulated global block");
+        expect(Boolean(bridge.getGlobalBlockReason())).toBe(true);
+        const blockedCompact = await bridge.compactSession(sid);
+        expect(blockedCompact.compacted).toBe(false);
+        expect(hasState()).toBe(true);
+        expect(hasPersistedState()).toBe(true);
+        (bridge as any).clearGlobalBreaker();
+
+        await seedState("dispose");
+        let compactStartedResolve!: () => void;
+        const compactStartedP = new Promise<void>((resolve) => {
+          compactStartedResolve = resolve;
+        });
+        const compactReleaseP = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        harness.promptHooks.set(sid, async () => {
+          compactStartedResolve();
+          await compactReleaseP;
+        });
+        const racingCompactP = bridge.compactSession(sid);
+        await compactStartedP;
+        const disposeP = bridge.disposeAll({ allowHandover: false });
+        releaseGate?.();
+        releaseGate = undefined;
+        const [racingCompact] = await Promise.all([
+          racingCompactP.catch((err) => ({ compacted: false, summary: `throw:${err instanceof Error ? err.message : String(err)}` })),
+          disposeP.catch(() => undefined),
+        ]);
+        expect(typeof racingCompact.compacted).toBe("boolean");
+        expect([...harness.liveProcs.values()].some((proc) => proc.sessionID === sid && !proc.isClosed)).toBe(false);
+        if (racingCompact.compacted) {
+          expect(s.historyCheckpoints).toBeUndefined();
+          expect(s.historyInterrupted).toBeUndefined();
+          expect(s.historyPrefix).toBeUndefined();
+          expect(s.injectedAgentInstructions).toBeUndefined();
+          expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
+        }
+      } finally {
+        releaseGate?.();
+        harness.promptHooks.delete(sid);
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("elicitation lifecycle handles non-form cancel, reply, cancel, and dispose cleanup", async () => {
+    await withTempDir("agy-elicit-lifecycle-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge();
+      const sid = "ses_elicit_lifecycle";
+      const handleBridge = bridge as any;
+      const s = handleBridge.getOrCreateSession(sid);
+      const schema = { type: "object", properties: { choice: { type: "string", title: "Choice" } } };
+      try {
+        const formsBefore = harness.formsCreated;
+        const urlResult = await handleBridge.handleElicitationRequest(s, {
+          mode: "url",
+          message: "Open link",
+          requestedSchema: schema,
+        });
+        expect(urlResult).toEqual({ action: "cancel" });
+        expect(harness.formsCreated).toBe(formsBefore);
+        expect(handleBridge.pendingForms.size).toBe(0);
+
+        const startPending = async (): Promise<{ readonly resultP: Promise<any>; readonly formID: string }> => {
+          const resultP = handleBridge.handleElicitationRequest(s, {
+            mode: "form",
+            message: "Pick an option",
+            requestedSchema: schema,
+          });
+          const deadline = Date.now() + 1000;
+          while (handleBridge.pendingForms.size === 0 && Date.now() < deadline) await yieldTick();
+          const entry = [...handleBridge.pendingForms.values()][0] as { readonly formID?: string } | undefined;
+          expect(entry?.formID).toBeDefined();
+          return { resultP, formID: String(entry!.formID) };
+        };
+
+        const repliedPending = await startPending();
+        expect(harness.formsCreated).toBeGreaterThanOrEqual(1);
+        handleBridge.handleFormEvent({ type: "form.replied", data: { id: repliedPending.formID, answer: { choice: "A" } } });
+        expect(await repliedPending.resultP).toEqual({ action: "accept", content: { choice: "A" } });
+        expect(handleBridge.pendingForms.size).toBe(0);
+
+        const cancelledPending = await startPending();
+        handleBridge.handleFormEvent({ type: "form.cancelled", data: { id: cancelledPending.formID } });
+        expect(await cancelledPending.resultP).toEqual({ action: "cancel" });
+        expect(handleBridge.pendingForms.size).toBe(0);
+
+        const disposePending = await startPending();
+        const cancelledBefore = harness.formsCancelled.length;
+        const disposeP = bridge.disposeAll({ allowHandover: false });
+        expect(await disposePending.resultP).toEqual({ action: "cancel" });
+        await disposeP;
+        expect(handleBridge.pendingForms.size).toBe(0);
+        expect(
+          harness.formsCancelled
+            .slice(cancelledBefore)
+            .some((entry) => entry.sessionID === sid && entry.formID === disposePending.formID),
+        ).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("step plan and update_steps frames emit deduplicated todowrite calls and results", async () => {
+    await withTempDir("agy-steps-emission-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge({ isTodoToolEnabled: () => true });
+      const sid = "ses_steps_emission";
+      try {
+        harness.scriptedUpdates.set(sid, [
+          { sessionUpdate: "plan", entries: [{ content: "Step A", status: "pending" }, { content: "Step B", status: "in_progress" }] },
+          { sessionUpdate: "plan", entries: [{ content: "Step A", status: "pending" }, { content: "Step B", status: "in_progress" }] },
+          { sessionUpdate: "tool_call", toolCallId: "call-update-steps-1", name: "update_steps", rawInput: { steps: [{ title: "Step A", status: "done" }, { title: "Step B", status: "in_progress" }] } },
+          { sessionUpdate: "tool_call_update", toolCallId: "call-update-steps-1", name: "update_steps", rawInput: { steps: [{ title: "Step A", status: "done" }, { title: "Step B", status: "in_progress" }] } },
+          { sessionUpdate: "tool_call", toolCallId: "call-update-steps-2", name: "update_steps", rawInput: { steps: [{ title: "Step A", status: "done" }, { title: "Step B", status: "in_progress" }] } },
+          { sessionUpdate: "plan", entries: [] },
+          { sessionUpdate: "plan", entries: [{ content: "Step A", status: "pending" }, { content: "Step B", status: "in_progress" }] },
+        ]);
+        const { rawFinish, parts } = await runLifecycleTurn(bridge, sid, "emit steps");
+        expect(rawFinish).toBe("end_turn");
+        const calls = parts.filter((part) => part?.type === "tool-call");
+        const results = parts.filter((part) => part?.type === "tool-result");
+        expect(calls).toHaveLength(3);
+        expect(calls.every((call) => call.toolName === "todowrite")).toBe(true);
+        expect(results).toHaveLength(3);
+        expect(results.every((result) => result.toolName === "todowrite" && result.isError === false)).toBe(true);
+        const inputOf = (call: any) => JSON.parse(String(call.input));
+        const expectedInitialTodos = [
+          { content: "Step A", status: "pending" },
+          { content: "Step B", status: "in_progress" },
+        ];
+        const expectedUpdatedTodos = [
+          { content: "Step A", status: "completed" },
+          { content: "Step B", status: "in_progress" },
+        ];
+        expect(inputOf(calls[0])).toEqual({ todos: expectedInitialTodos });
+        expect(calls[1].toolCallId).toBe("call-update-steps-1");
+        expect(inputOf(calls[1])).toEqual({ todos: expectedUpdatedTodos });
+        expect(inputOf(calls[2])).toEqual({ todos: expectedInitialTodos });
+        expect(results[0].result).toEqual({ todos: expectedInitialTodos });
+        expect(results[1].result).toEqual({ todos: expectedUpdatedTodos });
+      } finally {
+        harness.scriptedUpdates.delete(sid);
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("updateRuntimeConfig toggles bridge hosts mid-session and handleSessionMoved resets or drops sessions", async () => {
+    await withTempDir("agy-runtime-move-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge({
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+      });
+      const sid = "ses_runtime_config";
+      const moveInsideSid = "ses_move_inside";
+      const moveOutsideSid = "ses_move_outside";
+      try {
+        const before = bridge.getStatusSnapshot();
+        expect(before.bridges.codeMode.state).toBe("disabled");
+        expect(before.bridges.skills.state).toBe("disabled");
+        expect(before.bridges.worktrees.state).toBe("disabled");
+        expect((await runLifecycleTurn(bridge, sid, "before config")).rawFinish).toBe("end_turn");
+        await bridge.updateRuntimeConfig({
+          codeMode: { enabled: true, mcpAllow: [] },
+          skills: true,
+          worktrees: true,
+        });
+        const enabled = bridge.getStatusSnapshot();
+        expect(enabled.bridges.codeMode.state).toBe("enabled");
+        expect(enabled.bridges.skills.state).toBe("enabled");
+        expect(enabled.bridges.worktrees.state).toBe("enabled");
+        expect((await runLifecycleTurn(bridge, sid, "with bridges enabled")).rawFinish).toBe("end_turn");
+        await bridge.updateRuntimeConfig({
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        });
+        const disabled = bridge.getStatusSnapshot();
+        expect(disabled.bridges.codeMode.state).toBe("disabled");
+        expect(disabled.bridges.skills.state).toBe("disabled");
+        expect(disabled.bridges.worktrees.state).toBe("disabled");
+        expect((await runLifecycleTurn(bridge, sid, "with bridges disabled")).rawFinish).toBe("end_turn");
+
+        const insideDir = path.join(directory, "nested-move-dir");
+        const outsideDir = path.join(path.dirname(directory), "outside-move-dir");
+        expect((await runLifecycleTurn(bridge, moveInsideSid, "move me")).rawFinish).toBe("end_turn");
+        const moveSession = (bridge as any).sessions.get(moveInsideSid);
+        expect(moveSession).toBeDefined();
+        moveSession.injectedOpenCodeInstructionsHash = "before-move";
+        expect(
+          [...harness.liveProcs.values()].some((proc) => proc.sessionID === moveInsideSid && !proc.isClosed),
+        ).toBe(true);
+        await bridge.handleSessionMoved(moveInsideSid, insideDir);
+        const trackedInside = (bridge as any).sessions.get(moveInsideSid);
+        expect(trackedInside).toBeDefined();
+        expect(trackedInside.cwd).toBe(insideDir);
+        expect(trackedInside.injectedOpenCodeInstructionsHash).toBeUndefined();
+        expect(
+          [...harness.liveProcs.values()].some((proc) => proc.sessionID === moveInsideSid && !proc.isClosed),
+        ).toBe(false);
+        bridge.setSessionAgent(moveOutsideSid, "build");
+        expect((bridge as any).sessions.has(moveOutsideSid)).toBe(true);
+        await bridge.handleSessionMoved(moveOutsideSid, outsideDir);
+        expect((bridge as any).sessions.has(moveOutsideSid)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
