@@ -62,7 +62,37 @@ The `src/rune/` directory packages the OpenCode Rune Desktop GUI half alongside 
 - `src/rune/plugin.toml` is the Rune Desktop plugin manifest (`contract = "1.15"`, `id = "opencode-agy-client"`, `name = "Antigravity"`, a global `update-prefs` store, and 18 `[[settings_search]]` entries); `src/rune/icons/antigravity.svg` supplies the icon shown beside the `Antigravity` SettingsPage.
 - `src/rune/init.js` (`defineWindow`) registers the always-on `Antigravity` `SettingsPage`, the `quota` `ComposerPill`, six commands (status, verbose status, quota, refresh, update check, and automatic update toggle), and Status and Quota dialogs. It calls `AgyRpc` and subscribes to `rpc.agy-client.*` events, pauses timers and fetches during active cooldown or ToS block state, and runs 24-hour update checks over `/api/plugin`, `/api/plugin/check`, and `/api/plugin/update`.
 - `src/rune/helpers.js` is a generated CommonJS bundle built from `src/rune-helpers-entry.ts` with `npm run build:rune`; do not edit it by hand.
-- Install, link, or remove the plugin locally with `npm run install:rune`, `npm run install:rune -- --link`, or `npm run install:rune -- --uninstall`.
+### Local checkout and Rune Desktop installation
+
+To load the server plugin from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` to `"plugins"` in `opencode.jsonc`.
+
+Rune discovers plugins from its own plugins folder. Install, link, or remove this checkout with the Rune installer:
+
+```sh
+# copy src/rune/ into <rune-data>/plugins/opencode-agy-client
+npm run install:rune
+
+# link the working tree so edits apply on reload
+npm run install:rune -- --link
+
+# other channels or a custom folder
+node scripts/install-rune-plugin.mjs --channel stable
+npm run install:rune -- --target <dir>
+
+# preview or remove
+npm run install:rune -- --dry-run
+npm run install:rune -- --uninstall
+```
+
+The installer resolves the destination in order: `--target`, then `RUNE_DIRS_ROOT`, then the platform Rune data directory for `--channel dev` (default), `stable`, `beta`, or `debug`. To try the plugin without installing it, pass `--plugin-dir <path>/src/rune` to Rune. Electron Desktop (`./gui-experimental`) keeps working in parallel.
+
+## Settings keys and runtime reconciliation
+
+- **Precedence**: Saved UI settings (`ctx.storage`) override built-in defaults. `OPENCODE_AGY_QUOTA_BRIDGE_PORT` and `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` override the matching quota bridge fields and lock them read-only. Resetting from the UI clears saved runtime overrides and reverts to built-in defaults.
+- **Live-applied keys**: UI toggles (`gui.*`, `tui.*`), automatic update checks (`updates.autoCheck`), and local quota bridge settings (`quotaBridge.enabled`, `quotaBridge.port`, `quotaBridge.token`) apply immediately without restarting active sessions.
+- **New-session / `/agy-refresh` keys**: Bridge toggles (`codeMode.enabled`, `skills`, `worktrees`), MCP allow/deny lists (`codeMode.mcpAllow`, `codeMode.mcpDeny`, `mcpForward.*`), and fallback authentication apply to new ACP sessions automatically. Run `/agy-refresh` (or use the Settings banner action) to apply them to active sessions.
+- **`/agy-refresh` behavior**: Refreshes the current session's ACP process and stored ACP session ID while preserving OpenCode chat history. Recent turns are handed off automatically up to 64 KB.
+- **Quota bridge token and port display**: Raw tokens are never returned or displayed after saving; the UI shows masked status and source (`env`, `storage`, or `none`). Port `0` (default) uses an automatic OS-assigned port; set `1` to `65535` in Settings to pin it.
 
 ## Authentication and environment filtering
 
@@ -103,6 +133,25 @@ Additional auth and catalog behavior:
 - Policy (`blocked`) and corrected permission denials recorded from rejected `permission.assert` calls auto-continue once per user turn with a synthetic `[OpenCode permission notice]` prompt when the turn ends without assistant text after the denial; when auto-continuation is unavailable, the bridge adds a stop notice. Native compaction clears tracked instruction state so the bridge re-injects OpenCode instructions on the next turn.
 - ACP `plan` updates and `update_steps` tool calls map to OpenCode `todowrite` tool calls when `todowrite` is enabled in the OpenCode tool registry, and fall back to `steps` checklist tool calls when it is disabled.
 
+### Permissions mapping
+
+Antigravity's built-in tools map to OpenCode permissions:
+
+- `read`, `search` -> `read`
+- `edit`, `delete`, `move` -> `edit`
+- `execute` -> `shell`
+- `fetch` -> `webfetch`
+- Other kinds -> `antigravity.<kind>`
+
+Bridge tools use dedicated permissions:
+
+- Code Mode `execute` -> `antigravity.opencode_execute`
+- OpenCode skills -> `skill`
+- OpenCode worktrees -> `worktree_list` (`read`), `worktree_create` (`antigravity.opencode_worktree`), `worktree_remove` (`edit`), `session_move` (`antigravity.opencode_session_move`)
+- OpenCode subagents -> `opencode_agy_client.subagent`
+
+Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions, prompts, and checkpoints](#instructions-prompts-and-checkpoints).
+
 ### Code Mode worker and diagnostics
 
 - Code Mode executes scripts in a confined `psychoscript` interpreter inside an on-demand isolated Node.js 24+ or Bun 1.4+ worker.
@@ -132,6 +181,7 @@ Additional auth and catalog behavior:
 ### Subagents and ACP concurrency
 
 - Subagent broker sessions run at depth one, support both `mode: "subagent"` and `mode: "all"` non-`agy-client` agents for child discovery and parent `subagent` permission policies, reject `agy-client` child models to prevent `agy`-to-`agy` loops, and subscribe to `session.agent.selected` to abort child runs immediately on real-time agent drift (`AGENT_DRIFT`).
+- Child models follow OpenCode v2 resolution order (explicit `model` override, then the subagent's configured model, then OpenCode's default non-`agy-client` model), and each child session requests `opencode_agy_client.subagent` permission unless the parent agent policy allows it.
 - Built-in model-less subagents (`explore`, `general`) remain callable when non-`agy-client` chat models exist, even if OpenCode's default model is `agy-client/*` or unset; the caller passes `model` explicitly (discoverable via `tools.opencode.models`).
 - Overriding built-in `explore` or `general` with an `agy-client/*` model removes that agent from the OpenCode subagent list exposed to `agy` (`src/subagent-broker.ts`).
 - Running the `orchestrator` agent on Antigravity Orchestrator models is refused (`src/session-bridge.ts`) because OpenCode subagents are disabled on those models; standard Antigravity models are permitted.
