@@ -2056,7 +2056,7 @@ describe("Rune host runtime", () => {
     expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Copied Antigravity quota"] });
   });
 
-  test("ctx.Disposing cancels task handles without manual signal bookkeeping", async () => {
+  test("ctx.Disposing cancels task handles and disconnects all subscriptions", async () => {
     const harness = await bootWithSettings();
     expect(harness.taskHandles).toHaveLength(2);
     expect(harness.taskWaits).toEqual([300]);
@@ -2069,6 +2069,8 @@ describe("Rune host runtime", () => {
       "rpc.agy-client.state_changed",
       "rpc.agy-client.session_reset",
       "rpc.agy-client.settings_changed",
+      "connected",
+      "routed-changed",
     ]);
 
     const fires = harness.signalFires();

@@ -1,5 +1,5 @@
 import net from "node:net";
-import { assert, choice, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
 import { SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
@@ -1535,9 +1535,6 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   check(w) {
     const snap = w.snapshots.plugin;
     assert(snap !== null && typeof snap === "object", "snapshot-present", "plugin snapshot missing");
-    if (snap.postDisposeMutationRace && (snap.settingsChangedMismatch || snap.rpcEmitAfterDispose > 0)) {
-      knownBug("settings-mutation-accepted-during-dispose", { issue: "audit-track-a" });
-    }
     assert(!snap.settingsChangedMismatch, "settings-changed-matches-snapshot-change", "settings_changed event sequence diverged from snapshot changes");
     assert(!snap.failedMutationMutated, "failed-mutations-leave-storage-and-state-unchanged", "a failed settings mutation changed storage, state, or emitted events");
     assert(!snap.fifoViolation, "mutations-complete-in-fifo-order", "settings mutation completion order violated FIFO ordering");

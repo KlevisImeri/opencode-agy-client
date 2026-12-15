@@ -9,6 +9,7 @@ export {
   QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
+  createQuotaSequenceGuard,
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
   formatLocalInstallMessage,

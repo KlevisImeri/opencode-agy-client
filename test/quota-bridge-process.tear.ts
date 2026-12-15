@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { assert, choice, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import {
   clearAgyQuotaCache,
 } from "../src/binary.js";
@@ -487,9 +487,6 @@ const bridgeHost = host<App, Action, void, Snap>({
           const dead = await waitForPidDead(pid, 2_000);
           assert(dead, "timeout-kills-slow-child", "slow child process " + pid + " stayed alive after timeout");
         }
-        if (outcome.body?.error === "agy usage --json exited with code 1") {
-          knownBug("timeout-error-masked-by-close-code", { issue: "audit-track-c1" });
-        }
         assert(
           typeof outcome.body?.error === "string" && outcome.body.error.includes("timed out"),
           "timeout-error-message",
@@ -528,9 +525,6 @@ const bridgeHost = host<App, Action, void, Snap>({
         if (pid !== undefined) {
           const dead = await waitForPidDead(pid, 2_000);
           assert(dead, "oversized-stdout-kills-child", "oversized child process " + pid + " stayed alive");
-        }
-        if (outcome.body?.error === "agy usage --json exited with code 1") {
-          knownBug("oversized-stdout-error-masked-by-close-code", { issue: "audit-track-c1" });
         }
         assert(
           typeof outcome.body?.error === "string" &&

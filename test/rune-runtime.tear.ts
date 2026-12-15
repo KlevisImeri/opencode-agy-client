@@ -1,4 +1,4 @@
-import { assert, choice, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -457,6 +457,7 @@ type RuneHarness = ReturnType<typeof createRuneHarness>;
 
 interface PendingQuota {
   readonly id: number;
+  readonly epoch: number;
   resolve(value: any): void;
   reject(error: any): void;
 }
@@ -465,6 +466,7 @@ interface RuneApp {
   h: RuneHarness;
   pendingQuota: PendingQuota[];
   nextQuotaRequestId: number;
+  quotaInvalidations: number;
   connectedState: boolean;
   updateOutcome: "valid" | "invalid";
   resetOutcome: "valid" | "invalid";
@@ -527,6 +529,7 @@ interface RuneReply {
   readonly errorKind?: string;
   readonly autoFired?: boolean;
   readonly retryFired?: number;
+  readonly stale?: boolean;
   readonly beforeConnected?: boolean;
   readonly value?: boolean;
 }
@@ -650,6 +653,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       h,
       pendingQuota: [],
       nextQuotaRequestId: 0,
+      quotaInvalidations: 0,
       connectedState: true,
       updateOutcome: "valid",
       resetOutcome: "valid",
@@ -658,7 +662,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
     h.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
     h.rpcHandlers.set("quota", () =>
       new Promise((resolve, reject) => {
-        app.pendingQuota.push({ id: ++app.nextQuotaRequestId, resolve, reject });
+        app.pendingQuota.push({ id: ++app.nextQuotaRequestId, epoch: app.quotaInvalidations, resolve, reject });
       }),
     );
     h.rpcHandlers.set("updateSettings", async (input: any) => {
@@ -684,6 +688,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       const before = snap(app);
 
       if (action.op === "dispose") {
+        app.quotaInvalidations += 1;
         app.h.dispose();
         const after = snap(app);
         assert(after.disposed === true, "dispose-marks-disposed", "harness disposed flag not set");
@@ -691,7 +696,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         assert(after.pendingRetryTimers === 0, "dispose-cancels-retry-timers", "pending retry timers after dispose: " + String(after.pendingRetryTimers));
         assert(after.pendingAutoTimer === false, "dispose-cancels-auto-timer", "auto update timer remained active after dispose");
         assert(after.rpcEventListeners === 0, "dispose-unsubscribes-rpc-events", "RPC listeners remain after dispose: " + String(after.rpcEventListeners));
-        if (after.totalListeners !== 0) knownBug("dispose-unsubscribes-all-listeners", { issue: "audit-track-d1" });
+        assert(after.totalListeners === 0, "dispose-unsubscribes-all-listeners", "listeners remain after dispose: " + String(after.totalListeners));
         return { op, before, after };
       }
 
@@ -741,7 +746,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const requestId = entry.id;
-        const lastStartedId = app.nextQuotaRequestId;
+        const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
         entry.resolve(
           rpcOutput({
             entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
@@ -750,20 +755,22 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         );
         await flushMicrotasks(140);
         const after = snap(app);
-        return { op, before, after, requestId, percent: action.percent, which: action.which, lastStartedId: lastStartedId as any };
+        return { op, before, after, requestId, percent: action.percent, which: action.which, stale };
       }
 
       if (action.op === "rpcQuotaError") {
         if (app.pendingQuota.length === 0) return { op, before, after: before, skipped: "missing" };
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
+        const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks(140);
         const after = snap(app);
-        return { op, before, after, requestId: entry.id, errorKind: action.kind, which: action.which };
+        return { op, before, after, requestId: entry.id, errorKind: action.kind, which: action.which, stale };
       }
 
       if (action.op === "sseQuotaUpdated") {
+        app.quotaInvalidations += 1;
         app.h.emit("rpc.agy-client.quota_updated", {
           entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
           text: "Gemini " + action.percent + "%",
@@ -780,6 +787,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
             : action.blockKind === "tos_disabled"
               ? { kind: "tos_disabled", message: "Antigravity access is disabled on this account for a Terms of Service violation." }
               : { kind: "none" };
+        app.quotaInvalidations += 1;
         app.h.emit("rpc.agy-client.state_changed", block);
         await flushMicrotasks(140);
         return { op, before, after: snap(app) };
@@ -803,6 +811,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
 
       if (action.op === "routedChanged") {
+        app.quotaInvalidations += 1;
         app.h.emitRoutedChanged();
         await flushMicrotasks(140);
         return { op, before, after: snap(app) };
@@ -932,9 +941,8 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     }
 
     if (action.op === "rpcQuotaReply") {
-      const latest = (reply as any).lastStartedId as number;
       const requestId = reply.requestId!;
-      const stale = requestId !== latest;
+      const stale = reply.stale === true;
       if (!after.pillVisible) return;
       if (stale) {
         const unchanged =
@@ -942,7 +950,12 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
           before.pillPercent === after.pillPercent &&
           before.pillBlocked === after.pillBlocked &&
           before.pillAlert === after.pillAlert;
-        if (!unchanged) knownBug("stale-quota-reply-never-overwrites", { issue: "audit-track-d1" });
+        assert(
+          unchanged,
+          "stale-quota-reply-never-overwrites",
+          "stale quota reply changed pill state: before=" + JSON.stringify([before.pillLabel, before.pillPercent, before.pillBlocked, before.pillAlert]) +
+            " after=" + JSON.stringify([after.pillLabel, after.pillPercent, after.pillBlocked, after.pillAlert]),
+        );
       } else {
         assert(
           after.pillPercent === action.percent && after.pillBlocked === "none" && after.pillAlert === null,
@@ -957,6 +970,22 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (action.op === "rpcQuotaError") {
       const retriesDelta = after.retryScheduledTotal - before.retryScheduledTotal;
       const toastDelta = after.toasts - before.toasts;
+      if (reply.stale === true) {
+        const unchanged =
+          before.pillLabel === after.pillLabel &&
+          before.pillPercent === after.pillPercent &&
+          before.pillBlocked === after.pillBlocked &&
+          before.pillAlert === after.pillAlert;
+        assert(
+          unchanged,
+          "stale-quota-error-never-overwrites",
+          "stale quota error changed pill state: before=" + JSON.stringify([before.pillLabel, before.pillPercent, before.pillBlocked, before.pillAlert]) +
+            " after=" + JSON.stringify([after.pillLabel, after.pillPercent, after.pillBlocked, after.pillAlert]),
+        );
+        assert(retriesDelta === 0, "stale-quota-error-skips-retry", "stale quota error scheduled " + String(retriesDelta) + " retry timer(s)");
+        assert(after.pendingQuotaCount === before.pendingQuotaCount - 1, "quota-error-clears-pending", "pending quota count " + String(after.pendingQuotaCount));
+        return;
+      }
       if (action.kind === "429") {
         assert(after.pillBlocked === "cooldown", "quota-error-429-sets-cooldown", "pillBlocked=" + after.pillBlocked);
         assert(retriesDelta === 0, "block-state-pauses-retry-scheduling", "429 scheduled " + String(retriesDelta) + " retry timer(s)");
@@ -1108,7 +1137,7 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       assert(s.pendingRetryTimers === 0, "dispose-cancels-retry-timers", "pending retry timers after dispose: " + String(s.pendingRetryTimers));
       assert(s.pendingAutoTimer === false, "dispose-cancels-auto-timer", "auto update timer remained after dispose");
       assert(s.rpcEventListeners === 0, "dispose-unsubscribes-rpc-events", "RPC listeners remain after dispose: " + String(s.rpcEventListeners));
-      if (s.totalListeners !== 0) knownBug("dispose-unsubscribes-all-listeners", { issue: "audit-track-d1" });
+      assert(s.totalListeners === 0, "dispose-unsubscribes-all-listeners", "listeners remain after dispose: " + String(s.totalListeners));
     }
   },
 });

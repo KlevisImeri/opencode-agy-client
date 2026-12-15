@@ -963,6 +963,7 @@ var gui_default = import_gui.Plugin.define({
     const lastQuotaFetchByServer = new Map;
     const lastClientByServer = new Map;
     const quotaSeq = createQuotaSequenceGuard();
+    let disposed = false;
     let stopActiveSubscription;
     let stopActiveSettingsSubscription;
     let activeSettingsConnection;
@@ -1094,7 +1095,7 @@ var gui_default = import_gui.Plugin.define({
     }
     async function fetchSettings(conn, options) {
       const sig = combineAbortSignals(ctx.signal, options?.signal);
-      if (sig?.aborted)
+      if (disposed || sig?.aborted)
         return;
       if (!options?.silent)
         updateGuiState((d) => {
@@ -1104,7 +1105,7 @@ var gui_default = import_gui.Plugin.define({
       const target = resolveSettingsTarget(conn, sig);
       try {
         const parsed = parseSettingsSnapshot(await target.client.rpc(AgyRpc).getSettings({}, target.options));
-        if (sig?.aborted || ctx.signal.aborted)
+        if (disposed || sig?.aborted || ctx.signal.aborted)
           return;
         if (!parsed) {
           if (!options?.silent)
@@ -1116,25 +1117,25 @@ var gui_default = import_gui.Plugin.define({
         applySettingsSnapshot(parsed);
         return parsed;
       } catch (err) {
-        if (!sig?.aborted && !ctx.signal.aborted && !options?.silent)
+        if (!disposed && !sig?.aborted && !ctx.signal.aborted && !options?.silent)
           updateGuiState((d) => {
             d.settingsError = formatSettingsError(err);
           });
         return;
       } finally {
-        if (!options?.silent && !ctx.signal.aborted)
+        if (!disposed && !options?.silent && !ctx.signal.aborted)
           updateGuiState((d) => {
             d.settingsLoading = false;
           });
       }
     }
     async function commitSettings(request) {
-      if (ctx.signal.aborted || guiState.settingsSaving)
+      if (disposed || ctx.signal.aborted || guiState.settingsSaving)
         return false;
       const isReset = "reset" in request;
       if (isReset) {
         const ok = await ctx.dialogs.confirm({ title: "Reset Antigravity settings?", description: "This clears all saved settings and reverts to built-in defaults.", confirm: "Reset all settings", cancel: "Cancel", danger: true });
-        if (ctx.signal.aborted || !ok)
+        if (disposed || ctx.signal.aborted || !ok)
           return false;
       }
       const target = resolveSettingsTarget(undefined, ctx.signal);
@@ -1145,7 +1146,7 @@ var gui_default = import_gui.Plugin.define({
       });
       try {
         const raw = isReset ? await rpc.resetSettings({}, target.options) : await rpc.updateSettings(request.patch, target.options);
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return false;
         const parsed = parseSettingsChangedEvent(raw);
         if (!parsed)
@@ -1160,7 +1161,7 @@ var gui_default = import_gui.Plugin.define({
         }
         return true;
       } catch (err) {
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return false;
         const msg = formatSettingsError(err);
         updateGuiState((d) => {
@@ -1169,7 +1170,7 @@ var gui_default = import_gui.Plugin.define({
         showToast("Antigravity Settings", msg, "error");
         return false;
       } finally {
-        if (!ctx.signal.aborted)
+        if (!disposed && !ctx.signal.aborted)
           updateGuiState((d) => {
             d.settingsSaving = false;
           });
@@ -1199,10 +1200,10 @@ var gui_default = import_gui.Plugin.define({
     async function copyToClipboard(text, title) {
       try {
         await ctx.system.copy(text);
-        if (!ctx.signal.aborted)
+        if (!disposed && !ctx.signal.aborted)
           showToast(title, "Copied to clipboard.", "success");
       } catch (err) {
-        if (!ctx.signal.aborted)
+        if (!disposed && !ctx.signal.aborted)
           showToast(title, formatRpcError(err), "error");
       }
     }
@@ -1229,7 +1230,7 @@ var gui_default = import_gui.Plugin.define({
       const target = resolveTarget(targetSession, ctx.signal);
       try {
         const res = parseStatusResponse(await target.client.rpc(AgyRpc).status({ ...target.sessionID ? { sessionID: target.sessionID } : {}, ...verbose ? { verbose: true } : {} }, target.options));
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return;
         if (res.block) {
           quotaSeq.invalidate();
@@ -1238,7 +1239,7 @@ var gui_default = import_gui.Plugin.define({
         const markdown = res.markdown ?? res.summary;
         openModal({ title, size: verbose ? "x-large" : "large", copyText: markdown, renderBody: () => import_solid_js.createComponent(ctx.ui.Markdown, { text: markdown }) });
       } catch (err) {
-        if (!ctx.signal.aborted)
+        if (!disposed && !ctx.signal.aborted)
           showToast(title, formatRpcError(err), "error");
       }
     }
@@ -1247,16 +1248,16 @@ var gui_default = import_gui.Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await target.client.rpc(AgyRpc).quota({}, target.options));
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return;
-        if (quotaSeq.isLatest(seq))
+        if (!disposed && quotaSeq.isLatest(seq))
           applyServerQuota(target.serverId, res.entries, Date.now(), "manual");
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
         openModal({ title: "Antigravity Quota", size: "large", copyText: formatted, renderBody: () => import_solid_js.createComponent(ctx.ui.Code, { content: formatted, language: "text" }) });
       } catch (err) {
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return;
-        if (quotaSeq.isLatest(seq))
+        if (!disposed && quotaSeq.isLatest(seq))
           applyServerError(target.serverId, err);
         showToast("Antigravity Quota", formatRpcError(err), "error");
       }
@@ -1269,14 +1270,14 @@ var gui_default = import_gui.Plugin.define({
       }
       try {
         await target.client.rpc(AgyRpc).reset({ sessionID: target.sessionID }, target.options);
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return;
         updateGuiState((d) => {
           d.settingsNeedsRefresh = false;
         });
         showToast("Antigravity ACP session refreshed", "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).", "success");
       } catch (err) {
-        if (!ctx.signal.aborted)
+        if (!disposed && !ctx.signal.aborted)
           showToast("Antigravity: Refresh ACP session", formatRpcError(err), "error");
       }
     }
@@ -1285,7 +1286,7 @@ var gui_default = import_gui.Plugin.define({
       const locInput = target.directory ? { location: { directory: target.directory } } : undefined;
       const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined;
       await runAgyUpdateFlow({
-        isAborted: () => ctx.signal.aborted,
+        isAborted: () => disposed || ctx.signal.aborted,
         getStatus: () => updateStatus,
         setStatus: (s) => {
           updateStatus = s;
@@ -1322,7 +1323,7 @@ var gui_default = import_gui.Plugin.define({
       showToast("Antigravity Updates", next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.");
       const target = resolveSettingsTarget(undefined, ctx.signal);
       target.client.rpc(AgyRpc).updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
-        if (ctx.signal.aborted)
+        if (disposed || ctx.signal.aborted)
           return;
         const parsed = parseSettingsChangedEvent(raw);
         if (parsed)
@@ -1413,6 +1414,8 @@ var gui_default = import_gui.Plugin.define({
     }
     const quotaFetch = import_gui.createLatest(currentQuotaRequest, async (request, signal) => {
       const live = ctx.servers.get(request.serverId);
+      if (disposed)
+        return;
       if (live && live.connected !== true)
         return;
       const serverClient = live?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
@@ -1421,14 +1424,14 @@ var gui_default = import_gui.Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await serverClient.rpc(AgyRpc).quota({}, options));
-        if (sig?.aborted || !quotaSeq.isLatest(seq))
+        if (disposed || sig?.aborted || !quotaSeq.isLatest(seq))
           return;
         const now = Date.now();
         lastQuotaFetchByServer.set(request.serverId, now);
         setServerAlert(request.serverId, undefined, undefined);
         return { serverId: request.serverId, entries: res.entries.map((e) => ({ ...e })), updatedAt: now };
       } catch (err) {
-        if (!sig?.aborted && quotaSeq.isLatest(seq))
+        if (!disposed && !sig?.aborted && quotaSeq.isLatest(seq))
           applyServerError(request.serverId, err);
         throw err;
       }
@@ -1768,10 +1771,12 @@ var gui_default = import_gui.Plugin.define({
         run: () => {
           runCheckForUpdates({ manual: false });
         },
-        isDisposed: () => ctx.signal.aborted
+        isDisposed: () => disposed || ctx.signal.aborted
       });
     }
     return () => {
+      disposed = true;
+      quotaSeq.invalidate();
       cancelAutoUpdateCheck?.();
       cancelAutoUpdateCheck = undefined;
       updateGuiState((d) => {

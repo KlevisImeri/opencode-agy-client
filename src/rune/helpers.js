@@ -52,6 +52,7 @@ __export(exports_rune_helpers_entry, {
   buildComposerPillView: () => buildComposerPillView2,
   buildMcpServerRows: () => buildMcpServerRows,
   countSettingsOverrides: () => countSettingsOverrides,
+  createQuotaSequenceGuard: () => createQuotaSequenceGuard,
   describeQuotaBridgePort: () => formatQuotaBridgePortDescription,
   describeQuotaBridgeToken: () => formatQuotaBridgeTokenDescription,
   extractPluginList: () => extractPluginList,
@@ -300,6 +301,12 @@ function formatSidebarAlert(rawAlert, block, nowMs = Date.now()) {
 function formatRpcError(err) {
   const raw = err instanceof Error && err.message.trim() ? err.message : typeof err === "string" ? err : isRecord(err) ? typeof err.message === "string" && err.message.trim() ? err.message : isRecord(err.data) && typeof err.data.message === "string" ? err.data.message : "" : "";
   return normalizeSingleLine(raw) || "Antigravity request failed.";
+}
+function createQuotaSequenceGuard() {
+  let seq = 0;
+  return { next: () => ++seq, isLatest: (candidate) => candidate > 0 && candidate === seq, invalidate: () => {
+    seq += 1;
+  }, current: () => seq };
 }
 function subscribeAgyRpcEvents(data, handlers) {
   if (!data)

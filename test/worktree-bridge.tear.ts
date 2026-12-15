@@ -1,4 +1,4 @@
-import { assert, choice, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +40,7 @@ interface ToolReply {
   readonly moveDelta: number;
   readonly permissionDelta: number;
   readonly removeDelta: number;
+  readonly overlappedRemove: boolean;
 }
 
 type Reply =
@@ -117,6 +118,7 @@ interface App {
   duplicateRemoves: number;
   deniedRemoveCalls: number;
   readonly removeCallsByDir: Map<string, number>;
+  readonly activeRemoveCalls: Map<string, Set<{ overlapped: boolean }>>;
   gate: Gate | null;
   readonly stageGate: { readonly stage: "skills" | "permission"; readonly gate: Gate } | null;
   listBarrier: ListBarrier | null;
@@ -192,6 +194,7 @@ const worktreeHost = host<App, Action, Reply, Snap>({
       duplicateRemoves: 0,
       deniedRemoveCalls: 0,
       removeCallsByDir: new Map(),
+      activeRemoveCalls: new Map(),
       gate: null,
       stageGate: null,
       listBarrier: null,
@@ -660,7 +663,29 @@ async function runAction(app: App, action: Action): Promise<Reply> {
             : app.sensitiveDir;
     args = { directory };
   }
-  const result = await rawToolCall(app, action.sid, toolName, args);
+  let removeOverlap: { readonly key: string; readonly entry: { overlapped: boolean } } | undefined;
+  if (action.op === "remove") {
+    const key = normalizePathKey(targetDirectoryFor(app, action));
+    const entry = { overlapped: false };
+    const active = app.activeRemoveCalls.get(key) ?? new Set<{ overlapped: boolean }>();
+    for (const peer of active) {
+      peer.overlapped = true;
+      entry.overlapped = true;
+    }
+    active.add(entry);
+    app.activeRemoveCalls.set(key, active);
+    removeOverlap = { key, entry };
+  }
+  let result: Awaited<ReturnType<typeof rawToolCall>>;
+  try {
+    result = await rawToolCall(app, action.sid, toolName, args);
+  } finally {
+    if (removeOverlap) {
+      const active = app.activeRemoveCalls.get(removeOverlap.key);
+      active?.delete(removeOverlap.entry);
+      if (active && active.size === 0) app.activeRemoveCalls.delete(removeOverlap.key);
+    }
+  }
   return {
     op: action.op,
     sid: action.sid,
@@ -673,6 +698,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     moveDelta: app.moveCalls - before.move,
     permissionDelta: app.permissionCalls - before.permission,
     removeDelta: app.removeCalls - before.remove,
+    overlappedRemove: removeOverlap?.entry.overlapped === true,
   };
 }
 
@@ -794,30 +820,6 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
     ) {
       const toolReply = reply as ToolReply;
       if (!toolReply.sessionActiveAtStart || toolReply.interruptedBy) {
-        if (
-          toolReply.resultKind === "ok" &&
-          action.op === "remove" &&
-          action.target === "recorded" &&
-          action.permission === "allow" &&
-          toolReply.interruptedBy === "revokeSession"
-        ) {
-          knownBug("worktree-remove-revoke-during-await-returns-success", { issue: "audit-track-b" });
-        }
-        if (
-          toolReply.resultKind === "ok" &&
-          action.op === "sessionMove" &&
-          action.target === "valid" &&
-          toolReply.interruptedBy === "revokeSession"
-        ) {
-          knownBug("worktree-session-move-revoke-during-await-returns-success", { issue: "audit-track-b" });
-        }
-        if (
-          toolReply.resultKind === "ok" &&
-          action.op === "create" &&
-          toolReply.interruptedBy === "revokeSession"
-        ) {
-          knownBug("worktree-create-revoke-during-await-returns-success", { issue: "audit-track-b" });
-        }
         assert(
           toolReply.resultKind !== "ok",
           "revoked-or-disposed-capability-rejects-call",
@@ -878,6 +880,14 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
         }
       }
       if (action.op === "remove") {
+        if (
+          toolReply.resultKind === "toolError" &&
+          toolReply.overlappedRemove === true &&
+          toolReply.text.startsWith('Worktree "') &&
+          toolReply.text.endsWith('" is already being removed.')
+        ) {
+          return;
+        }
         if (action.target === "unrecorded") {
           assert(toolReply.resultKind === "toolError", "worktree-remove-unrecorded-rejected", toolReply.text);
           assert(
@@ -939,9 +949,6 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
       "invalid-session-move-never-invokes-move",
       `session move called ${snap.invalidMoveCalls} time(s) for invalid targets`,
     );
-    if (snap.duplicateRemoves > 0) {
-      knownBug("worktree-concurrent-remove-duplicates-host-remove", { issue: "audit-track-b" });
-    }
     assert(
       snap.duplicateRemoves === 0,
       "concurrent-remove-does-not-duplicate-host-remove",

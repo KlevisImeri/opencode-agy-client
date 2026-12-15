@@ -2752,4 +2752,93 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     if (typeof harness.cleanup === "function") harness.cleanup();
   });
 
+  test("cleanup before an in-flight quota RPC resolves ignores the late reply", async () => {
+    const bundle = loadGuiTestBundle();
+    const data = makeGuiTestDataStream();
+    const snapshot = makeGuiTestSettingsSnapshot(true);
+    let resolveQuota: ((value: any) => void) | undefined;
+    const deferredQuota = new Promise((resolve) => {
+      resolveQuota = resolve;
+    });
+    let quotaCalls = 0;
+    const client = {
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({ data: [] }),
+        update: async () => {},
+      },
+      rpc: () => ({
+        getSettings: async () => structuredClone(snapshot),
+        status: async () => ({ summary: "ok", markdown: "## ok", block: { kind: "none" } }),
+        quota: () => {
+          quotaCalls += 1;
+          return deferredQuota;
+        },
+        reset: async () => ({ reset: true }),
+      }),
+    };
+    const session = {
+      id: "ses_quota_dispose",
+      key: "quota-dispose-srv\\nses_quota_dispose",
+      directory: "D:\\quota\\repo",
+      location: { directory: "D:\\quota\\repo" },
+      server: { id: "quota-dispose-srv", connected: true, client, data },
+    };
+    const harness = createGuiTestHarness({
+      bundle,
+      client,
+      data,
+      session,
+      model: { providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro" },
+    });
+
+    bundle.flushKeyed();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const quotaState = () => harness.memoryStores.get("agy-quota-state-v2");
+    const seededEntries = [
+      {
+        name: "gemini-3-pro",
+        label: "Gemini 3 Pro",
+        percentRemaining: 84,
+        resetTimeIso: "2026-12-12T06:30:00.000Z",
+      },
+    ];
+    data.emit(AGY_RPC_EVENT_TYPES.quotaUpdated, {
+      type: AGY_RPC_EVENT_TYPES.quotaUpdated,
+      data: { entries: seededEntries, updatedAt: 111 },
+    });
+    expect(quotaState().pushedQuotas["quota-dispose-srv"]).toMatchObject({ updatedAt: 111, entries: seededEntries });
+    expect(quotaState().manualQuotas).toEqual({});
+
+    const quotaCommand = harness.commands.find((command) => command.id === "quota");
+    const pendingRun = quotaCommand.run();
+    expect(quotaCalls).toBe(1);
+
+    // Cleanup runs while ctx.signal is still unaborted and the quota RPC is still in flight.
+    expect(harness.abort.signal.aborted).toBe(false);
+    harness.cleanup();
+    expect(harness.abort.signal.aborted).toBe(false);
+
+    resolveQuota!({
+      text: "Gemini 12%",
+      entries: [
+        {
+          name: "gemini-3-pro",
+          label: "Gemini 3 Pro",
+          percentRemaining: 12,
+          resetTimeIso: "2026-12-12T06:30:00.000Z",
+        },
+      ],
+    });
+    await pendingRun;
+    await Promise.resolve();
+
+    expect(quotaState().manualQuotas).toEqual({});
+    expect(quotaState().pushedQuotas["quota-dispose-srv"]).toMatchObject({ updatedAt: 111, entries: seededEntries });
+    expect(harness.openedDialogs).toHaveLength(0);
+    expect(harness.toasts).toEqual([]);
+  });
+
 });

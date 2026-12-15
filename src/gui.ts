@@ -66,6 +66,7 @@ export default Plugin.define({
     const lastQuotaFetchByServer = new Map<string, number>();
     const lastClientByServer = new Map<string, unknown>();
     const quotaSeq = createQuotaSequenceGuard();
+    let disposed = false;
     let stopActiveSubscription: (() => void) | undefined;
     let stopActiveSettingsSubscription: (() => void) | undefined;
     let activeSettingsConnection: GuiServerConnection | undefined;
@@ -187,12 +188,12 @@ export default Plugin.define({
 
     async function fetchSettings(conn?: GuiServerConnection, options?: { readonly silent?: boolean; readonly signal?: AbortSignal }): Promise<AgySettingsSnapshot | undefined> {
       const sig = combineAbortSignals(ctx.signal, options?.signal);
-      if (sig?.aborted) return undefined;
+      if (disposed || sig?.aborted) return undefined;
       if (!options?.silent) updateGuiState((d) => { d.settingsLoading = true; d.settingsError = undefined; });
       const target = resolveSettingsTarget(conn, sig);
       try {
         const parsed = parseSettingsSnapshot(await target.client.rpc(AgyRpc).getSettings({}, target.options));
-        if (sig?.aborted || ctx.signal.aborted) return undefined;
+        if (disposed || sig?.aborted || ctx.signal.aborted) return undefined;
         if (!parsed) {
           if (!options?.silent) updateGuiState((d) => { d.settingsError = "Received an invalid settings response from the Antigravity server."; });
           return undefined;
@@ -200,26 +201,26 @@ export default Plugin.define({
         applySettingsSnapshot(parsed);
         return parsed;
       } catch (err) {
-        if (!sig?.aborted && !ctx.signal.aborted && !options?.silent) updateGuiState((d) => { d.settingsError = formatSettingsError(err); });
+        if (!disposed && !sig?.aborted && !ctx.signal.aborted && !options?.silent) updateGuiState((d) => { d.settingsError = formatSettingsError(err); });
         return undefined;
       } finally {
-        if (!options?.silent && !ctx.signal.aborted) updateGuiState((d) => { d.settingsLoading = false; });
+        if (!disposed && !options?.silent && !ctx.signal.aborted) updateGuiState((d) => { d.settingsLoading = false; });
       }
     }
 
     async function commitSettings(request: SettingsCommit): Promise<boolean> {
-      if (ctx.signal.aborted || guiState.settingsSaving) return false;
+      if (disposed || ctx.signal.aborted || guiState.settingsSaving) return false;
       const isReset = "reset" in request;
       if (isReset) {
         const ok = await ctx.dialogs.confirm({ title: "Reset Antigravity settings?", description: "This clears all saved settings and reverts to built-in defaults.", confirm: "Reset all settings", cancel: "Cancel", danger: true });
-        if (ctx.signal.aborted || !ok) return false;
+        if (disposed || ctx.signal.aborted || !ok) return false;
       }
       const target = resolveSettingsTarget(undefined, ctx.signal);
       const rpc = target.client.rpc(AgyRpc);
       updateGuiState((d) => { d.settingsSaving = true; d.settingsError = undefined; });
       try {
         const raw = isReset ? await rpc.resetSettings({}, target.options) : await rpc.updateSettings(request.patch, target.options);
-        if (ctx.signal.aborted) return false;
+        if (disposed || ctx.signal.aborted) return false;
         const parsed = parseSettingsChangedEvent(raw);
         if (!parsed) throw new Error("Received an invalid settings response from the Antigravity server.");
         applySettingsSnapshot(parsed, { requiresRefresh: parsed.requiresRefresh, clearTokenDraft: isReset || request.clearTokenDraft, clearPortDraft: isReset || request.clearPortDraft });
@@ -232,13 +233,13 @@ export default Plugin.define({
         }
         return true;
       } catch (err) {
-        if (ctx.signal.aborted) return false;
+        if (disposed || ctx.signal.aborted) return false;
         const msg = formatSettingsError(err);
         updateGuiState((d) => { d.settingsError = msg; });
         showToast("Antigravity Settings", msg, "error");
         return false;
       } finally {
-        if (!ctx.signal.aborted) updateGuiState((d) => { d.settingsSaving = false; });
+        if (!disposed && !ctx.signal.aborted) updateGuiState((d) => { d.settingsSaving = false; });
       }
     }
 
@@ -257,9 +258,9 @@ export default Plugin.define({
     async function copyToClipboard(text: string, title: string): Promise<void> {
       try {
         await ctx.system.copy(text);
-        if (!ctx.signal.aborted) showToast(title, "Copied to clipboard.", "success");
+        if (!disposed && !ctx.signal.aborted) showToast(title, "Copied to clipboard.", "success");
       } catch (err) {
-        if (!ctx.signal.aborted) showToast(title, formatRpcError(err), "error");
+        if (!disposed && !ctx.signal.aborted) showToast(title, formatRpcError(err), "error");
       }
     }
 
@@ -285,12 +286,12 @@ export default Plugin.define({
       const target = resolveTarget(targetSession, ctx.signal);
       try {
         const res = parseStatusResponse(await target.client.rpc(AgyRpc).status({ ...(target.sessionID ? { sessionID: target.sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, target.options));
-        if (ctx.signal.aborted) return;
+        if (disposed || ctx.signal.aborted) return;
         if (res.block) { quotaSeq.invalidate(); applyBlockTransition(target.serverId, { kind: "state_changed", block: res.block }); }
         const markdown = res.markdown ?? res.summary;
         openModal({ title, size: verbose ? "x-large" : "large", copyText: markdown, renderBody: () => h(ctx.ui.Markdown, { text: markdown }) });
       } catch (err) {
-        if (!ctx.signal.aborted) showToast(title, formatRpcError(err), "error");
+        if (!disposed && !ctx.signal.aborted) showToast(title, formatRpcError(err), "error");
       }
     }
 
@@ -299,13 +300,13 @@ export default Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await target.client.rpc(AgyRpc).quota({}, target.options));
-        if (ctx.signal.aborted) return;
-        if (quotaSeq.isLatest(seq)) applyServerQuota(target.serverId, res.entries, Date.now(), "manual");
+        if (disposed || ctx.signal.aborted) return;
+        if (!disposed && quotaSeq.isLatest(seq)) applyServerQuota(target.serverId, res.entries, Date.now(), "manual");
         const formatted = formatQuotaDialogMessage(res.entries, res.text);
         openModal({ title: "Antigravity Quota", size: "large", copyText: formatted, renderBody: () => h(ctx.ui.Code, { content: formatted, language: "text" }) });
       } catch (err) {
-        if (ctx.signal.aborted) return;
-        if (quotaSeq.isLatest(seq)) applyServerError(target.serverId, err);
+        if (disposed || ctx.signal.aborted) return;
+        if (!disposed && quotaSeq.isLatest(seq)) applyServerError(target.serverId, err);
         showToast("Antigravity Quota", formatRpcError(err), "error");
       }
     }
@@ -318,11 +319,11 @@ export default Plugin.define({
       }
       try {
         await target.client.rpc(AgyRpc).reset({ sessionID: target.sessionID }, target.options);
-        if (ctx.signal.aborted) return;
+        if (disposed || ctx.signal.aborted) return;
         updateGuiState((d) => { d.settingsNeedsRefresh = false; });
         showToast("Antigravity ACP session refreshed", "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).", "success");
       } catch (err) {
-        if (!ctx.signal.aborted) showToast("Antigravity: Refresh ACP session", formatRpcError(err), "error");
+        if (!disposed && !ctx.signal.aborted) showToast("Antigravity: Refresh ACP session", formatRpcError(err), "error");
       }
     }
 
@@ -332,7 +333,7 @@ export default Plugin.define({
       const reqOpts = ctx.signal ? { signal: ctx.signal } : undefined;
       await runAgyUpdateFlow(
         {
-          isAborted: () => ctx.signal.aborted,
+          isAborted: () => disposed || ctx.signal.aborted,
           getStatus: () => updateStatus,
           setStatus: (s) => { updateStatus = s; updateGuiState((d) => { d.updateStatus = s; }); },
           setUpdateAvailable: (a) => updateGuiState((d) => { d.updateAvailable = a; }),
@@ -365,7 +366,7 @@ export default Plugin.define({
       showToast("Antigravity Updates", next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.");
       const target = resolveSettingsTarget(undefined, ctx.signal);
       void target.client.rpc(AgyRpc).updateSettings({ updates: { autoCheck: next } }, target.options).then((raw) => {
-        if (ctx.signal.aborted) return;
+        if (disposed || ctx.signal.aborted) return;
         const parsed = parseSettingsChangedEvent(raw);
         if (parsed) applySettingsSnapshot(parsed);
       }).catch(() => undefined);
@@ -433,6 +434,7 @@ export default Plugin.define({
 
     const quotaFetch = createLatest(currentQuotaRequest, async (request, signal) => {
       const live = ctx.servers.get(request.serverId);
+      if (disposed) return undefined;
       if (live && live.connected !== true) return undefined;
       const serverClient = live?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
       const sig = combineAbortSignals(ctx.signal, signal);
@@ -440,13 +442,13 @@ export default Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await serverClient.rpc(AgyRpc).quota({}, options));
-        if (sig?.aborted || !quotaSeq.isLatest(seq)) return undefined;
+        if (disposed || sig?.aborted || !quotaSeq.isLatest(seq)) return undefined;
         const now = Date.now();
         lastQuotaFetchByServer.set(request.serverId, now);
         setServerAlert(request.serverId, undefined, undefined);
         return { serverId: request.serverId, entries: res.entries.map((e) => ({ ...e })), updatedAt: now } satisfies GuiQuotaSnapshot;
       } catch (err) {
-        if (!sig?.aborted && quotaSeq.isLatest(seq)) applyServerError(request.serverId, err);
+        if (!disposed && !sig?.aborted && quotaSeq.isLatest(seq)) applyServerError(request.serverId, err);
         throw err;
       }
     });
@@ -704,11 +706,13 @@ export default Plugin.define({
       cancelAutoUpdateCheck = scheduleAutoUpdateCheck({
         shouldCheck: () => shouldRunAutoUpdateCheck(getUpdatePrefs(), Date.now()),
         run: () => { void runCheckForUpdates({ manual: false }); },
-        isDisposed: () => ctx.signal.aborted,
+        isDisposed: () => disposed || ctx.signal.aborted,
       });
     }
 
     return () => {
+      disposed = true;
+      quotaSeq.invalidate();
       cancelAutoUpdateCheck?.();
       cancelAutoUpdateCheck = undefined;
       updateGuiState((d) => { d.tokenDraft = ""; d.portDraft = ""; });

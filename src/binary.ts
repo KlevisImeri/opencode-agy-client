@@ -326,8 +326,12 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     });
     child.stdout.on("error", () => {});
     child.stderr.on("error", () => {});
-    child.once("error", (err) => done((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(binary) : new Error(scrubSecrets(err.message, secrets))));
+    child.once("error", (err) => {
+      if (aborting) return;
+      done((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(binary) : new Error(scrubSecrets(err.message, secrets)));
+    });
     child.once("close", (code, signal) => {
+      if (aborting) return;
       if (code === 0) return done(undefined, Buffer.concat(stdout).toString("utf8"));
       const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
       done(new Error(scrubSecrets(stderrTail() ? `${detail}\n${stderrTail()}` : detail, secrets)));

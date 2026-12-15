@@ -371,10 +371,17 @@ export default Plugin.define({
       };
     };
 
-    const runSettingsMutation = (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) =>
-      settingsMutationQueue.enqueue(async () => {
+    const settingsDisposingError = (rpcCtx: any) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
+    const runSettingsMutation = (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
+      if (stopped) {
+        const applied = computeNext(storedOverrides);
+        if (applied.ok === false) return Promise.resolve(rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code }));
+        return Promise.resolve(settingsDisposingError(rpcCtx));
+      }
+      return settingsMutationQueue.enqueue(async () => {
         const applied = computeNext(storedOverrides);
         if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        if (stopped) return settingsDisposingError(rpcCtx);
         try {
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
           const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
@@ -397,6 +404,7 @@ export default Plugin.define({
           return rpcCtx.error("settings_error", message, { message, code: "storage_failed" });
         }
       });
+    };
 
     try {
       rpcRegistration = await ctx.rpc.register(AgyRpc, {

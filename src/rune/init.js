@@ -41,7 +41,15 @@ module.exports = plugin.defineWindow((ctx) => {
         quotaUpdatedAt: 0, quotaLoading: false, block: { kind: "none" }, alert: "", connected: true,
     };
 
+    const quotaSeq = helpers.createQuotaSequenceGuard();
+
     const fire = () => { if (!disposed) changed.Fire(); };
+    const disconnectHandle = (handle) => {
+        if (!handle) return;
+        if (typeof handle.Disconnect === "function") handle.Disconnect();
+        else if (typeof handle.disconnect === "function") handle.disconnect();
+        else if (typeof handle === "function") handle();
+    };
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
     const cancelRetry = (kind) => {
         const h = retryHandles[kind];
@@ -216,14 +224,15 @@ module.exports = plugin.defineWindow((ctx) => {
         const session = routedSession();
         state.quotaLoading = true;
         fire();
+        const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed) return;
+            if (disposed || !quotaSeq.isLatest(seq)) return;
             const now = System.Now();
             applyQuota(session ? session.id : "", res.entries, now);
             Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
         } catch (err) {
-            if (disposed) return;
+            if (disposed || !quotaSeq.isLatest(seq)) return;
             applyBlock(helpers.extractRpcError(err));
             Toast.Error("Antigravity Quota", helpers.formatRpcError(err));
         }
@@ -239,12 +248,13 @@ module.exports = plugin.defineWindow((ctx) => {
         state.quotaLoading = true;
         state.quotaSessionId = session.id;
         fire();
+        const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed) return;
+            if (disposed || !quotaSeq.isLatest(seq)) return;
             applyQuota(session.id, res.entries, System.Now());
         } catch (err) {
-            if (disposed) return;
+            if (disposed || !quotaSeq.isLatest(seq)) return;
             if (!showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
                 scheduleRetry("quota", retryAttempt, (n) => {
                     if (!helpers.isBlockActive(state.block, System.Now())) return refreshQuota(false, n);
@@ -607,9 +617,10 @@ module.exports = plugin.defineWindow((ctx) => {
         { on: (type, handler) => { const conn = Server.OnEvent(type).Connect((e) => handler(e)); return () => { if (conn && typeof conn.Disconnect === "function") conn.Disconnect(); }; } },
         {
             onSettingsChanged: (event) => { if (!disposed) { state.settingsError = ""; commitSnapshot(event); fire(); } },
-            onQuotaUpdated: (p) => { if (!disposed) applyQuota(state.quotaSessionId, p.entries, p.updatedAt); },
+            onQuotaUpdated: (p) => { if (!disposed) { quotaSeq.invalidate(); applyQuota(state.quotaSessionId, p.entries, p.updatedAt); } },
             onStateChanged: (nextBlock) => {
                 if (disposed) return;
+                quotaSeq.invalidate();
                 const notice = applyBlock(nextBlock)?.notice;
                 if (!notice) return;
                 if (notice.transition === "blocked") {
@@ -637,7 +648,7 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     );
 
-    Server.Connected.Connect((connected) => {
+    const stopServerConnected = Server.Connected.Connect((connected) => {
         const was = state.connected;
         state.connected = connected === true;
         fire();
@@ -647,7 +658,12 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
 
-    Sessions.RoutedChanged.Connect(() => { if (!disposed) { fire(); void refreshQuota(false); } });
+    const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
+        if (disposed) return;
+        quotaSeq.invalidate();
+        fire();
+        void refreshQuota(false);
+    });
     void loadSettings();
     void refreshQuota(false);
 
@@ -672,10 +688,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.Disposing.Connect(() => {
         disposed = true;
+        quotaSeq.invalidate();
         cancelRetry("settings");
         cancelRetry("quota");
         cancelAutoUpdateCheck();
         stopRpcEvents();
+        disconnectHandle(stopServerConnected);
+        disconnectHandle(stopRoutedChanged);
         for (const t of tasks) t.cancel();
         tasks.length = 0;
     });

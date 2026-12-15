@@ -111,6 +111,7 @@ const expandDir = (raw: string, cwd: string) =>
 export class WorktreeBridgeHost {
   private enabled: boolean;
   private readonly server: LoopbackMcpHttpServer<WorktreeSessionCapability>;
+  private readonly activeRemovals = new Set<string>();
 
   constructor(
     private readonly openCodeCtx: OpenCodeWorktreeHostContext,
@@ -281,6 +282,7 @@ export class WorktreeBridgeHost {
       input[field] = checked.resolved;
     }
     const result = await create.call(this.openCodeCtx.worktree, input);
+    this.assertCapabilityActive(cap);
     const directory = result && typeof result === "object" ? (result as { directory?: unknown }).directory : undefined;
     return typeof directory === "string" && directory.trim() ? ok({ directory: scrubSecrets(directory.trim()) }) : fail("worktree_create returned no directory.");
   }
@@ -314,22 +316,38 @@ export class WorktreeBridgeHost {
     if (normalizePathKey(matchedDir) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDir), normalizePathKey(canonicalCwd))) {
       return fail(`Refused to remove "${scrubSecrets(matchedDir)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`);
     }
-    try {
-      await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, agent: this.getSessionAgent(cap.sessionID), action: "edit", resources: [matchedDir], metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDir, force } });
-    } catch (error) {
-      return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
+    const removalKey = normalizePathKey(matchedDir);
+    if (this.activeRemovals.has(removalKey)) {
+      return fail(`Worktree "${scrubSecrets(matchedDir)}" is already being removed.`);
     }
-    this.assertCapabilityActive(cap);
+    this.activeRemovals.add(removalKey);
     try {
-      await wt.remove.call(wt, { projectID, directory: match.directory, force });
-    } catch (error) {
-      const we = extractWorktreeError(error);
-      if (!force && we?.forceRequired) {
-        return fail(`Cannot remove worktree "${scrubSecrets(matchedDir)}" without force (forceRequired: true): ${we.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`);
+      try {
+        await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, agent: this.getSessionAgent(cap.sessionID), action: "edit", resources: [matchedDir], metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDir, force } });
+      } catch (error) {
+        return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
       }
-      return fail(`Failed to remove worktree "${scrubSecrets(matchedDir)}": ${we?.message ?? (error instanceof Error && error.message.trim() ? error.message.trim() : String(error))}`);
+      this.assertCapabilityActive(cap);
+      const stillRecorded = findMatch(await wt.list.call(wt, { projectID }));
+      this.assertCapabilityActive(cap);
+      if (!stillRecorded) {
+        return fail(`Refused to remove "${scrubSecrets(matchedDir)}": it is no longer a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
+      }
+      try {
+        await wt.remove.call(wt, { projectID, directory: stillRecorded.directory, force });
+      } catch (error) {
+        this.assertCapabilityActive(cap);
+        const we = extractWorktreeError(error);
+        if (!force && we?.forceRequired) {
+          return fail(`Cannot remove worktree "${scrubSecrets(matchedDir)}" without force (forceRequired: true): ${we.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`);
+        }
+        return fail(`Failed to remove worktree "${scrubSecrets(matchedDir)}": ${we?.message ?? (error instanceof Error && error.message.trim() ? error.message.trim() : String(error))}`);
+      }
+      this.assertCapabilityActive(cap);
+      return ok({ removed: true, directory: scrubSecrets(matchedDir), force });
+    } finally {
+      this.activeRemovals.delete(removalKey);
     }
-    return ok({ removed: true, directory: scrubSecrets(matchedDir), force });
   }
 
   private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
@@ -346,6 +364,7 @@ export class WorktreeBridgeHost {
     const canonical = canonicalizePath(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
     await move.call(this.openCodeCtx.session, { sessionID: cap.sessionID, directory: canonical, delivery: "queue" });
+    this.assertCapabilityActive(cap);
     return ok({ sessionID: cap.sessionID, directory: scrubSecrets(canonical), applied: "after_turn", note: SESSION_MOVE_NOTE });
   }
 }
