@@ -99,6 +99,8 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   const taskHandles: TaskHandle[] = [];
   const taskWaits: number[] = [];
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
+  const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
+  const hostDisconnects: Array<() => void> = [];
   const requestCalls: { method: string; path: string; body: any }[] = [];
   const sessions: { routed: any; byId: Map<string, any> } = { routed: undefined, byId: new Map() };
   const listeners = new Map<string, Set<any>>();
@@ -197,12 +199,15 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
       RoutedChanged: {
         Connect(handler: () => void) {
           const remove = addListener("routed-changed", handler);
-          return {
-            Disconnect() {
-              remove();
-              disconnected.push("routed-changed");
-            },
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            remove();
+            disconnected.push("routed-changed");
           };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
         },
       },
     },
@@ -245,12 +250,15 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
       Connected: {
         Connect(handler: (connected: boolean) => void) {
           const remove = addListener("connected", handler);
-          return {
-            Disconnect() {
-              remove();
-              disconnected.push("connected");
-            },
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            remove();
+            disconnected.push("connected");
           };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
         },
       },
     },
@@ -268,6 +276,20 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
           });
         }
         return storeApis.get(name);
+      },
+      Memory(name: string, defaults: any) {
+        if (!storeMemories.has(name)) {
+          let value = defaults && typeof defaults === "object" ? structuredClone(defaults) : defaults;
+          storeMemories.set(name, {
+            Get() {
+              return value;
+            },
+            Set(next: any) {
+              value = next;
+            },
+          });
+        }
+        return storeMemories.get(name);
       },
     },
     Toast: {
@@ -442,6 +464,7 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
       disposedFlag = true;
       disposeInvocations += 1;
       if (disposingHandler) disposingHandler();
+      for (const disconnect of hostDisconnects.splice(0)) disconnect();
     },
     isDisposed() {
       return disposedFlag;

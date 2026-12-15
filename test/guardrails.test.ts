@@ -9827,6 +9827,56 @@ describe("binary quota cache", () => {
     expect(notFoundCalls).toBe(2);
   });
 
+  test("pre-aborted signal rejects without invoking usageRunner or caching failure", async () => {
+    let calls = 0;
+    const usageRunner = async () => {
+      calls += 1;
+      return jsonUsage("Gemini");
+    };
+    const base = { authMethod: "oauth-personal", apiKey: "pre-aborted-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 5_000, usageRunner };
+    const controller = new AbortController();
+    controller.abort();
+    const rejection = await fetchAgyQuotaStructured({ ...base, signal: controller.signal }).then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+    expect((rejection as Error).name).toBe("AbortError");
+    expect(calls).toBe(0);
+    const snapshot = await fetchAgyQuotaStructured(base);
+    expect(calls).toBe(1);
+    expect(snapshot.buckets[0].group).toBe("Gemini");
+  });
+
+  test("aborting one coalesced caller rejects it while the remaining caller resolves", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const usageRunner = async () => {
+      calls += 1;
+      await gate;
+      return jsonUsage("Gemini");
+    };
+    const base = { authMethod: "oauth-personal", apiKey: "coalesced-abort-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 6_000, usageRunner };
+    const controller = new AbortController();
+    const first = fetchAgyQuotaStructured({ ...base, signal: controller.signal });
+    const second = fetchAgyQuotaStructured(base);
+    controller.abort();
+    const rejection = await first.then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+    expect((rejection as Error).name).toBe("AbortError");
+    expect(calls).toBe(1);
+    release();
+    const snapshot = await second;
+    expect(calls).toBe(1);
+    expect(snapshot.buckets[0].group).toBe("Gemini");
+  });
+
   test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
     let now = 2_000_000;
     let release!: () => void;

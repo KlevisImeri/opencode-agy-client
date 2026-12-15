@@ -29,6 +29,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const portEditor = ctx.CreateEditor("");
     const tokenEditor = ctx.CreateEditor("");
     const updatePrefs = Store.Value("update-prefs", { autoCheck: true, lastCheckedAt: 0 });
+    const quotaMemory = Store.Memory("agy-quota-state-v1", {
+        quotaSessionId: "", quotaEntries: [], quotaUpdatedAt: 0, block: { kind: "none" }, alert: "",
+    });
+    const storedQuotaRaw = quotaMemory.Get();
+    const storedQuota = helpers.isRecord(storedQuotaRaw) ? storedQuotaRaw : {};
+    const storedBlock =
+        helpers.isRecord(storedQuota.block) &&
+        (storedQuota.block.kind === "none" || storedQuota.block.kind === "cooldown" || storedQuota.block.kind === "tos_disabled")
+            ? storedQuota.block
+            : { kind: "none" };
 
     let disposed = false;
     let lastLoadedPort = -1;
@@ -37,19 +47,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const state = {
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
-        updateAvailable: false, updateStatus: "idle", quotaSessionId: "", quotaEntries: [],
-        quotaUpdatedAt: 0, quotaLoading: false, block: { kind: "none" }, alert: "", connected: true,
+        updateAvailable: false, updateStatus: "idle",
+        quotaSessionId: typeof storedQuota.quotaSessionId === "string" ? storedQuota.quotaSessionId : "",
+        quotaEntries: Array.isArray(storedQuota.quotaEntries) ? storedQuota.quotaEntries : [],
+        quotaUpdatedAt: typeof storedQuota.quotaUpdatedAt === "number" && Number.isFinite(storedQuota.quotaUpdatedAt) ? storedQuota.quotaUpdatedAt : 0,
+        quotaLoading: false, block: storedBlock,
+        alert: typeof storedQuota.alert === "string" ? storedQuota.alert : "", connected: true,
     };
 
     const quotaSeq = helpers.createQuotaSequenceGuard();
 
     const fire = () => { if (!disposed) changed.Fire(); };
-    const disconnectHandle = (handle) => {
-        if (!handle) return;
-        if (typeof handle.Disconnect === "function") handle.Disconnect();
-        else if (typeof handle.disconnect === "function") handle.disconnect();
-        else if (typeof handle === "function") handle();
-    };
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
     const cancelRetry = (kind) => {
         const h = retryHandles[kind];
@@ -81,10 +89,21 @@ module.exports = plugin.defineWindow((ctx) => {
         return disposed ? undefined : helpers.unwrapRpcPayload(method, response);
     }
 
+    function persistQuotaMemory() {
+        quotaMemory.Set({
+            quotaSessionId: state.quotaSessionId,
+            quotaEntries: state.quotaEntries,
+            quotaUpdatedAt: state.quotaUpdatedAt,
+            block: state.block,
+            alert: state.alert,
+        });
+    }
+
     function applyBlockEvent(event) {
         const next = helpers.nextBlockAlertState({ block: state.block, alert: state.alert }, event, System.Now());
         state.block = next.block;
         state.alert = next.alert;
+        persistQuotaMemory();
         return next;
     }
 
@@ -100,6 +119,7 @@ module.exports = plugin.defineWindow((ctx) => {
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
         state.quotaUpdatedAt = updatedAt;
+        persistQuotaMemory();
         fire();
     }
 
@@ -641,6 +661,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.quotaEntries = [];
                 state.quotaUpdatedAt = 0;
                 state.quotaLoading = false;
+                persistQuotaMemory();
                 fire();
                 Toast.Info("Antigravity", "ACP session reset.");
                 if (session && targetsRouted && !cleared.wasBlocked) void refreshQuota(true);
@@ -693,8 +714,6 @@ module.exports = plugin.defineWindow((ctx) => {
         cancelRetry("quota");
         cancelAutoUpdateCheck();
         stopRpcEvents();
-        disconnectHandle(stopServerConnected);
-        disconnectHandle(stopRoutedChanged);
         for (const t of tasks) t.cancel();
         tasks.length = 0;
     });

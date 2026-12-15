@@ -86,6 +86,11 @@ const stripLocalReports = (input: any): boolean => {
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
 const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
+const abortError = (signal: AbortSignal): Error =>
+  signal.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
+const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -309,18 +314,21 @@ export default Plugin.define({
       })).catch(() => {});
     } catch {}
 
-    const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number }) => {
+    const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) => {
+      if (options?.signal?.aborted) throw abortError(options.signal);
       const auth = await bridge.resolveAuth().catch(() => undefined);
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
+      if (options?.signal?.aborted) throw abortError(options.signal);
       if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       try {
-        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}), signal: options?.signal });
         const text = formatAgyQuotaBuckets(snap.buckets);
         const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };
       } catch (err) {
+        if (options?.signal?.aborted || isAbortError(err)) throw err;
         const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
         return { ok: false as const, blocked: false as const, block: b, message: scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined) };
       }
@@ -382,13 +390,15 @@ export default Plugin.define({
     };
 
     const settingsDisposingError = (rpcCtx: any) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
-    const runSettingsMutation = (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
+    const runSettingsMutation = async (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
+      if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
       if (stopped) {
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) return Promise.resolve(rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code }));
-        return Promise.resolve(settingsDisposingError(rpcCtx));
+        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        return settingsDisposingError(rpcCtx);
       }
       return settingsMutationQueue.enqueue(async () => {
+        if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
         const applied = computeNext(storedOverrides);
         if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
         if (stopped) return settingsDisposingError(rpcCtx);
@@ -419,25 +429,29 @@ export default Plugin.define({
 
     try {
       rpcRegistration = await ctx.rpc.register(AgyRpc, {
-        status: async (input: any) => {
+        status: async (input: any, rpcCtx: any) => {
+          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
           const auth = await bridge.resolveAuth().catch(() => undefined);
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
-          return {
+          const result = {
             summary: bridge.getStatusSummary(sid, { verbose }), markdown: bridge.getStatusMarkdown(sid, { verbose }),
             ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
             activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
             tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
             block,
           };
+          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+          return result;
         },
         quota: async (_input: any, rpcCtx: any) => {
-          const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
+          const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000, signal: rpcCtx?.signal });
           if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
           return { text: r.text, entries: r.entries };
         },
-        reset: async (input: any) => {
+        reset: async (input: any, rpcCtx: any) => {
+          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
           if (!sessionID) return { reset: false, sessionID };
           await bridge.resetSession(sessionID, { reason: "RPC reset" });

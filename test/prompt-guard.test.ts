@@ -17,6 +17,7 @@ import {
   fingerprintPromptGroups,
   flagAcpToolErrors,
   formatCooldownDuration,
+  hasNonAcpAssistantHistory,
   isGlobalBreakerError,
   isQuotaFailureError,
   isTosDisabledError,
@@ -1950,6 +1951,25 @@ propTest(
     }
   }),
 );
+
+test("native localStatus assistant messages are excluded from non-ACP history and delta slicing", () => {
+  const localNative = {
+    role: "assistant",
+    native: { "agy-client": { localStatus: true } },
+    content: [{ type: "text", text: "Antigravity status" }],
+  };
+  const nonLocalNative = {
+    role: "assistant",
+    providerMetadata: { "other-provider": { keep: true } },
+    content: [{ type: "text", text: "Answer" }],
+  };
+  const user = { role: "user", content: [{ type: "text", text: "Hi" }] };
+
+  expect(hasNonAcpAssistantHistory([user, localNative])).toBe(false);
+  expect(hasNonAcpAssistantHistory([user, nonLocalNative])).toBe(true);
+  expect(sliceDeltaMessages([user, localNative], 1)).toEqual([]);
+  expect(sliceDeltaMessages([user, localNative, nonLocalNative], 1)).toEqual([nonLocalNative]);
+});
 
 const deltaMessageSpecGen = gen.record({
   role: gen.constantFrom("user", "assistant", "system"),

@@ -626,6 +626,8 @@ function createRuneHarness(
   const taskHandles: { cancelled: boolean; cancel: () => void }[] = [];
   const taskWaits: number[] = [];
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
+  const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
+  const hostDisconnects: Array<() => void> = [];
   const requestCalls: { method: string; path: string; body: any }[] = [];
   const sessions: { routed: any; byId: Map<string, any> } = { routed: undefined, byId: new Map() };
   let disposingHandler: (() => void) | undefined;
@@ -706,12 +708,15 @@ function createRuneHarness(
       RoutedChanged: {
         Connect(handler: () => void) {
           eventHandlers.set("routed-changed", handler);
-          return {
-            Disconnect() {
-              eventHandlers.delete("routed-changed");
-              disconnected.push("routed-changed");
-            },
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (eventHandlers.get("routed-changed") === handler) eventHandlers.delete("routed-changed");
+            disconnected.push("routed-changed");
           };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
         },
       },
     },
@@ -756,12 +761,15 @@ function createRuneHarness(
       Connected: {
         Connect(handler: (connected: boolean) => void) {
           connectedHandler = handler;
-          return {
-            Disconnect() {
-              connectedHandler = undefined;
-              disconnected.push("connected");
-            },
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (connectedHandler === handler) connectedHandler = undefined;
+            disconnected.push("connected");
           };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
         },
       },
     },
@@ -779,6 +787,20 @@ function createRuneHarness(
           });
         }
         return storeApis.get(name);
+      },
+      Memory(name: string, defaults: any) {
+        if (!storeMemories.has(name)) {
+          let value = defaults && typeof defaults === "object" ? structuredClone(defaults) : defaults;
+          storeMemories.set(name, {
+            Get() {
+              return value;
+            },
+            Set(next: any) {
+              value = next;
+            },
+          });
+        }
+        return storeMemories.get(name);
       },
     },
     Toast: {
@@ -934,12 +956,17 @@ function createRuneHarness(
     },
     dispose() {
       if (disposingHandler) disposingHandler();
+      for (const disconnect of hostDisconnects.splice(0)) disconnect();
     },
     signalFires() {
       return signals.reduce((total, signal) => total + signal.fireCount, 0);
     },
     storeValue(name: string) {
       const api = storeApis.get(name);
+      return api ? api.Get() : undefined;
+    },
+    storeMemory(name: string) {
+      const api = storeMemories.get(name);
       return api ? api.Get() : undefined;
     },
   };
@@ -2054,6 +2081,54 @@ describe("Rune host runtime", () => {
     findByKey(quotaTree, "agy-quota-dialog-copy").props.onPress();
     expect(harness.copied.at(-1)).toBe("Gemini  ████░░░░░░   40%");
     expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Copied Antigravity quota"] });
+  });
+
+  test("Store.Memory preserves quota state across a simulated Rune reload", async () => {
+    const entries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }];
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
+    harness.sessions.routed = { id: "s9", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s9", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.storeMemory("agy-quota-state-v1")).toEqual({
+      quotaSessionId: "s9",
+      quotaEntries: entries,
+      quotaUpdatedAt: NOW,
+      block: { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." },
+      alert: "Antigravity cooldown active.",
+    });
+
+    harness.dispose();
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills.at(-1).show({ sessionId: "s9" });
+    expect(pill).not.toBeNull();
+    expect(pill.label).toBe("AGY paused · 45s");
+    expect(pill.rows[0]).toEqual({
+      id: "alert",
+      label: "Antigravity cooldown active.",
+      icon: "warning",
+      tone: "warning",
+      detail: "paused · 45s",
+      kind: "info",
+    });
+    expect(pill.rows.some((row: any) => row.id === "bucket-0")).toBe(true);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.storeMemory("agy-quota-state-v1").quotaUpdatedAt).toBe(NOW);
   });
 
   test("ctx.Disposing cancels task handles and disconnects all subscriptions", async () => {

@@ -247,7 +247,7 @@ const hasAcpMeta = (obj: any): boolean =>
     obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
   ));
 const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
-const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (h[ACP_PROVIDER_ID]?.localStatus === true || (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID] ?? h.metadata?.[ACP_PROVIDER_ID])?.localStatus === true));
+const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (h[ACP_PROVIDER_ID]?.localStatus === true || (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID] ?? h.metadata?.[ACP_PROVIDER_ID] ?? h.native?.[ACP_PROVIDER_ID])?.localStatus === true));
 const isLocalStatusMessage = (msg: any) => isLocalStatusMeta(msg) || (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
 
 export const hasNonAcpAssistantHistory = (prompt: readonly any[]) =>
