@@ -9,7 +9,7 @@ import {
   CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_MAX_TOOL_CALLS, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, normalizeCodeModeOptions, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinary, resolveValidatedProxiedMcpCwd,
-  type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type NormalizedCodeModeOptions,
+  type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, createNdjsonLineParser,
@@ -17,11 +17,14 @@ import {
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
+import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 4, MAX_SEARCH_RESULTS = 50;
-const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000;
+export const BUILTIN_NAMESPACE = "builtin";
+const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
+const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
 const ALLOWED_MODEL_TYPES = new Set(["chat", "image", "video", "decision"]);
 const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const MUTATING_TOOL_WORDS = new Set([
@@ -38,31 +41,47 @@ const SAFE_READ_ONLY_TOOL_WORDS = new Set([
   "health", "help", "docs", "schema", "diff", "log", "history", "tree", "grep", "glob", "ls", "cat", "head", "tail", "reverse",
 ]);
 
-type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission">> & { readonly projectID?: string; readonly isWebsearchDisabled?: () => boolean; };
+type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider" | "worktree" | "websearch" | "permission" | "tool" | "vcs" | "reference" | "skill" | "agent">> & { readonly projectID?: string; readonly isWebsearchDisabled?: () => boolean; };
+type VcsAction = "get" | "base" | "status" | "branches" | "diff";
+type RegisteredOpenCodeTool = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number];
 interface SessionCapability extends McpSessionCapability { cwd: string; }
 interface McpToolRecord { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown>; }
+interface OpenCodeMcpToolMatch {
+  readonly hasRegisteredTools: boolean;
+  readonly tools: readonly McpToolRecord[];
+  readonly handlers: ReadonlyMap<string, RegisteredOpenCodeTool>;
+}
 interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
+export interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
+export interface CodeModeExecutionRecord {
+  readonly sessionID: string; readonly startedAt: number; readonly finishedAt: number; readonly ok: boolean; readonly durationMs: number;
+  readonly toolCalls: readonly CodeModeToolCallRecord[]; readonly error?: string;
+}
 
 class CodeModeDiagnosticError extends Error {
-  constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean) {
-    super(diagnostic.message); this.name = "CodeModeDiagnosticError";
-  }
+  constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean, readonly toolCalls?: readonly CodeModeToolCallRecord[]) { super(diagnostic.message); this.name = "CodeModeDiagnosticError"; }
 }
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
+const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
+
+function scrubDeepValue(value: unknown, secrets?: Iterable<string>): unknown {
+  if (typeof value === "string") return scrubSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => scrubDeepValue(item, secrets));
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key, secrets), scrubDeepValue(item, secrets)]));
+}
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
   if (raw === undefined) return def;
-  const ok = typeof raw === "number" && (requireInteger ? Number.isInteger(raw) : Number.isFinite(raw));
-  if (!ok || (requireInteger && (raw < min || raw > max))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite integer"}`);
+  if (typeof raw !== "number" || (requireInteger ? !Number.isInteger(raw) || raw < min || raw > max : !Number.isFinite(raw))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite integer"}`);
   return Math.min(max, Math.max(min, Math.trunc(raw)));
 }
 
-const collectEnvSecrets = (env?: Readonly<Record<string, string>>) =>
-  env ? Object.entries(env).filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_RE.test(k)).map(([, v]) => v) : [];
+const collectEnvSecrets = (env?: Readonly<Record<string, string>>) => env ? Object.entries(env).filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_RE.test(k)).map(([, v]) => v) : [];
 
 function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly string[]): Record<string, unknown> {
   if (raw !== undefined && !isPlainObject(raw)) throw new TypeError(`${label} input must be an object`);
@@ -70,6 +89,10 @@ function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly str
   for (const key of Object.keys(args)) if (!allowed.includes(key)) throw new TypeError(`Unknown ${label} argument: ${key}`);
   return args;
 }
+
+const strProp = (description: string, extra?: Record<string, unknown>) => ({ type: "string", ...extra, description });
+const boolProp = (description: string) => ({ type: "boolean", description });
+const intProp = (minimum: number, maximum: number | undefined, description: string) => ({ type: "integer", minimum, ...(maximum !== undefined ? { maximum } : {}), description });
 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   const props = schema?.properties;
@@ -91,16 +114,43 @@ function isReadOnlyMcpTool(tool: { readonly name?: unknown; readonly annotations
   return !words.some((w) => MUTATING_TOOL_WORDS.has(w)) && words.some((w) => SAFE_READ_ONLY_TOOL_WORDS.has(w));
 }
 
+function extractMcpTextContent(content: unknown, secrets?: Iterable<string>): { readonly count: number; readonly text: string } {
+  const texts = (Array.isArray(content) ? content : []).filter((i: any) => i !== undefined).map((i: any) => (i?.type === "text" && typeof i.text === "string" ? i.text : JSON.stringify(i)));
+  return { count: texts.length, text: scrubSecrets(texts.join("\n"), secrets) };
+}
+
+const parseJsonContainer = (text: string): { readonly parsed: boolean; readonly value?: unknown } => {
+  const trimmed = text.trim();
+  if (!((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))) return { parsed: false };
+  try { return { parsed: true, value: JSON.parse(trimmed) }; } catch { return { parsed: false }; }
+};
+
 function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): unknown {
-  const texts = (Array.isArray(rawResult?.content) ? rawResult.content : []).filter((i: any) => i !== undefined).map((i: any) => (i?.type === "text" && typeof i.text === "string" ? i.text : JSON.stringify(i)));
-  const combined = scrubSecrets(texts.join("\n"), secrets);
-  if (rawResult?.isError === true) throw new Error(combined || "MCP tool returned an error");
+  const { count, text } = extractMcpTextContent(rawResult?.content, secrets);
+  if (rawResult?.isError === true) throw new Error(text || "MCP tool returned an error");
   if (rawResult?.structuredContent !== undefined) return JSON.parse(scrubSecrets(JSON.stringify(rawResult.structuredContent), secrets));
-  if (texts.length === 1) {
-    const t = combined.trim();
-    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) { try { return JSON.parse(t); } catch {} }
+  if (count === 1) { const parsed = parseJsonContainer(text); if (parsed.parsed) return parsed.value; }
+  return text;
+}
+
+function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<string>): unknown {
+  if (isPlainObject(rawResult) && "output" in rawResult && rawResult.output !== undefined) {
+    if (typeof rawResult.output === "string") return scrubSecrets(rawResult.output, secrets);
+    const serialized = JSON.stringify(scrubDeepValue(rawResult.output, secrets));
+    return serialized === undefined ? null : JSON.parse(serialized);
   }
-  return combined;
+  const content = rawResult?.content;
+  if (typeof content === "string") {
+    const scrubbed = scrubSecrets(content, secrets), parsed = parseJsonContainer(scrubbed);
+    return parsed.parsed ? parsed.value : scrubbed;
+  }
+  if (Array.isArray(content)) {
+    const { count, text } = extractMcpTextContent(content, secrets);
+    if (count !== 1) return text;
+    const parsed = parseJsonContainer(text);
+    return parsed.parsed ? parsed.value : text;
+  }
+  return null;
 }
 
 function resolveStdioSpawn(command: string, args: readonly string[]): { readonly command: string; readonly args: readonly string[] } {
@@ -113,7 +163,7 @@ function resolveStdioSpawn(command: string, args: readonly string[]): { readonly
   return { command, args };
 }
 
-function proxiedTargetSignature(t: CodeModeProxiedMcpTarget): string {
+function proxiedTargetSignature(t: CodeModeStdioMcpTarget): string {
   const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const { type, name, command, args, cwd, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
   return JSON.stringify({ type, name, command, args: Array.isArray(args) ? args : [], env, cwd: cwd ?? null, startupTimeoutMs: startupTimeoutMs ?? null, catalogTimeoutMs: catalogTimeoutMs ?? null, executionTimeoutMs: executionTimeoutMs ?? null });
@@ -121,18 +171,11 @@ function proxiedTargetSignature(t: CodeModeProxiedMcpTarget): string {
 
 class StdioMcpProxyClient {
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout> }>();
-  private nextId = 1;
-  private stderrTail = "";
-  private closed = false;
-  private toolsStale = false;
-  private toolsGeneration = 0;
-  private toolsRefreshPromise?: Promise<void>;
+  private nextId = 1; private stderrTail = ""; private closed = false; private toolsStale = false; private toolsGeneration = 0; private toolsRefreshPromise?: Promise<void>;
   private readonly envSecrets: readonly string[];
-  lastUsedAt = Date.now();
-  tools: readonly McpToolRecord[] = [];
-  allowedNames: ReadonlySet<string> = new Set();
+  lastUsedAt = Date.now(); tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set();
 
-  private constructor(readonly target: CodeModeProxiedMcpTarget, private readonly proc: ChildProcessWithoutNullStreams, maxTransportBytes: number, onExit: () => void) {
+  private constructor(readonly target: CodeModeStdioMcpTarget, private readonly proc: ChildProcessWithoutNullStreams, maxTransportBytes: number, onExit: () => void) {
     this.envSecrets = collectEnvSecrets(target.env);
     for (const s of [proc.stdin, proc.stdout, proc.stderr]) s.on("error", () => {});
     const parser = createNdjsonLineParser(
@@ -155,10 +198,7 @@ class StdioMcpProxyClient {
     proc.stderr.on("data", (c: Buffer) => { this.stderrTail = `${this.stderrTail}${c.toString("utf8")}`.slice(-4_000); });
     proc.stdout.on("data", (c: Buffer) => parser.push(c));
     proc.on("error", (err) => this.failClosed(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets), onExit));
-    proc.on("exit", (code, signal) => {
-      const tail = scrubSecrets(this.stderrTail.trim().split("\n").at(-1) ?? "", this.envSecrets);
-      this.failClosed(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`, onExit);
-    });
+    proc.on("exit", (code, signal) => { const tail = scrubSecrets(this.stderrTail.trim().split("\n").at(-1) ?? "", this.envSecrets); this.failClosed(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`, onExit); });
   }
 
   private getStartupTimeoutMs = () => parseClampedTimeoutMs(this.target.startupTimeoutMs) ?? 30_000;
@@ -167,8 +207,7 @@ class StdioMcpProxyClient {
   private failClosed(reason: string, onExit?: () => void): void {
     this.closed = true;
     for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(new Error(reason)); }
-    this.pending.clear();
-    onExit?.();
+    this.pending.clear(); onExit?.();
   }
 
   private applyTools(listed: { readonly tools?: unknown } | undefined, startGen: number): void {
@@ -194,8 +233,7 @@ class StdioMcpProxyClient {
       const startGen = this.toolsGeneration, base = this.getCatalogTimeoutMs(), timeout = maxTimeoutMs !== undefined ? Math.min(base, parseClampedTimeoutMs(maxTimeoutMs) ?? base) : base;
       const refresh = (async () => this.applyTools((await this.request("tools/list", {}, timeout)) as { readonly tools?: unknown }, startGen))()
         .finally(() => { if (this.toolsRefreshPromise === refresh) this.toolsRefreshPromise = undefined; });
-      this.toolsRefreshPromise = refresh;
-      await refresh;
+      this.toolsRefreshPromise = refresh; await refresh;
     }
   }
 
@@ -210,14 +248,12 @@ class StdioMcpProxyClient {
         e.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
       };
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`)); }, timeoutMs);
-      timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
-      try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); }
-      catch (err) { failWrite(err); }
+      timer.unref?.(); this.pending.set(id, { resolve, reject, timer });
+      try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); } catch (err) { failWrite(err); }
     });
   }
 
-  static async connect(target: CodeModeProxiedMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string): Promise<StdioMcpProxyClient> {
+  static async connect(target: CodeModeStdioMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
     const proc = spawn(resolved.command, [...resolved.args], {
       cwd: target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir(),
@@ -248,34 +284,111 @@ class StdioMcpProxyClient {
   }
 }
 
+function sanitizeSummaryObject(raw: unknown, secrets: readonly string[], maxEntries: number, depth: number): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isPlainObject(raw)) return out;
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (count++ >= maxEntries) break;
+    out[scrubSecrets(key, secrets).slice(0, 100)] = sanitizeSummaryValue(value, secrets, depth);
+  }
+  return out;
+}
+
+function sanitizeSummaryValue(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (typeof value === "string") return scrubSecrets(value, secrets).slice(0, 4_000);
+  if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return value;
+  if (Array.isArray(value)) return depth >= 2 ? "[array]" : value.slice(0, 20).map((item) => sanitizeSummaryValue(item, secrets, depth + 1));
+  if (isPlainObject(value)) return depth >= 2 ? "[object]" : sanitizeSummaryObject(value, secrets, 30, depth + 1);
+  return scrubSecrets(String(value), secrets).slice(0, 400);
+}
+
 export class CodeModeHost {
+  static readonly BUILTIN_TOOL_RECORDS: readonly McpToolRecord[] = [
+    {
+      name: "read",
+      description: "Read a UTF-8 workspace file with optional line offset, limit, and 1-based lineNumbers.",
+      inputSchema: mcpObjectSchema({
+        path: strProp("Path to a workspace file."),
+        offset: intProp(1, 1_000_000, "1-based starting line. Defaults to 1."),
+        limit: intProp(1, 20_000, "Maximum number of lines to return. Defaults to 2000."),
+        lineNumbers: boolProp("Prefix each selected line with its 1-based line number. Defaults to false."),
+      }, ["path"]),
+    },
+    {
+      name: "glob",
+      description: "Find workspace files matching a glob pattern with optional includeStats and path or modification-time (mtime) sorting.",
+      inputSchema: mcpObjectSchema({
+        pattern: strProp("Workspace-relative glob pattern."),
+        path: strProp("Workspace directory or file to start from. Defaults to the workspace root."),
+        includeStats: boolProp("Return { path, size, mtimeMs } objects. Defaults to false."),
+        sortBy: strProp("Sort files by path or modification time. Defaults to \"path\".", { enum: ["path", "mtime"] }),
+      }, ["pattern"]),
+    },
+    {
+      name: "grep",
+      description: "Search workspace files with a regex or literal pattern; supports streaming line matches, context lines, multiline mode, filesOnly, and skippedFiles reporting.",
+      inputSchema: mcpObjectSchema({
+        pattern: strProp("Regex or literal search pattern (max 1000 characters)."),
+        path: strProp("Workspace directory or file to search. Defaults to the workspace root."),
+        include: strProp("Glob pattern limiting searched files. Defaults to **/*."),
+        limit: intProp(1, 1000, "Maximum matches or files returned. Defaults to 200."),
+        caseSensitive: boolProp("Case-sensitive match. Defaults to true."),
+        literal: boolProp("Treat pattern as literal text. Defaults to false."),
+        multiline: boolProp("Allow matches across line breaks. Defaults to false."),
+        filesOnly: boolProp("Return { files: [{ path, count }] } instead of matches."),
+        contextLines: intProp(0, 5, "Before and after context lines around each match. Defaults to 0."),
+        maxMatchesPerFile: intProp(1, 1000, "Maximum matches per file. Defaults to limit."),
+      }, ["pattern"]),
+    },
+    {
+      name: "webfetch",
+      description: "Fetch an http or https URL through the SSRF-blocked pinned client and return markdown, text, raw, or JSON content (defaults to markdown).",
+      inputSchema: mcpObjectSchema({
+        url: strProp("http or https URL to fetch."),
+        timeoutMs: intProp(1_000, 120_000, "Request timeout in milliseconds. Defaults to 30000."),
+        format: strProp("Response format. Defaults to \"markdown\".", { enum: ["markdown", "text", "raw", "json"] }),
+        maxChars: intProp(100, undefined, "Maximum characters returned."),
+      }, ["url"]),
+    },
+    {
+      name: "fetch",
+      description: "Read-only global fetch(url, init?) for SSRF-blocked GET or HEAD HTTP requests with redirects, headers, timeoutMs, and response text()/json().",
+      inputSchema: mcpObjectSchema({
+        url: strProp("http or https URL to fetch."),
+        init: {
+          type: "object",
+          properties: {
+            method: strProp("HTTP method; only GET and HEAD are allowed. Defaults to GET.", { enum: ["GET", "HEAD"] }),
+            headers: { type: "object", additionalProperties: { type: "string" }, description: "Request headers as a plain object of string values." },
+            timeoutMs: intProp(1_000, 120_000, "Request timeout in milliseconds. Defaults to 30000."),
+            redirect: strProp("Redirect behavior. Defaults to follow.", { enum: ["follow", "manual", "error"] }),
+          },
+          additionalProperties: false,
+        },
+      }, ["url"]),
+    },
+  ];
+
   private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
-  private readonly activeWorkers = new Map<string, Set<ChildProcess>>();
-  private readonly pendingTerminations = new Set<Promise<void>>();
-  private activeExecutions = 0;
+  private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
+  private activeExecutions = 0; private executionSeq = 0; private mcpCallSeq = 0;
+  private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
-  private readonly proxiedClients = new Map<string, StdioMcpProxyClient>();
-  private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }>();
-  private reaperTimer?: ReturnType<typeof setInterval>;
-  private lastResolvedNodeBinary?: string;
-  private disposePromise?: Promise<void>;
-  private websearchStateInitialized = false;
-  private websearchEnabled = false;
-  private websearchProviders: Array<{ readonly id: string; readonly name: string }> = [];
+  private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }>();
+  private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] };
+  private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
+  private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = [];
 
   constructor(
-    private readonly defaultCwd: string,
-    rawOptions: CodeModeOptions | undefined,
-    private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
-    private readonly openCodeCtx?: CodeModeOpenCodeContext,
-    private readonly getSessionAgent?: (sessionID: string) => string | undefined,
+    private readonly defaultCwd: string, rawOptions: CodeModeOptions | undefined, private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
+    private readonly openCodeCtx?: CodeModeOpenCodeContext, private readonly getSessionAgent?: (sessionID: string) => string | undefined,
   ) {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.server = new LoopbackMcpHttpServer<SessionCapability>({
       label: "CodeModeHost", maxBodyBytes: MAX_HTTP_BODY_BYTES,
-      formatError: (error) => formatError(error, this.collectProxiedEnvSecrets()),
-      onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
+      formatError: (error) => formatError(error, this.collectProxiedEnvSecrets()), onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
     });
     this.reaperTimer = setInterval(() => {
       if (this.server.disposed) return;
@@ -290,17 +403,20 @@ export class CodeModeHost {
   getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
   updateOptions = (rawOptions: CodeModeOptions | undefined) => { this.limits = normalizeCodeModeOptions(rawOptions); };
   getOpenCodeToolNames = () => this.getOpenCodeVirtualTools().map((t) => t.name);
-  getDiagnostics = () => ({ connectedMcps: [...this.proxiedClients.keys()], activeExecutions: this.activeExecutions });
+  getDiagnostics = () => ({
+    connectedMcps: [...this.proxiedClients.keys()], activeExecutions: this.activeExecutions,
+    activeCalls: [...this.activeCallsByExecution.values()].flatMap((calls) => [...calls.values()].map((call) => ({ ...call, input: { ...call.input } }))),
+    recentExecutions: this.recentExecutions.map((record) => ({ ...record, toolCalls: record.toolCalls.map((call) => ({ ...call, input: { ...call.input } })) })),
+  });
   private isWebsearchDisabledByHost = () => this.openCodeCtx?.isWebsearchDisabled?.() === true;
   private isWebsearchApiReady = () => !this.isWebsearchDisabledByHost() && typeof this.openCodeCtx?.websearch?.query === "function" && typeof this.openCodeCtx?.permission?.assert === "function";
   private isWebsearchEnabledNow = () => this.websearchEnabled && this.isWebsearchApiReady();
   private resolveMcpTargets = () => resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits);
-  private collectProxiedEnvSecrets = () => this.resolveMcpTargets().flatMap((t) => collectEnvSecrets(t.env));
+  private collectProxiedEnvSecrets = () => this.resolveMcpTargets().flatMap((t) => (t.type === "stdio" ? collectEnvSecrets(t.env) : []));
 
   async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
     this.websearchStateInitialized = true;
-    const ws = this.openCodeCtx?.websearch;
-    const reset = () => { this.websearchEnabled = false; this.websearchProviders = []; return false; };
+    const ws = this.openCodeCtx?.websearch, reset = () => { this.websearchEnabled = false; this.websearchProviders = []; return false; };
     if (!this.isWebsearchApiReady() || typeof ws?.providers !== "function") return reset();
     try {
       const raw = await ws.providers({ location: { directory } });
@@ -312,38 +428,39 @@ export class CodeModeHost {
     } catch { return reset(); }
   }
 
+  private getVcsActions(): VcsAction[] {
+    const vcs = this.openCodeCtx?.vcs;
+    return [["get", vcs?.get], ["base", vcs?.base], ["status", vcs?.status], ["branches", vcs?.branch?.list], ["diff", vcs?.diff]]
+      .filter(([, fn]) => typeof fn === "function").map(([action]) => action as VcsAction);
+  }
+
   private getOpenCodeVirtualTools(): McpToolRecord[] {
-    const tools: McpToolRecord[] = [];
-    const intProp = (minimum: number, maximum: number | undefined, description: string) => ({ type: "integer", minimum, ...(maximum !== undefined ? { maximum } : {}), description });
-    if (typeof this.openCodeCtx?.model?.list === "function") {
-      tools.push({
-        name: "models",
-        description: "Search the models available to use. Use this to turn a model name the user mentions into an exact reference (providerID/modelID and optional #variant) for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
-        inputSchema: mcpObjectSchema({
-          query: { type: "string", description: "Text to search for in model names and IDs." },
-          provider: { type: "string", description: "Provider ID or name to filter by." },
-          type: { type: "string", enum: ["chat", "image", "video", "decision"], description: 'Which kind of model to list. Defaults to "chat".' },
-          all: { type: "boolean", description: "Include older and deprecated versions of each model family. Defaults to false." },
-          limit: intProp(1, 100, "Maximum number of models to return. Defaults to 20."),
-          offset: intProp(0, undefined, "Number of models to skip for paging. Defaults to 0."),
-        }),
-      });
-    }
-    if (typeof this.openCodeCtx?.worktree?.list === "function" && nonEmptyStr(this.openCodeCtx.projectID)) {
-      tools.push({ name: "worktree_list", description: "List a repository's worktrees.", inputSchema: mcpObjectSchema({}) });
-    }
+    const tools: McpToolRecord[] = [], ctx = this.openCodeCtx, add = (name: string, description: string, inputSchema: Record<string, unknown>) => { tools.push({ name, description, inputSchema }); };
+    if (typeof ctx?.model?.list === "function") add("models", "Search the models available to use. Use this to turn a model name the user mentions into an exact reference (providerID/modelID and optional #variant) for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.", mcpObjectSchema({
+      query: strProp("Text to search for in model names and IDs."), provider: strProp("Provider ID or name to filter by."),
+      type: strProp('Which kind of model to list. Defaults to "chat".', { enum: ["chat", "image", "video", "decision"] }),
+      all: boolProp("Include older and deprecated versions of each model family. Defaults to false."),
+      limit: intProp(1, 100, "Maximum number of models to return. Defaults to 20."), offset: intProp(0, undefined, "Number of models to skip for paging. Defaults to 0."),
+    }));
+    if (typeof ctx?.model?.default === "function") add("model_default", "Return the workspace default model as { model: { id, providerID, modelID, name, family?, status, variants, cost } | null }. Use this to resolve the active default model before passing it to another tool.", mcpObjectSchema({}));
+    if (typeof ctx?.worktree?.list === "function" && nonEmptyStr(ctx.projectID)) add("worktree_list", "List a repository's worktrees.", mcpObjectSchema({}));
+    const vcsActions = this.getVcsActions();
+    if (vcsActions.length > 0) add("vcs", 'Read-only OpenCode VCS inspection. Actions: "get" (provider and branch), "base" (base commit), "status" (working tree changes), "branches" (list with search/limit), "diff" (mode/base/context/untracked).', mcpObjectSchema({
+      action: strProp("VCS action to run.", { enum: vcsActions }), search: strProp('Optional substring filter for branch names (action "branches").'),
+      limit: intProp(1, 500, 'Maximum number of branches to return (action "branches"). Defaults to 100.'),
+      mode: strProp('Diff mode for action "diff". Defaults to "working".', { enum: ["working", "branch", "committed"] }), base: strProp('Optional base ref for action "diff".'),
+      context: intProp(0, 20, 'Optional number of context lines (0 to 20) for action "diff".'),
+      untracked: strProp('How to include untracked files for action "diff": "files" or "folders".', { enum: ["files", "folders"] }),
+    }, ["action"]));
+    if (typeof ctx?.reference?.list === "function") add("references", "List workspace references as { references: [{ name, path, description?, source }] }.", mcpObjectSchema({ includeHidden: boolProp("Include hidden references. Defaults to false.") }));
+    if (typeof ctx?.skill?.list === "function") add("skills", "List available OpenCode skills as metadata only ({ skills: [{ id, name, description? }] }).", mcpObjectSchema({}));
+    if (typeof ctx?.agent?.list === "function") add("agents", "List available OpenCode agents as safe discovery metadata ({ agents: [{ id, name, mode, description?, model?: { providerID, id, variant? } }] }).", mcpObjectSchema({ includeHidden: boolProp("Include hidden agents. Defaults to false.") }));
     if (this.isWebsearchEnabledNow()) {
       const hint = this.websearchProviders.length > 0 ? ` Available providers: ${this.websearchProviders.map((p) => p.id).join(", ")}.` : "";
-      tools.push({
-        name: "websearch",
-        description: `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${hint}`,
-        inputSchema: mcpObjectSchema({
-          query: { type: "string", description: "Web search query text." },
-          providerID: { type: "string", description: "Optional OpenCode websearch provider ID override." },
-          limit: intProp(1, 20, "Maximum number of results to return. Defaults to 10."),
-          maxContentChars: intProp(100, 20000, "Maximum characters per result content snippet. Defaults to 4000."),
-        }, ["query"]),
-      });
+      add("websearch", `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${hint}`, mcpObjectSchema({
+        query: strProp("Web search query text."), providerID: strProp("Optional OpenCode websearch provider ID override."),
+        limit: intProp(1, 20, "Maximum number of results to return. Defaults to 10."), maxContentChars: intProp(100, 20000, "Maximum characters per result content snippet. Defaults to 4000."),
+      }, ["query"]));
     }
     return tools;
   }
@@ -380,64 +497,54 @@ export class CodeModeHost {
     await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0)));
   }
 
-  private assertSessionCapabilityActive(cap: SessionCapability) {
-    assertCapabilityActive(this.server, cap, () => new Error("Code Mode server has been shut down"), () => new Error("Code Mode session was revoked"));
-  }
+  private assertSessionCapabilityActive(cap: SessionCapability) { assertCapabilityActive(this.server, cap, () => new Error("Code Mode server has been shut down"), () => new Error("Code Mode session was revoked")); }
 
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
-    clearInterval(this.reaperTimer); this.reaperTimer = undefined;
-    this.rejectWaiters("Code Mode server has been shut down");
+    clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down");
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
-    this.activeWorkers.clear(); this.proxiedClients.clear();
-    for (const lock of this.proxiedConnectLocks.values()) lock.stale = true;
-    this.proxiedConnectLocks.clear();
+    this.activeWorkers.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.openCodeToolListCache = undefined;
+    for (const lock of this.proxiedConnectLocks.values()) lock.stale = true; this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
 
-  private getNamespaceDescription(proxiedNames: readonly string[], forTool: boolean): string {
+  private getNamespaceDescription(proxiedNames: readonly string[]): string {
     const oc = this.getOpenCodeToolNames(), ocList = oc.map((t) => `tools.opencode.${t}`).join(", ");
-    if (forTool) {
-      return (oc.length > 0 ? ` Read-only OpenCode namespace (${OPENCODE_NAMESPACE}): ${ocList} (discoverable via search({ namespace: "opencode" })).` : "") +
-        (proxiedNames.length > 0 ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).` : "");
-    }
-    return (oc.length > 0 ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${ocList}).` : "") +
-      (oc.includes("websearch") ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups." : "") +
-      (proxiedNames.length > 0 ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).` : "");
+    return (oc.length > 0 ? ` Read-only OpenCode namespace (${OPENCODE_NAMESPACE}): ${ocList} (discoverable via search({ namespace: "opencode" })).` : "") +
+      (proxiedNames.length > 0 ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).` : "");
   }
 
-  private buildInstructions = (proxiedNames: readonly string[]) =>
-    `Prefer the \`${CODE_MODE_SERVER_NAME}\` MCP server's \`${CODE_MODE_TOOL_NAME}\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or extracting and filtering slices from large files (tools.read), and web fetches (tools.webfetch).${this.getNamespaceDescription(proxiedNames, false)} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
-
   private buildToolDefinition = (proxiedNames: readonly string[]) => ({
-    name: CODE_MODE_TOOL_NAME, title: "Code Mode",
-    description:
-      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` to produce a compact JSON-serializable value. " +
-      "Workspace tools: await tools.read({ path, offset?, limit? }) -> { path, content, totalLines, truncated }; " +
+    name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
+      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. " +
+      "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated } (lineNumbers: true prefixes each selected line with its 1-based line number); " +
       "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
-      "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated }; " +
-      `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown").${this.getNamespaceDescription(proxiedNames, true)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
+      "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles } (multiline: true matches across lines); " +
+      `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown"); ` +
+      "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, text(), json() }. " +
+      "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
+      `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" } }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   });
 
   private formatToolResult(payload: unknown, isError = false) {
     const text = JSON.stringify(payload);
-    return Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES
-      ? mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true)
-      : mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
+    return Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES ? mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true) : mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
   }
 
   private trackTermination(p: Promise<unknown>): Promise<void> {
     const wrapped = p.catch(() => {}).then(() => undefined);
-    this.pendingTerminations.add(wrapped);
-    void wrapped.finally(() => this.pendingTerminations.delete(wrapped));
+    this.pendingTerminations.add(wrapped); void wrapped.finally(() => this.pendingTerminations.delete(wrapped));
     return wrapped;
   }
 
   async reconcileProxiedClients(): Promise<void> {
-    const desired = new Map(this.resolveMcpTargets().map((t) => [t.name, proxiedTargetSignature(t)])), closing: Promise<void>[] = [];
+    this.invalidateOpenCodeToolListCache();
+    const desired = new Map<string, string>();
+    for (const t of this.resolveMcpTargets()) if (t.type === "stdio") desired.set(t.name, proxiedTargetSignature(t));
+    const closing: Promise<void>[] = [];
     for (const [name, client] of this.proxiedClients) {
       const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
       if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); closing.push(this.trackTermination(client.close())); }
@@ -447,18 +554,50 @@ export class CodeModeHost {
   }
 
   invalidateProxiedToolList(serverName?: string): void {
+    this.invalidateOpenCodeToolListCache();
     const trimmed = nonEmptyStr(serverName);
     if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools?.(); return; }
     for (const c of this.proxiedClients.values()) c.invalidateTools?.();
   }
 
-  private async getOrConnectProxiedClient(target: CodeModeProxiedMcpTarget): Promise<StdioMcpProxyClient> {
+  private invalidateOpenCodeToolListCache(): void { this.openCodeToolListCache = undefined; }
+
+  private async getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
+    const toolDomain = this.openCodeCtx?.tool;
+    if (typeof toolDomain?.list !== "function") return [];
+    const cached = this.openCodeToolListCache;
+    if (cached && cached.expiresAt > Date.now()) return cached.tools;
+    const tools = (await toolDomain.list()) as readonly RegisteredOpenCodeTool[];
+    this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
+    return tools;
+  }
+
+  private findOpenCodeMcpTools(target: CodeModeProxiedMcpTarget, registeredTools: readonly RegisteredOpenCodeTool[]): OpenCodeMcpToolMatch {
+    const namespace = normalizeMcpNamespace(target.name), rawMatched = registeredTools.filter((tool) => tool?.options?.namespace === namespace);
+    const seen = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
+    for (const tool of rawMatched) {
+      if (tool.options?.codemode === false || !isReadOnlyMcpTool({ name: tool.name })) continue;
+      const name = typeof tool.name === "string" ? tool.name.trim() : "";
+      if (!name || seen.has(name)) continue;
+      seen.add(name); handlers.set(name, tool);
+      const inputSchema: Record<string, unknown> = isPlainObject(tool.input) ? { ...tool.input } : { type: "object", properties: {} };
+      delete inputSchema.$schema;
+      tools.push({ name, description: typeof tool.description === "string" ? scrubSecrets(tool.description).slice(0, 1_500) : "", inputSchema });
+    }
+    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers };
+  }
+
+  private async getRegisteredMcpToolsForTarget(target: CodeModeProxiedMcpTarget): Promise<OpenCodeMcpToolMatch | undefined> {
+    if (typeof this.openCodeCtx?.tool?.list !== "function") return undefined;
+    return this.findOpenCodeMcpTools(target, await this.getOpenCodeRegisteredTools());
+  }
+
+  private async getOrConnectProxiedClient(target: CodeModeStdioMcpTarget): Promise<StdioMcpProxyClient> {
     if (this.server.disposed) throw new Error("CodeModeHost disposed");
     const sig = proxiedTargetSignature(target), existing = this.proxiedClients.get(target.name);
     if (existing) {
       if (!existing.target || proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
-      this.proxiedClients.delete(target.name);
-      await this.trackTermination(existing.close());
+      this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
       if (this.server.disposed) throw new Error("CodeModeHost disposed");
     }
     const inflight = this.proxiedConnectLocks.get(target.name);
@@ -470,8 +609,7 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
-      this.proxiedClients.set(target.name, client);
-      return client;
+      this.proxiedClients.set(target.name, client); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -482,34 +620,30 @@ export class CodeModeHost {
     const tiers: Array<Record<string, unknown>> = [];
     for (const rec of rawCost) {
       if (!isPlainObject(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
-      tiers.push({
-        input: rec.input, output: rec.output,
+      tiers.push({ input: rec.input, output: rec.output,
         ...(isPlainObject(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size) ? { tier: { type: "context", size: Math.trunc(rec.tier.size) } } : {}),
-        ...(isPlainObject(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}),
-      });
+        ...(isPlainObject(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}) });
     }
     return tiers;
   }
 
   private async executeOpenCodeModels(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.model?.list !== "function") throw new Error("tools.opencode.models is unavailable in this OpenCode host");
+    const modelApi = this.openCodeCtx?.model;
+    if (typeof modelApi?.list !== "function") throw new Error("tools.opencode.models is unavailable in this OpenCode host");
     const args = assertObjectWithKeys(rawArgs, "models", ["query", "provider", "type", "all", "limit", "offset"]);
     const optStr = (k: string) => { if (args[k] !== undefined && typeof args[k] !== "string") throw new TypeError(`${k} must be a string`); return typeof args[k] === "string" ? args[k].trim().toLowerCase() : ""; };
     const query = optStr("query"), providerFilter = optStr("provider");
     if (args.type !== undefined && (typeof args.type !== "string" || !ALLOWED_MODEL_TYPES.has(args.type))) throw new TypeError('type must be one of "chat", "image", "video", or "decision"');
-    const modelType = (args.type as string | undefined) ?? "chat";
     if (args.all !== undefined && typeof args.all !== "boolean") throw new TypeError("all must be a boolean");
-    const includeAll = args.all === true, limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
+    const modelType = (args.type as string | undefined) ?? "chat", includeAll = args.all === true, limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
     if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer");
     const offset = (args.offset as number | undefined) ?? 0;
-
     const [modelsRes, providersRes] = await Promise.all([
-      this.openCodeCtx.model.list({ location: { directory: cwd }, types: [modelType] }),
-      typeof this.openCodeCtx.provider?.list === "function" ? Promise.resolve(this.openCodeCtx.provider.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
+      modelApi.list({ location: { directory: cwd }, types: [modelType] }),
+      typeof this.openCodeCtx?.provider?.list === "function" ? Promise.resolve(this.openCodeCtx.provider.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
     ]);
     const providerNames = new Map<string, string>();
     for (const p of (providersRes?.data ?? []) as any[]) { const id = nonEmptyStr(p?.id); if (id) providerNames.set(id, nonEmptyStr(p?.name) ?? id); }
-
     type Item = { providerID: string; providerName: string; family?: string; id: string; name: string; released: number; variants: string[]; cost: Array<Record<string, unknown>>; status: "alpha" | "beta" | "deprecated" | "active" };
     const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [], normalized: Item[] = [];
     for (const e of modelsRes.data as any[]) {
@@ -521,14 +655,9 @@ export class CodeModeHost {
       const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
       if (providerFilter && !providerID.toLowerCase().includes(providerFilter) && !providerName.toLowerCase().includes(providerFilter)) continue;
       if (queryTokens.length > 0 && !queryTokens.every((t) => `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase().includes(t))) continue;
-      normalized.push({
-        providerID, providerName, ...(nonEmptyStr(e.family) ? { family: nonEmptyStr(e.family) } : {}),
-        id: fullId, name, released: isFiniteNum(e.time?.released) ? e.time.released : 0,
-        variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [],
-        cost: this.sanitizePublicModelCost(e.cost), status,
-      });
+      normalized.push({ providerID, providerName, ...(nonEmptyStr(e.family) ? { family: nonEmptyStr(e.family) } : {}), id: fullId, name, released: isFiniteNum(e.time?.released) ? e.time.released : 0,
+        variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [], cost: this.sanitizePublicModelCost(e.cost), status });
     }
-
     let candidates = normalized;
     if (!includeAll) {
       const latest = new Map<string, Item>(), ungrouped: Item[] = [];
@@ -539,23 +668,17 @@ export class CodeModeHost {
       }
       candidates = [...latest.values(), ...ungrouped];
     }
-
     const groupProviders = <T>(items: Item[], mapModel: (m: Item) => T) => {
       const grouped = new Map<string, { id: string; name: string; models: T[] }>();
-      for (const item of items) {
-        const g = grouped.get(item.providerID) ?? { id: item.providerID, name: item.providerName, models: [] };
-        grouped.set(item.providerID, g); g.models.push(mapModel(item));
-      }
+      for (const item of items) { const g = grouped.get(item.providerID) ?? { id: item.providerID, name: item.providerName, models: [] }; grouped.set(item.providerID, g); g.models.push(mapModel(item)); }
       return [...grouped.values()];
     };
     const flat = groupProviders(candidates, (m) => m)
       .sort((a, b) => (a.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1) - (b.id.toLowerCase() === ACP_PROVIDER_ID ? 0 : 1) || a.id.localeCompare(b.id))
       .flatMap((g) => g.models.sort((a, b) => b.released - a.released || a.name.localeCompare(b.name)));
     const page = flat.slice(offset, offset + limit);
-    return {
-      total: flat.length, next: offset + page.length < flat.length ? offset + page.length : null,
-      providers: groupProviders(page, ({ id, name, released, variants, cost, status }) => ({ id, name, released, variants, cost, status })),
-    };
+    return { total: flat.length, next: offset + page.length < flat.length ? offset + page.length : null,
+      providers: groupProviders(page, ({ id, name, released, variants, cost, status }) => ({ id, name, released, variants, cost, status })) };
   }
 
   private async executeOpenCodeWorktreeList(rawArgs: unknown): Promise<Record<string, unknown>> {
@@ -563,6 +686,126 @@ export class CodeModeHost {
     if (typeof this.openCodeCtx?.worktree?.list !== "function" || !projectID) throw new Error("tools.opencode.worktree_list is unavailable in this OpenCode host");
     assertObjectWithKeys(rawArgs, "worktree_list", []);
     return { worktrees: normalizeRecordedWorktrees(await this.openCodeCtx.worktree.list({ projectID })) };
+  }
+
+  private async executeOpenCodeModelDefault(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
+    if (typeof this.openCodeCtx?.model?.default !== "function") throw new Error("tools.opencode.model_default is unavailable in this OpenCode host");
+    assertObjectWithKeys(rawArgs, "model_default", []);
+    const raw = unwrapOpenCodeApiData(await this.openCodeCtx.model.default({ location: { directory: cwd } }));
+    if (!isPlainObject(raw)) return { model: null };
+    const providerID = nonEmptyStr(raw.providerID), modelID = nonEmptyStr(raw.modelID) ?? nonEmptyStr(raw.id);
+    if (!providerID || !modelID) return { model: null };
+    const family = nonEmptyStr(raw.family), status = typeof raw.status === "string" && ["alpha", "beta", "deprecated", "active"].includes(raw.status) ? raw.status : "active";
+    const variants = Array.isArray(raw.variants) ? raw.variants.map((variant: any) => (typeof variant === "string" ? variant.trim() : nonEmptyStr(variant?.id) ?? "")).filter(Boolean) : [];
+    return { model: { id: `${providerID}/${modelID}`, providerID, modelID, name: nonEmptyStr(raw.name) ?? modelID, ...(family ? { family } : {}), status, variants, cost: this.sanitizePublicModelCost(raw.cost) } };
+  }
+
+  private async executeOpenCodeVcs(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
+    if (!isPlainObject(rawArgs)) throw new TypeError("vcs input must be an object");
+    const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
+    if (typeof action !== "string" || !available.includes(action as VcsAction)) throw new TypeError(available.length > 0 ? `action must be one of ${available.map((a) => `"${a}"`).join(", ")}` : "tools.opencode.vcs is unavailable in this OpenCode host");
+    if (!vcs) throw new Error("tools.opencode.vcs is unavailable in this OpenCode host");
+    const unavailable = (): never => { throw new Error(`tools.opencode.vcs action "${action}" is unavailable in this OpenCode host`); };
+    if (action === "get") {
+      assertObjectWithKeys(rawArgs, "vcs", ["action"]);
+      if (typeof vcs.get !== "function") unavailable();
+      const secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainObject(data) ? data : {};
+      const provider = nonEmptyStr(info.provider), branch = isPlainObject(info.branch) ? info.branch : {};
+      const current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
+      return { ...(provider ? { provider: scrubSecrets(provider, secrets) } : {}), branch: { ...(current ? { current: scrubSecrets(current, secrets) } : {}), ...(defaultBranch ? { default: scrubSecrets(defaultBranch, secrets) } : {}) } };
+    }
+    if (action === "base") {
+      assertObjectWithKeys(rawArgs, "vcs", ["action"]);
+      if (typeof vcs.base !== "function") unavailable();
+      const secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
+      if (!isPlainObject(data)) return { base: null };
+      const text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets);
+      return { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } };
+    }
+    if (action === "status") {
+      assertObjectWithKeys(rawArgs, "vcs", ["action"]);
+      if (typeof vcs.status !== "function") unavailable();
+      const secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } }));
+      const text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets), files: Array<Record<string, unknown>> = [];
+      for (const item of Array.isArray(data) ? data : []) if (isPlainObject(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
+      return { files };
+    }
+    if (action === "branches") {
+      const args = assertObjectWithKeys(rawArgs, "vcs", ["action", "search", "limit"]), branchApi = vcs.branch;
+      if (!branchApi || typeof branchApi.list !== "function") unavailable();
+      if (args.search !== undefined && typeof args.search !== "string") throw new TypeError("search must be a string");
+      const search = typeof args.search === "string" ? args.search.trim() : "", limit = optIntArg(args.limit, "limit", 100, 1, 500, true), secrets = this.collectProxiedEnvSecrets();
+      const data = unwrapOpenCodeApiData(await branchApi.list({ location: { directory: cwd }, ...(search ? { search } : {}), limit }));
+      return { branches: (Array.isArray(data) ? data : []).filter((branch): branch is string => typeof branch === "string").map((branch) => scrubSecrets(branch, secrets)).slice(0, limit) };
+    }
+    if (action === "diff") {
+      const args = assertObjectWithKeys(rawArgs, "vcs", ["action", "mode", "base", "context", "untracked"]);
+      if (typeof vcs.diff !== "function") unavailable();
+      const mode = args.mode === undefined ? "working" : args.mode;
+      if (mode !== "working" && mode !== "branch" && mode !== "committed") throw new TypeError('mode must be one of "working", "branch", or "committed"');
+      if (args.base !== undefined && typeof args.base !== "string") throw new TypeError("base must be a string");
+      const base = typeof args.base === "string" ? args.base.trim() : "";
+      const rawContext = args.context;
+      if (rawContext !== undefined && (typeof rawContext !== "number" || !Number.isInteger(rawContext) || rawContext < 0 || rawContext > 20)) throw new TypeError("context must be an integer between 0 and 20");
+      if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"');
+      const context = rawContext as number | undefined, untracked = args.untracked as "files" | "folders" | undefined;
+      const data = unwrapOpenCodeApiData(await vcs.diff({ location: { directory: cwd }, mode, ...(base ? { base } : {}), ...(context !== undefined ? { context } : {}), ...(untracked ? { untracked } : {}) }));
+      const secrets = this.collectProxiedEnvSecrets(), diffs = JSON.parse(JSON.stringify(scrubDeepValue(Array.isArray(data) ? data : [], secrets)));
+      return { mode, diffs };
+    }
+    throw new TypeError(`Unsupported vcs action: ${action}`);
+  }
+
+  private async executeOpenCodeReferences(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
+    if (typeof this.openCodeCtx?.reference?.list !== "function") throw new Error("tools.opencode.references is unavailable in this OpenCode host");
+    const args = assertObjectWithKeys(rawArgs, "references", ["includeHidden"]);
+    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
+    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.reference.list({ location: { directory: cwd } }));
+    const references: Array<Record<string, unknown>> = [];
+    for (const item of Array.isArray(data) ? data : []) {
+      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
+      const description = nonEmptyStr(item.description), source = item.source !== undefined ? scrubDeepValue(item.source, secrets) : undefined;
+      references.push({ name: scrubSecrets(typeof item.name === "string" ? item.name : "", secrets), path: scrubSecrets(typeof item.path === "string" ? item.path : "", secrets),
+        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(source !== undefined ? { source } : {}) });
+    }
+    return { references };
+  }
+
+  private async executeOpenCodeSkills(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
+    if (typeof this.openCodeCtx?.skill?.list !== "function") throw new Error("tools.opencode.skills is unavailable in this OpenCode host");
+    assertObjectWithKeys(rawArgs, "skills", []);
+    const secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.skill.list({ location: { directory: cwd } }));
+    const skills: Array<Record<string, unknown>> = [];
+    for (const item of Array.isArray(data) ? data : []) {
+      if (!isPlainObject(item) || item.autoinvoke === false) continue;
+      const id = nonEmptyStr(item.id), name = nonEmptyStr(item.name);
+      if (!id || !name) continue;
+      const description = nonEmptyStr(item.description);
+      skills.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), ...(description ? { description: scrubSecrets(description, secrets) } : {}) });
+    }
+    return { skills };
+  }
+
+  private async executeOpenCodeAgents(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
+    if (typeof this.openCodeCtx?.agent?.list !== "function") throw new Error("tools.opencode.agents is unavailable in this OpenCode host");
+    const args = assertObjectWithKeys(rawArgs, "agents", ["includeHidden"]);
+    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
+    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.agent.list({ location: { directory: cwd } }));
+    const agents: Array<Record<string, unknown>> = [];
+    for (const item of Array.isArray(data) ? data : []) {
+      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
+      const id = nonEmptyStr(item.id);
+      if (!id) continue;
+      const name = nonEmptyStr(item.name) ?? id, description = nonEmptyStr(item.description);
+      let model: Record<string, unknown> | undefined;
+      if (isPlainObject(item.model)) {
+        const providerID = nonEmptyStr(item.model.providerID), modelId = nonEmptyStr(item.model.id), variant = nonEmptyStr(item.model.variant);
+        if (providerID && modelId) model = { providerID: scrubSecrets(providerID, secrets), id: scrubSecrets(modelId, secrets), ...(variant ? { variant: scrubSecrets(variant, secrets) } : {}) };
+      }
+      agents.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), mode: scrubSecrets(typeof item.mode === "string" ? item.mode : "", secrets),
+        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(model ? { model } : {}) });
+    }
+    return { agents };
   }
 
   private async executeOpenCodeWebsearch(cap: SessionCapability, rawArgs: unknown, deadlineMs: number): Promise<Record<string, unknown>> {
@@ -573,21 +816,13 @@ export class CodeModeHost {
     if (!query) throw new TypeError("websearch requires a non-empty string query");
     if (query.length > 2_000) throw new TypeError("websearch query exceeds 2000 characters");
     if (args.providerID !== undefined && !nonEmptyStr(args.providerID)) throw new TypeError("websearch providerID must be a non-empty string");
-    const providerID = nonEmptyStr(args.providerID), limit = optIntArg(args.limit, "websearch limit", 10, 1, 20), maxContentChars = optIntArg(args.maxContentChars, "websearch maxContentChars", 4_000, 100, 20_000);
-
-    const agent = this.getSessionAgent?.(cap.sessionID);
-    await this.openCodeCtx!.permission!.assert!({
-      sessionID: cap.sessionID, ...(agent ? { agent } : {}), action: "websearch", resources: [query], save: ["*"], metadata: { query, ...(providerID ? { providerID } : {}) },
-    });
+    const providerID = nonEmptyStr(args.providerID), limit = optIntArg(args.limit, "websearch limit", 10, 1, 20), maxContentChars = optIntArg(args.maxContentChars, "websearch maxContentChars", 4_000, 100, 20_000), agent = this.getSessionAgent?.(cap.sessionID);
+    await this.openCodeCtx!.permission!.assert!({ sessionID: cap.sessionID, ...(agent ? { agent } : {}), action: "websearch", resources: [query], save: ["*"], metadata: { query, ...(providerID ? { providerID } : {}) } });
     this.assertSessionCapabilityActive(cap);
-
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.max(1_000, deadlineMs - Date.now()));
     let raw: any;
-    try { raw = await this.openCodeCtx!.websearch!.query!({ location: { directory: cap.cwd }, query, ...(providerID ? { providerID } : {}) }, { signal: controller.signal }); }
-    finally { clearTimeout(timer); }
-
-    const payload = raw && typeof raw === "object" && "data" in raw ? raw.data : raw;
-    const results: Array<Record<string, unknown>> = [];
+    try { raw = await this.openCodeCtx!.websearch!.query!({ location: { directory: cap.cwd }, query, ...(providerID ? { providerID } : {}) }, { signal: controller.signal }); } finally { clearTimeout(timer); }
+    const payload = raw && typeof raw === "object" && "data" in raw ? raw.data : raw, results: Array<Record<string, unknown>> = [];
     for (const rec of (Array.isArray(payload?.results) ? payload.results : []).slice(0, limit)) {
       if (!isPlainObject(rec)) continue;
       const url = typeof rec.url === "string" ? scrubSecrets(rec.url.trim()) : "";
@@ -605,42 +840,59 @@ export class CodeModeHost {
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
   }
 
-  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown }, deadlineMs: number) {
-    const targets = this.resolveMcpTargets(), openCodeTools = this.getOpenCodeVirtualTools();
-    const serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
+  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number) {
+    const targets = this.resolveMcpTargets(), openCodeTools = this.getOpenCodeVirtualTools(), serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
     const queryFilter = typeof input.query === "string" ? input.query.trim().toLowerCase() : "", queryTokens = queryFilter ? queryFilter.split(/\s+/).filter(Boolean) : [];
     const toolFilter = typeof input.tool === "string" ? input.tool.trim().toLowerCase() : "", wantFullSchema = input.includeSchema === true || toolFilter.length > 0;
     const maxResults = isFiniteNum(input.limit) ? Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.trunc(input.limit))) : MAX_SEARCH_RESULTS;
+    if (input.offset !== undefined && (typeof input.offset !== "number" || !Number.isInteger(input.offset) || input.offset < 0)) throw new TypeError("search offset must be a non-negative integer");
+    const offset = typeof input.offset === "number" ? input.offset : 0, includeBuiltin = !serverFilter || serverFilter === BUILTIN_NAMESPACE;
     const includeOpenCode = openCodeTools.length > 0 && (!serverFilter || serverFilter === OPENCODE_NAMESPACE);
-    const selected = serverFilter === OPENCODE_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
-    if (serverFilter && !includeOpenCode && selected.length === 0) throw new Error(`Unknown or disallowed MCP server: ${serverFilter}`);
-
-    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools }] : [];
-    const settled = await Promise.allSettled(selected.map(async (t) => { const c = await this.getOrConnectProxiedClient(t); await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now())); return { server: t.name, tools: c.tools }; }));
+    const selected = serverFilter === OPENCODE_NAMESPACE || serverFilter === BUILTIN_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
+    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
+    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [
+      ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools }] : []),
+    ];
+    const settled = await Promise.allSettled(selected.map(async (t) => {
+      const match = await this.getRegisteredMcpToolsForTarget(t);
+      if (match?.hasRegisteredTools) return { server: t.name, tools: match.tools };
+      if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
+      const c = await this.getOrConnectProxiedClient(t);
+      await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
+      return { server: t.name, tools: c.tools };
+    }));
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
     settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, this.collectProxiedEnvSecrets()) }));
-    if ((selected.length === 1 && !includeOpenCode && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) {
-      throw new Error(failures.map((f) => `MCP server "${f.server}" failed: ${f.error}`).join("; "));
-    }
-
-    const scored: Array<{ readonly score: number; readonly item: Record<string, unknown> }> = [];
+    if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
+    const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly item: Record<string, unknown> }> = [];
     for (const { server, tools } of resolved) {
+      const serverLc = server.toLowerCase();
       for (const tool of tools) {
-        if (toolFilter && !tool.name.toLowerCase().includes(toolFilter)) continue;
+        const nameLc = tool.name.toLowerCase();
+        if (toolFilter && !nameLc.includes(toolFilter)) continue;
         let score = 0;
         if (queryFilter) {
-          const hay = `${server} ${tool.name} ${tool.description}`.toLowerCase();
-          score = hay.includes(queryFilter) ? queryTokens.length + 1 : queryTokens.filter((tok) => hay.includes(tok)).length;
-          if (score === 0) continue;
+          const descLc = tool.description.toLowerCase(), nameSegments = new Set(tool.name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+          if (nameLc === queryFilter) score += 100;
+          if (nameLc.startsWith(queryFilter)) score += 40;
+          for (const token of queryTokens) {
+            if (nameSegments.has(token)) score += 25;
+            if (nameLc.includes(token)) score += 15;
+            if (serverLc === token) score += 12;
+            if (serverLc.includes(token)) score += 8;
+            if (descLc.includes(token)) score += 3;
+          }
+          if (descLc.includes(queryFilter)) score += 10;
+          if (score <= 0) continue;
         }
-        scored.push({ score, item: wantFullSchema ? { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema } : { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) } });
+        scored.push({ score, server, tool: tool.name, item: wantFullSchema ? { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema } : { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) } });
       }
     }
-    if (queryFilter) scored.sort((a, b) => b.score - a.score);
-    const results = scored.slice(0, maxResults).map((e) => e.item);
+    if (queryFilter) scored.sort((a, b) => b.score - a.score || a.server.localeCompare(b.server) || a.tool.localeCompare(b.tool));
+    const results = scored.slice(offset, offset + maxResults).map((e) => e.item);
     for (const f of failures) {
       if (results.length >= maxResults) break;
-      results.push({ server: f.server, tool: "__error__", description: `Connection failed: ${f.error}`, ...(wantFullSchema ? { inputSchema: {} } : { params: {} }) });
+      results.push({ server: f.server, tool: "__error__", description: "Connection failed: " + f.error, ...(wantFullSchema ? { inputSchema: {} } : { params: {} }) });
     }
     return results;
   }
@@ -650,31 +902,63 @@ export class CodeModeHost {
     const loc = isPlainObject(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column) ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) } : undefined;
     const suggestions = Array.isArray(d.suggestions) ? d.suggestions.filter((s: unknown): s is string => typeof s === "string").map((s: string) => formatError(s, secrets)).filter(Boolean) : undefined;
     const logs = Array.isArray(msg.logs) ? msg.logs.filter((e: unknown): e is string => typeof e === "string").map((e: string) => formatError(e, secrets)) : undefined;
-    return new CodeModeDiagnosticError(
-      { kind: d.kind, message: formatError(typeof d.message === "string" ? d.message : String(d.message ?? msg.error ?? "Code Mode execution failed"), secrets), ...(loc ? { location: loc } : {}), ...(suggestions?.length ? { suggestions } : {}) },
-      logs, Boolean(msg.logsTruncated),
-    );
+    const diagnostic = { kind: d.kind, message: formatError(typeof d.message === "string" ? d.message : String(d.message ?? msg.error ?? "Code Mode execution failed"), secrets), ...(loc ? { location: loc } : {}), ...(suggestions?.length ? { suggestions } : {}) };
+    return new CodeModeDiagnosticError(diagnostic, logs, Boolean(msg.logsTruncated), this.sanitizeToolCalls(msg.toolCalls, secrets));
   }
 
-  private async handleProxiedCall(cap: SessionCapability, input: { readonly server?: unknown; readonly tool?: unknown; readonly args?: unknown }, deadlineMs: number): Promise<unknown> {
+  private async executeRegisteredMcpTool(cap: SessionCapability, target: CodeModeProxiedMcpTarget, tool: RegisteredOpenCodeTool, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown> {
+    if (rawArgs !== undefined && !isPlainObject(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
+    const callArgs = (rawArgs ?? {}) as Record<string, unknown>, inputSchema: Record<string, unknown> = isPlainObject(tool.input) ? { ...tool.input } : { type: "object", properties: {} };
+    delete inputSchema.$schema;
+    for (const key of Array.isArray(inputSchema.required) ? inputSchema.required : []) {
+      if (typeof key === "string" && (!(key in callArgs) || callArgs[key] === undefined)) throw new TypeError(`Missing required argument: ${key}`);
+    }
+    if (tool.name === "firecrawl_scrape" && (callArgs.actions !== undefined || callArgs.profile !== undefined)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
+    this.assertSessionCapabilityActive(cap);
+    const rem = Math.max(1_000, deadlineMs - Date.now()), timeoutMs = Math.max(1_000, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs) ?? rem) : rem);
+    const controller = new AbortController(), onAbort = () => controller.abort(), timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    if (abortSignal) { if (abortSignal.aborted) controller.abort(); else abortSignal.addEventListener("abort", onAbort, { once: true }); }
+    const toolContext = {
+      sessionID: cap.sessionID as any, agent: (this.getSessionAgent?.(cap.sessionID) ?? "") as any, messageID: "" as any, id: `cm_mcp_${++this.mcpCallSeq}` as any,
+      signal: controller.signal, progress: async () => {}, codemode: true,
+      tool: { call: () => { throw new Error("Nested tool calls are not supported inside Code Mode"); } } as any,
+    };
+    let rawResult: any;
+    try { rawResult = await tool.execute(callArgs as any, toolContext as any); this.assertSessionCapabilityActive(cap); }
+    finally { clearTimeout(timer); abortSignal?.removeEventListener("abort", onAbort); }
+    return extractRegisteredMcpToolResult(rawResult, this.collectProxiedEnvSecrets());
+  }
+
+  private async handleProxiedCall(cap: SessionCapability, input: { readonly server?: unknown; readonly tool?: unknown; readonly args?: unknown }, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown> {
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
     const unavailableErr = (kind: string, label: string, avail: readonly string[]) =>
       new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on ${kind} "${label}"${avail.length ? `. Available read-only tools: ${avail.join(", ")}` : ""}`);
     if (serverName === OPENCODE_NAMESPACE) {
       if (toolName === "models") return this.executeOpenCodeModels(cap.cwd, input.args);
+      if (toolName === "model_default") return this.executeOpenCodeModelDefault(cap.cwd, input.args);
       if (toolName === "worktree_list") return this.executeOpenCodeWorktreeList(input.args);
+      if (toolName === "vcs") return this.executeOpenCodeVcs(cap.cwd, input.args);
+      if (toolName === "references") return this.executeOpenCodeReferences(cap.cwd, input.args);
+      if (toolName === "skills") return this.executeOpenCodeSkills(cap.cwd, input.args);
+      if (toolName === "agents") return this.executeOpenCodeAgents(cap.cwd, input.args);
       if (toolName === "websearch" && this.isWebsearchEnabledNow()) return this.executeOpenCodeWebsearch(cap, input.args, deadlineMs);
       throw unavailableErr("namespace", OPENCODE_NAMESPACE, this.getOpenCodeToolNames());
     }
     const target = this.resolveMcpTargets().find((t) => t.name === serverName);
     if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
+    const match = await this.getRegisteredMcpToolsForTarget(target);
+    if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
+    if (target.type === "remote" || match?.hasRegisteredTools) {
+      const handler = match?.handlers.get(toolName);
+      if (!handler) throw unavailableErr("server", serverName, (match?.tools ?? []).map((t) => t.name).slice(0, 5));
+      return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal);
+    }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
     if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames].slice(0, 5));
-    if (toolName === "firecrawl_scrape" && isPlainObject(input.args) && (input.args.actions !== undefined || input.args.profile !== undefined)) {
-      throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
-    }
+    if (toolName === "firecrawl_scrape" && isPlainObject(input.args) && (input.args.actions !== undefined || input.args.profile !== undefined)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     const rem = Math.max(1_000, deadlineMs - Date.now());
     return client.callTool(toolName, input.args ?? {}, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs) ?? rem) : rem);
   }
@@ -684,19 +968,39 @@ export class CodeModeHost {
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) { this.activeExecutions += 1; return Promise.resolve(); }
     return new Promise((resolve, reject) => {
       const entry = { sessionID, resolve: () => { entry.cleanup(); resolve(); }, reject: (err: Error) => { entry.cleanup(); reject(err); }, cleanup: () => clearTimeout(timer) };
-      const timer = setTimeout(() => {
-        const idx = this.executionWaiters.indexOf(entry);
-        if (idx !== -1) this.executionWaiters.splice(idx, 1);
-        reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`));
-      }, CODE_MODE_TIMEOUT_MS);
-      timer.unref?.();
-      this.executionWaiters.push(entry);
+      const timer = setTimeout(() => { const idx = this.executionWaiters.indexOf(entry); if (idx !== -1) this.executionWaiters.splice(idx, 1); reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`)); }, CODE_MODE_TIMEOUT_MS);
+      timer.unref?.(); this.executionWaiters.push(entry);
     });
   }
 
-  private releaseExecutionSlot(): void {
-    const next = this.executionWaiters.shift();
-    if (next) next.resolve(); else this.activeExecutions = Math.max(0, this.activeExecutions - 1);
+  private releaseExecutionSlot(): void { const next = this.executionWaiters.shift(); if (next) next.resolve(); else this.activeExecutions = Math.max(0, this.activeExecutions - 1); }
+
+  private sanitizeToolCalls(raw: unknown, secrets: readonly string[]): CodeModeToolCallRecord[] {
+    if (!Array.isArray(raw)) return [];
+    const out: CodeModeToolCallRecord[] = [];
+    for (const item of raw.slice(0, 64)) {
+      if (!isPlainObject(item)) continue;
+      const toolName = nonEmptyStr(item.tool);
+      if (!toolName) continue;
+      const status: "running" | "completed" | "error" = item.status === "running" || item.status === "completed" || item.status === "error" ? item.status : "completed";
+      const durationMs = isFiniteNum(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : undefined, errorText = typeof item.error === "string" && item.error ? formatError(item.error, secrets) : undefined;
+      out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
+    }
+    return out;
+  }
+
+  private applyToolEvent(executionCalls: Map<string, CodeModeToolCallRecord>, msg: any): void {
+    const rawId = msg.callId, callId = typeof rawId === "number" && Number.isFinite(rawId) ? String(rawId) : typeof rawId === "string" && rawId ? rawId : undefined;
+    if (!callId) return;
+    const secrets = this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
+    const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
+    const input = isPlainObject(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
+    if (msg.event === "start") { executionCalls.set(callId, { tool: toolName, status: "running", input }); return; }
+    if (msg.event === "end") {
+      const status: "running" | "completed" | "error" = msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
+      const durationMs = isFiniteNum(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : undefined, errorText = typeof msg.error === "string" && msg.error ? formatError(msg.error, secrets) : undefined;
+      executionCalls.set(callId, { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
+    }
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal): Promise<unknown> {
@@ -704,67 +1008,67 @@ export class CodeModeHost {
     await this.acquireExecutionSlot(cap.sessionID);
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
-
     const mcpServerNames = this.getAllNamespaceNames(), deadlineMs = Date.now() + CODE_MODE_TIMEOUT_MS;
     const child = spawn(resolveNodeBinary(), [WORKER_PATH], {
       cwd: os.tmpdir(), windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
-      env: buildSanitizedEnv(process.env, {
-        OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd),
-        OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_TIMEOUT_MS),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(CODE_MODE_MAX_TOOL_CALLS),
-      }) as NodeJS.ProcessEnv,
+      env: buildSanitizedEnv(process.env, { OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd), OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_TIMEOUT_MS),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(CODE_MODE_MAX_TOOL_CALLS) }) as NodeJS.ProcessEnv,
     });
     child.stdin.on("error", () => {});
+    const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
+    this.activeCallsByExecution.set(executionId, executionCalls);
 
     return new Promise<unknown>((resolve, reject) => {
       const workerSet = this.activeWorkers.get(cap.sessionID) ?? new Set<ChildProcess>();
       this.activeWorkers.set(cap.sessionID, workerSet); workerSet.add(child);
       let settled = false, stderrTail = "";
 
-      const finish = (err?: Error, value?: unknown) => {
+      const finish = (err?: Error, value?: unknown, msgToolCalls?: unknown) => {
         if (settled) return;
         settled = true; clearTimeout(timeoutTimer); abortSignal.removeEventListener("abort", onAbort);
         const set = this.activeWorkers.get(cap.sessionID);
         if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
-        this.releaseExecutionSlot(); void this.trackTermination(terminateProcessTree(child, 0));
+        const finishedAt = Date.now(), secrets = this.collectProxiedEnvSecrets(), fallbackCalls = this.sanitizeToolCalls([...executionCalls.values()], secrets);
+        const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, secrets) : fallbackCalls, errorText = err ? formatError(err, secrets) : undefined;
+        this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
+        while (this.recentExecutions.length > 10) this.recentExecutions.shift();
+        this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot(); void this.trackTermination(terminateProcessTree(child, 0));
         if (err) reject(err); else resolve(value);
       };
 
       const onAbort = () => finish(new Error("Code Mode execution was cancelled"));
       abortSignal.addEventListener("abort", onAbort, { once: true });
-      const timeoutTimer = setTimeout(() => finish(new Error(`Code Mode execution timed out after ${CODE_MODE_TIMEOUT_MS}ms`)), CODE_MODE_TIMEOUT_MS);
+      const timeoutTimer = setTimeout(() => finish(new Error("Code Mode execution timed out after " + CODE_MODE_TIMEOUT_MS + "ms")), CODE_MODE_TIMEOUT_MS);
       timeoutTimer.unref?.();
-
-      const writeLine = (payload: unknown) => { if (!settled && child.stdin.writable) { try { child.stdin.write(`${JSON.stringify(payload)}\n`); } catch {} } };
+      const writeLine = (payload: unknown) => { if (!settled && child.stdin.writable) { try { child.stdin.write(JSON.stringify(payload) + "\n"); } catch {} } };
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: `Proxied MCP tool result exceeded ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` });
-          else if (!settled && child.stdin.writable) child.stdin.write(`${line}\n`);
+          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_OUTPUT_BYTES + "-byte output limit" });
+          else if (!settled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err) }); }
       };
-
       const maxLineBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
       const stdoutParser = createNdjsonLineParser(
         (line) => {
           let msg: any;
           try { msg = JSON.parse(line); } catch { return; }
           if (!msg || typeof msg !== "object") return;
+          if (msg.type === "tool_event") { this.applyToolEvent(executionCalls, msg); return; }
           if (msg.type === "done") {
-            return msg.ok ? finish(undefined, msg.output) : finish(isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
+            if (msg.ok) return finish(undefined, msg.output, msg.toolCalls);
+            const failure = isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
+            return finish(failure, undefined, msg.toolCalls);
           }
-          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs) : undefined;
-          if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }));
+          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, abortSignal) : undefined;
+          if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err) }));
         },
-        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error(`Code Mode worker output exceeded the ${maxLineBytes}-byte line limit`)) },
+        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
       );
-
-      child.stderr.on("data", (c: Buffer) => { stderrTail = `${stderrTail}${c.toString("utf8")}`.slice(-4_000); });
+      child.stderr.on("data", (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); });
       child.stdout.on("data", (c: Buffer) => stdoutParser.push(c));
-      child.on("error", (err) => finish(new Error(`Code Mode worker error: ${formatError(err)}`)));
-      child.on("exit", (code, signal) => finish(new Error(`Code Mode worker exited without a result (code=${code}, signal=${signal})${stderrTail ? `: ${scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "")}` : ""}`)));
+      child.on("error", (err) => finish(new Error("Code Mode worker error: " + formatError(err))));
+      child.on("exit", (code, signal) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : ""))));
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
       writeLine({ type: "run", code, mcpServerNames });
     });
@@ -774,24 +1078,20 @@ export class CodeModeHost {
     const proxiedNames = this.getProxiedMcpNames();
     return dispatchMcpRpc({
       serverName: CODE_MODE_SERVER_NAME, message,
-      getInstructions: () => this.buildInstructions(proxiedNames),
+      getInstructions: () => buildCodeModeInstructionBlock(proxiedNames, this.getOpenCodeToolNames()),
       listTools: () => [this.buildToolDefinition(proxiedNames)],
       callTool: async (toolName, args) => {
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
         if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
-        try {
-          return this.formatToolResult(await this.runInWorker(cap, args.code, abortSignal));
-        } catch (error) {
-          if (error instanceof CodeModeDiagnosticError) {
-            const d = error.diagnostic;
-            return this.formatToolResult({
-              error: formatError(error, this.collectProxiedEnvSecrets()), kind: d.kind,
-              ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
-              ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
-            }, true);
-          }
-          return this.formatToolResult({ error: formatError(error, this.collectProxiedEnvSecrets()) }, true);
+        try { return this.formatToolResult(await this.runInWorker(cap, args.code, abortSignal)); }
+        catch (error) {
+          if (!(error instanceof CodeModeDiagnosticError)) return this.formatToolResult({ error: formatError(error, this.collectProxiedEnvSecrets()) }, true);
+          const d = error.diagnostic;
+          return this.formatToolResult({ error: formatError(error, this.collectProxiedEnvSecrets()), kind: d.kind,
+            ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
+            ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
+            ...(error.toolCalls?.length ? { completedCalls: error.toolCalls.slice(-20) } : {}) }, true);
         }
       },
     });

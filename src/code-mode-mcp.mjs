@@ -1,4 +1,5 @@
 import dns from "node:dns/promises";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -11,8 +12,12 @@ import { isPathInsideRoot, isSensitiveRelativePath, sanitizeProcessEnv, scrubSec
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 1_000;
+const MAX_GLOB_SCAN = 20_000;
 const MAX_GREP_MATCHES = 1_000;
 const MAX_MCP_SEARCH_CALLS = 32;
+const MAX_RECORDED_CALLS = 64;
+const FORBIDDEN_FETCH_HEADERS = new Set(["host", "authorization", "proxy-authorization", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te"]);
+const FETCH_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const GREP_CONCURRENCY = 12;
 const IGNORED_GLOBS = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"]
   .flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
@@ -21,29 +26,18 @@ const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta",
 const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
-const readEnvNumber = (name, fallback, min, max) => {
-  const value = Number(process.env[name]);
-  return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
-};
+const readEnvNumber = (name, fallback, min, max) => { const value = Number(process.env[name]); return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback; };
 const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 const boundedNumber = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
 function normalizeDiagnostic(raw) {
   const kind = typeof raw?.kind === "string" && DIAGNOSTIC_KINDS.has(raw.kind) ? raw.kind : "ExecutionFailure";
-  const loc = raw?.location && Number.isFinite(raw.location.line) && Number.isFinite(raw.location.column) && typeof raw.location.line === "number" && typeof raw.location.column === "number"
-    ? { line: Math.trunc(raw.location.line), column: Math.trunc(raw.location.column) }
-    : undefined;
-  const suggestions = [];
-  if (Array.isArray(raw?.suggestions)) {
-    const seen = new Set();
-    for (const s of raw.suggestions) {
-      if (typeof s !== "string" || !s) continue;
-      const scrubbed = formatError(s);
-      if (scrubbed && !seen.has(scrubbed)) {
-        seen.add(scrubbed);
-        if (suggestions.push(scrubbed) >= 6) break;
-      }
-    }
+  const loc = raw?.location && Number.isFinite(raw.location.line) && Number.isFinite(raw.location.column) && typeof raw.location.line === "number" && typeof raw.location.column === "number" ? { line: Math.trunc(raw.location.line), column: Math.trunc(raw.location.column) } : undefined;
+  const suggestions = [], seen = new Set();
+  for (const s of Array.isArray(raw?.suggestions) ? raw.suggestions : []) {
+    if (typeof s !== "string" || !s) continue;
+    const scrubbed = formatError(s);
+    if (scrubbed && !seen.has(scrubbed)) { seen.add(scrubbed); if (suggestions.push(scrubbed) >= 6) break; }
   }
   return { kind, message: formatError(raw?.message ?? raw), ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
 }
@@ -53,10 +47,9 @@ function editDistance(a, b) {
   if (l === r) return 0;
   if (!l.length || !r.length) return l.length || r.length;
   let prev = Array.from({ length: r.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= l.length; i++) {
-    const cur = [i];
+  for (let i = 1, cur; i <= l.length; i++, prev = cur) {
+    cur = [i];
     for (let j = 1; j <= r.length; j++) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (l[i - 1] === r[j - 1] ? 0 : 1)));
-    prev = cur;
   }
   return prev[r.length];
 }
@@ -72,17 +65,18 @@ function suggestNames(target, candidates, max = 5) {
 }
 
 class DiagnosticError extends Error {
-  constructor(diagnostic, logs, logsTruncated) {
+  constructor(diagnostic, logs, logsTruncated, toolCalls) {
     super(diagnostic?.message ?? "Code Mode execution failed");
-    this.name = "DiagnosticError";
-    this.diagnostic = diagnostic;
+    this.name = "DiagnosticError"; this.diagnostic = diagnostic;
     if (logs !== undefined) this.logs = logs;
     if (logsTruncated !== undefined) this.logsTruncated = logsTruncated;
+    if (toolCalls !== undefined) this.toolCalls = toolCalls;
   }
 }
 
 const failInput = (msg) => { throw new TypeError(msg); };
-const assertObject = (v, label) => (!v || typeof v !== "object" || Array.isArray(v) ? failInput(`${label} must be an object`) : v);
+const isPlainRecord = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const assertObject = (v, label) => (!isPlainRecord(v) ? failInput(`${label} must be an object`) : v);
 const requiredString = (input, key) => (typeof input[key] !== "string" || !input[key].trim() ? failInput(`${key} must be a non-empty string`) : input[key]);
 const optionalString = (input, key) => (input[key] !== undefined && typeof input[key] !== "string" ? failInput(`${key} must be a string`) : input[key]);
 const assertBoolean = (input, key, def) => { const v = input[key] ?? def; return typeof v !== "boolean" ? failInput(`${key} must be a boolean`) : v; };
@@ -125,12 +119,11 @@ async function* iterateSafeFiles(root, start, pattern) {
   if (!startStat.isDirectory()) return;
   for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
     const full = path.join(start, matchRel);
-    let st;
+    let st, real;
     try { st = await fs.lstat(full); } catch { continue; }
     if (!st.isFile() || st.isSymbolicLink()) continue;
     const relative = path.relative(root, full);
     if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
-    let real;
     try { real = await fs.realpath(full); } catch { continue; }
     if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
     yield { full, rel: relative.split(path.sep).join("/"), stat: st };
@@ -139,8 +132,7 @@ async function* iterateSafeFiles(root, start, pattern) {
 
 async function readTextFile(root, absolute, maxFileBytes) {
   assertReadablePath(root, absolute);
-  const stat = await fs.stat(absolute);
-  const rel = path.relative(root, absolute);
+  const stat = await fs.stat(absolute), rel = path.relative(root, absolute);
   if (!stat.isFile()) throw new Error(`Path is not a file: ${rel}`);
   if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${rel}`);
   const buffer = await fs.readFile(absolute);
@@ -150,10 +142,10 @@ async function readTextFile(root, absolute, maxFileBytes) {
 
 async function readTool(input, root, limits) {
   const absolute = await resolveExistingPath(root, requiredString(input, "path"));
-  const lines = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/);
-  const offset = boundedNumber(input.offset, 1, 1, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
-  const selected = lines.slice(offset - 1, offset - 1 + limit);
-  return { path: path.relative(root, absolute).split(path.sep).join("/"), content: selected.join("\n"), totalLines: lines.length, truncated: offset - 1 + selected.length < lines.length };
+  const lines = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const offset = boundedNumber(input.offset, 1, 1, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000), selected = lines.slice(offset - 1, offset - 1 + limit);
+  const content = (lineNumbers ? selected.map((line, idx) => `${offset + idx}: ${line}`) : selected).join("\n");
+  return { path: path.relative(root, absolute).split(path.sep).join("/"), content, totalLines: lines.length, truncated: offset - 1 + selected.length < lines.length };
 }
 
 async function globTool(input, root) {
@@ -162,79 +154,153 @@ async function globTool(input, root) {
   const sortBy = optionalString(input, "sortBy") ?? "path";
   if (sortBy !== "path" && sortBy !== "mtime") throw new TypeError("sortBy must be 'path' or 'mtime'");
   const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
-  const entries = [];
-  let truncated = false;
+  const entries = [], scanLimit = sortBy === "mtime" ? MAX_GLOB_SCAN : MAX_GLOB_RESULTS + 1;
+  let hitScanLimit = false;
   for await (const { rel, stat } of iterateSafeFiles(root, start, pattern)) {
     entries.push({ path: rel, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
-    if (entries.length >= MAX_GLOB_RESULTS) { truncated = true; break; }
+    if (entries.length >= scanLimit) { hitScanLimit = true; break; }
   }
+  const truncated = sortBy === "mtime" ? entries.length > MAX_GLOB_RESULTS || hitScanLimit : entries.length > MAX_GLOB_RESULTS;
   entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
-  return { files: includeStats ? entries : entries.map((e) => e.path), truncated };
+  const files = entries.slice(0, MAX_GLOB_RESULTS);
+  return { files: includeStats ? files : files.map((e) => e.path), truncated };
 }
 
 async function grepTool(input, root, limits) {
   const pattern = requiredString(input, "pattern");
   if (pattern.length > 1_000) throw new Error("Search pattern exceeds 1000 characters");
   const include = optionalString(input, "include");
-  const includePattern = include === undefined ? "**/*" : normalizeGlobPattern(include);
   const caseSensitive = assertBoolean(input, "caseSensitive", true);
   const filesOnly = assertBoolean(input, "filesOnly", false);
   const literal = assertBoolean(input, "literal", false);
+  const multiline = assertBoolean(input, "multiline", false);
   const contextLines = boundedNumber(input.contextLines, 0, 0, 5);
   const limit = boundedNumber(input.limit, 200, 1, MAX_GREP_MATCHES);
   const maxPerFile = input.maxMatchesPerFile === undefined ? limit : boundedNumber(input.maxMatchesPerFile, limit, 1, limit);
-  const expr = new RegExp(literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern, caseSensitive ? "u" : "iu");
+  const src = literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+  const expr = new RegExp(src, multiline ? (caseSensitive ? "gum" : "gium") : (caseSensitive ? "u" : "iu"));
   const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
+  const includePattern = include === undefined ? "**/*" : normalizeGlobPattern(include);
   const matches = [], fileCounts = [];
-  let truncated = false;
+  let truncated = false, skippedFiles = 0;
 
-  const processBatch = async (batch) => {
-    const items = await Promise.all(batch.map(async ({ full, rel }) => {
-      try { return { rel, text: await readTextFile(root, full, limits.maxFileBytes) }; } catch { return undefined; }
-    }));
+  const lineStartsOf = (text) => { const starts = [0]; for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) starts.push(i + 1); return starts; };
+  const lineNumberAt = (starts, index) => {
+    let lo = 0, hi = starts.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= index) lo = mid; else hi = mid - 1; }
+    return lo + 1;
+  };
+
+  const scanFileStreaming = (full, rel) => new Promise((resolve) => {
+    (async () => {
+      let handle;
+      try {
+        handle = await fs.open(full, "r");
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > limits.maxFileBytes) return { ok: false };
+        const probeLength = Math.min(8_192, stat.size);
+        if (probeLength > 0) {
+          const probe = Buffer.alloc(probeLength);
+          const { bytesRead } = await handle.read(probe, 0, probeLength, 0);
+          if (probe.subarray(0, bytesRead).includes(0)) return { ok: false };
+        }
+        return { ok: true };
+      } catch { return { ok: false }; } finally { if (handle) await handle.close().catch(() => {}); }
+    })().then((probed) => {
+      if (!probed.ok) return resolve({ ok: false });
+      const stream = createReadStream(full, { encoding: "utf8" }), rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      const localMatches = [], beforeBuffer = [], pendingAfter = [];
+      let perFile = 0, count = 0, lineNumber = 0, settled = false;
+      const finish = (result) => { if (settled) return; settled = true; rl.close(); stream.destroy(); resolve(result); };
+      stream.on("error", () => finish({ ok: false }));
+      rl.on("error", () => finish({ ok: false }));
+      rl.on("line", (line) => {
+        if (settled) return;
+        lineNumber += 1;
+        if (contextLines > 0 && pendingAfter.length > 0) {
+          for (let i = pendingAfter.length - 1; i >= 0; i -= 1) {
+            const pending = pendingAfter[i];
+            pending.entry.after.push(scrubSecrets(line));
+            if (--pending.remaining <= 0) pendingAfter.splice(i, 1);
+          }
+        }
+        if (expr.test(line)) {
+          if (filesOnly) count += 1;
+          else if (perFile < maxPerFile) {
+            perFile += 1;
+            const entry = { path: rel, line: lineNumber, text: scrubSecrets(line) };
+            if (contextLines > 0) { entry.before = beforeBuffer.slice(-contextLines).map((l) => scrubSecrets(l)); entry.after = []; pendingAfter.push({ entry, remaining: contextLines }); }
+            localMatches.push(entry);
+          }
+        }
+        if (contextLines > 0 && !filesOnly) { beforeBuffer.push(line); if (beforeBuffer.length > contextLines) beforeBuffer.shift(); }
+        if (!filesOnly && perFile >= maxPerFile && pendingAfter.length === 0) finish({ ok: true, rel, matches: localMatches });
+      });
+      rl.on("close", () => { if (!settled) { settled = true; resolve({ ok: true, rel, ...(filesOnly ? { count } : { matches: localMatches }) }); } });
+    }).catch(() => resolve({ ok: false }));
+  });
+
+  const processLineBatch = async (batch) => {
+    const items = await Promise.all(batch.map(({ full, rel }) => scanFileStreaming(full, rel)));
     for (const item of items) {
-      if (!item || !expr.test(item.text)) continue;
-      const lines = item.text.split(/\r?\n/);
+      if (!item.ok) { skippedFiles += 1; continue; }
       if (filesOnly) {
-        const count = lines.reduce((n, line) => n + (expr.test(line) ? 1 : 0), 0);
-        if (count > 0 && fileCounts.push({ path: item.rel, count }) >= limit) { truncated = true; return true; }
+        if (item.count > 0) { fileCounts.push({ path: item.rel, count: item.count }); if (fileCounts.length >= limit) { truncated = true; return true; } }
         continue;
       }
-      let perFile = 0;
-      for (let i = 0; i < lines.length; i++) {
-        if (!expr.test(lines[i])) continue;
-        const entry = { path: item.rel, line: i + 1, text: scrubSecrets(lines[i]) };
-        if (contextLines > 0) {
-          entry.before = lines.slice(Math.max(0, i - contextLines), i).map((l) => scrubSecrets(l));
-          entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map((l) => scrubSecrets(l));
+      for (const entry of item.matches) { matches.push(entry); if (matches.length >= limit) { truncated = true; return true; } }
+    }
+    return false;
+  };
+
+  const processMultilineBatch = async (batch) => {
+    const items = await Promise.all(batch.map(async ({ full, rel }) => {
+      try { return { ok: true, rel, text: await readTextFile(root, full, limits.maxFileBytes) }; } catch { return { ok: false }; }
+    }));
+    for (const item of items) {
+      if (!item.ok) { skippedFiles += 1; continue; }
+      const lines = item.text.split(/\r?\n/), starts = lineStartsOf(item.text);
+      expr.lastIndex = 0;
+      let perFile = 0, count = 0, match;
+      while ((match = expr.exec(item.text)) !== null) {
+        const zeroLength = match[0].length === 0;
+        if (filesOnly) count += 1;
+        else if (perFile < maxPerFile) {
+          const startLine = lineNumberAt(starts, match.index), endLine = lineNumberAt(starts, match.index + Math.max(0, match[0].length - 1));
+          const entry = { path: item.rel, line: startLine, text: scrubSecrets(lines.slice(startLine - 1, endLine).join("\n")) };
+          if (contextLines > 0) {
+            entry.before = lines.slice(Math.max(0, startLine - 1 - contextLines), startLine - 1).map((l) => scrubSecrets(l));
+            entry.after = lines.slice(endLine, Math.min(lines.length, endLine + contextLines)).map((l) => scrubSecrets(l));
+          }
+          matches.push(entry);
+          perFile += 1;
+          if (matches.length >= limit) { truncated = true; expr.lastIndex = 0; return true; }
         }
-        matches.push(entry);
-        if (matches.length >= limit) { truncated = true; return true; }
-        if (++perFile >= maxPerFile) break;
+        if (zeroLength) expr.lastIndex += 1;
+        if (!filesOnly && perFile >= maxPerFile) break;
       }
+      expr.lastIndex = 0;
+      if (filesOnly && count > 0) { fileCounts.push({ path: item.rel, count }); if (fileCounts.length >= limit) { truncated = true; return true; } }
     }
     return false;
   };
 
   let batch = [];
   for await (const item of iterateSafeFiles(root, start, includePattern)) {
-    if (BINARY_EXTENSIONS.has(path.extname(item.full).toLowerCase())) continue;
+    if (BINARY_EXTENSIONS.has(path.extname(item.full).toLowerCase())) { skippedFiles += 1; continue; }
     batch.push(item);
-    if (batch.length >= GREP_CONCURRENCY) {
-      const done = await processBatch(batch);
-      batch = [];
-      if (done) break;
-    }
+    if (batch.length >= GREP_CONCURRENCY) { const done = await (multiline ? processMultilineBatch(batch) : processLineBatch(batch)); batch = []; if (done) break; }
   }
-  if (!truncated && batch.length > 0) await processBatch(batch);
-  return filesOnly ? { files: fileCounts, truncated } : { matches, truncated };
+  if (!truncated && batch.length > 0) await (multiline ? processMultilineBatch(batch) : processLineBatch(batch));
+  return filesOnly ? { files: fileCounts, truncated, skippedFiles } : { matches, truncated, skippedFiles };
 }
 
 function decodeHtmlEntities(text) {
+  const entity = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
   return text
     .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
-    .replace(/&#(\d+);/g, (_m, c) => { const n = Number(c); return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ""; })
-    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => { const n = Number.parseInt(h, 16); return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ""; })
+    .replace(/&#(\d+);/g, (_m, c) => entity(Number(c)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => entity(Number.parseInt(h, 16)))
     .replace(/\u00a0/g, " ");
 }
 
@@ -247,12 +313,7 @@ function resolveSafeMarkdownUrl(rawHref, baseUrl) {
   const t = typeof rawHref === "string" ? rawHref.trim() : "";
   if (!t) return undefined;
   if (t.startsWith("#") || /^mailto:/i.test(t)) return t;
-  try {
-    const u = baseUrl ? new URL(t, baseUrl) : new URL(t);
-    return u.protocol === "http:" || u.protocol === "https:" ? u.href : undefined;
-  } catch {
-    return undefined;
-  }
+  try { const u = baseUrl ? new URL(t, baseUrl) : new URL(t); return u.protocol === "http:" || u.protocol === "https:" ? u.href : undefined; } catch { return undefined; }
 }
 
 function convertInlineHtmlToMarkdown(fragment, baseUrl) {
@@ -260,20 +321,17 @@ function convertInlineHtmlToMarkdown(fragment, baseUrl) {
   let s = fragment.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
     const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
     if (!text) return "";
-    const maxRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
-    const fence = "`".repeat(maxRun + 1);
+    const fence = "`".repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length)) + 1);
     const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
     codes.push(`${fence}${pad}${text}${pad}${fence}`);
     return `\u0000IC${codes.length - 1}\u0000`;
   });
   s = s.replace(/<img\b([^>]*)>/gi, (_m, attrs) => {
-    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(/[\[\]]/g, "\\$&").trim();
-    const src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
+    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(/[\[\]]/g, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
     return src && alt ? `![${alt}](${src})` : alt;
   });
   s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs, inner) => {
-    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim();
-    const href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
+    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
     if (!href) return label;
     return !label || label === href ? href : `[${label.replace(/\[/g, "\\[").replace(/\]/g, "\\]")}](${href})`;
   });
@@ -286,19 +344,16 @@ function convertInlineHtmlToMarkdown(fragment, baseUrl) {
 
 function convertTableToMarkdown(tableHtml, baseUrl) {
   const rows = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)]
-    .map((rm) => [...rm[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((cm) =>
-      convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(/\r?\n/g, " ").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()))
+    .map((rm) => [...rm[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((cm) => convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(/\r?\n/g, " ").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()))
     .filter((cells) => cells.length > 0);
   if (rows.length === 0) return "";
-  const w = Math.max(...rows.map((r) => r.length));
-  const pad = (r) => `| ${(r.length < w ? [...r, ...Array(w - r.length).fill("")] : r).join(" | ")} |`;
+  const w = Math.max(...rows.map((r) => r.length)), pad = (r) => `| ${(r.length < w ? [...r, ...Array(w - r.length).fill("")] : r).join(" | ")} |`;
   return `\n\n${[pad(rows[0]), `| ${Array(w).fill("---").join(" | ")} |`, ...rows.slice(1).map(pad)].join("\n")}\n\n`;
 }
 
 export function htmlToMarkdown(html, baseUrl) {
   if (typeof html !== "string" || !html) return "";
-  const placeholders = [];
-  const put = (v) => `\n\n\u0000MD${placeholders.push(v) - 1}\u0000\n\n`;
+  const placeholders = [], put = (v) => `\n\n\u0000MD${placeholders.push(v) - 1}\u0000\n\n`;
   let s = html.replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
   s = s.replace(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi, (_m, ca, ci, pi) => {
     const raw = decodeHtmlEntities((ci ?? pi ?? "").replace(/<[^>]+>/g, ""));
@@ -306,55 +361,30 @@ export function htmlToMarkdown(html, baseUrl) {
     const fence = "`".repeat(Math.max(2, ...(raw.match(/`{3,}/g) ?? []).map((r) => r.length)) + 1);
     return put(`\n\n${fence}${lang.replace(/[^a-z0-9_+#.-]/gi, "")}\n${raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "")}\n${fence}\n\n`);
   });
-  s = s.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (m) => {
-    const md = convertTableToMarkdown(m, baseUrl);
-    return md ? put(md) : "";
-  });
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, l, i) => {
-    const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(/\s+/g, " ").trim();
-    return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : "";
-  });
-  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, i) => {
-    const t = htmlToMarkdown(i, baseUrl);
-    return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : "";
-  });
+  s = s.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (m) => { const md = convertTableToMarkdown(m, baseUrl); return md ? put(md) : ""; });
+  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, l, i) => { const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(/\s+/g, " ").trim(); return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : ""; });
+  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, i) => { const t = htmlToMarkdown(i, baseUrl); return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : ""; });
   s = s.replace(/<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, tag, inner) => {
     const ord = tag.toLowerCase() === "ol";
     const items = [...inner.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]
       .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl).replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n+/g, "\n  ").trim())
-      .filter(Boolean)
-      .map((t, idx) => (ord ? `${idx + 1}. ${t}` : `- ${t}`));
+      .filter(Boolean).map((t, idx) => (ord ? `${idx + 1}. ${t}` : `- ${t}`));
     return items.length > 0 ? put(`\n\n${items.join("\n")}\n\n`) : "";
   });
-  s = convertInlineHtmlToMarkdown(
-    s
-      .replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n")
-      .replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n")
-      .replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n"),
-    baseUrl,
-  );
+  s = convertInlineHtmlToMarkdown(s
+    .replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n")
+    .replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n")
+    .replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n"), baseUrl);
   return s
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n[ \t]+/g, "\n")
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n")
+    .replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function htmlToText(html) {
-  return decodeHtmlEntities(
-    html
-      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<li\b[^>]*>/gi, "- ")
-      .replace(/<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, "\n")
-      .replace(/<[^>]+>/g, ""),
-  )
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return decodeHtmlEntities(html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<br\s*\/?>/gi, "\n").replace(/<li\b[^>]*>/gi, "- ")
+    .replace(/<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, "\n").replace(/<[^>]+>/g, ""))
+    .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function isPrivateIpv4(address) {
@@ -412,10 +442,10 @@ export async function resolvePinnedTarget(rawUrl) {
 
 const firstHeaderValue = (v) => (Array.isArray(v) ? (typeof v[0] === "string" ? v[0] : undefined) : typeof v === "string" ? v : undefined);
 
-export function requestPinnedTarget(target, headers, signal) {
+export function requestPinnedTarget(target, headers, signal, method = "GET") {
   const isHttps = target.url.protocol === "https:";
   const options = {
-    method: "GET", agent: false, host: target.address, family: target.family,
+    method, agent: false, host: target.address, family: target.family,
     port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
     path: `${target.url.pathname}${target.url.search}`,
     headers: { ...headers, Host: target.url.host }, signal,
@@ -428,6 +458,32 @@ export function requestPinnedTarget(target, headers, signal) {
   });
 }
 
+async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, redirect = "follow", maxFileBytes, readBody, errorPrefix }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let target = await resolvePinnedTarget(url), response, redirectCount = 0;
+    for (;;) {
+      response = await requestPinnedTarget(target, headers, controller.signal, method);
+      const statusCode = response.statusCode ?? 0;
+      if (![301, 302, 303, 307, 308].includes(statusCode)) break;
+      if (redirect === "error") { response.destroy(); throw new Error(`${errorPrefix} failed: redirect response received in redirect 'error' mode`); }
+      const loc = firstHeaderValue(response.headers.location);
+      if (redirect === "manual" || !loc) break;
+      response.destroy();
+      if (redirectCount >= 5) throw new Error(`${errorPrefix} redirect limit exceeded`);
+      target = await resolvePinnedTarget(new URL(loc, target.url));
+      redirectCount += 1;
+    }
+    const status = response.statusCode ?? 0, statusText = response.statusMessage ?? "", responseHeaders = response.headers;
+    let result = {};
+    try { if (readBody) result = await readBody(response, maxFileBytes); } finally { response.destroy(); }
+    return { target, status, statusText, redirectCount, responseHeaders, ...result };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
@@ -435,79 +491,221 @@ async function webfetchTool(input, limits) {
   if (format !== "markdown" && format !== "text" && format !== "raw" && format !== "json") throw new TypeError("format must be one of 'markdown', 'text', 'raw', or 'json'");
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
   const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    let target = await resolvePinnedTarget(rawUrl), response;
-    for (let i = 0; i <= 5; i++) {
-      response = await requestPinnedTarget(target, { Accept: accept, "User-Agent": "code/0.7.1" }, controller.signal);
-      const loc = firstHeaderValue(response.headers.location);
-      if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0) || !loc) break;
-      response.destroy();
-      if (i === 5) throw new Error("webfetch redirect limit exceeded");
-      target = await resolvePinnedTarget(new URL(loc, target.url));
-    }
-    const status = response.statusCode ?? 0, contentType = firstHeaderValue(response.headers["content-type"]) ?? "";
-    const chunks = [], decoder = new TextDecoder();
-    let received = 0, truncated = false;
-    try {
+  const { target, status, responseHeaders, body, truncated: initialTruncated } = await fetchPinnedResponse({
+    url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.7.1" }, timeoutMs, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
+    readBody: async (response, maxFileBytes) => {
+      const chunks = [], decoder = new TextDecoder();
+      let received = 0, truncated = false;
       for await (const chunk of response) {
-        if ((received += chunk.byteLength) > limits.maxFileBytes) { truncated = true; break; }
+        if ((received += chunk.byteLength) > maxFileBytes) { truncated = true; break; }
         chunks.push(decoder.decode(chunk, { stream: true }));
       }
       if (!truncated) chunks.push(decoder.decode());
-    } finally {
-      response.destroy();
-    }
-    let content = scrubSecrets(chunks.join(""));
-    if (format === "json") {
-      if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-      return { url: target.url.href, status, contentType, json: JSON.parse(content), truncated: false };
-    }
-    if (format === "markdown" || format === "text") {
-      if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
-      if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }
-    }
-    if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
-    if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) { content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8"); truncated = true; }
-    return { url: target.url.href, status, contentType, content, truncated };
-  } finally {
-    clearTimeout(timer);
+      return { body: chunks.join(""), truncated };
+    },
+  });
+  const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
+  let content = scrubSecrets(body), truncated = initialTruncated;
+  if (format === "json") {
+    if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
+    return { url: target.url.href, status, contentType, json: JSON.parse(content), truncated: false };
   }
+  if (format === "markdown" || format === "text") {
+    if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
+    if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }
+  }
+  if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
+  if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) { content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8"); truncated = true; }
+  return { url: target.url.href, status, contentType, content, truncated };
 }
 
-async function runCodeMode(options, hostBridge) {
+function sanitizeFetchHeaders(raw) {
+  if (raw === undefined) return {};
+  if (!isPlainRecord(raw)) throw new TypeError("fetch init.headers must be a plain object of string values");
+  const headers = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value !== "string") throw new TypeError("fetch header \"" + name + "\" must be a string");
+    const lower = name.toLowerCase();
+    if (FORBIDDEN_FETCH_HEADERS.has(lower)) throw new TypeError("fetch does not allow the \"" + lower + "\" request header");
+    if (!FETCH_HEADER_NAME_RE.test(name)) throw new TypeError("fetch header name is invalid: " + name);
+    if (/[\r\n]/.test(value)) throw new TypeError("fetch header \"" + name + "\" contains an invalid character");
+    headers[name] = value;
+  }
+  return headers;
+}
+
+export async function fetchTool(rawUrl, init, limits) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
+  if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
+  const options = init ?? {};
+  const rawMethod = options.method === undefined ? "GET" : options.method;
+  if (typeof rawMethod !== "string") throw new TypeError("fetch method must be a string");
+  const method = rawMethod.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") throw new TypeError("fetch only supports GET and HEAD methods");
+  if (options.body !== undefined && options.body !== null) throw new TypeError("fetch does not support a request body");
+  const timeoutMs = boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
+  const redirect = options.redirect === undefined ? "follow" : options.redirect;
+  if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
+  const headers = sanitizeFetchHeaders(options.headers);
+  const { target, status, statusText, redirectCount, responseHeaders, body } = await fetchPinnedResponse({
+    url: rawUrl.trim(), method, headers, timeoutMs, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
+    readBody: method === "HEAD" ? undefined : async (response, maxFileBytes) => {
+      const chunks = [], decoder = new TextDecoder();
+      let received = 0, truncated = false;
+      for await (const chunk of response) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (received + buffer.byteLength > maxFileBytes) {
+          const remaining = maxFileBytes - received;
+          if (remaining > 0) { chunks.push(decoder.decode(buffer.subarray(0, remaining), { stream: true })); received += remaining; }
+          truncated = true;
+          break;
+        }
+        received += buffer.byteLength;
+        chunks.push(decoder.decode(buffer, { stream: true }));
+      }
+      if (!truncated) chunks.push(decoder.decode());
+      return { body: chunks.join("") };
+    },
+  });
+  const scrubbedHeaders = {};
+  for (const [name, value] of Object.entries(responseHeaders)) {
+    if (value === undefined) continue;
+    scrubbedHeaders[name.toLowerCase()] = scrubSecrets(Array.isArray(value) ? value.join(", ") : String(value));
+  }
+  const bodyText = method === "HEAD" ? "" : scrubSecrets(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    url: target.url.href,
+    redirected: redirectCount > 0,
+    headers: scrubbedHeaders,
+    text: Host.fn(async () => bodyText, { type: "async" }),
+    json: Host.fn(async () => JSON.parse(bodyText), { type: "async" }),
+  };
+}
+
+async function runCodeMode(options, hostBridge, onToolEvent) {
   const root = await fs.realpath(options.workspaceRoot);
   const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
-  const logs = [];
-  let logBytes = 0, logsTruncated = false, toolCalls = 0, searchCalls = 0;
+  const logs = [], recordedCalls = [];
+  let logBytes = 0, logsTruncated = false, toolCalls = 0, searchCalls = 0, nextCallId = 0;
 
-  const invoke = async (name, inputJson) => {
-    if (name === "__mcp_search") {
-      if (++searchCalls > MAX_MCP_SEARCH_CALLS) return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });
-      try {
-        return JSON.stringify({ ok: true, value: await hostBridge.search(inputJson === null ? {} : assertObject(JSON.parse(inputJson), "search input")) });
-      } catch (e) {
-        return JSON.stringify({ ok: false, kind: e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(e) });
+  const capSummaryObject = (obj, maxChars = 200) => {
+    const json = JSON.stringify(obj) ?? "{}";
+    if (json.length <= maxChars) return obj;
+    let preview = json.slice(0, Math.max(0, maxChars - 32)), out = { truncated: true, preview };
+    while ((JSON.stringify(out)?.length ?? 0) > maxChars && preview.length > 0) {
+      const overflow = (JSON.stringify(out)?.length ?? 0) - maxChars;
+      preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, overflow)));
+      out = { truncated: true, preview };
+    }
+    return out;
+  };
+  const summaryString = (value) => (typeof value === "string" ? scrubSecrets(value).slice(0, 400) : undefined);
+  const summaryNumber = (value) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+  const summaryBoolean = (value) => (typeof value === "boolean" ? value : undefined);
+  const compactSummary = (fields) => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+  const summarizeMcpArgs = (args) => {
+    const out = {};
+    if (isPlainRecord(args)) {
+      let count = 0;
+      for (const [key, value] of Object.entries(args)) {
+        if (count >= 20) break;
+        let summarized;
+        if (typeof value === "string") summarized = scrubSecrets(value).slice(0, 120);
+        else if (typeof value === "number" || typeof value === "boolean" || value === null) summarized = value;
+        else if (Array.isArray(value)) summarized = "[array(" + value.length + ")]";
+        else if (typeof value === "object") summarized = "[object]";
+        else if (value === undefined) continue;
+        else summarized = scrubSecrets(String(value)).slice(0, 80);
+        out[scrubSecrets(key).slice(0, 60)] = summarized;
+        count += 1;
       }
     }
-    if (++toolCalls > limits.maxToolCalls) return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `Tool call limit exceeded (${limits.maxToolCalls})` });
+    return capSummaryObject(out, 200);
+  };
+  const callToolName = (name, input) => name === "__mcp_search" ? "search" : name === "__mcp_call"
+    ? (typeof input.server === "string" && input.server ? scrubSecrets(input.server).slice(0, 80) : "mcp") + "." + (typeof input.tool === "string" && input.tool ? scrubSecrets(input.tool).slice(0, 120) : "call")
+    : name;
+  const CALL_SUMMARY_FIELDS = {
+    read: [["path", summaryString], ["offset", summaryNumber], ["limit", summaryNumber], ["lineNumbers", summaryBoolean]],
+    glob: [["pattern", summaryString], ["path", summaryString], ["sortBy", summaryString]],
+    grep: [["pattern", summaryString], ["path", summaryString], ["include", summaryString], ["multiline", summaryBoolean]],
+    webfetch: [["url", summaryString], ["format", summaryString]],
+    fetch: [["url", summaryString], ["method", summaryString]],
+  };
+  const summarizeCallInput = (name, input) => {
+    if (name === "__mcp_call") return summarizeMcpArgs(input.args);
+    if (name === "__mcp_search") return compactSummary({ query: summaryString(input.query), server: summaryString(input.server), namespace: summaryString(input.namespace), tool: summaryString(input.tool), offset: summaryNumber(input.offset), limit: summaryNumber(input.limit) });
+    const fields = CALL_SUMMARY_FIELDS[name];
+    return fields ? compactSummary(Object.fromEntries(fields.map(([key, summarize]) => [key, summarize(input[key])]))) : {};
+  };
+  const snapshotRecordedCalls = () => recordedCalls.map(({ tool, status, input, durationMs, error }) => ({
+    tool, status, input: { ...input },
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(error !== undefined ? { error } : {}),
+  }));
+  const beginCall = (tool, input) => {
+    const callId = ++nextCallId, record = { tool, status: "running", input };
+    recordedCalls.push(record);
+    if (recordedCalls.length > MAX_RECORDED_CALLS) recordedCalls.shift();
+    try { onToolEvent?.({ event: "start", callId, tool, status: "running", input }); } catch {}
+    return { callId, tool, input, record, startedAt: Date.now() };
+  };
+  const endCall = (tracked, status, error) => {
+    const durationMs = Math.max(0, Date.now() - tracked.startedAt);
+    tracked.record.status = status; tracked.record.durationMs = durationMs;
+    if (error !== undefined) tracked.record.error = error;
+    try { onToolEvent?.({ event: "end", callId: tracked.callId, tool: tracked.tool, status, input: tracked.input, durationMs, ...(error !== undefined ? { error } : {}) }); } catch {}
+  };
+  const failResult = (tracked, kind, error) => { endCall(tracked, "error", error); return { ok: false, kind, error }; };
+  const failPayload = (tracked, kind, error) => JSON.stringify(failResult(tracked, kind, error));
+
+  const invoke = async (name, inputJson) => {
+    let input, inputError;
+    try { input = assertObject(inputJson === null ? {} : JSON.parse(inputJson), name + " input"); } catch (e) { inputError = e; }
+    const shaped = input ?? {};
+    const tracked = beginCall(callToolName(name, shaped), summarizeCallInput(name, shaped));
+    if (inputError) return failPayload(tracked, inputError instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(inputError));
+    if (name === "__mcp_search") {
+      if (++searchCalls > MAX_MCP_SEARCH_CALLS) return failPayload(tracked, "ToolCallLimitExceeded", "MCP search limit exceeded (" + MAX_MCP_SEARCH_CALLS + ")");
+      try {
+        const value = await hostBridge.search(input);
+        endCall(tracked, "completed");
+        return JSON.stringify({ ok: true, value });
+      } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+    }
+    if (++toolCalls > limits.maxToolCalls) return failPayload(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     try {
-      const input = assertObject(inputJson === null ? {} : JSON.parse(inputJson), `${name} input`);
       const value = name === "__mcp_call" ? await hostBridge.call(input)
         : name === "read" ? await readTool(input, root, limits)
         : name === "glob" ? await globTool(input, root)
         : name === "grep" ? await grepTool(input, root, limits)
         : name === "webfetch" ? await webfetchTool(input, limits)
-        : (() => { throw new Error(`Unknown tool: ${name}`); })();
+        : (() => { throw new Error("Unknown tool: " + name); })();
       const payload = JSON.stringify({ ok: true, value });
-      return Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes
-        ? JSON.stringify({ ok: false, kind: "Truncated", error: `Tool result exceeds the ${limits.maxOutputBytes}-byte output limit` })
-        : payload;
-    } catch (e) {
-      return JSON.stringify({ ok: false, kind: e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(e) });
-    }
+      if (Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes) return failPayload(tracked, "Truncated", "Tool result exceeds the " + limits.maxOutputBytes + "-byte output limit");
+      endCall(tracked, "completed");
+      return payload;
+    } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
   };
+
+  const invokeFetch = async (rawUrl, init) => {
+    const methodForSummary = isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined;
+    const tracked = beginCall("fetch", compactSummary({ url: summaryString(rawUrl), method: methodForSummary }));
+    if (++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    try {
+      const value = await fetchTool(rawUrl, init, limits);
+      endCall(tracked, "completed");
+      return { ok: true, value };
+    } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+  };
+  const fetchGlobal = Host.fn(async ([rawUrl, init]) => {
+    const result = await invokeFetch(rawUrl, init);
+    if (!result.ok) throw Host.fail(result.kind ?? "ToolFailure", result.error);
+    return result.value;
+  }, { type: "async" });
 
   const runStep = async (name, input) => {
     const raw = input === undefined ? null : JSON.stringify(input);
@@ -527,48 +725,42 @@ async function runCodeMode(options, hostBridge) {
 
   const builtinTools = { read: makeTool("read"), glob: makeTool("glob"), grep: makeTool("grep"), webfetch: makeTool("webfetch"), search: searchTool };
   const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && !(s in builtinTools)));
-  const topCandidates = [...Object.keys(builtinTools), ...mcpServerSet].map((k) => `tools.${k}`);
+  const topCandidates = [...Object.keys(builtinTools), ...mcpServerSet].map((k) => "tools." + k);
   const toolsNs = Host.namespace({
     keys: (p) => (p.length === 0 ? [...Object.keys(builtinTools), ...mcpServerSet] : []),
     resolve: (p) => {
       if (p.length === 1 && p[0] in builtinTools) return builtinTools[p[0]];
-      if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", `tools.${p[0]} is an MCP namespace; call tools.${p[0]}.<tool>(args) or await search({ server: "${p[0]}" })`, [`search({ server: "${p[0]}" })`]);
+      if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
       if (p.length === 2 && mcpServerSet.has(p[0])) return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: p[1], args: args ?? {} }), { type: "async" });
-      const full = `tools.${p.join(".")}`;
-      return Host.fail("UnknownTool", `Unknown tool: ${full}`, [...new Set([...suggestNames(p[0] ?? "", Object.keys(builtinTools)).map((k) => `tools.${k}`), ...suggestNames(full, topCandidates), ...(mcpServerSet.has(p[0]) ? [`search({ server: "${p[0]}" })`] : [])])]);
+      const full = "tools." + p.join(".");
+      return Host.fail("UnknownTool", "Unknown tool: " + full, [...new Set([...suggestNames(p[0] ?? "", Object.keys(builtinTools)).map((k) => "tools." + k), ...suggestNames(full, topCandidates), ...(mcpServerSet.has(p[0]) ? ["search({ server: \"" + p[0] + "\" })"] : [])])]);
     },
   });
 
   const runtime = Runtime.make({
-    limits: { timeoutMs: limits.timeoutMs },
+    limits: { timeoutMs: limits.timeoutMs, maxOutputBytes: limits.maxOutputBytes },
     translate: { functions: "drop", promises: "await" },
-    globals: () => ({ tools: toolsNs, search: searchTool, console: { log: logTool, info: logTool, warn: logTool, error: logTool } }),
+    globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool } }),
   });
   const outcome = await runtime.execute(options.code);
-  if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated);
+  if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls());
   const payload = { result: outcome.value === undefined ? null : outcome.value, ...(logs.length > 0 ? { logs } : {}), ...(logsTruncated ? { logsTruncated: true } : {}) };
   let json;
-  try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: `Code Mode return value is not JSON-serializable: ${formatError(error)}` }), logs, logsTruncated); }
-  if (json === undefined) return { result: null };
+  try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: "Code Mode return value is not JSON-serializable: " + formatError(error) }), logs, logsTruncated, snapshotRecordedCalls()); }
+  if (json === undefined) return { output: { result: null }, toolCalls: snapshotRecordedCalls() };
   const bytes = Buffer.byteLength(json, "utf8");
-  if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: `Code Mode result (${bytes} bytes) exceeds the ${limits.maxOutputBytes}-byte output limit (filter or summarize in JS)` }), logs, logsTruncated);
-  return JSON.parse(json);
+  if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls());
+  return { output: JSON.parse(json), toolCalls: snapshotRecordedCalls() };
 }
 
 const writeNdjson = (msg, cb) => (cb ? process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8", cb) : process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8"));
 
 function startCodeModeWorker() {
   const workspaceRoot = process.env.OPENCODE_AGY_CLIENT_WORKSPACE_ROOT;
-  if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) {
-    process.stderr.write("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n");
-    process.exit(1);
-  }
+  if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) { process.stderr.write("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n"); process.exit(1); }
   const limits = {
-    workspaceRoot,
-    timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 120_000),
-    maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
-    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024),
-    maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
+    workspaceRoot, timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 120_000), maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
+    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024), maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
@@ -579,12 +771,9 @@ function startCodeModeWorker() {
   const hostBridge = {
     search: (input) => requestHost({
       type: "mcp_search",
-      ...(typeof input.query === "string" ? { query: input.query } : {}),
-      ...(typeof input.server === "string" ? { server: input.server } : {}),
-      ...(typeof input.namespace === "string" ? { namespace: input.namespace } : {}),
-      ...(typeof input.tool === "string" ? { tool: input.tool } : {}),
-      ...(typeof input.includeSchema === "boolean" ? { includeSchema: input.includeSchema } : {}),
+      ...Object.fromEntries([["query", "string"], ["server", "string"], ["namespace", "string"], ["tool", "string"], ["includeSchema", "boolean"]].flatMap(([key, kind]) => typeof input[key] === kind ? [[key, input[key]]] : [])),
       ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
+      ...(typeof input.offset === "number" && Number.isFinite(input.offset) ? { offset: input.offset } : {}),
     }),
     call: (input) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }),
   };
@@ -595,10 +784,7 @@ function startCodeModeWorker() {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => failPending("Host closed worker stdin"));
   rl.on("line", (rawLine) => {
-    if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) {
-      writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
-      return;
-    }
+    if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
     const line = rawLine.trim();
     if (!line) return;
     let msg;
@@ -608,22 +794,26 @@ function startCodeModeWorker() {
       const pending = pendingHost.get(msg.id);
       if (!pending) return;
       pendingHost.delete(msg.id);
-      if (msg.ok) pending.resolve(msg.value); else pending.reject(new Error(typeof msg.error === "string" ? msg.error : "MCP call failed"));
-      return;
+      const errText = typeof msg.error === "string" ? msg.error : "MCP call failed";
+      return msg.ok ? pending.resolve(msg.value) : pending.reject(msg.kind === "InvalidToolInput" ? new TypeError(errText) : new Error(errText));
     }
     if (msg.type === "run" && !runStarted) {
       runStarted = true;
       if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () => process.exit(0));
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
-      void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge).then(
-        (output) => writeNdjson({ type: "done", ok: true, output }, () => process.exit(0)),
+      let toolEventCount = 0;
+      const maxToolEvents = (limits.maxToolCalls + MAX_MCP_SEARCH_CALLS) * 2 + 16;
+      const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
+      void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge, onToolEvent).then(
+        ({ output, toolCalls }) => writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0)),
         (error) => {
-          const diagnostic = error instanceof DiagnosticError ? error.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
-          writeNdjson({
-            type: "done", ok: false, error: diagnostic.message, diagnostic,
-            ...(error instanceof DiagnosticError && error.logs?.length ? { logs: error.logs } : {}),
-            ...(error instanceof DiagnosticError && error.logsTruncated ? { logsTruncated: true } : {}),
+          const diagError = error instanceof DiagnosticError ? error : undefined;
+          const diagnostic = diagError ? diagError.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
+          writeNdjson({ type: "done", ok: false, error: diagnostic.message, diagnostic,
+            ...(diagError?.logs?.length ? { logs: diagError.logs } : {}),
+            ...(diagError?.logsTruncated ? { logsTruncated: true } : {}),
+            toolCalls: Array.isArray(diagError?.toolCalls) ? diagError.toolCalls : [],
           }, () => process.exit(0));
         },
       );

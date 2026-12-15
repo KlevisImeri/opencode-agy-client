@@ -8,7 +8,7 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 
 ### Included
 
-- **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external Model Context Protocol (MCP) servers until you add them to `codeMode.mcpAllow`.
+- **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch` and read-only `fetch`), and OpenCode tools (`models`, `model_default`, `worktree_list`, `vcs`, `references`, `skills`, `agents`, and `websearch` when enabled). Proxies no external Model Context Protocol (MCP) servers until you add them to `codeMode.mcpAllow` (allowlisted local, remote, and OAuth servers are reached through OpenCode's registered read-only tools).
 - **OpenCode subagents**: Lets `agy` delegate tasks to your configured non-`agy-client` OpenCode subagents automatically (omitted on Antigravity Orchestrator models).
 - **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`, including explicit permission-gated loading of `autoinvoke: false` skills) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
 - **TUI commands, settings dialog, quota badge, and sidebar panel**: Adds Antigravity actions and an interactive `Antigravity: Settings` dialog to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.

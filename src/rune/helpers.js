@@ -724,7 +724,7 @@ function describeAvailableMcpServer(server, scope) {
     if (server.codemode === false)
       parts.push("disabled by codemode: false");
     else if (!server.codeModeEligible)
-      parts.push("requires a local stdio server");
+      parts.push("not eligible for Code Mode");
   } else if (!server.forwardEligible) {
     parts.push("not available for forwarding");
   }

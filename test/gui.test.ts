@@ -634,7 +634,7 @@ describe("GUI pure helpers", () => {
         mode: "default",
         available: true,
         eligible: false,
-        description: "remote · connected · requires a local stdio server",
+        description: "remote · connected · not eligible for Code Mode",
       },
       {
         name: "excluded",

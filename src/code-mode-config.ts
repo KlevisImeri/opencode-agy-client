@@ -47,7 +47,7 @@ export interface NormalizedCodeModeOptions {
   readonly mcpDeny: readonly string[];
 }
 
-export interface CodeModeProxiedMcpTarget {
+export interface CodeModeStdioMcpTarget {
   readonly type: "stdio";
   readonly name: string;
   readonly command: string;
@@ -58,6 +58,16 @@ export interface CodeModeProxiedMcpTarget {
   readonly catalogTimeoutMs?: number;
   readonly executionTimeoutMs?: number;
 }
+
+export interface CodeModeRemoteMcpTarget {
+  readonly type: "remote";
+  readonly name: string;
+  readonly url: string;
+  readonly oauth: boolean;
+  readonly executionTimeoutMs?: number;
+}
+
+export type CodeModeProxiedMcpTarget = CodeModeStdioMcpTarget | CodeModeRemoteMcpTarget;
 
 interface EligibleHttpMcpEntry {
   readonly type: "http";
@@ -143,20 +153,44 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
   return realPath;
 }
 
-function collectEligibleMcpEntries<IncludeRemote extends boolean>(
+function parseEligibleRemoteUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
+  } catch {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly includeRemote: IncludeRemote; readonly respectCodeModeFlag: boolean },
-): Array<IncludeRemote extends true ? CodeModeProxiedMcpTarget | EligibleHttpMcpEntry : CodeModeProxiedMcpTarget> {
-  const targets: any[] = [];
+  options: { readonly includeRemote: true; readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean },
+): CodeModeProxiedMcpTarget[];
+function collectEligibleMcpEntries(
+  entries: ReadonlyArray<readonly [string, any]>,
+  allowSet: ReadonlySet<string>,
+  denySet: ReadonlySet<string>,
+  options: { readonly includeRemote: boolean; readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean },
+): Array<CodeModeStdioMcpTarget | EligibleHttpMcpEntry>;
+function collectEligibleMcpEntries(
+  entries: ReadonlyArray<readonly [string, any]>,
+  allowSet: ReadonlySet<string>,
+  denySet: ReadonlySet<string>,
+  options: { readonly includeRemote: boolean; readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean },
+): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
+  const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
     if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || !allowSet.has(name)) continue;
     if (!config || typeof config !== "object" || config.disabled === true || (options.respectCodeModeFlag && config.codemode === false)) continue;
 
     if (config.type === "local") {
       if (!Array.isArray(config.command) || config.command.length === 0 || !config.command.every((a: unknown) => typeof a === "string" && a.length > 0)) continue;
-      const base: CodeModeProxiedMcpTarget = {
+      const base: CodeModeStdioMcpTarget = {
         type: "stdio",
         name,
         command: config.command[0],
@@ -179,14 +213,21 @@ function collectEligibleMcpEntries<IncludeRemote extends boolean>(
         ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
       });
     } else if (options.includeRemote && config.type === "remote") {
-      if ((config.oauth && config.oauth !== false) || typeof config.url !== "string" || !config.url.trim()) continue;
-      try {
-        const parsed = new URL(config.url.trim());
-        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") continue;
-      } catch {
-        continue;
+      const url = parseEligibleRemoteUrl(config.url);
+      if (!url) continue;
+      if (options.remoteCodeMode === true) {
+        const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
+        targets.push({
+          type: "remote",
+          name,
+          url,
+          oauth: Boolean(config.oauth && config.oauth !== false),
+          ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
+        });
+      } else {
+        if (config.oauth && config.oauth !== false) continue;
+        targets.push({ type: "http", name, url, headers: recordFromConfigMap(config.headers) });
       }
-      targets.push({ type: "http", name, url: config.url.trim(), headers: recordFromConfigMap(config.headers) });
     }
   }
   return targets;
@@ -196,7 +237,7 @@ export function resolveCodeModeMcpTargets(entries: ReadonlyArray<readonly [strin
   const norm = normalizeCodeModeOptions(options);
   return !norm.enabled || norm.mcpAllow.length === 0
     ? []
-    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { includeRemote: false, respectCodeModeFlag: true });
+    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { includeRemote: true, remoteCodeMode: true, respectCodeModeFlag: true });
 }
 
 export function buildForwardedMcpServers(
@@ -208,6 +249,7 @@ export function buildForwardedMcpServers(
   if (allowList.length === 0) return { servers: [], names: [] };
   const targets = collectEligibleMcpEntries(entries, new Set(allowList), new Set(filterNonEmptyStrings(options?.deny)), {
     includeRemote: true,
+    remoteCodeMode: false,
     respectCodeModeFlag: false,
   });
   const toPairs = (rec: Readonly<Record<string, string>>) => Object.entries(rec).map(([name, value]) => ({ name, value }));

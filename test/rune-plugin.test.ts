@@ -244,7 +244,7 @@ describe("Rune helper units", () => {
         mode: "allow",
         available: true,
         eligible: false,
-        description: "remote · needs_auth · requires a local stdio server",
+        description: "remote · needs_auth · not eligible for Code Mode",
       },
       {
         name: "ghost",

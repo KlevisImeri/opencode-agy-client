@@ -37,7 +37,7 @@ import {
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
   buildCodeModeInstructionBlock, deriveToolTitle, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
-  formatStepsChecklist, formatStepsTitle, normalizeToolDisplayName, normalizeToolInput, scrubUnknownValue,
+  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, normalizeToolDisplayName, normalizeToolInput, scrubUnknownValue,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
 import {
@@ -53,7 +53,7 @@ export {
   type AgyStatusSnapshot, type ClassifiedPermissionRejection, type PermissionRejectionKind, type RecordedPermissionDenial,
 };
 
-export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill"> & {
+export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
   readonly storage: { get(key: string): Promise<any>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void> };
 };
 interface ResolvedBridgeAuth {
@@ -687,7 +687,7 @@ export class AgySessionBridge {
   private ensureCodeModeHost(): CodeModeHost {
     return (this.codeModeHost ??= new CodeModeHost(
       this.defaultCwd, this.bridgeOptions.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
-      { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission },
+      { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission, tool: this.ctx.tool, vcs: this.ctx.vcs, reference: this.ctx.reference, skill: this.ctx.skill, agent: this.ctx.agent },
       (sid) => this.sessions.get(sid)?.agent,
     ));
   }
@@ -1173,6 +1173,8 @@ export class AgySessionBridge {
         : {
             state: "enabled", openCodeTools: this.codeModeHost.getOpenCodeToolNames(), proxiedMcps: this.codeModeHost.getProxiedMcpNames(),
             connectedMcps: diag?.connectedMcps ?? [], activeExecutions: diag?.activeExecutions ?? 0,
+            ...(diag?.activeCalls?.length ? { activeCalls: diag.activeCalls.slice(0, 10).map((call) => ({ tool: call.tool, status: call.status, ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}) })) } : {}),
+            ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, toolCount: r.toolCalls.length, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: r.error.slice(0, 120) } : {}) })) } : {}),
             ...(this.codeModeHost.nodeBinary ? { workerNode: this.codeModeHost.nodeBinary } : {}), ...(this.codeModeHost.workerPath ? { workerPath: this.codeModeHost.workerPath } : {}),
           };
     const skInfo = this.skillsEnabled ? this.skillBridgeHost?.getStatusInfo() : undefined, wtInfo = this.worktreesEnabled ? this.worktreeBridgeHost?.getStatusInfo() : undefined;
@@ -2071,7 +2073,8 @@ export class AgySessionBridge {
     this.emitPart(turn, { type: "tool-call", toolCallId: id, toolName, input, providerExecuted: true, dynamic: true, providerMetadata: ACP_META });
   }
   private emitToolResult(turn: ActiveTurn, toolCallId: string, toolName: string, result: unknown, isError: boolean): void {
-    this.emitPart(turn, { type: "tool-result", toolCallId, toolName, result, isError, dynamic: true, providerMetadata: ACP_META });
+    const wireResult = !isError && typeof result === "string" ? { type: "text", value: result } : result;
+    this.emitPart(turn, { type: "tool-result", toolCallId, toolName, result: wireResult, isError, dynamic: true, providerMetadata: ACP_META });
   }
   private emitReasoningNote(turn: ActiveTurn, text: string): void {
     if (!turn.controller) return;
@@ -2299,14 +2302,16 @@ export class AgySessionBridge {
     const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
     const rawPayload = hasDirect ? extractToolContentText(update) : toolState.chunks.length > 0 ? toolState.chunks.join("\n") : { status, title: toolState.title ?? update.title };
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
+    const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
-    if (typeof resultPayload === "string") resultPayload = truncateToolOutput(scrubSecrets(resultPayload));
+    if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
+    else if (typeof resultPayload === "string") resultPayload = truncateToolOutput(scrubSecrets(resultPayload));
     else {
       const serialized = scrubSecrets(JSON.stringify(resultPayload) ?? "{}");
-      if (toolState.isCodeMode || serialized.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(serialized);
+      if (serialized.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(serialized);
       else { try { resultPayload = JSON.parse(serialized); } catch { resultPayload = truncateToolOutput(serialized); } }
     }
-    this.emitToolResult(turn, callId, toolState.displayName, resultPayload, status !== "completed" || (exitCode !== undefined && exitCode !== 0));
+    this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);
   }
 
   private immediateStream(rawFinish: string, text?: string, contextUsed?: number): ReadableStream<any> {

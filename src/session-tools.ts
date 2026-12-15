@@ -94,6 +94,17 @@ const strField = (obj: Record<string, unknown> | undefined, key: string) => type
 const cap120 = (s: string) => scrubSecrets(s).slice(0, 120);
 const MCP_STATIC_TITLES: Record<string, string> = { "skill list": "List OpenCode skills", "worktree list": "List OpenCode worktrees" };
 
+export function deriveCodeModeSummary(code: string): string | undefined {
+  const firstLine = code.trimStart().split(/\r?\n/, 1)[0] ?? "";
+  const comment = /^\s*\/\/\s*(.+)$/.exec(firstLine)?.[1]?.trim();
+  if (comment) return cap120(comment);
+  const calls = [...code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)]
+    .map((m) => m[1] ?? m[2]).filter((v, i, a) => Boolean(v) && a.indexOf(v) === i).slice(0, 4);
+  if (calls.length < 4 && /\bsearch\s*\(/.test(code) && !calls.includes("search")) calls.push("search");
+  if (calls.length < 4 && /\bfetch\s*\(/.test(code) && !calls.includes("fetch")) calls.push("fetch");
+  return calls.length > 0 ? calls.join(" + ") : undefined;
+}
+
 export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
   const raw = update.rawInput ?? update.args, rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
@@ -111,11 +122,8 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
     if (fallbackName === "subagent" && strField(rawObj, "description")) return cap120(strField(rawObj, "description"));
   }
   if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(canonicalizePluginMcpToolName(rawTitle))) && typeof rawObj?.code === "string") {
-    const comment = /^\s*\/\/\s*(.+)$/.exec(rawObj.code.trimStart().split(/\r?\n/, 1)[0] ?? "")?.[1]?.trim();
-    if (comment) return cap120(comment);
-    const calls = [...rawObj.code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)].map((m) => m[1] ?? m[2]).filter((v, i, a) => v && a.indexOf(v) === i).slice(0, 4);
-    if (calls.length < 4 && /\bsearch\s*\(/.test(rawObj.code) && !calls.includes("search")) calls.push("search");
-    if (calls.length > 0) return calls.join(" + ");
+    const summary = deriveCodeModeSummary(rawObj.code);
+    if (summary) return summary;
   }
   const rawName = typeof update.name === "string" ? update.name.trim() : "", rawSummary = strField(rawObj, "toolSummary");
   const isGeneric = !rawTitle || (rawName.length > 0 && (rawTitle.toLowerCase() === rawName.toLowerCase() || rawTitle.toLowerCase() === `run ${rawName.toLowerCase()}`));
@@ -167,6 +175,10 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
   }
   for (const k of (displayName && INPUT_DELETES[displayName]) ?? []) delete out[k];
   if (summary && out.description === undefined) out.description = summary;
+  if (displayName === "code mode" && out.description === undefined && typeof out.code === "string") {
+    const cmSummary = deriveCodeModeSummary(out.code);
+    if (cmSummary) out.description = cmSummary;
+  }
   return out;
 }
 
@@ -179,8 +191,8 @@ export function truncateToolOutput(text: string): string {
 export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], openCodeTools: readonly string[] = []): string {
   const oc = openCodeTools.length > 0 ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).` : "";
   const ws = openCodeTools.includes("websearch") ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups." : "";
-  const px = proxiedNames.length > 0 ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).` : "";
-  return `Prefer the \`code\` MCP server's \`execute\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch).${oc}${ws}${px} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
+  const px = proxiedNames.length > 0 ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}).` : "";
+  return `Prefer the \`code\` MCP server's \`execute\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch or the read-only global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace "builtin"), OpenCode tools (namespace "opencode"), and proxied MCP tools, then await tools.<server>.<tool>(args). Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
 }
 
 function mapStrings(value: unknown, fn: (s: string) => string): unknown {
@@ -215,6 +227,49 @@ function parseJsonRecord(value: unknown): Record<string, unknown> | undefined {
   }
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
+
+export function formatCodeModeToolOutput(raw: unknown, isError = false): string {
+  const obj = parseJsonRecord(raw);
+  if (obj) {
+    const error = typeof obj.error === "string" ? obj.error : undefined;
+    if (error !== undefined && (isError || typeof obj.kind === "string" || Array.isArray(obj.completedCalls) || Array.isArray(obj.suggestions))) {
+      const kind = typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : "";
+      let text = `${kind}${error}`;
+      const loc = parseJsonRecord(obj.location);
+      if (loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column)) text += ` (line ${loc.line}, col ${loc.column})`;
+      const suggestions = Array.isArray(obj.suggestions) ? obj.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
+      if (suggestions.length > 0) text += `\nSuggestions: ${suggestions.join(", ")}`;
+      const callLines = Array.isArray(obj.completedCalls) ? obj.completedCalls.flatMap((entry) => {
+        const call = parseJsonRecord(entry);
+        if (!call) return [];
+        const tool = typeof call.tool === "string" && call.tool ? call.tool : "tool";
+        const status = typeof call.status === "string" && call.status ? call.status : "completed";
+        const duration = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? call.durationMs : undefined;
+        const callError = typeof call.error === "string" && call.error ? call.error : undefined;
+        return [`- ${tool} (${status}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`];
+      }) : [];
+      if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
+      const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
+      if (logs.length > 0) text += `\n\nLogs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}`;
+      return truncateToolOutput(scrubSecrets(text));
+    }
+    if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated")) {
+      const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
+      const logsText = logs.length > 0 ? `Logs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}` : "";
+      let body: string;
+      if (typeof obj.result === "string") body = obj.result;
+      else if (obj.result === null || obj.result === undefined) body = logsText ? "" : "null";
+      else {
+        const pretty = JSON.stringify(obj.result, null, 2) ?? "null";
+        body = pretty.length > TOOL_OUTPUT_MAX_CHARS ? (JSON.stringify(obj.result) ?? "") : pretty;
+      }
+      const text = !logsText ? body : body.trim() ? `${body}\n\n${logsText}` : logsText;
+      return truncateToolOutput(scrubSecrets(text));
+    }
+  }
+  return typeof raw === "string" ? truncateToolOutput(scrubSecrets(raw)) : truncateToolOutput(scrubSecrets(JSON.stringify(raw) ?? "{}"));
+}
+
 const readBlockText = (b: any): string | undefined => b?.type === "text" && typeof b.text === "string" ? b.text : b?.content?.type === "text" && typeof b.content.text === "string" ? b.content.text : undefined;
 const exitCodeOf = (v: unknown) => { const c = parseJsonRecord(v)?.exitCode ?? parseJsonRecord(v)?.exit_code; return typeof c === "number" && Number.isFinite(c) ? c : undefined; };
 

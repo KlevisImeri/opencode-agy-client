@@ -20,6 +20,8 @@ export interface AgyStatusSnapshot {
     readonly codeMode: BridgeEntry<{
       readonly openCodeTools: readonly string[]; readonly proxiedMcps: readonly string[];
       readonly connectedMcps: readonly string[]; readonly activeExecutions: number;
+      readonly activeCalls?: readonly { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly durationMs?: number }[];
+      readonly recentExecutions?: readonly { readonly ok: boolean; readonly durationMs: number; readonly toolCount: number; readonly tools: readonly string[]; readonly error?: string }[];
       readonly workerNode?: string; readonly workerPath?: string;
     }>;
     readonly skills: BridgeEntry<{ readonly activeSessions: number }>;
@@ -88,9 +90,11 @@ function formatBridgeRow(key: StatusBridgeKey, snap: AgyStatusSnapshot, verbose:
   if (b.state === "unavailable") return { label, status: "unavailable", detail: b.warning };
   if (key === "codeMode") {
     const cm = b as Extract<AgyStatusSnapshot["bridges"]["codeMode"], { state: "enabled" }>;
-    return { label, status: "enabled", detail: verbose
+    const running = [...new Set((cm.activeCalls ?? []).filter((call) => call.status === "running").map((call) => call.tool))];
+    const runningSuffix = running.length > 0 ? `, running: ${running.join(", ")}` : "";
+    return { label, status: "enabled", detail: (verbose
       ? `opencode: ${cm.openCodeTools.join(", ") || "none"}; proxied: ${cm.proxiedMcps.join(", ") || "none"}; connected: ${cm.connectedMcps.length}; active runs: ${cm.activeExecutions}`
-      : `${plural(cm.openCodeTools.length, "OpenCode tool")}, ${cm.proxiedMcps.length} proxied MCP, ${plural(cm.activeExecutions, "active run")}` };
+      : `${plural(cm.openCodeTools.length, "OpenCode tool")}, ${cm.proxiedMcps.length} proxied MCP, ${plural(cm.activeExecutions, "active run")}`) + runningSuffix };
   }
   if (key === "skills") return { label, status: "enabled", detail: plural((b as { activeSessions: number }).activeSessions, "active session") };
   if (key === "worktrees") {
@@ -159,6 +163,8 @@ function buildDiagnosticRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   if (snap.bridges.codeMode.state === "enabled") {
     const cm = snap.bridges.codeMode;
     rows.push([md ? "Code Mode worker" : "Code worker", cm.workerNode && cm.workerPath ? (md ? `${code(cm.workerNode, true)} · ${code(cm.workerPath, true)}` : `${cm.workerNode}; ${cm.workerPath}`) : "not built yet"]);
+    if (cm.activeCalls?.length) rows.push(["Code Mode active", cm.activeCalls.map((call) => `${call.tool} (${call.status})`).join(", ")]);
+    if (cm.recentExecutions?.length) rows.push(["Code Mode recent", cm.recentExecutions.map((r) => `${r.ok ? "ok" : "err"} ${Math.round(r.durationMs)}ms (${r.tools.join(", ") || "no tool calls"})`).join("; ")]);
   }
   if (snap.bridges.subagents.state !== "disabled" && snap.bridges.subagents.state !== "unavailable") rows.push([md ? "Subagent models" : "Subagents", snap.bridges.subagents.modelResolution]);
   return rows;

@@ -696,6 +696,9 @@ describe("server settings persistence and RPC handlers", () => {
         ["filesystem", { type: "local", command: ["npx", "mcp-fs"] }],
         ["no-cm", { type: "local", command: ["npx", "mcp-nocm"], codemode: false }],
         ["remote-api", { type: "remote", url: "https://example.com/mcp" }],
+        ["oauth-remote", { type: "remote", url: "https://oauth.example.com/mcp", oauth: true }],
+        ["remote-no-cm", { type: "remote", url: "https://nocm.example.com/mcp", codemode: false }],
+        ["bad-remote", { type: "remote", url: "ftp://example.com/mcp" }],
         ["disabled-srv", { type: "local", command: ["npx", "mcp-off"], disabled: true }],
       ],
       mcpLiveList: [
@@ -709,7 +712,7 @@ describe("server settings persistence and RPC handlers", () => {
     try {
       const snap = await harness.callRpc("getSettings");
       const names = snap.availableMcpServers.map((s: any) => s.name);
-      expect(names).toEqual(["disabled-srv", "filesystem", "live-only", "no-cm", "remote-api"]);
+      expect(names).toEqual(["bad-remote", "disabled-srv", "filesystem", "live-only", "no-cm", "oauth-remote", "remote-api", "remote-no-cm"]);
 
       const byName = new Map<string, any>(snap.availableMcpServers.map((s: any) => [s.name, s]));
       expect(byName.get("filesystem")).toEqual({
@@ -731,8 +734,30 @@ describe("server settings persistence and RPC handlers", () => {
         name: "remote-api",
         type: "remote",
         status: "failed",
+        codeModeEligible: true,
+        forwardEligible: true,
+      });
+      expect(byName.get("oauth-remote")).toEqual({
+        name: "oauth-remote",
+        type: "remote",
+        status: "unknown",
+        codeModeEligible: true,
+        forwardEligible: false,
+      });
+      expect(byName.get("remote-no-cm")).toEqual({
+        name: "remote-no-cm",
+        type: "remote",
+        status: "unknown",
+        codemode: false,
         codeModeEligible: false,
         forwardEligible: true,
+      });
+      expect(byName.get("bad-remote")).toEqual({
+        name: "bad-remote",
+        type: "remote",
+        status: "unknown",
+        codeModeEligible: false,
+        forwardEligible: false,
       });
       expect(byName.get("disabled-srv")).toEqual({
         name: "disabled-srv",
