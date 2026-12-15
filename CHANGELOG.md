@@ -36,6 +36,7 @@
 - Closed audited cooldown, fork, history, quota, UI, and MCP invariant gaps across the server bridge, quota fetcher, UI helpers, and MCP transport and capability validation. ([`e0d3e8c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e0d3e8c), [`222a7fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/222a7fd), [`a894818`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a894818))
 - Fixed the TUI Settings filter clear key, dialog root wipe, and stale keymap layer, decoupled Electron block toasts from the quota pill with fallbacks, and retried transient unavailable Rune RPC calls on reconnect without duplicate toasts. ([`4a0da5c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4a0da5c), [`4262037`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4262037), [`3367ca9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3367ca9))
 - Guarded `agy usage` abort and close handlers against error masking, serialized concurrent `worktree_remove` calls with post-approval capability and recorded-worktree re-checks, and added teardown and disposal guards across the server plugin, Electron GUI, and Rune UI. ([`4462e4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4462e4e))
+- Reconciled live provider activation and reloaded the provider catalog when `authMethod` changes through `AgyRpc.updateSettings` or `AgyRpc.resetSettings` without an active `/connect` connection, while preserving `/connect` credential precedence and restart persistence.
 
 ### Code Mode
 

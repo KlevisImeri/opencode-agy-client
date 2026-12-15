@@ -743,6 +743,15 @@ export class AgySessionBridge {
     }
   }
 
+  async resolveProviderFallbackActivation(): Promise<boolean> {
+    const existingConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
+    if (existingConn) return false;
+    const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    if (explicitAuth.source !== "option" && explicitAuth.source !== "environment") return false;
+    if (explicitAuth.method === "gemini-api-key") return hasEnvGeminiApiKey();
+    return Boolean(explicitAuth.method && isKnownAcpAuthMethod(explicitAuth.method));
+  }
+
   async migrateLegacyIntegrationConnection(): Promise<{ readonly fallbackEnabled: boolean }> {
     const existingConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
     const migrated = Boolean(await this.storeGet(INTEGRATION_MIGRATED_STORAGE_KEY));
@@ -752,7 +761,14 @@ export class AgySessionBridge {
       this.addStartupWarning("auth", 'Using legacy authMethod "gemini-api-key" with GEMINI_API_KEY env var. Run /connect -> Antigravity Client (ACP) -> Gemini API key to migrate to OpenCode credentials.');
       return { fallbackEnabled: true };
     }
-    if (migrated) return { fallbackEnabled: false };
+    if (migrated) {
+      const explicitKnownNonKey =
+        (explicitAuth.source === "option" || explicitAuth.source === "environment") &&
+        explicitAuth.method !== undefined &&
+        explicitAuth.method !== "gemini-api-key" &&
+        isKnownAcpAuthMethod(explicitAuth.method);
+      return { fallbackEnabled: explicitKnownNonKey };
+    }
     const rawCatalog = await this.storeGet(CATALOG_STORAGE_KEY), hasPrior = Boolean(rawCatalog && typeof rawCatalog === "object");
     const hasExplicitExt = (explicitAuth.source === "option" || explicitAuth.source === "environment") && explicitAuth.method !== "gemini-api-key";
     if (!hasPrior && !hasExplicitExt) { await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); return { fallbackEnabled: false }; }

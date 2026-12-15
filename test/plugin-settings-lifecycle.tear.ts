@@ -92,6 +92,7 @@ type UpdateVariant =
   | "invalidPort"
   | "invalidToken"
   | "invalidAuth"
+  | "authMethod"
   | "invalidShape"
   | "invalidCombined";
 type ResetVariant = "key" | "section" | "all" | "invalidKey" | "invalidSection";
@@ -193,6 +194,9 @@ interface Snap {
   readonly envPortLock: boolean;
   readonly storageFault: boolean;
   readonly websearchDefault: boolean;
+  readonly providerActivation: "auto" | "enabled" | "unknown";
+  readonly providerReloads: number;
+  readonly mutationsPending: boolean;
 }
 
 interface App {
@@ -233,6 +237,9 @@ interface App {
   shutdownRequested: boolean;
   readonly pendingActions: Set<{ overlapping: boolean }>;
   readonly mutationRecords: MutationRecord[];
+  providerTransform?: (editor: any) => void;
+  providerActivation: "auto" | "enabled" | "unknown";
+  providerReloads: number;
   readonly pendingMutationValidation: MutationRecord[];
   mutationSeq: number;
   completionSeq: number;
@@ -664,6 +671,9 @@ const buildSnapshot = (app: App, raw: any, statusParsed: boolean): Snap => {
     envPortLock: app.envPortLock,
     storageFault: app.storageFault,
     websearchDefault: app.websearchDefault,
+    providerActivation: app.providerActivation,
+    providerReloads: app.providerReloads,
+    mutationsPending: app.pendingActions.size > 0 || app.mutationRecords.some((record) => !record.resolved),
   };
 };
 
@@ -915,6 +925,8 @@ const pluginHost = host<App, Action, Reply, Snap>({
       shutdownRequested: false,
       pendingActions: new Set(),
       mutationRecords: [],
+      providerActivation: "unknown",
+      providerReloads: 0,
       pendingMutationValidation: [],
       mutationSeq: 0,
       completionSeq: 0,
@@ -937,6 +949,25 @@ const pluginHost = host<App, Action, Reply, Snap>({
       },
       bridgeStatus: { codeModeEnabled: true, skillsEnabled: true, worktreesEnabled: true },
       quotaBridgeStatus: "unknown",
+    };
+
+    const applyProviderTransform = () => {
+      const fn = app.providerTransform;
+      if (!fn) return;
+      const entries = new Map<string, any>();
+      fn({
+        get: (id: string) => entries.get(id),
+        remove: (id: string) => {
+          entries.delete(id);
+        },
+        add: (entry: any) => {
+          const id = entry?.info?.id;
+          if (typeof id === "string") entries.set(id, entry);
+        },
+      });
+      const entry = entries.get("agy-client");
+      const activation = entry?.info?.activation;
+      if (activation === "enabled" || activation === "auto") app.providerActivation = activation;
     };
 
     const makeDisposer = (kind: "mcp" | "websearch" | "tool") => ({
@@ -1007,14 +1038,14 @@ const pluginHost = host<App, Action, Reply, Snap>({
       },
       provider: {
         transform: async (fn: (editor: any) => void) => {
-          fn({
-            get: () => undefined,
-            remove: () => {},
-            add: () => {},
-          });
+          app.providerTransform = fn;
+          applyProviderTransform();
           return { dispose: async () => {} };
         },
-        reload: async () => {},
+        reload: async () => {
+          app.providerReloads += 1;
+          applyProviderTransform();
+        },
       },
       aisdk: {
         hook: async () => ({ dispose: async () => {} }),
@@ -1309,13 +1340,14 @@ const pickResetKey = (overrides: any): string => {
     ["quotaBridge.token", overrides?.quotaBridge?.hasTokenOverride === true],
     ["quotaBridge.enabled", overrides?.quotaBridge?.enabled !== undefined],
     ["quotaBridge.port", overrides?.quotaBridge?.port !== undefined],
+    ["authMethod", overrides?.authMethod !== undefined],
   ];
   for (const [key, present] of candidates) if (present) return key;
   return "tui.commands";
 };
 
 const pickResetSection = (overrides: any): string => {
-  for (const section of ["tui", "gui", "updates", "codeMode", "quotaBridge", "skills", "worktrees"]) {
+  for (const section of ["tui", "gui", "updates", "codeMode", "quotaBridge", "skills", "worktrees", "authMethod"]) {
     if (overrides?.[section] !== undefined) return section;
   }
   return "tui";
@@ -1353,6 +1385,13 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     add({ op: "updateSettings", variant: "quotaBridgeTokenClear", input: { quotaBridge: { token: null } } }, 3);
     add({ op: "updateSettings", variant: "invalidPort", input: { quotaBridge: { port: 70000 } } }, 3);
     add({ op: "updateSettings", variant: "invalidToken", input: { quotaBridge: { token: "short-token" } } }, 3);
+    const nextAuthMethod =
+      snap.effective.authMethod === "oauth-personal"
+        ? "agent-platform"
+        : snap.effective.authMethod === "agent-platform"
+          ? ""
+          : "oauth-personal";
+    add({ op: "updateSettings", variant: "authMethod", input: { authMethod: nextAuthMethod } }, 4);
     add({ op: "updateSettings", variant: "invalidAuth", input: { authMethod: "invalid-method" } }, 2);
     add({ op: "updateSettings", variant: "invalidShape", input: { tui: "not-an-object" } }, 2);
     add({ op: "updateSettings", variant: "invalidCombined", input: {
@@ -1398,6 +1437,22 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
         assert(r.ok === false && (r.errorCode === "invalid_token" || r.errorCode === "token_env_locked"), "invalid-token-error-code", "got " + String(r.errorCode));
       } else if (action.variant === "invalidCombined") {
         assert(r.ok === false && (r.errorCode === "invalid_port" || r.errorCode === "port_env_locked"), "invalid-combined-error-code", "got " + String(r.errorCode));
+      } else if (action.variant === "authMethod") {
+        if (r.ok) {
+          assert(
+            Array.isArray(r.changedKeys) &&
+              r.changedKeys.every((key) => ["authMethod", "quotaBridge.port", "quotaBridge.token"].includes(key)),
+            "auth-method-changed-keys",
+            "got " + JSON.stringify(r.changedKeys),
+          );
+          assert(
+            r.requiresRefresh === r.changedKeys!.includes("authMethod"),
+            "auth-method-requires-refresh-flag",
+            "requiresRefresh mismatch",
+          );
+        } else {
+          assert(r.errorCode === "storage_failed", "auth-method-storage-failure-code", "got " + String(r.errorCode));
+        }
       } else if (action.variant === "uiOnly") {
         if (r.ok) {
           assert(r.requiresRefresh === false, "ui-only-requires-refresh-false", "UI-only update must not require refresh");
@@ -1573,6 +1628,18 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
         "a transform was disposed before dispose",
       );
       assert(!snap.rpcDisposed, "rpc-not-disposed-before-dispose", "RPC was disposed before dispose");
+    }
+    if (!snap.disposed && !snap.mutationsPending && typeof snap.effective?.authMethod === "string") {
+      const authMethod = snap.effective.authMethod;
+      const expectedActivation =
+        authMethod === "oauth-personal" || authMethod === "oauth-business" || authMethod === "agent-platform"
+          ? "enabled"
+          : "auto";
+      assert(
+        snap.providerActivation === expectedActivation,
+        "provider-activation-matches-auth-method",
+        "provider activation " + String(snap.providerActivation) + " did not match authMethod " + JSON.stringify(authMethod) + " (expected " + expectedActivation + ")",
+      );
     }
     const serialized = JSON.stringify(snap);
     assert(!serialized.includes(STORED_TOKEN), "no-stored-token-leak-in-snapshot", "stored token leaked into snapshot");

@@ -216,6 +216,16 @@ export default Plugin.define({
     });
     let providerFallbackEnabled = (await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }))).fallbackEnabled;
     await bridge.resolveAuth().catch(() => {});
+    const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string }) => {
+      if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
+      const nextFallback = await bridge.resolveProviderFallbackActivation().catch(() => false);
+      const activationChanged = providerFallbackEnabled !== nextFallback;
+      if (activationChanged) providerFallbackEnabled = nextFallback;
+      const reloaded = opts?.refreshCredentials
+        ? await bridge.handleCredentialChanged(opts.integrationID).catch(() => false)
+        : false;
+      if (!stopped && activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
+    };
 
     await ctx.provider.transform((ed: any) => {
       const pp = bridge.getPricingProviderId(), pModels = pp ? ed.get(pp)?.models : undefined;
@@ -395,6 +405,7 @@ export default Plugin.define({
           if (snapshotChanged) settingsUpdatedAt = Date.now();
           const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
+          if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
           const snapshot = await buildCurrentSettingsSnapshot();
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
@@ -493,11 +504,7 @@ export default Plugin.define({
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
-              const activeConn = providerFallbackEnabled ? await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) : undefined;
-              const activationChanged = providerFallbackEnabled && Boolean(activeConn);
-              if (activationChanged) providerFallbackEnabled = false;
-              const reloaded = await bridge.handleCredentialChanged(typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined).catch(() => false);
-              if (activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
+              await reconcileProviderAuthActivation({ refreshCredentials: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;

@@ -74,11 +74,34 @@ async function setupMockPlugin(params?: {
   readonly mcpConfigEntries?: ReadonlyArray<readonly [string, any]>;
   readonly mcpLiveList?: ReadonlyArray<any>;
   readonly directory?: string;
+  readonly integrationConnection?: any;
+  readonly integrationCredential?: any;
+  readonly connectExternal?: (input: any) => Promise<any>;
 }) {
   const dir = params?.directory ?? createTempWorkspace();
   const storageMap = new Map<string, any>(Object.entries(params?.initialStorage ?? {}));
   let registeredHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {};
   const emittedEvents: Array<{ readonly type: string; readonly payload: any }> = [];
+  let registeredProviderTransform: ((editor: any) => void) | undefined;
+  let providerReloadCount = 0;
+  let latestProviderEntry: any;
+  let connectExternalCalls = 0;
+  const applyProviderTransform = () => {
+    if (!registeredProviderTransform) return;
+    const entries = new Map<string, any>();
+    registeredProviderTransform({
+      get: (id: string) => entries.get(id),
+      remove: (id: string) => {
+        entries.delete(id);
+      },
+      add: (entry: any) => {
+        const id = entry?.info?.id;
+        if (typeof id === "string") entries.set(id, entry);
+      },
+    });
+    const entry = entries.get("agy-client");
+    if (entry) latestProviderEntry = entry;
+  };
 
   const mockCtx: any = {
     location: { directory: dir, project: { id: "proj-test" } },
@@ -112,17 +135,32 @@ async function setupMockPlugin(params?: {
     },
     integration: {
       transform: async () => ({ dispose: async () => {} }),
-      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+      connection: {
+        active: async () => params?.integrationConnection,
+        resolve: async () => params?.integrationCredential,
+        status: async () => {},
+      },
+      ...(params?.connectExternal
+        ? {
+            connect: {
+              external: async (input: any) => {
+                connectExternalCalls += 1;
+                return await params.connectExternal!(input);
+              },
+            },
+          }
+        : {}),
     },
     provider: {
       transform: async (fn: (editor: any) => void) => {
-        fn({
-          get: () => undefined,
-          remove: () => {},
-          add: () => {},
-        });
+        registeredProviderTransform = fn;
+        applyProviderTransform();
+        return { dispose: async () => {} };
       },
-      reload: async () => {},
+      reload: async () => {
+        providerReloadCount += 1;
+        applyProviderTransform();
+      },
     },
     aisdk: {
       hook: async () => {},
@@ -173,6 +211,15 @@ async function setupMockPlugin(params?: {
     storageMap,
     emittedEvents,
     callRpc,
+    get providerReloadCount() {
+      return providerReloadCount;
+    },
+    get latestProviderEntry() {
+      return latestProviderEntry;
+    },
+    get connectExternalCalls() {
+      return connectExternalCalls;
+    },
     cleanup: async () => {
       if (typeof cleanup === "function") await cleanup();
       if (!params?.directory) {
@@ -937,6 +984,124 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
       } finally {
         await harness.cleanup();
       }
+    }
+  });
+});
+
+describe("live provider activation on authMethod settings changes", () => {
+  const INTEGRATION_MIGRATED_KEY = "opencode-agy-client:integration-migrated:v1";
+
+  test("updateSettings enables and updateSettings/resetSettings disables activation live", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    delete process.env.GEMINI_API_KEY;
+    const connectCalls: any[] = [];
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      connectExternal: async (input) => {
+        connectCalls.push(input);
+        throw new Error("connect.external must not be called");
+      },
+    });
+    try {
+      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+
+      let previousReloads = harness.providerReloadCount;
+      const enabled = await harness.callRpc("updateSettings", { authMethod: "oauth-personal" });
+      expect(isRpcError(enabled)).toBe(false);
+      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
+      expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
+
+      previousReloads = harness.providerReloadCount;
+      const cleared = await harness.callRpc("updateSettings", { authMethod: "" });
+      expect(isRpcError(cleared)).toBe(false);
+      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
+      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+
+      previousReloads = harness.providerReloadCount;
+      const platform = await harness.callRpc("updateSettings", { authMethod: "agent-platform" });
+      expect(isRpcError(platform)).toBe(false);
+      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
+      expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
+
+      previousReloads = harness.providerReloadCount;
+      const reset = await harness.callRpc("resetSettings", { keys: ["authMethod"] });
+      expect(isRpcError(reset)).toBe(false);
+      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
+      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+      expect(harness.connectExternalCalls).toBe(0);
+      expect(connectCalls).toEqual([]);
+    } finally {
+      await harness.cleanup();
+      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+  });
+
+  test("preserves active /connect connection precedence over authMethod settings", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    delete process.env.GEMINI_API_KEY;
+    const connection = { id: "conn-1", type: "external", methodID: "oauth-personal", label: "Connected Antigravity" };
+    const credential = { type: "external", methodID: "oauth-personal" };
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      integrationConnection: connection,
+      integrationCredential: credential,
+    });
+    try {
+      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+      const updated = await harness.callRpc("updateSettings", { authMethod: "oauth-business" });
+      expect(isRpcError(updated)).toBe(false);
+      expect(updated.effective.authMethod).toBe("oauth-business");
+      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+
+      const status = await harness.callRpc("status", { verbose: true });
+      expect(status.summary).toContain("oauth-personal (connection: Connected Antigravity)");
+      expect(status.summary).not.toContain("oauth-business");
+    } finally {
+      await harness.cleanup();
+      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+  });
+
+  test("restores explicit activation on startup when the integration migration marker exists", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    delete process.env.GEMINI_API_KEY;
+    const explicitHarness = await setupMockPlugin({
+      initialStorage: {
+        [INTEGRATION_MIGRATED_KEY]: true,
+        [SETTINGS_STORAGE_KEY]: { authMethod: "oauth-personal" },
+      },
+    });
+    const emptyHarness = await setupMockPlugin({
+      initialStorage: {
+        [INTEGRATION_MIGRATED_KEY]: true,
+        [SETTINGS_STORAGE_KEY]: {},
+      },
+    });
+    try {
+      expect(explicitHarness.latestProviderEntry?.info?.activation).toBe("enabled");
+      expect(emptyHarness.latestProviderEntry?.info?.activation).toBe("auto");
+    } finally {
+      await explicitHarness.cleanup();
+      await emptyHarness.cleanup();
+      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
     }
   });
 });
