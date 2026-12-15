@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { gen, property } from "@anomaly/tear/pbt";
+import { gen, property, type Gen } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 
 import plugin from "../src/index.js";
@@ -14,17 +14,24 @@ import {
   QUOTA_BRIDGE_TOKEN_ENV,
   startAgyQuotaBridge,
 } from "../src/quota-bridge.js";
-import { AGY_RPC_EVENT_TYPES, AgyRpc } from "../src/rpc.js";
+import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, AgyRpc, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "../src/rpc.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
 import {
   DEFAULT_EFFECTIVE_SETTINGS,
+  REFRESH_REQUIRED_SETTING_KEYS,
   SETTINGS_MIGRATED_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
   applyPatchToOverrides,
+  applyResetToOverrides,
+  areStoredOverridesEqual,
+  buildAvailableMcpServers,
+  createSettingsMutationQueue,
+  diffEffectiveSettings,
   hasLegacyPluginOptions,
   importLegacyPluginOptions,
   mergeEffectiveSettings,
   mergeImportedOverrides,
+  pruneEmptyOverrides,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
   sanitizeStoredOverrides,
@@ -1431,3 +1438,511 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
     }
   });
 });
+// --- Track A pure settings-store and RPC contract PBT coverage ---
+
+const TRACK_A_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
+const TRACK_A_SETTING_KEYS = [
+  "tui.quotaIndicator", "tui.sidebar", "tui.commands", "gui.quotaPill", "gui.commands", "updates.autoCheck",
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees",
+  "quotaBridge.enabled", "quotaBridge.port", "authMethod", "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
+] as const;
+const TRACK_A_REFRESH_KEYS = [
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees", "authMethod",
+  "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
+] as const;
+const TRACK_A_KEY_PATHS: Record<string, readonly string[]> = {
+  "tui.quotaIndicator": ["tui", "quotaIndicator"], "tui.sidebar": ["tui", "sidebar"], "tui.commands": ["tui", "commands"],
+  "gui.quotaPill": ["gui", "quotaPill"], "gui.commands": ["gui", "commands"], "updates.autoCheck": ["updates", "autoCheck"],
+  "codeMode.enabled": ["codeMode", "enabled"], "codeMode.mcpAllow": ["codeMode", "mcpAllow"], "codeMode.mcpDeny": ["codeMode", "mcpDeny"],
+  skills: ["skills"], worktrees: ["worktrees"], "quotaBridge.enabled": ["quotaBridge", "enabled"],
+  "quotaBridge.port": ["quotaBridge", "port"], authMethod: ["authMethod"],
+  "mcpForward.enabled": ["mcpForward", "enabled"], "mcpForward.allow": ["mcpForward", "allow"], "mcpForward.deny": ["mcpForward", "deny"],
+};
+const TRACK_A_SECTION_FIELDS: Record<string, readonly string[]> = {
+  tui: ["quotaIndicator", "sidebar", "commands"], gui: ["quotaPill", "commands"], updates: ["autoCheck"],
+  codeMode: ["enabled", "mcpAllow", "mcpDeny"], quotaBridge: ["enabled", "port", "token"],
+  mcpForward: ["enabled", "allow", "deny"],
+};
+const TRACK_A_INTERNAL_MCP_SERVERS = ["code", "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"];
+const TRACK_A_RPC_SECTIONS: readonly string[] = (AgyRpc as any).methods.resetSettings.input.properties.sections.items.enum;
+
+const trackAReadPath = (value: any, key: string): unknown =>
+  TRACK_A_KEY_PATHS[key].reduce((current, part) => (current === null || current === undefined ? undefined : current[part]), value);
+
+const trackAOpt = <T>(g: Gen<T>): Gen<T | undefined> => gen.option(g, { nil: undefined });
+const trackAConst = <T>(value: T): Gen<unknown> => gen.constant<unknown>(value);
+
+const trackAWord = gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 6 });
+const trackAListGen = gen.array(
+  gen.oneOf(trackAWord, trackAWord.map((s) => " " + s + " "), trackAWord.map((s) => " " + s), gen.constant("   ")),
+  { maxLength: 3 },
+);
+const trackAValidOverridesGen = gen
+  .record({
+    tui: trackAOpt(gen.record({ quotaIndicator: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.bool())), sidebar: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
+    gui: trackAOpt(gen.record({ quotaPill: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
+    updates: trackAOpt(gen.record({ autoCheck: trackAOpt(gen.bool()) })),
+    codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen) })),
+    skills: trackAOpt(gen.bool()), worktrees: trackAOpt(gen.bool()),
+    quotaBridge: trackAOpt(gen.record({
+      enabled: trackAOpt(gen.bool()), port: trackAOpt(gen.oneOf(gen.int({ min: 1, max: 65535 }), gen.constant(0), gen.constant(65536))), token: trackAOpt(validTokenGen),
+    })),
+    authMethod: trackAOpt(gen.oneOf(gen.constant(""), gen.constant("oauth-personal"), gen.constant("oauth-business"), gen.constant("gemini-api-key"), gen.constant("agent-platform"))),
+    mcpForward: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), allow: trackAOpt(trackAListGen), deny: trackAOpt(trackAListGen) })),
+  })
+  .map((raw) => sanitizeStoredOverrides(raw));
+
+const trackAArbitraryJsonGen: Gen<unknown> = gen.recursive(
+  gen.oneOf(gen.constant(undefined), gen.constant(null), gen.bool(), gen.int({ min: -1000, max: 70000 }), gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 10 })),
+  (self) => gen.oneOf(gen.array(self, { maxLength: 3 }), gen.record({ quotaBridge: self, tui: self, codeMode: self, skills: self, mcpForward: self }), gen.record({ a: self, b: self })),
+);
+
+const trackADirtyRpcListGen = gen.oneOf(
+  trackAConst(undefined),
+  gen.array(gen.oneOf(gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 8 }), gen.int({ min: 0, max: 5 })), { maxLength: 4 }),
+  trackAConst("not-an-array"), trackAConst(null),
+);
+const trackADirtyPortGen = gen.oneOf(
+  trackAConst(0), gen.int({ min: 1, max: 65535 }), gen.int({ min: 65536, max: 99999 }), gen.int({ min: -5, max: -1 }),
+  trackAConst(1.5), trackAConst("4800"), trackAConst(null),
+);
+const trackADirtyTokenGen = gen.oneOf(
+  trackAConst(undefined), validTokenGen, gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 31 }),
+  validTokenGen.map((token) => "  " + token + "  "), trackAConst(12345),
+);
+const trackADirtyOverridesGen = gen.record({
+  tui: gen.oneOf(trackAConst(undefined), trackAConst(null), trackAConst("bad-section"), trackAConst([]), gen.record({
+    quotaIndicator: gen.oneOf(trackAConst("auto"), gen.bool(), trackAConst("bogus"), trackAConst(2), trackAConst(null)),
+    sidebar: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(1), trackAConst(null)),
+    commands: gen.oneOf(gen.bool(), trackAConst("no"), trackAConst(0)),
+    extraField: gen.constant("drop-me"),
+  })),
+  gui: gen.oneOf(trackAConst(undefined), trackAConst(null), trackAConst([]), gen.record({
+    quotaPill: gen.oneOf(gen.bool(), trackAConst("true"), trackAConst(0)),
+    commands: gen.oneOf(gen.bool(), trackAConst(null)),
+    extraField: gen.constant("drop-me"),
+  })),
+  updates: gen.oneOf(trackAConst(undefined), gen.record({ autoCheck: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(1)), extraField: gen.constant("drop-me") })),
+  codeMode: gen.oneOf(trackAConst(undefined), trackAConst("bad"), gen.record({
+    enabled: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(0)),
+    mcpAllow: trackADirtyRpcListGen, mcpDeny: trackADirtyRpcListGen, extraField: gen.constant(true),
+  })),
+  skills: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(0), trackAConst(null)),
+  worktrees: gen.oneOf(gen.bool(), trackAConst("true"), trackAConst(1)),
+  quotaBridge: gen.oneOf(trackAConst(undefined), trackAConst(null), trackAConst([]), gen.record({
+    enabled: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(0)),
+    port: trackADirtyPortGen, token: trackADirtyTokenGen, extraField: gen.constant(true),
+  })),
+  authMethod: gen.oneOf(
+    trackAConst(""), trackAConst("oauth-personal"), trackAConst("oauth-business"), trackAConst("gemini-api-key"),
+    trackAConst("agent-platform"), trackAConst(" oauth-personal "), trackAConst("invalid"), trackAConst(7), trackAConst(null),
+  ),
+  mcpForward: gen.oneOf(trackAConst(undefined), gen.record({
+    enabled: gen.oneOf(gen.bool(), trackAConst("no")), allow: trackADirtyRpcListGen, deny: trackADirtyRpcListGen, extraField: gen.constant(true),
+  })),
+  unknownSection: gen.constant({ enabled: false }),
+});
+
+propTest(
+  "sanitizeStoredOverrides and pruneEmptyOverrides produce canonical, idempotent overrides for arbitrary inputs",
+  property(trackADirtyOverridesGen, trackAArbitraryJsonGen, (dirty, arbitrary) => {
+    for (const raw of [dirty, arbitrary]) {
+      const sanitized = sanitizeStoredOverrides(raw);
+      expect(sanitizeStoredOverrides(sanitized)).toEqual(sanitized);
+      expect(pruneEmptyOverrides(sanitized)).toEqual(sanitized);
+      expect(areStoredOverridesEqual(sanitized, sanitized)).toBe(true);
+      expect(Object.keys(sanitized).every((key) => (TRACK_A_SECTIONS as readonly string[]).includes(key))).toBe(true);
+      for (const [section, value] of Object.entries(sanitized)) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        expect(Object.keys(value).length).toBeGreaterThan(0);
+        expect(Object.keys(value).every((field) => TRACK_A_SECTION_FIELDS[section].includes(field))).toBe(true);
+      }
+      if (sanitized.quotaBridge?.token !== undefined) expect(isValidQuotaBridgeToken(sanitized.quotaBridge.token)).toBe(true);
+      if (sanitized.quotaBridge?.port !== undefined) {
+        expect(Number.isInteger(sanitized.quotaBridge.port) && sanitized.quotaBridge.port >= 1 && sanitized.quotaBridge.port <= 65535).toBe(true);
+      }
+      const padded: any = { ...structuredClone(sanitized), unknownSection: { enabled: false }, gui: { ...(sanitized.gui ?? {}), ignoredField: "drop" } };
+      if (!Object.hasOwn(sanitized, "tui")) padded.tui = {};
+      const pruned = pruneEmptyOverrides(padded);
+      expect(pruned).toEqual(sanitized);
+      expect(pruneEmptyOverrides(pruned)).toEqual(pruned);
+      expect(areStoredOverridesEqual(sanitized, padded)).toBe(true);
+      expect(areStoredOverridesEqual(padded, sanitized)).toBe(true);
+    }
+  }),
+);
+
+const trackAEnvPortGen = trackAOpt(gen.int({ min: 1, max: 65535 }));
+const trackATokenOptGen = trackAOpt(validTokenGen);
+const trackAEffectiveGen = gen
+  .tuple(trackAValidOverridesGen, trackAEnvPortGen)
+  .map(([overrides, envPort]) => mergeEffectiveSettings(overrides, envPort));
+
+propTest(
+  "mergeEffectiveSettings and resolveQuotaBridgePortState preserve precedence, isolate arrays, and re-merge idempotently",
+  property(trackAValidOverridesGen, trackAEnvPortGen, (overrides, envPort) => {
+    const effective = mergeEffectiveSettings(overrides, envPort);
+    const portState = resolveQuotaBridgePortState(overrides, envPort);
+    expect(effective.quotaBridge.port).toBe(portState.effectivePort);
+    expect(portState.info).toEqual(
+      envPort !== undefined
+        ? { port: envPort, source: "env", readOnly: true }
+        : overrides.quotaBridge?.port !== undefined && overrides.quotaBridge.port >= 1
+          ? { port: overrides.quotaBridge.port, source: "storage", readOnly: false }
+          : { port: 0, source: "default", readOnly: false },
+    );
+    expect(mergeEffectiveSettings(overrides, envPort)).toEqual(effective);
+    expect(mergeEffectiveSettings(effective as any, envPort)).toEqual(effective);
+    expect(mergeEffectiveSettings(pruneEmptyOverrides(overrides), envPort)).toEqual(effective);
+    expect(effective.codeMode.mcpAllow).not.toBe(overrides.codeMode?.mcpAllow);
+    expect(effective.codeMode.mcpDeny).not.toBe(overrides.codeMode?.mcpDeny);
+    expect(effective.mcpForward.allow).not.toBe(overrides.mcpForward?.allow);
+    expect(effective.mcpForward.deny).not.toBe(overrides.mcpForward?.deny);
+    const mutated = mergeEffectiveSettings(overrides, envPort);
+    mutated.codeMode.mcpAllow.push("__mutated__");
+    mutated.mcpForward.deny.push("__mutated__");
+    if (overrides.codeMode?.mcpAllow) expect(overrides.codeMode.mcpAllow).not.toContain("__mutated__");
+    if (overrides.mcpForward?.deny) expect(overrides.mcpForward.deny).not.toContain("__mutated__");
+    expect(mergeEffectiveSettings(overrides, envPort)).toEqual(effective);
+    const firstEmpty = mergeEffectiveSettings({}, envPort);
+    const secondEmpty = mergeEffectiveSettings({}, envPort);
+    firstEmpty.codeMode.mcpAllow.push("__mutated__");
+    expect(secondEmpty.codeMode.mcpAllow).toEqual([]);
+    expect(DEFAULT_EFFECTIVE_SETTINGS.codeMode.mcpAllow).toEqual([]);
+  }),
+);
+
+propTest(
+  "diffEffectiveSettings is symmetric, ordered by SETTING_FIELDS, and reports quotaBridge.token once",
+  property(trackAEffectiveGen, trackAEffectiveGen, trackATokenOptGen, trackATokenOptGen, (prev, next, prevToken, nextToken) => {
+    const forward = diffEffectiveSettings(prev, next, prevToken, nextToken);
+    const backward = diffEffectiveSettings(next, prev, nextToken, prevToken);
+    const expected: string[] = [];
+    for (const key of TRACK_A_SETTING_KEYS) {
+      if (JSON.stringify(trackAReadPath(prev, key)) !== JSON.stringify(trackAReadPath(next, key))) expected.push(key);
+      if (key === "quotaBridge.enabled" && prevToken !== nextToken) expected.push("quotaBridge.token");
+    }
+    expect(forward).toEqual(expected);
+    expect(backward).toEqual(expected);
+    expect(forward.filter((key) => key === "quotaBridge.token").length).toBe(prevToken !== nextToken ? 1 : 0);
+    expect(new Set(forward).size).toBe(forward.length);
+    expect(forward.every((key) => key === "quotaBridge.token" || (TRACK_A_SETTING_KEYS as readonly string[]).includes(key))).toBe(true);
+    expect(REFRESH_REQUIRED_SETTING_KEYS.has("quotaBridge.token")).toBe(false);
+    expect([...REFRESH_REQUIRED_SETTING_KEYS].sort()).toEqual([...TRACK_A_REFRESH_KEYS].sort());
+    expect(diffEffectiveSettings(prev, prev, prevToken, prevToken)).toEqual([]);
+  })
+    .example([DEFAULT_EFFECTIVE_SETTINGS, DEFAULT_EFFECTIVE_SETTINGS, undefined, "x".repeat(32)])
+    .example([
+      mergeEffectiveSettings({ skills: false, codeMode: { enabled: false } }, undefined),
+      mergeEffectiveSettings({ skills: true, codeMode: { enabled: true } }, 43123),
+      undefined,
+      undefined,
+    ]),
+);
+
+const TRACK_A_PATCH_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input"] as const;
+
+const trackAExpectMutation = (result: ReturnType<typeof applyPatchToOverrides>, errorCodes: readonly string[]): void => {
+  if (result.ok) {
+    expect(result.next).toEqual(pruneEmptyOverrides(result.next)); expect(sanitizeStoredOverrides(result.next)).toEqual(result.next);
+  } else {
+    expect(Object.keys(result).sort()).toEqual(["code", "message", "ok"]); expect(errorCodes).toContain(result.code); expect(result.message.length).toBeGreaterThan(0);
+  }
+};
+
+const trackAPatchScalarGen: Gen<unknown> = gen.oneOf(
+  gen.bool(), gen.int({ min: -5, max: 70000 }), gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 40 }),
+  gen.array(gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 5 }), { maxLength: 3 }), gen.constant(null),
+);
+const trackAPatchSectionGen = (shape: Gen<unknown>): Gen<unknown> => gen.oneOf(trackAConst(null), trackAConst("bad"), trackAConst([]), shape);
+const trackAPatchGen: Gen<unknown> = gen.oneOf(
+  trackAConst(null), trackAConst([]), trackAConst("bad-patch"), gen.int({ min: 0, max: 10 }),
+  gen.record({
+    tui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaIndicator: trackAPatchScalarGen, sidebar: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
+    gui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaPill: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
+    updates: trackAOpt(trackAPatchSectionGen(gen.record({ autoCheck: trackAPatchScalarGen }))),
+    codeMode: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, mcpAllow: trackAPatchScalarGen, mcpDeny: trackAPatchScalarGen }))),
+    skills: trackAOpt(trackAPatchScalarGen),
+    worktrees: trackAOpt(trackAPatchScalarGen),
+    quotaBridge: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, port: trackAPatchScalarGen, token: trackAPatchScalarGen }))),
+    authMethod: trackAOpt(trackAPatchScalarGen),
+    mcpForward: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, allow: trackAPatchScalarGen, deny: trackAPatchScalarGen }))),
+  }),
+);
+const trackALockPatchPortGen = gen.oneOf(
+  gen.constant<number | null | undefined>(0), gen.constant<number | null | undefined>(null), gen.constant<number | null | undefined>(70000),
+  gen.int({ min: 1, max: 65535 }), gen.constant<number | null | undefined>(undefined),
+);
+const trackALockPatchTokenGen = gen.oneOf(
+  gen.constant<string | null | undefined>(null), gen.constant<string | null | undefined>(""), gen.constant<string | null | undefined>("short"),
+  validTokenGen, gen.constant<string | null | undefined>(undefined),
+);
+
+propTest(
+  "applyPatchToOverrides is atomic, canonical on success, and orders env locks before clears and port before token",
+  property(
+    trackAValidOverridesGen, trackAPatchGen, trackALockPatchPortGen, trackALockPatchTokenGen, trackATokenOptGen, trackAEnvPortGen,
+    (current, patch, portValue, tokenValue, envToken, envPort) => {
+      const quotaBridge: Record<string, unknown> = {};
+      if (portValue !== undefined) quotaBridge.port = portValue;
+      if (tokenValue !== undefined) quotaBridge.token = tokenValue;
+      const snapshot = structuredClone(current);
+      const results = [
+        applyPatchToOverrides(current, patch as any, () => envToken, () => envPort),
+        applyPatchToOverrides(current, { quotaBridge } as any, () => envToken, () => envPort),
+      ];
+      expect(current).toEqual(snapshot);
+      for (const result of results) trackAExpectMutation(result, TRACK_A_PATCH_ERROR_CODES);
+      const lockResult = results[1];
+      const portIsInvalid =
+        envPort === undefined && portValue !== undefined && portValue !== null && portValue !== 0 &&
+        !(typeof portValue === "number" && Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535);
+      if (envPort !== undefined && portValue !== undefined) expect(lockResult).toMatchObject({ ok: false, code: "port_env_locked" });
+      else if (portIsInvalid) expect(lockResult).toMatchObject({ ok: false, code: "invalid_port" });
+      else if (envToken !== undefined && tokenValue !== undefined) expect(lockResult).toMatchObject({ ok: false, code: "token_env_locked" });
+      else if (!lockResult.ok) expect(["invalid_port", "invalid_token"]).toContain(lockResult.code);
+    },
+  )
+    .example([{}, {}, 0, null, "t".repeat(32), undefined])
+    .example([{}, {}, null, null, undefined, 43123])
+    .example([{}, {}, 70000, "short", "t".repeat(32), 43123])
+    .example([{}, {}, 70000, "short", undefined, undefined]),
+);
+
+const trackAKeyGen = gen.oneOf(
+  gen.constantFrom(...TRACK_A_SETTING_KEYS), gen.constant("quotaBridge.token"), gen.constant("tui"), gen.constant("skills"),
+  gen.constant("bad.key"), gen.constant(""), trackAConst(null), gen.int({ min: 0, max: 3 }),
+);
+const trackAResetInputGen: Gen<unknown> = gen.oneOf(
+  trackAConst(undefined), trackAConst(null), trackAConst([]), trackAConst("bad-reset"),
+  gen.record({
+    sections: trackAOpt(gen.oneOf(
+      gen.array(gen.oneOf(gen.constantFrom(...TRACK_A_RPC_SECTIONS), trackAConst("bogus"), gen.int({ min: 0, max: 2 })), { maxLength: 3 }),
+      trackAConst("not-array"), trackAConst(123),
+    )),
+    keys: trackAOpt(gen.oneOf(gen.array(trackAKeyGen, { maxLength: 3 }), trackAConst("not-array"), trackAConst(null))),
+  }),
+);
+
+propTest(
+  "applyResetToOverrides handles section, key, reset-all, and malformed inputs atomically and canonically",
+  property(trackAValidOverridesGen, trackAResetInputGen, (randomCurrent, input) => {
+    const snapshot = structuredClone(randomCurrent);
+    const result = applyResetToOverrides(randomCurrent, input as any);
+    expect(randomCurrent).toEqual(snapshot);
+    trackAExpectMutation(result, ["invalid_input"]);
+    const resetToken = "r".repeat(32), base = { tui: { commands: false, sidebar: false }, quotaBridge: { port: 41234, token: resetToken }, skills: false };
+    const baseSnapshot = structuredClone(base);
+    const expectReset = (resetInput: unknown, expected: unknown) => {
+      const reset = applyResetToOverrides(base, resetInput as any);
+      expect(reset.ok).toBe(true); if (reset.ok) expect(reset.next).toEqual(expected);
+    };
+    expectReset({ keys: ["tui.commands"] }, { tui: { sidebar: false }, quotaBridge: { port: 41234, token: resetToken }, skills: false });
+    expectReset({ keys: ["quotaBridge.token"] }, { tui: { commands: false, sidebar: false }, quotaBridge: { port: 41234 }, skills: false });
+    expectReset({ keys: ["tui"] }, { quotaBridge: { port: 41234, token: resetToken }, skills: false });
+    expectReset({ sections: ["quotaBridge"] }, { tui: { commands: false, sidebar: false }, skills: false });
+    expectReset({}, {});
+    expectReset(undefined, {});
+    expectReset({ sections: "tui", keys: "tui.commands" }, {});
+    expectReset({ sections: "tui", keys: ["tui.commands"] }, { tui: { sidebar: false }, quotaBridge: { port: 41234, token: resetToken }, skills: false });
+    expectReset({ sections: ["quotaBridge"], keys: "tui.commands" }, { tui: { commands: false, sidebar: false }, skills: false });
+    for (const invalid of [{ sections: ["bogus"] }, { keys: ["tui.bogus"] }]) expect(applyResetToOverrides(base, invalid as any)).toMatchObject({ ok: false, code: "invalid_input" });
+    expect(base).toEqual(baseSnapshot);
+    const randomReset = applyResetToOverrides(randomCurrent, { keys: ["tui.sidebar"] });
+    expect(randomReset.ok && randomReset.next.tui?.sidebar === undefined).toBe(true);
+  }),
+);
+
+const trackAInvalidRawTokenGen = gen.oneOf(
+  gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 27 }).map((suffix) => "tok_" + suffix),
+  validTokenGen.map((token) => " " + token + " "), validTokenGen.map((token) => token + " "), validTokenGen.map((token) => "  " + token),
+  gen.constant(" ".repeat(40)),
+);
+
+propTest(
+  "importLegacyPluginOptions is total, canonical, and never leaks invalid raw quota bridge tokens in warnings",
+  property(trackAArbitraryJsonGen, trackAInvalidRawTokenGen, (raw, rawToken) => {
+    const result = importLegacyPluginOptions(raw);
+    expect(Array.isArray(result.warnings)).toBe(true);
+    expect(result.warnings.every((warning) => typeof warning === "string")).toBe(true);
+    expect(result.imported).toEqual(pruneEmptyOverrides(result.imported));
+    expect(sanitizeStoredOverrides(result.imported)).toEqual(result.imported);
+    expect(mergeImportedOverrides(result.imported, result.imported)).toEqual(result.imported);
+    const tokenResult = importLegacyPluginOptions({ quotaBridge: { token: rawToken } });
+    expect(tokenResult.imported.quotaBridge?.token).toBeUndefined();
+    expect(tokenResult.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(JSON.stringify(tokenResult.warnings)).not.toContain(rawToken);
+    expect(tokenResult.warnings.join("\n")).not.toContain(rawToken);
+  }),
+);
+
+const trackAArbitraryRecordGen = gen.dictionary(gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 8 }), trackAArbitraryJsonGen, { maxLength: 4 });
+
+propTest(
+  "mergeImportedOverrides is total, canonical, existing-wins including empty string and false, and clones arrays",
+  property(
+    trackAValidOverridesGen, trackAValidOverridesGen, trackAArbitraryRecordGen, trackAArbitraryRecordGen,
+    (existing, imported, rawExisting, rawImported) => {
+      const existingSnapshot = structuredClone(existing), importedSnapshot = structuredClone(imported);
+      const merged = mergeImportedOverrides(existing, imported);
+      expect(merged).toEqual(pruneEmptyOverrides(merged));
+      expect([existing, imported]).toEqual([existingSnapshot, importedSnapshot]);
+      for (const section of TRACK_A_SECTIONS) {
+        const current = (existing as any)[section], incoming = (imported as any)[section];
+        if (["skills", "worktrees", "authMethod"].includes(section)) {
+          if (current !== undefined) expect((merged as any)[section]).toBe(current);
+          else if (incoming !== undefined) expect((merged as any)[section]).toBe(incoming);
+          continue;
+        }
+        for (const field of TRACK_A_SECTION_FIELDS[section]) {
+          if (current?.[field] !== undefined) expect((merged as any)[section]?.[field]).toEqual(current[field]);
+          else if (incoming?.[field] !== undefined) expect((merged as any)[section]?.[field]).toEqual(incoming[field]);
+        }
+      }
+      for (const [section, field] of [["codeMode", "mcpAllow"], ["codeMode", "mcpDeny"], ["mcpForward", "allow"], ["mcpForward", "deny"]] as const) {
+        const value = (merged as any)[section]?.[field];
+        if (value) expect([value === (existing as any)[section]?.[field], value === (imported as any)[section]?.[field]]).toEqual([false, false]);
+      }
+      const total = mergeImportedOverrides(rawExisting as any, rawImported as any);
+      expect(typeof total).toBe("object"); expect(total).not.toBeNull(); expect(Array.isArray(total)).toBe(false); expect(total).toEqual(pruneEmptyOverrides(total));
+    },
+  )
+    .example([
+      { authMethod: "", skills: false, tui: { commands: false }, quotaBridge: { token: "a".repeat(32) } },
+      { authMethod: "oauth-personal", skills: true, tui: { commands: true, sidebar: false }, quotaBridge: { token: "b".repeat(32), port: 43123 } }, {}, {},
+    ])
+    .example([{ quotaBridge: { enabled: false, port: 43123 } }, { quotaBridge: { enabled: true, port: 43124, token: "c".repeat(32) } }, {}, {}]),
+);
+
+const trackAMcpNameGen = gen.oneOf(
+  gen.constantFrom("filesystem", "remote-api", "docs", "alpha", "Beta", "live-only"),
+  gen.constantFrom("code", "CODE", "Code", "opencode", "OPENCODE", "opencode-code-mode", "Opencode-Skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"),
+  gen.constantFrom(" filesystem ", " code ", " Opencode-Worktree ", "remote-api "),
+);
+const trackAMcpLocalGen = gen.record({ type: gen.constant("local"), command: gen.tuple(gen.constant("node"), gen.constant("srv.js")) });
+const trackAMcpConfigGen: Gen<any> = gen.oneOf(
+  trackAMcpLocalGen,
+  trackAMcpLocalGen.map((cfg) => ({ ...cfg, disabled: true })),
+  trackAMcpLocalGen.map((cfg) => ({ ...cfg, codemode: false })),
+  gen.tuple(trackAMcpLocalGen, gen.bool(), gen.bool()).map(([cfg, disabled, codemode]) => ({ ...cfg, disabled, codemode })),
+  gen.record({ type: gen.constant("remote"), url: gen.oneOf(gen.constant("https://example.com/mcp"), gen.constant("ftp://example.com/mcp")), oauth: gen.bool() }),
+  gen.record({ type: gen.constant("other") }),
+);
+const trackAMcpConfigEntriesGen = gen.array(gen.tuple(trackAMcpNameGen, trackAMcpConfigGen), { maxLength: 5 });
+const trackAMcpStatusGen: Gen<unknown> = gen.oneOf(
+  trackAConst("connected"), trackAConst("pending"), trackAConst("disabled"), trackAConst("failed"), trackAConst("needs_auth"), trackAConst("bogus"),
+  gen.record({ status: gen.oneOf(gen.constant("connected"), gen.constant("failed"), gen.constant("bogus")) }), trackAConst(undefined),
+);
+const trackAMcpLiveItemsGen = gen.array(gen.tuple(trackAMcpNameGen, trackAMcpStatusGen).map(([name, status]) => ({ name, status })), { maxLength: 5 });
+const trackAMcpLiveListGen = gen.oneOf(trackAMcpLiveItemsGen, trackAMcpLiveItemsGen.map((data) => ({ data })));
+
+propTest(
+  "buildAvailableMcpServers excludes internal servers case-insensitively, dedups, sorts, and prefers live status",
+  property(trackAMcpConfigEntriesGen, trackAMcpLiveListGen, (configEntries, liveRaw) => {
+    const internal = new Set(TRACK_A_INTERNAL_MCP_SERVERS), validStatuses = new Set(["connected", "pending", "disabled", "failed", "needs_auth"]);
+    const statusValue = (raw: unknown): string | undefined => {
+      const value = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as any).status : raw;
+      return typeof value === "string" && validStatuses.has(value) ? value : undefined;
+    };
+    const configByName = new Map<string, any>();
+    for (const [rawName, config] of configEntries) {
+      const name = rawName.trim();
+      if (name && !internal.has(name.toLowerCase())) configByName.set(name, config);
+    }
+    const liveItems = Array.isArray(liveRaw) ? liveRaw : liveRaw && typeof liveRaw === "object" && Array.isArray((liveRaw as any).data) ? (liveRaw as any).data : [];
+    const statusByName = new Map<string, string>();
+    for (const item of liveItems) {
+      const name = item && typeof item.name === "string" ? item.name.trim() : "";
+      if (name && !internal.has(name.toLowerCase())) statusByName.set(name, statusValue(item.status) ?? "unknown");
+    }
+    const expectedNames = [...new Set([...configByName.keys(), ...statusByName.keys()])].sort((a, b) => a.localeCompare(b));
+    const result = buildAvailableMcpServers(configEntries, liveRaw);
+    expect(result.map((server) => server.name)).toEqual(expectedNames);
+    for (let index = 1; index < result.length; index += 1) expect(result[index - 1].name.localeCompare(result[index].name)).toBeLessThanOrEqual(0);
+    for (const server of result) {
+      const config = configByName.get(server.name);
+      expect(server.status).toBe(statusByName.get(server.name) ?? (config?.disabled === true ? "disabled" : "unknown"));
+      expect(server.type).toBe(config?.type === "local" ? "local" : config?.type === "remote" ? "remote" : "unknown");
+      expect(server.disabled).toBe(config?.disabled === true ? true : undefined);
+      expect(server.codemode).toBe(typeof config?.codemode === "boolean" ? config.codemode : undefined);
+    }
+  })
+    .example([
+      [["filesystem", { type: "local", command: ["node", "fs.js"], disabled: true }], [" CODE ", { type: "local", command: ["node", "code.js"] }], ["filesystem", { type: "local", command: ["node", "fs.js"], disabled: true }]],
+      [{ data: [{ name: "FILESYSTEM", status: { status: "connected" } }, { name: "code", status: { status: "failed" } }, { name: "filesystem", status: "failed" }] }],
+    ])
+    .example([[["remote-api", { type: "remote", url: "https://example.com/mcp" }]], [{ data: [{ name: "remote-api", status: { status: "pending" } }] }]]),
+);
+
+test("RPC schemas and settings-store enum contracts stay aligned", () => {
+  const def = AgyRpc as any;
+  const sections: string[] = def.methods.resetSettings.input.properties.sections.items.enum;
+  expect(sections).toEqual(TRACK_A_SECTIONS);
+  expect([def.methods.getSettings.output.properties.effective.required, Object.keys(def.methods.getSettings.output.properties.overrides.properties).sort()]).toEqual([TRACK_A_SECTIONS, [...sections].sort()]);
+  for (const section of sections) expect(applyResetToOverrides({}, { sections: [section as any] })).toEqual({ ok: true, next: {} });
+  expect(applyResetToOverrides({}, { sections: ["__unknown_section__" as any] })).toMatchObject({ ok: false, code: "invalid_input" });
+  const patch = (input: any, envToken?: string, envPort?: number) => applyPatchToOverrides({}, input, () => envToken, () => envPort);
+  const errors: Array<[string, any]> = [
+    ["token_env_locked", patch({ quotaBridge: { token: "short" } }, "e".repeat(32))], ["invalid_token", patch({ quotaBridge: { token: "short" } })],
+    ["port_env_locked", patch({ quotaBridge: { port: 43123 } }, undefined, 43124)], ["invalid_port", patch({ quotaBridge: { port: 70000 } })],
+    ["invalid_auth_method", patch({ authMethod: "bogus" })], ["invalid_input", patch({ tui: "bad" })],
+  ];
+  expect(errors.map(([code, result]) => (result.ok ? "ok" : result.code))).toEqual(errors.map(([code]) => code));
+  expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toEqual([...TRACK_A_PATCH_ERROR_CODES, "storage_failed"]);
+  const min = QUOTA_BRIDGE_TOKEN_MIN_LENGTH, below = patch({ quotaBridge: { token: "a".repeat(min - 1) } });
+  expect([min, isValidQuotaBridgeToken("a".repeat(min)), isValidQuotaBridgeToken("a".repeat(min - 1)), patch({ quotaBridge: { token: "a".repeat(min) } }).ok]).toEqual([32, true, false, true]);
+  expect(!below.ok && below.code === "invalid_token" && below.message.includes(String(min))).toBe(true);
+  const events = Object.entries(AGY_RPC_EVENT_TYPES);
+  for (const [key, eventName] of events) {
+    const snake = key.replace(/[A-Z]/g, (letter) => "_" + letter.toLowerCase());
+    expect([eventName, Object.hasOwn(def.events, snake)]).toEqual(["rpc." + AGY_RPC_ID + "." + snake, true]);
+  }
+  expect(Object.keys(def.events).sort()).toEqual(events.map(([, name]) => name.slice(("rpc." + AGY_RPC_ID + ".").length)).sort());
+});
+
+const trackAQueueKindsGen = gen.array(gen.constantFrom("ok", "okAsync", "rejectAsync", "throwSync"), { minLength: 1, maxLength: 6 });
+
+propTest(
+  "createSettingsMutationQueue preserves FIFO order, prevents overlap, isolates rejections, and drains all tasks",
+  property(trackAQueueKindsGen, async (kinds) => {
+    const queue = createSettingsMutationQueue();
+    const events: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const enter = (index: number) => { active += 1; maxActive = Math.max(maxActive, active); events.push("start:" + index); };
+    const leave = (index: number) => { active -= 1; events.push("end:" + index); };
+    const tasks = kinds.map((kind, index) =>
+      queue.enqueue((() => {
+        enter(index);
+        if (kind === "throwSync") { leave(index); throw new Error("throw:" + index); }
+        if (kind === "ok") { leave(index); return index; }
+        return Promise.resolve().then(() => {
+          leave(index);
+          if (kind === "rejectAsync") throw new Error("reject:" + index);
+          return index;
+        });
+      }) as () => Promise<number>),
+    );
+    let drainResolved = false;
+    const drainPromise = queue.drain().then(() => { drainResolved = true; });
+    const settled = await Promise.allSettled(tasks);
+    await drainPromise;
+    expect([drainResolved, maxActive, active]).toEqual([true, 1, 0]);
+    expect(events).toEqual(kinds.flatMap((_, index) => ["start:" + index, "end:" + index]));
+    const expected = kinds.map((kind, index) =>
+      kind === "ok" || kind === "okAsync"
+        ? { status: "fulfilled", value: index }
+        : { status: "rejected", isError: true, message: (kind === "throwSync" ? "throw:" : "reject:") + index },
+    );
+    const actual = settled.map((result) =>
+      result.status === "fulfilled"
+        ? { status: "fulfilled", value: result.value }
+        : { status: "rejected", isError: result.reason instanceof Error, message: (result.reason as Error)?.message },
+    );
+    expect(actual).toEqual(expected);
+    expect(await queue.enqueue(() => Promise.resolve("after-drain"))).toBe("after-drain");
+    const fresh = createSettingsMutationQueue();
+    await fresh.drain();
+    expect(await fresh.enqueue(() => Promise.resolve("fresh"))).toBe("fresh");
+  }),
+);
