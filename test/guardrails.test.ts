@@ -8132,6 +8132,110 @@ describe("subagent batch suppression deduplication", () => {
       await bridge.disposeAll({ allowHandover: false });
     }
   });
+
+  test("ignores system-update blocks when suppressing reload-cancelled notices and batching completed background results", async () => {
+    const sentPrompts: any[][] = [];
+    const ownedChildren = new Set<string>(["ses_reload_1", "ses_reload_2", "ses_completed_1", "ses_child_active"]);
+    const activeChildren = new Set<string>();
+    const suppressCancelled = new Set<string>(["ses_reload_1", "ses_reload_2"]);
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
+        [...activeChildren].some((id) => !exclude.includes(id)),
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      revokeSession: async () => {},
+    };
+
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_system_update" } },
+        storage: createReloadTestStorage(),
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      },
+    );
+    try {
+      const fakeProc: any = {
+        alive: true,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-system-update-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-system-update-1", sessionState: "live" as const };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
+
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sysUpdate = "<system-update>Code Mode catalog updated.</system-update>";
+      const bgCancelled1 = '<background-result kind="subagent" sessionID="ses_reload_1" state="cancelled">Subagent cancelled</background-result>';
+      const userParts = (parts: string[]) => ({
+        role: "user",
+        content: parts.map((text) => ({ type: "text", text })),
+      });
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+
+      // 1a. Reload-cancelled notice with system-update in a separate text part suppresses the turn.
+      const r1a = await drainStream((await model.doStream({
+        prompt: [userParts([bgCancelled1, sysUpdate])],
+        headers: headersFor("ses_parent_su_separate"),
+      } as any)).stream);
+      expect(r1a.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+
+      // 1b. Reload-cancelled notice with system-update inline in the same text part suppresses the turn.
+      const r1b = await drainStream((await model.doStream({
+        prompt: [userParts([`${bgCancelled1}\n${sysUpdate}`])],
+        headers: headersFor("ses_parent_su_inline"),
+      } as any)).stream);
+      expect(r1b.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+
+      // 2. Reload-cancelled notice with system-update and actual user text runs and strips only the cancelled result.
+      const bgCancelled2 = '<background-result kind="subagent" sessionID="ses_reload_2" state="cancelled">Subagent cancelled</background-result>';
+      const r2 = await drainStream((await model.doStream({
+        prompt: [userParts([bgCancelled2, sysUpdate, "Please continue with the task."])],
+        headers: headersFor("ses_parent_su_usertext"),
+      } as any)).stream);
+      expect(r2.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const sentText2 = sentPrompts[0]
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+      expect(sentText2).not.toContain("Subagent cancelled");
+      expect(sentText2).not.toContain("ses_reload_2");
+      expect(sentText2).toContain(sysUpdate);
+      expect(sentText2).toContain("Please continue with the task.");
+
+      // 3. Completed background result with system-update waits while another subagent is active.
+      sentPrompts.length = 0;
+      activeChildren.add("ses_child_active");
+      const bgCompleted = '<background-result kind="subagent" sessionID="ses_completed_1" state="completed">Result completed</background-result>';
+      const r3 = await drainStream((await model.doStream({
+        prompt: [userParts([bgCompleted, sysUpdate])],
+        headers: headersFor("ses_parent_su_completed"),
+      } as any)).stream);
+      expect(r3.rawFinish).toBe("subagent_batch_waiting");
+      expect(sentPrompts.length).toBe(0);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

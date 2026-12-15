@@ -469,6 +469,8 @@ function parseBgAttrs(attrText: string): { kind?: string; sessionID?: string; st
 
 const msgText = (msg: any) => typeof msg?.content === "string" ? msg.content.trim()
   : Array.isArray(msg?.content) ? msg.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n").trim() : "";
+const SYSTEM_UPDATE_BLOCK_RE = /<system-update\b[^>]*>[\s\S]*?<\/system-update>/gi;
+const stripSystemUpdateBlocks = (text: string) => text.replace(SYSTEM_UPDATE_BLOCK_RE, "").trim();
 
 function matchesPendingCommandPrompt(prompt: readonly any[], commandText: string): boolean {
   const trailing = extractTrailingUserMessages(prompt);
@@ -495,7 +497,7 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]) {
       if (a.state !== "completed") hasNonCompleted = true;
       return "";
     });
-    if (rem.trim()) hasOther = true;
+    if (stripSystemUpdateBlocks(rem)) hasOther = true;
   };
   for (const m of trailing) {
     if (typeof m?.content === "string") scan(m.content);
@@ -527,7 +529,7 @@ function filterSettledBackgroundPrompt(prompt: readonly any[], broker?: Subagent
   let hasRemaining = false;
   const filtered = prompt.map((msg) => {
     if (!trailingSet.has(msg)) return msg;
-    if (!Array.isArray(msg?.content)) { if (typeof msg?.content === "string" && msg.content.trim()) hasRemaining = true; return msg; }
+    if (!Array.isArray(msg?.content)) { if (typeof msg?.content === "string" && stripSystemUpdateBlocks(msg.content)) hasRemaining = true; return msg; }
     const nextContent: any[] = [];
     for (const part of msg.content) {
       if (part?.type === "text" && typeof part.text === "string") {
@@ -536,7 +538,7 @@ function filterSettledBackgroundPrompt(prompt: readonly any[], broker?: Subagent
           const a = parseBgAttrs(attrText ?? "");
           return a.kind === "subagent" && a.sessionID && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID))) ? "" : full;
         }).trim();
-        if (cleaned) { hasRemaining = true; nextContent.push({ ...part, text: cleaned }); }
+        if (cleaned) { if (stripSystemUpdateBlocks(cleaned)) hasRemaining = true; nextContent.push({ ...part, text: cleaned }); }
       } else if (part) { hasRemaining = true; nextContent.push(part); }
     }
     return { ...msg, content: nextContent };
