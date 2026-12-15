@@ -1131,3 +1131,290 @@ propTest(
       },
     ]),
 );
+
+// ---------------------------------------------------------------------------
+// Tear Property-Based Tests — Worktree Instruction Block, Error Extraction & Path Validation
+// ---------------------------------------------------------------------------
+
+const errorLeafStyleGen = gen.constantFrom(
+  "worktreeData",
+  "dataBoolean",
+  "flatTag",
+  "flatBoolean",
+  "errorMessage",
+);
+const errorLeafTextGen = gen.constantFrom(
+  { text: "Worktree has uncommitted changes", dirty: true },
+  { text: "working tree contains modified files", dirty: true },
+  { text: "untracked files present", dirty: true },
+  { text: "worktree is dirty", dirty: true },
+  { text: "git worktree prune failed", dirty: false },
+  { text: "permission denied by repository", dirty: false },
+  { text: "fatal: cannot remove worktree", dirty: false },
+);
+const errorWrapperFieldGen = gen.constantFrom("cause", "error", "failure", "reason", "reasons");
+const errorForceFlagGen = gen.oneOf(gen.constant(undefined), gen.constant(true), gen.constant(false));
+
+async function callRemoveWithThrownError(makeError: () => unknown, force = false) {
+  const base = path.join(os.tmpdir(), `agy-worktree-pbt-${process.pid}`);
+  const cwd = path.join(base, "cwd");
+  const target = path.join(base, "recorded-wt");
+  const host = new WorktreeBridgeHost(
+    {
+      projectID: "proj_pbt",
+      worktree: {
+        list: async () => [{ directory: target }],
+        remove: async () => {
+          throw makeError();
+        },
+      },
+      permission: { assert: async () => {} },
+    },
+    () => undefined,
+  );
+  const cap = { sessionID: "ses_pbt", cwd, token: "pbt-token", tokenHash: Buffer.alloc(0) };
+  (host as any).server.capabilities.set(cap.sessionID, cap);
+  try {
+    const result = await (host as any).callRemove(cap, { directory: target, force });
+    return { threw: false as const, isError: result.isError === true, text: result.content[0].text as string };
+  } catch (error) {
+    return { threw: true as const, message: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await host.dispose();
+  }
+}
+
+propTest(
+  "extractWorktreeError via WorktreeBridgeHost traverses nested reason links, cycles, and forceRequired regex classification",
+  property(
+    gen.record({
+      fields: gen.array(errorWrapperFieldGen, { minLength: 1, maxLength: 3 }),
+      style: errorLeafStyleGen,
+      leaf: errorLeafTextGen,
+      forceFlag: errorForceFlagGen,
+      cycle: gen.bool(),
+      force: gen.bool(),
+    }),
+    async ({ fields, style, leaf, forceFlag, cycle, force }) => {
+      const pathFields = cycle ? fields.map((field) => (field === "cause" ? "error" : field)) : fields;
+      let leafNode: unknown;
+      if (style === "worktreeData") {
+        leafNode = {
+          _tag: "WorktreeError",
+          name: "WorktreeError",
+          data: { message: leaf.text, ...(forceFlag === undefined ? {} : { forceRequired: forceFlag }) },
+        };
+      } else if (style === "dataBoolean") {
+        leafNode = { data: { message: leaf.text, forceRequired: forceFlag === true } };
+      } else if (style === "flatTag") {
+        leafNode =
+          forceFlag === undefined
+            ? { _tag: "WorktreeError", message: leaf.text }
+            : { _tag: "RemoveError", message: leaf.text, forceRequired: forceFlag };
+      } else if (style === "flatBoolean") {
+        leafNode = { message: leaf.text, forceRequired: forceFlag === true };
+      } else {
+        const error = new Error(leaf.text);
+        if (forceFlag !== undefined) (error as any).forceRequired = forceFlag;
+        leafNode = error;
+      }
+      let current: unknown = leafNode;
+      for (let i = pathFields.length - 1; i >= 0; i -= 1) {
+        const field = pathFields[i]!;
+        current = field === "reasons" ? { reasons: [current] } : { [field]: current };
+      }
+      if (cycle) (current as Record<string, unknown>).cause = current;
+      const expectedForceRequired = leaf.dirty || forceFlag === true;
+      const outcome = await callRemoveWithThrownError(() => current, force);
+      expect(outcome.threw).toBe(false);
+      if (outcome.threw) return;
+      expect(outcome.isError).toBe(true);
+      if (expectedForceRequired || style !== "errorMessage") {
+        expect(outcome.text).toContain(leaf.text);
+      }
+      if (!force && expectedForceRequired) {
+        expect(outcome.text).toContain("forceRequired: true");
+        expect(outcome.text).toContain("force: true");
+      } else {
+        expect(outcome.text).not.toContain("forceRequired: true");
+      }
+    },
+  ).example([
+    {
+      fields: ["cause", "reasons"],
+      style: "worktreeData",
+      leaf: { text: "Worktree has uncommitted changes", dirty: true },
+      forceFlag: true,
+      cycle: false,
+      force: false,
+    },
+  ]),
+);
+
+const throwingGetterFieldGen = gen.constantFrom(
+  "data",
+  "_tag",
+  "name",
+  "message",
+  "forceRequired",
+  "cause",
+  "error",
+  "failure",
+  "reason",
+  "reasons",
+  "symbol",
+);
+
+propTest(
+  "extractWorktreeError via WorktreeBridgeHost never reports success for errors with throwing getters",
+  property(
+    gen.record({
+      field: throwingGetterFieldGen,
+    }),
+    async ({ field }) => {
+      const error = new Error("outer message");
+      const explode = () => {
+        throw new Error("getter exploded");
+      };
+      if (field === "symbol") {
+        const sym = Symbol("throwing");
+        Object.defineProperty(error, sym, { get: explode, configurable: true });
+      } else {
+        Object.defineProperty(error, field, { get: explode, configurable: true });
+      }
+      const outcome = await callRemoveWithThrownError(() => error, false);
+      expect(outcome.threw || outcome.isError).toBe(true);
+      if (outcome.threw) {
+        expect(outcome.message).toContain("getter exploded");
+      }
+    },
+  ).example([{ field: "cause" }]),
+);
+
+propTest(
+  "extractWorktreeError via WorktreeBridgeHost ignores unvisited throwing getters when forceRequired data is present",
+  property(
+    gen.record({
+      field: gen.constantFrom("cause", "error", "failure", "reason", "reasons", "symbol"),
+    }),
+    async ({ field }) => {
+      const error: Record<string, unknown> = {
+        _tag: "WorktreeError",
+        name: "WorktreeError",
+        data: { message: "Worktree has uncommitted changes", forceRequired: true },
+      };
+      const explode = () => {
+        throw new Error("getter exploded");
+      };
+      if (field === "symbol") {
+        const sym = Symbol("throwing-unvisited");
+        Object.defineProperty(error, sym, { get: explode, configurable: true });
+      } else {
+        Object.defineProperty(error, field, { get: explode, configurable: true });
+      }
+      const outcome = await callRemoveWithThrownError(() => error, false);
+      expect(outcome.threw).toBe(false);
+      if (outcome.threw) return;
+      expect(outcome.isError).toBe(true);
+      expect(outcome.text).toContain("forceRequired: true");
+      expect(outcome.text).toContain("uncommitted changes");
+    },
+  ).example([{ field: "cause" }]),
+);
+
+function validatePathArgViaHost(raw: unknown, field: "directory" | "from", cwd: string) {
+  const host = new WorktreeBridgeHost({}, () => undefined);
+  return (host as any).validatePathArg(raw, field, cwd) as
+    | { readonly resolved: string; readonly canonical: string }
+    | { readonly content: readonly { readonly text: string }[]; readonly isError?: boolean };
+}
+
+const malformedPathGen = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(42),
+  gen.constant(true),
+  gen.constant(null),
+  gen.constant({}),
+  gen.constant([]),
+  gen.constantFrom("", "   ", "\t\n", "bad\u0000path", "bad\u0001path", "bad\u007fpath"),
+  gen.string({ minLength: 513, maxLength: 540 }),
+);
+
+propTest(
+  "validatePathArg rejects malformed path arguments without resolving them",
+  property(
+    gen.record({
+      raw: malformedPathGen,
+      field: gen.constantFrom("directory", "from"),
+    }),
+    ({ raw, field }) => {
+      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
+      const result = validatePathArgViaHost(raw, field, cwd);
+      expect("content" in result).toBe(true);
+      if (!("content" in result)) return;
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain(`"${field}"`);
+    },
+  ).example([{ raw: "bad\u0001path", field: "directory" }]),
+);
+
+const sensitivePathGen = gen.constantFrom(
+  ".env",
+  ".env.local",
+  ".ssh/config",
+  "id_rsa",
+  "id_ed25519.pub",
+  ".aws/credentials",
+  "secrets/api.txt",
+  "credentials.json",
+  "nested/.git/config",
+  "keys/server.pem",
+  "nested/deep/.npmrc",
+  "token.json",
+);
+
+propTest(
+  "validatePathArg refuses sensitive paths after resolving relative and nested segments",
+  property(
+    gen.record({
+      raw: sensitivePathGen,
+      field: gen.constantFrom("directory", "from"),
+    }),
+    ({ raw, field }) => {
+      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
+      const result = validatePathArgViaHost(raw, field, cwd);
+      expect("content" in result).toBe(true);
+      if (!("content" in result)) return;
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain(`Refused sensitive path "${field}"`);
+    },
+  ).example([{ raw: ".env", field: "from" }]),
+);
+
+propTest(
+  "validatePathArg resolves safe relative, absolute, tilde, and parent paths inside the workspace",
+  property(
+    gen.record({
+      form: gen.constantFrom("relative", "absolute", "tilde", "parent"),
+      name: gen.constantFrom("alpha", "beta-dir", "nested/dir", "work-tree", "a.b"),
+      field: gen.constantFrom("directory", "from"),
+    }),
+    ({ form, name, field }) => {
+      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
+      const raw =
+        form === "relative"
+          ? name
+          : form === "absolute"
+            ? path.join(cwd, "abs", name)
+            : form === "tilde"
+              ? `~/${name}`
+              : path.join("..", name);
+      const expected = form === "tilde" ? path.join(os.homedir(), name) : path.resolve(cwd, raw);
+      const result = validatePathArgViaHost(raw, field, cwd);
+      expect("content" in result).toBe(false);
+      if ("content" in result) return;
+      expect(result.resolved).toBe(expected);
+      expect(normalizePathKey(result.canonical)).toBe(normalizePathKey(canonicalizePath(expected)));
+    },
+  ).example([{ form: "relative", name: "nested/dir", field: "directory" }]),
+);

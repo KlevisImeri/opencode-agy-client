@@ -974,3 +974,208 @@ propTest(
     },
   ]),
 );
+
+// ---------------------------------------------------------------------------
+// Tear Property-Based Tests — Skill Instruction Budget, Companion Paths & UTF-8 Bounds
+// ---------------------------------------------------------------------------
+
+propTest(
+  "buildOpenCodeSkillsInstructionBlock deduplicates native skill roots and mirrors identical skills once",
+  property(
+    gen.record({
+      matchWorkspace: gen.bool(),
+      matchHome: gen.bool(),
+      useMcp: gen.bool(),
+    }),
+    async ({ matchWorkspace, matchHome, useMcp }) => {
+      await withTempDir("agy-skill-native-pbt-", async (root) => {
+        const cwd = path.join(root, "ws");
+        const homeDir = path.join(root, "home");
+        const workspaceNative = path.join(cwd, ".gemini", "skills", "shared-skill", "SKILL.md");
+        const homeNative = path.join(homeDir, ".gemini", "skills", "shared-skill", "SKILL.md");
+        const opencodePath = path.join(cwd, ".opencode", "skills", "shared-skill", "SKILL.md");
+        for (const [file, body] of [
+          [workspaceNative, "Workspace native body\n"],
+          [homeNative, "Home native body\n"],
+        ] as const) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, body, "utf8");
+        }
+        const opencodeBody = matchWorkspace
+          ? "Workspace native body\n"
+          : matchHome
+            ? "Home native body\n"
+            : "OpenCode override body\n";
+        fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
+        fs.writeFileSync(opencodePath, opencodeBody, "utf8");
+
+        const block = buildOpenCodeSkillsInstructionBlock(
+          [{ id: "shared-skill", description: "Dedupe desc", path: opencodePath }],
+          cwd,
+          { useMcp, homeDir },
+        );
+        if (matchWorkspace) {
+          if (useMcp) {
+            expect(block).toBeDefined();
+            expect(block!).toContain('Mirrored OpenCode skills (load via opencode-skill "load" tool): shared-skill');
+            expect(block!.split("\n").filter((line) => line.startsWith("- "))).toEqual([]);
+            expect(block!.split("shared-skill").length - 1).toBe(1);
+          } else {
+            expect(block).toBeUndefined();
+          }
+          return;
+        }
+        expect(block).toBeDefined();
+        const detailLines = block!.split("\n").filter((line) => line.startsWith("- "));
+        const expectedLine = useMcp
+          ? "- shared-skill (overrides native): Dedupe desc"
+          : `- shared-skill (overrides native): Dedupe desc (path: ${opencodePath})`;
+        expect(detailLines).toEqual([expectedLine]);
+        expect(block!).not.toContain("Mirrored OpenCode skills");
+      });
+    },
+  ).example([{ matchWorkspace: true, matchHome: true, useMcp: true }]),
+);
+
+const companionPathCaseGen = gen.oneOf(
+  gen.constant({ kind: "valid", file: "references/guide.md", expectedPath: "references/guide.md", marker: "GUIDE_PBT_MARKER" }),
+  gen.constant({
+    kind: "valid-nested",
+    file: "references/nested/deep.txt",
+    expectedPath: "references/nested/deep.txt",
+    marker: "DEEP_PBT_MARKER",
+  }),
+  gen.record({
+    kind: gen.constant("traversal"),
+    file: gen.constantFrom("../outside.txt", "../../outside.txt", "references/../../outside.txt", "references/../.env"),
+  }),
+  gen.record({
+    kind: gen.constant("backslash"),
+    file: gen.constantFrom("..\\outside.txt", "references\\..\\..\\outside.txt", "..\\.env"),
+  }),
+  gen.record({
+    kind: gen.constant("ads"),
+    file: gen.constantFrom("foo:bar", "references/guide.md:ads", ".env:ads"),
+  }),
+  gen.record({
+    kind: gen.constant("env"),
+    file: gen.constantFrom(".env", ".env.local", "references/../.env"),
+  }),
+  gen.record({
+    kind: gen.constant("sensitive"),
+    file: gen.constantFrom(".ssh/config", "id_rsa", "nested/.git/config"),
+  }),
+  gen.record({
+    kind: gen.constant("malformed"),
+    file: gen.constantFrom("", "   ", "bad\u0000path", "../", "C:\\outside.txt"),
+  }),
+);
+
+propTest(
+  "readCompanionFile rejects traversal, backslash traversal, ADS, sensitive, and malformed paths without leaking files",
+  property(
+    gen.record({ pathCase: companionPathCaseGen }),
+    async ({ pathCase }) => {
+      await withTempDir("agy-skill-comp-pbt-", async (root) => {
+        const skillDir = path.join(root, "skills", "demo-skill");
+        const skillMd = path.join(skillDir, "SKILL.md");
+        fs.mkdirSync(path.join(skillDir, "references", "nested"), { recursive: true });
+        fs.mkdirSync(path.join(skillDir, ".ssh"), { recursive: true });
+        fs.writeFileSync(skillMd, "# Demo Skill\n", "utf8");
+        fs.writeFileSync(path.join(skillDir, "references", "guide.md"), "GUIDE_PBT_MARKER\n", "utf8");
+        fs.writeFileSync(path.join(skillDir, "references", "nested", "deep.txt"), "DEEP_PBT_MARKER\n", "utf8");
+        fs.writeFileSync(path.join(skillDir, ".env"), "ENV_PBT_SECRET\n", "utf8");
+        fs.writeFileSync(path.join(skillDir, ".ssh", "config"), "SSH_PBT_SECRET\n", "utf8");
+        fs.writeFileSync(path.join(root, "outside.txt"), "OUTSIDE_PBT_SECRET\n", "utf8");
+        const host = new SkillBridgeHost(() => [
+          { id: "demo-skill", description: "Demo skill", path: skillMd, content: "# Demo Skill\n" },
+        ]);
+        try {
+          const server = await host.buildMcpServer("ses_pbt", root);
+          expect(server).toBeDefined();
+          const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+          const res = await callMcpRpc(server!.url, token, "tools/call", {
+            name: "load",
+            arguments: { id: "demo-skill", file: (pathCase as { file: string }).file },
+          });
+          expect(res.status).toBe(200);
+          expect(res.body.result).toBeDefined();
+          const result = res.body.result as { content: Array<{ text: string }>; isError?: boolean };
+          const text = result.content[0]!.text;
+          const expectedPath = (pathCase as { expectedPath?: string }).expectedPath;
+          if (expectedPath) {
+            expect(result.isError).toBeUndefined();
+            expect(text).toContain(`<skill_file skill="demo-skill" path="${expectedPath}">`);
+            expect(text).toContain((pathCase as { marker: string }).marker);
+          } else {
+            expect(result.isError).toBe(true);
+            for (const marker of [
+              "OUTSIDE_PBT_SECRET",
+              "ENV_PBT_SECRET",
+              "SSH_PBT_SECRET",
+              "GUIDE_PBT_MARKER",
+              "DEEP_PBT_MARKER",
+            ]) {
+              expect(text).not.toContain(marker);
+            }
+            expect(text).not.toContain("<skill_file");
+          }
+        } finally {
+          await host.dispose();
+        }
+      });
+    },
+  ).example([
+    {
+      pathCase: { kind: "backslash", file: "..\\outside.txt" },
+    },
+  ]),
+);
+
+const utf8ContentGen = gen.record({
+  char: gen.constantFrom("a", "é", "中", "😀"),
+  targetBytes: gen.constantFrom(0, 128, 65536, 262140, 262143, 262144, 262145, 270000),
+});
+
+propTest(
+  "capUtf8Output bounds loaded skill content in UTF-8 bytes and marks truncation",
+  property(
+    utf8ContentGen,
+    async ({ char, targetBytes }) => {
+      await withTempDir("agy-skill-utf8-pbt-", async (root) => {
+        const charBytes = Buffer.byteLength(char, "utf8");
+        const repeat = targetBytes === 0 ? 0 : Math.ceil(targetBytes / charBytes);
+        const source = targetBytes === 0 ? "" : `${char.repeat(repeat)}UTF8_TAIL_MARKER`;
+        const sourceBytes = Buffer.byteLength(source, "utf8");
+        const host = new SkillBridgeHost(() => [{ id: "big-skill", description: "Big skill", content: source }]);
+        try {
+          const server = await host.buildMcpServer("ses_pbt", root);
+          expect(server).toBeDefined();
+          const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+          const res = await callMcpRpc(server!.url, token, "tools/call", {
+            name: "load",
+            arguments: { id: "big-skill" },
+          });
+          expect(res.status).toBe(200);
+          expect(res.body.result.isError).toBeUndefined();
+          const text: string = res.body.result.content[0].text;
+          const prefix = '<skill_content id="big-skill">\n\n';
+          const suffix = "\n</skill_content>";
+          expect(text.startsWith(prefix)).toBe(true);
+          expect(text.endsWith(suffix)).toBe(true);
+          const body = text.slice(prefix.length, text.length - suffix.length);
+          expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(262144);
+          if (sourceBytes <= 262144) {
+            expect(body).toBe(source);
+            expect(body).not.toContain("\n... [truncated]");
+          } else {
+            expect(body.endsWith("\n... [truncated]")).toBe(true);
+            expect(body).not.toContain("UTF8_TAIL_MARKER");
+          }
+        } finally {
+          await host.dispose();
+        }
+      });
+    },
+  ).example([{ char: "中", targetBytes: 262145 }]),
+);
