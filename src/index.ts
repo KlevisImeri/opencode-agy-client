@@ -62,7 +62,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], gen: string, o
       id: m.id, modelID: m.id, providerID: ACP_PROVIDER_ID, type: "chat", name: m.name, package: "aisdk:agy-client",
       family: inferFamily(m, pricingRef?.family?.trim() || refRef?.family),
       settings: { opencodeAgyClientBridgeGeneration: gen, cache: { warming: false } },
-      capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
+      capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] },
       variants: m.variants.map((v) => (v.thoughtLevel?.trim() ? { id: v.id, settings: { effort: v.thoughtLevel.trim() } } : { id: v.id })),
       time: { released: validRel(pricingRef) ?? validRel(refRef) ?? 0 },
       cost: Array.isArray(pricingRef?.cost) ? pricingRef.cost : [],
@@ -323,7 +323,7 @@ export default Plugin.define({
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       try {
         const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}), signal: options?.signal });
-        const text = formatAgyQuotaBuckets(snap.buckets);
+        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
         const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
+import { FALLBACK_MODELS, resolveAcpModelTarget } from "../src/acp-client.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
@@ -89,6 +90,8 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       agentVersion: "1.6.0",
       supportsEmbeddedContext: () => true,
       supportsImage: () => true,
+      supportsAudio: () => false,
+      supportsSystemPromptAppend: () => false,
       supportsResumeSession: () => true,
       supportsForkSession: () => true,
       supportsCloseSession: () => true,
@@ -646,6 +649,8 @@ function createLifecycleHarness(directory: string) {
       agentVersion: undefined,
       supportsEmbeddedContext: () => true,
       supportsImage: () => true,
+      supportsAudio: () => false,
+      supportsSystemPromptAppend: () => false,
       supportsResumeSession: () => true,
       supportsForkSession: () => true,
       supportsCloseSession: () => true,
@@ -822,6 +827,348 @@ async function runLifecycleTurn(bridge: AgySessionBridge, sessionID: string, tex
   }
   return { rawFinish, parts };
 }
+
+interface Ag151HarnessOptions {
+  readonly supportsSystemPromptAppend?: boolean;
+  readonly newSessionExtra?: Record<string, unknown>;
+  readonly builtins?: boolean;
+}
+
+function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}) {
+  const storage = createStorage();
+  const newSessionCalls: any[][] = [];
+  const resumeSessionCalls: any[][] = [];
+  const forkSessionCalls: any[][] = [];
+  const setConfigOptionCalls: Array<{ readonly sessionId: string; readonly configId: string; readonly value: string }> = [];
+  const mcpServerSnapshots: ReadonlyArray<any>[] = [];
+  const promptCalls: PromptCall[] = [];
+  let nextSessionNum = 0;
+
+  const createProc = (procOptions: any): any => {
+    mcpServerSnapshots.push(procOptions?.mcpServers ?? []);
+    const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
+    const proc: any = {
+      isClosed: false,
+      agentVersion: "1.5.31",
+      supportsEmbeddedContext: () => true,
+      supportsImage: () => true,
+      supportsAudio: () => true,
+      supportsSystemPromptAppend: () => options.supportsSystemPromptAppend === true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      supportsCloseSession: () => true,
+      initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+      authenticateIfConfigured: async () => false,
+      withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+      newSession: async (...args: any[]) => {
+        newSessionCalls.push(args);
+        return {
+          sessionId: `acp-${++nextSessionNum}`,
+          models: { currentModelId: "gemini-4-neon" },
+          configOptions: [{ id: "model", currentValue: "gemini-4-neon", options: [] }],
+          ...(options.newSessionExtra ?? {}),
+        };
+      },
+      resumeSession: async (...args: any[]) => {
+        resumeSessionCalls.push(args);
+        return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } };
+      },
+      forkSession: async (...args: any[]) => {
+        forkSessionCalls.push(args);
+        return { sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } };
+      },
+      setConfigOption: async (sessionId: string, configId: string, value: string) => {
+        setConfigOptionCalls.push({ sessionId, configId, value });
+        return { configOptions: [] };
+      },
+      setModel: async () => ({}),
+      prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+        promptCalls.push({ sessionId, blocks });
+        handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
+        return { stopReason: "end_turn" };
+      },
+      notifyCancel: () => {},
+      closeSession: async () => {},
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      setMcpServers: () => {},
+      dispose: async () => {
+        if (proc.isClosed) return;
+        proc.isClosed = true;
+        handlers.onExit?.(0, null, "");
+      },
+    };
+    return proc;
+  };
+
+  const subagentBroker = {
+    isEnabled: () => true,
+    hasActiveRuns: () => false,
+    buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/subagent", headers: [] }),
+    revokeSession: async () => {},
+  };
+  const bridge = new AgySessionBridge(
+    {
+      location: { directory, project: { id: "proj_151" } },
+      storage,
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: {
+        get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
+        context: async () => [],
+      },
+      skill: { list: async () => ({ location: { directory }, data: [] }) },
+    } as any,
+    directory,
+    {
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      disableHandover: true,
+      createProc,
+      ...(options.builtins
+        ? {
+            subagentBroker,
+            getOpenCodeMcpServers: () => [["forwarded", { type: "remote", url: "https://mcp.example.com/rpc" }]] as ReadonlyArray<readonly [string, any]>,
+            mcpForward: { enabled: true, allow: ["forwarded"] },
+          }
+        : {}),
+    } as any,
+  );
+  if (options.builtins) {
+    (bridge as any).codeModeEnabled = true;
+    (bridge as any).codeModeHost = {
+      buildMcpServer: async () => ({ type: "http", name: "code", url: "http://127.0.0.1:1/code", headers: [] }),
+      revokeSession: async () => {},
+      getProxiedMcpNames: () => [],
+      getOpenCodeToolNames: () => ["models"],
+      dispose: async () => {},
+    };
+    (bridge as any).skillsEnabled = true;
+    (bridge as any).skillBridgeHost = {
+      isEnabled: true,
+      buildMcpServer: async () => ({ type: "http", name: "opencode-skill", url: "http://127.0.0.1:1/skill", headers: [] }),
+      revokeSession: async () => {},
+      dispose: async () => {},
+    };
+    (bridge as any).worktreesEnabled = true;
+    (bridge as any).worktreeBridgeHost = {
+      buildMcpServer: async () => ({ type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/worktree", headers: [] }),
+      revokeSession: async () => {},
+      getAvailableToolNames: () => ["worktree_list"],
+      dispose: async () => {},
+    };
+  }
+  return { bridge, storage, newSessionCalls, resumeSessionCalls, forkSessionCalls, setConfigOptionCalls, mcpServerSnapshots, promptCalls };
+}
+
+describe("agy 1.5.31 compatibility", () => {
+  test("resolveAcpModelTarget omits default thoughtLevel while keeping explicit variants", () => {
+    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", undefined)).toEqual({
+      baseModelId: "gemini-4-neon",
+      acpModelId: "gemini-4-neon-high",
+      thoughtLevel: undefined,
+    });
+    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", "default").thoughtLevel).toBeUndefined();
+    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", "low")).toEqual({
+      baseModelId: "gemini-4-neon",
+      acpModelId: "gemini-4-neon-low",
+      thoughtLevel: "low",
+    });
+  });
+
+  test("default variant omits thought_level on set_config_option while explicit variants still send it", async () => {
+    await withTempDir("agy-151-model-effort-", async (directory) => {
+      const harness = createAg151Harness(directory);
+      const sessionID = "ses_151_model_effort";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        let promptHistory: any[] = [];
+        const runTurn = async (variant?: string) => {
+          const prompt = [...promptHistory, ...userPrompt];
+          promptHistory = [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }];
+          const { stream } = await model.doStream({
+            prompt,
+            headers: { ...primaryHeaders(sessionID, "build"), ...(variant ? { "x-opencode-variant": variant } : {}) },
+          } as any);
+          await drainStream(stream);
+        };
+        await runTurn();
+        expect(harness.setConfigOptionCalls).toEqual([
+          { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
+        ]);
+
+        harness.setConfigOptionCalls.length = 0;
+        await runTurn("high");
+        expect(harness.setConfigOptionCalls).toEqual([
+          { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
+          { sessionId: "acp-1", configId: "thought_level", value: "high" },
+        ]);
+
+        harness.setConfigOptionCalls.length = 0;
+        await runTurn();
+        expect(harness.setConfigOptionCalls).toEqual([
+          { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
+        ]);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("systemPrompt.append is sent on session/new and session/resume, skips duplicate user-turn injection, and survives compact", async () => {
+    await withTempDir("agy-151-system-prompt-append-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_151_append";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const runTurn = async () => {
+          const { stream } = await model.doStream({
+            prompt: userPrompt,
+            headers: primaryHeaders(sessionID, "build"),
+            providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } },
+          } as any);
+          await drainStream(stream);
+        };
+        await runTurn();
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const meta = harness.newSessionCalls[0][1];
+        expect(meta?.antigravity?.systemPrompt?.append).toContain("[OpenCode session instructions]");
+        expect(meta.antigravity.systemPrompt.append).toContain("APPENDED INSTRUCTIONS");
+        expect(meta.antigravity.eagerMcpServers).toBeUndefined();
+        const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstPrompt).not.toContain("[OpenCode session instructions]");
+        expect(firstPrompt).not.toContain("APPENDED INSTRUCTIONS");
+
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const hashBefore = s.injectedOpenCodeInstructionsHash;
+        expect(hashBefore).toBeTruthy();
+        expect(s.systemPromptAppendedHash).toBe(hashBefore);
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(hashBefore);
+
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(hashBefore);
+        expect(s.systemPromptAppendedHash).toBe(hashBefore);
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(hashBefore);
+        expect(harness.storage.data.has(`opencode-agy-client:history:${sessionID}`)).toBe(false);
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResumeTurn = harness.promptCalls.length;
+        await runTurn();
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append).toContain("APPENDED INSTRUCTIONS");
+        expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/new systemPrompt.append includes the worktree instruction block without a first-prompt duplicate", async () => {
+    await withTempDir("agy-151-system-prompt-append-worktree-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const sessionID = "ses_151_append_worktree";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } },
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[OpenCode session instructions]");
+        expect(append).toContain("[OpenCode worktrees]");
+        expect(append).toContain("APPENDED INSTRUCTIONS");
+        const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstPrompt).not.toContain("[OpenCode session instructions]");
+        expect(firstPrompt).not.toContain("[OpenCode worktrees]");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.worktreeBridgeAttached).toBe(true);
+        expect(s.injectedOpenCodeInstructionsHash).toBeTruthy();
+        expect(s.systemPromptAppendedHash).toBe(s.injectedOpenCodeInstructionsHash);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("systemPrompt.append falls back to user-turn injection when not advertised", async () => {
+    await withTempDir("agy-151-system-prompt-fallback-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false });
+      const sessionID = "ses_151_fallback";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "FALLBACK INSTRUCTIONS" } },
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls[0][1]).toBeUndefined();
+        const text = promptText(harness.promptCalls);
+        expect(text).toContain("[OpenCode session instructions]");
+        expect(text).toContain("FALLBACK INSTRUCTIONS");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedHash).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBeTruthy();
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("eagerMcpServers includes only built-in plugin servers and excludes forwarded MCP servers", async () => {
+    await withTempDir("agy-151-eager-mcp-", async (directory) => {
+      const harness = createAg151Harness(directory, { builtins: true });
+      const sessionID = "ses_151_eager";
+      try {
+        const built = await (harness.bridge as any).buildMcpServers("ses_151_eager_probe", directory, true, "build", true);
+        expect(built.eagerServerNames).toEqual(["code", "opencode-skill", "opencode-worktree", "opencode-subagent"]);
+        expect(built.servers.map((server: any) => server.name)).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+          "forwarded",
+        ]);
+
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        harness.bridge.setSessionSkills(sessionID, [{ id: "skill-a", description: "A" }]);
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls[0][1]?.antigravity?.eagerMcpServers).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+        ]);
+        expect(harness.mcpServerSnapshots[0].map((server: any) => server.name)).toContain("forwarded");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("stores session/new account tier in status and clears it when auth identity changes", async () => {
+    await withTempDir("agy-151-tier-", async (directory) => {
+      const harness = createAg151Harness(directory, { newSessionExtra: { _meta: { antigravity: { tier: { name: " Pro " } } } } });
+      const sessionID = "ses_151_tier";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
+        await drainStream(stream);
+        expect(harness.bridge.getStatusSnapshot(sessionID).auth.tier).toBe("Pro");
+        await harness.bridge.updateRuntimeConfig({ authMethod: "oauth-personal" });
+        expect(harness.bridge.getStatusSnapshot(sessionID).auth.tier).toBeUndefined();
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
 
 describe("isolated bridge lifecycle scenarios", () => {
   test("compactSession clears state, skips active and blocked turns, and settles during dispose race", async () => {

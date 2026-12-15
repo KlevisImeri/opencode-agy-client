@@ -14,7 +14,10 @@ export class AgyNotFoundError extends Error {
 
 export interface AgyBinaryDiagnostic { readonly path: string | null; readonly error: string | null; }
 export interface AgyQuotaBucket { readonly group: string; readonly window: string; readonly percentRemaining: number; readonly resetTimeIso?: string; }
-interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; }
+interface AgyQuotaTextRow { readonly group: string; readonly window: string; readonly remaining: string; readonly resetTimeIso?: string; }
+interface AgyQuotaInfoSection { readonly title: string; readonly body: string; }
+interface ParsedAgyUsage { readonly buckets: readonly AgyQuotaBucket[]; readonly textRows: readonly AgyQuotaTextRow[]; readonly info: readonly AgyQuotaInfoSection[]; readonly responseText?: string; }
+interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; readonly text?: string; }
 
 const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string | undefined =>
   win ? Object.entries(env).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1] : env[key];
@@ -265,24 +268,54 @@ function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
   return buckets;
 }
 
-function parseAgyUsageJson(rawJson: string): AgyQuotaBucket[] | undefined {
+function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
   let parsed: any;
   try { parsed = JSON.parse(rawJson); } catch { return undefined; }
   const groups = parsed?.command?.data?.groups;
   if (Array.isArray(groups) && groups.length > 0) {
-    const buckets: AgyQuotaBucket[] = [];
+    const buckets: AgyQuotaBucket[] = [], textRows: AgyQuotaTextRow[] = [], info: AgyQuotaInfoSection[] = [];
     for (const g of groups) {
       const groupName = typeof g?.name === "string" ? g.name.trim() : String(g?.name ?? "");
-      for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
-        if (typeof b?.remaining_fraction !== "number" || !Number.isFinite(b.remaining_fraction)) continue;
+      const groupBuckets = Array.isArray(g?.buckets) ? g.buckets : [];
+      for (const b of groupBuckets) {
         const win = typeof b?.name === "string" && b.name.trim() ? stripRemainingSuffix(b.name.trim()) : String(b?.window ?? "").trim();
         const resetTimeIso = typeof b?.reset_time === "string" ? parseResetTimeIso(b.reset_time) : undefined;
-        buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, b.remaining_fraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
+        if (typeof b?.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)) {
+          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, b.remaining_fraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
+        } else if (typeof b?.remaining_amount === "number" && Number.isFinite(b.remaining_amount)) {
+          textRows.push({ group: groupName, window: win, remaining: `${b.remaining_amount} remaining`, ...(resetTimeIso ? { resetTimeIso } : {}) });
+        } else {
+          textRows.push({ group: groupName, window: win, remaining: "Unavailable", ...(resetTimeIso ? { resetTimeIso } : {}) });
+        }
       }
+      const description = typeof g?.description === "string" ? g.description.trim() : "";
+      if (groupBuckets.length === 0 && description) info.push({ title: groupName, body: description });
     }
-    if (buckets.length > 0) return buckets;
+    if (buckets.length > 0 || textRows.length > 0 || info.length > 0) return { buckets, textRows, info };
   }
-  return typeof parsed?.response === "string" && parsed.response.trim() ? parseAgyUsageTsv(parsed.response) : undefined;
+  if (typeof parsed?.response === "string" && parsed.response.trim()) {
+    const response = parsed.response.trim(), tsvBuckets = parseAgyUsageTsv(parsed.response);
+    if (tsvBuckets.length > 0) return { buckets: tsvBuckets, textRows: [], info: [] };
+    return { buckets: [], textRows: [], info: [], responseText: response };
+  }
+  return undefined;
+}
+
+function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
+  const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+  const bodyParts: string[] = [];
+  const rows = [
+    ...parsed.buckets.map((b) => {
+      const pct = `${b.percentRemaining}%`;
+      return `| ${cell(b.group)} | ${cell(stripRemainingSuffix(b.window))} | ${cell(pct)} | ${cell(formatQuotaReset(b.resetTimeIso, pct, nowMs))} |`;
+    }),
+    ...parsed.textRows.map((r) => `| ${cell(r.group)} | ${cell(stripRemainingSuffix(r.window))} | ${cell(r.remaining)} | ${cell(formatQuotaReset(r.resetTimeIso, r.remaining, nowMs))} |`),
+  ];
+  if (rows.length > 0) bodyParts.push(["| Model Group | Window | Remaining | Resets |", "| --- | --- | --- | --- |", ...rows].join("\n"));
+  for (const section of parsed.info) bodyParts.push(section.title ? `### ${section.title}\n${section.body}` : section.body);
+  if (parsed.responseText) bodyParts.push(parsed.responseText);
+  if (bodyParts.length === 0) return "No Antigravity quota data available.";
+  return scrubSecrets(["## Antigravity Quota", ...bodyParts].join("\n\n"));
 }
 
 /** Formats structured quota buckets into a Markdown table. */
@@ -433,12 +466,16 @@ export async function fetchAgyQuotaStructured(options?: {
     waiters: 0,
     promise: (async (): Promise<AgyQuotaSnapshot> => {
       try {
-        let buckets: AgyQuotaBucket[];
+        let buckets: AgyQuotaBucket[], text: string | undefined;
+        const now = nowMs();
         if (tryJson) {
-          try { const out = await runUsage(["usage", "--json"]); buckets = parseAgyUsageJson(out) ?? parseAgyUsageTsv(out); }
-          catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
+          try {
+            const out = await runUsage(["usage", "--json"]), parsed = parseAgyUsageJson(out);
+            if (parsed) { buckets = [...parsed.buckets]; text = formatParsedAgyUsage(parsed, now); }
+            else buckets = parseAgyUsageTsv(out);
+          } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
         } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
-        const snapshot: AgyQuotaSnapshot = { buckets }, now = nowMs();
+        const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}) };
         agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
         agyQuotaFailureCache.delete(cacheKey);
         if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });

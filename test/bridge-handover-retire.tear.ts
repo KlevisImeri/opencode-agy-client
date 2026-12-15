@@ -107,6 +107,8 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       agentVersion: "1.6.0",
       supportsEmbeddedContext: () => true,
       supportsImage: () => true,
+      supportsAudio: () => false,
+      supportsSystemPromptAppend: () => false,
       supportsResumeSession: () => true,
       supportsForkSession: () => true,
       supportsCloseSession: () => true,

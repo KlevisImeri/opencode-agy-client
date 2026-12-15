@@ -137,6 +137,8 @@ function fakeCreateProc(app: CooldownApp) {
         supportsCloseSession: () => true,
         supportsEmbeddedContext: () => true,
         supportsImage: () => true,
+        supportsAudio: () => false,
+        supportsSystemPromptAppend: () => false,
         supportsResumeSession: () => true,
         supportsForkSession: () => true,
       };

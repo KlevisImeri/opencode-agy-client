@@ -1952,6 +1952,54 @@ propTest(
   }),
 );
 
+test("buildThinPromptBlocks supports inline audio, embedded audio/video resources, and oversized media placeholders", () => {
+  const audioData = "data:audio/mpeg;base64,QUJDRA==";
+  const videoData = "data:video/mp4;base64,RUZHSA==";
+  const audioPrompt = [
+    {
+      role: "user",
+      content: [{ type: "file", mediaType: "audio/mpeg", filename: "clip.mp3", data: audioData }],
+    },
+  ];
+
+  expect(buildThinPromptBlocks(audioPrompt, { audio: true })).toEqual([
+    { type: "audio", data: "QUJDRA==", mimeType: "audio/mpeg" },
+  ]);
+  expect(buildThinPromptBlocks(audioPrompt)).toEqual([
+    {
+      type: "resource",
+      resource: { uri: "file:///clip.mp3", mimeType: "audio/mpeg", blob: "QUJDRA==" },
+    },
+  ]);
+  expect(buildThinPromptBlocks(audioPrompt, { audio: true, embeddedContext: false })).toEqual([
+    { type: "audio", data: "QUJDRA==", mimeType: "audio/mpeg" },
+  ]);
+
+  const videoPrompt = [
+    {
+      role: "user",
+      content: [{ type: "file", mediaType: "video/mp4", filename: "movie.mp4", data: videoData }],
+    },
+  ];
+  expect(buildThinPromptBlocks(videoPrompt, { embeddedContext: true })).toEqual([
+    {
+      type: "resource",
+      resource: { uri: "file:///movie.mp4", mimeType: "video/mp4", blob: "RUZHSA==" },
+    },
+  ]);
+
+  const oversized = `data:audio/mpeg;base64,${"A".repeat(14_000_004)}`;
+  const oversizedPrompt = [
+    {
+      role: "user",
+      content: [{ type: "file", mediaType: "audio/mpeg", filename: "large.mp3", data: oversized }],
+    },
+  ];
+  expect(buildThinPromptBlocks(oversizedPrompt, { audio: true })).toEqual([
+    { type: "text", text: "[Attached file: large.mp3 (audio/mpeg)]" },
+  ]);
+});
+
 test("native localStatus assistant messages are excluded from non-ACP history and delta slicing", () => {
   const localNative = {
     role: "assistant",

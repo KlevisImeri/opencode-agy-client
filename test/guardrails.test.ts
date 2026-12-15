@@ -18,6 +18,7 @@ import {
   resolveValidatedProxiedMcpCwd,
 } from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
+import { FALLBACK_MODELS, resolveAcpModelTarget } from "../src/acp-client.js";
 import { fetchTool, htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern, requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import {
   extractQuestionAnswersFromForm,
@@ -1324,6 +1325,8 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
           agentVersion: "1.6.0",
           supportsEmbeddedContext: () => true,
           supportsImage: () => true,
+          supportsAudio: () => false,
+          supportsSystemPromptAppend: () => false,
           supportsResumeSession: () => true,
           supportsForkSession: () => true,
           supportsCloseSession: () => true,
@@ -1439,6 +1442,8 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
           agentVersion: "1.6.0",
           supportsEmbeddedContext: () => true,
           supportsImage: () => true,
+          supportsAudio: () => false,
+          supportsSystemPromptAppend: () => false,
           supportsResumeSession: () => true,
           supportsForkSession: () => true,
           supportsCloseSession: () => true,
@@ -1824,6 +1829,17 @@ describe("status formatting and diagnostics", () => {
     expect(plainVerbose).toContain("C:\\tools\\agy.exe");
     expect(plainVerbose).toContain("acp_1234567890abcdef123456");
     expect(plainVerbose).toContain("shell 1.2s (approved)");
+  });
+
+  test("formatStatusMarkdown and formatStatusPlain render the active account tier alongside auth", () => {
+    const tiered: AgyStatusSnapshot = { ...sampleSnapshot, auth: { ...sampleSnapshot.auth, tier: "Pro" } };
+    const md = formatStatusMarkdown(tiered);
+    expect(md).toContain("| Auth | `oauth-personal` · `Pro` (source: connection: Google login) |");
+    const plain = formatStatusPlain(tiered);
+    expect(plain).toContain("oauth-personal · Pro (connection: Google login)");
+
+    const untieredMd = formatStatusMarkdown(sampleSnapshot);
+    expect(untieredMd).toContain("| Auth | `oauth-personal` (source: connection: Google login) |");
   });
 
   test("formatStatusMarkdown and formatStatusPlain surface live and recent Code Mode telemetry", () => {
@@ -3413,6 +3429,8 @@ describe("quota error classification and bucket cooldown policy", () => {
             agentVersion: "1.6.0",
             supportsEmbeddedContext: () => true,
             supportsImage: () => true,
+            supportsAudio: () => false,
+            supportsSystemPromptAppend: () => false,
             supportsResumeSession: () => true,
             supportsForkSession: () => true,
             supportsCloseSession: () => true,
@@ -3657,6 +3675,8 @@ describe("history checkpoint interrupted state", () => {
         agentVersion: "1.6.0",
         supportsEmbeddedContext: () => true,
         supportsImage: () => true,
+        supportsAudio: () => false,
+        supportsSystemPromptAppend: () => false,
         supportsResumeSession: () => true,
         supportsForkSession: () => true,
         supportsCloseSession: () => true,
@@ -5487,6 +5507,8 @@ describe("typed APICallError emission for hard upstream failures", () => {
             agentVersion: "1.6.0",
             supportsEmbeddedContext: () => true,
             supportsImage: () => true,
+            supportsAudio: () => false,
+            supportsSystemPromptAppend: () => false,
             supportsResumeSession: () => true,
             supportsForkSession: () => true,
             supportsCloseSession: () => true,
@@ -9927,6 +9949,80 @@ describe("binary quota cache", () => {
     const snapshot = await fetchAgyQuotaStructured({ authMethod: "oauth-personal", agyVersion: "1.6.0", cacheTtlMs: 0, nowMs: () => 1_000, usageRunner });
     expect(calls).toEqual([["usage", "--json"], ["usage"]]);
     expect(snapshot.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 42, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
+  });
+
+  test("parses counted and unavailable buckets into text while leaving metered buckets unchanged", async () => {
+    const payload = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini",
+              buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.5, reset_time: "2026-12-12T05:00:00Z" }],
+            },
+            {
+              name: "Claude",
+              buckets: [
+                { name: "Weekly Remaining", remaining_amount: 5, reset_time: "2026-12-19T05:00:00Z" },
+                { name: "5 Hour Remaining" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const snapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "counted-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 1_000,
+      usageRunner: async () => payload,
+    });
+    expect(snapshot.buckets).toEqual([
+      { group: "Gemini", window: "5 Hour", percentRemaining: 50, resetTimeIso: "2026-12-12T05:00:00.000Z" },
+    ]);
+    expect(snapshot.text).toContain("## Antigravity Quota");
+    expect(snapshot.text).toContain("| Gemini | 5 Hour | 50% |");
+    expect(snapshot.text).toContain("| Claude | Weekly | 5 remaining |");
+    expect(snapshot.text).toContain("| Claude | 5 Hour | Unavailable |");
+  });
+
+  test("renders informational-only plans and non-TSV response text as a readable quota section", async () => {
+    const infoPayload = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
+          ],
+        },
+      },
+    });
+    const infoSnapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "info-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 2_000,
+      usageRunner: async () => infoPayload,
+    });
+    expect(infoSnapshot.buckets).toEqual([]);
+    expect(infoSnapshot.text).toContain("## Antigravity Quota");
+    expect(infoSnapshot.text).toContain("### Workspace");
+    expect(infoSnapshot.text).toContain("Workspace plan includes managed model access.");
+    expect(infoSnapshot.text).not.toContain("No Antigravity quota data available.");
+
+    const responseSnapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "response-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 3_000,
+      usageRunner: async () => JSON.stringify({ response: "Team plan: unlimited standard usage." }),
+    });
+    expect(responseSnapshot.buckets).toEqual([]);
+    expect(responseSnapshot.text).toContain("## Antigravity Quota");
+    expect(responseSnapshot.text).toContain("Team plan: unlimited standard usage.");
   });
 
   test("getLastSeenAgyQuota honors maxAgeMs and evicts stale entries", async () => {

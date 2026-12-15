@@ -12,7 +12,7 @@ export interface AgyStatusSnapshot {
   readonly agyBinaryPath?: string;
   readonly agyBinaryError?: string;
   readonly nativeCommandCount?: number;
-  readonly auth: { readonly method?: string; readonly source: BridgeAuthSource; readonly connectionLabel?: string; readonly warning?: string };
+  readonly auth: { readonly method?: string; readonly source: BridgeAuthSource; readonly connectionLabel?: string; readonly tier?: string; readonly warning?: string };
   readonly sessions: { readonly tracked: number; readonly liveProcesses: number; readonly activeTurns: number; readonly maxConcurrentTurns: number; readonly queuedTurns: number };
   readonly catalog: { readonly total: number; readonly deprecated: number };
   readonly cachedQuota?: { readonly buckets: readonly AgyQuotaBucket[]; readonly ageMs: number };
@@ -116,7 +116,7 @@ function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string
 
 function buildRuntimeRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   const authSource = `${snap.auth.source}${snap.auth.connectionLabel ? `: ${snap.auth.connectionLabel}` : ""}`;
-  const authMethod = snap.auth.method ?? "cached agy login", queued = snap.sessions.queuedTurns > 0 ? `, ${snap.sessions.queuedTurns} queued` : "";
+  const authMethod = snap.auth.method ?? "cached agy login", authTier = snap.auth.tier?.trim() || undefined, queued = snap.sessions.queuedTurns > 0 ? `, ${snap.sessions.queuedTurns} queued` : "";
   const models = plural(snap.catalog.total, "model") + (snap.catalog.deprecated > 0 ? ` (${snap.catalog.deprecated} deprecated)` : "");
   const quota = formatCachedQuotaSummary(snap.cachedQuota);
   const cli = snap.agyBinaryError ? `error (${snap.agyBinaryError})` : snap.agyVersion ? code(`v${snap.agyVersion}`, md) : snap.agyBinaryPath ? "found" : "not found";
@@ -126,7 +126,7 @@ function buildRuntimeRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   return [
     ["Plugin", code(snap.pluginVersion, md)],
     ["agy CLI", cli],
-    ["Auth", md ? `${code(authMethod, true)} (source: ${authSource})` : `${authMethod} (${authSource})`],
+    ["Auth", md ? `${code(authMethod, true)}${authTier ? ` · ${code(authTier, true)}` : ""} (source: ${authSource})` : `${authMethod}${authTier ? ` · ${authTier}` : ""} (${authSource})`],
     ["Sessions", sessions],
     ["Models", models],
     ...(quota ? ([[md ? "Quota (cached)" : "Quota", quota]] as const) : []),

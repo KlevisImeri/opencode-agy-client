@@ -40,6 +40,7 @@ export type AcpElicitationOutcome = { readonly action: "accept"; readonly conten
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "audio"; readonly data: string; readonly mimeType: string }
   | { readonly type: "resource"; readonly resource: { readonly uri: string; readonly mimeType?: string; readonly text?: string; readonly blob?: string } }
   | { readonly type: "resource_link"; readonly uri: string; readonly name?: string; readonly mimeType?: string };
 export interface AcpSessionUpdate {
@@ -148,7 +149,7 @@ export function resolveAcpModelTarget(models: readonly AcpDiscoveredModel[], bas
   if (!found) return { baseModelId, acpModelId: normalized ? `${baseModelId}-${normalized}` : baseModelId, thoughtLevel: normalized };
   const matched = normalized ? found.variants.find((v) => v.id === normalized) : undefined;
   if (matched) return { baseModelId: found.id, acpModelId: matched.acpModelId, thoughtLevel: matched.thoughtLevel };
-  return { baseModelId: found.id, acpModelId: found.defaultAcpModelId, thoughtLevel: found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel };
+  return { baseModelId: found.id, acpModelId: found.defaultAcpModelId, thoughtLevel: undefined };
 }
 
 interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?: any) => void; readonly timer?: ReturnType<typeof setTimeout>; readonly signal?: AbortSignal; readonly onAbort?: () => void; }
@@ -262,7 +263,9 @@ export class AcpProcess {
   supportsForkSession = () => this.sessionCap("fork");
   supportsCloseSession = () => this.sessionCap("close");
   supportsImage = () => { const pc = this._agentCapabilities?.promptCapabilities; return pc && typeof pc === "object" ? Boolean(pc.image) : true; };
+  supportsAudio = () => Boolean(this._agentCapabilities?.promptCapabilities?.audio);
   supportsEmbeddedContext = () => Boolean(this._agentCapabilities?.promptCapabilities?.embeddedContext);
+  supportsSystemPromptAppend = () => Boolean((this._agentCapabilities as any)?._meta?.antigravity?.systemPrompt?.append);
 
   private destroyStreams(): void {
     try { this.proc.stdin.end?.(); } catch {}
@@ -371,9 +374,9 @@ export class AcpProcess {
     return res;
   }
 
-  newSession = (cwd: string) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [] }, 30_000);
-  resumeSession = (sessionId: string, cwd: string) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
-  forkSession = (sessionId: string, cwd: string) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
+  newSession = (cwd: string, meta?: Record<string, unknown>) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 30_000);
+  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000);
+  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000);
   setModel = (sessionId: string, modelId: string) => this.request("session/set_model", { sessionId, modelId }, 10_000);
   setConfigOption = (sessionId: string, configId: string, value: string) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000);
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>

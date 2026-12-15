@@ -208,8 +208,8 @@ export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BA
   });
 }
 
-/** Extracts trailing user messages' text, images, and optional embedded resources; excludes system/prior turns. */
-export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean; readonly image?: boolean }): AcpContentBlock[] {
+/** Extracts trailing user messages' text, images, audio, video, and optional embedded resources; excludes system/prior turns. */
+export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean; readonly image?: boolean; readonly audio?: boolean }): AcpContentBlock[] {
   const allowEmbedded = options?.embeddedContext !== false, allowImage = options?.image !== false;
   const blocks: AcpContentBlock[] = [];
   for (const userMsg of extractTrailingUserMessages(prompt)) {
@@ -227,6 +227,12 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
           : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
       if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
         blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
+      } else if (rawMime.startsWith("audio/") && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
+        if (options?.audio === true) blocks.push({ type: "audio", data: b64, mimeType: part.mediaType });
+        else if (allowEmbedded) blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } });
+        else blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+      } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
+        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
       } else if (allowEmbedded && rawUri) {
         blocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
       } else if (allowEmbedded && rawMime === "application/pdf" && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {

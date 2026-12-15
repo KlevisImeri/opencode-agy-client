@@ -209,6 +209,12 @@ function fakeCreateProc(app: LifecycleApp) {
       supportsImage(): boolean {
         return true;
       },
+      supportsAudio(): boolean {
+        return false;
+      },
+      supportsSystemPromptAppend(): boolean {
+        return false;
+      },
       supportsResumeSession(): boolean {
         return true;
       },
