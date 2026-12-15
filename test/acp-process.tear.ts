@@ -6,7 +6,31 @@ const ECHO_TEXT = "hi 🚀 café";
 // Offline NDJSON child: one process.execPath -e invocation, no files, no network.
 const FAKE_CHILD_SCRIPT = `
 const held = [];
-const write = (chunk) => process.stdout.write(chunk);
+const rawWrite = (chunk) => process.stdout.write(chunk);
+const outputQueue = [];
+let pumpingOutput = false;
+function pumpOutput() {
+  if (pumpingOutput) return;
+  const item = outputQueue.shift();
+  if (item === undefined) return;
+  pumpingOutput = true;
+  if (typeof item === "object" && item !== null && item.split === true) {
+    rawWrite(item.first);
+    setImmediate(() => {
+      rawWrite(item.second);
+      pumpingOutput = false;
+      pumpOutput();
+    });
+    return;
+  }
+  rawWrite(item);
+  pumpingOutput = false;
+  pumpOutput();
+}
+const write = (chunk) => {
+  outputQueue.push(chunk);
+  pumpOutput();
+};
 
 function line(value) {
   return JSON.stringify(value) + "\\n";
@@ -21,13 +45,29 @@ function reply(message, splitUtf8) {
   const rocket = Buffer.from("\\u{1F680}", "utf8");
   const at = bytes.indexOf(rocket);
   const cut = at === -1 ? Math.max(1, Math.floor(bytes.length / 2)) : at + 2;
-  write(bytes.subarray(0, cut));
-  setImmediate(() => write(bytes.subarray(cut)));
+  outputQueue.push({ split: true, first: bytes.subarray(0, cut), second: bytes.subarray(cut) });
+  pumpOutput();
+}
+
+const serverReplies = new Map();
+let serverRequestSeq = 1000;
+
+function waitForClientReply(id, message) {
+  return new Promise((resolve) => {
+    serverReplies.set(id, resolve);
+    write(line(message));
+  });
 }
 
 function handle(message) {
   if (!message || typeof message !== "object") return;
   const params = message.params && typeof message.params === "object" ? message.params : {};
+  if (message.method === undefined && message.id !== undefined && serverReplies.has(message.id)) {
+    const resolve = serverReplies.get(message.id);
+    serverReplies.delete(message.id);
+    resolve(message);
+    return;
+  }
   if (message.method === "test/echo") {
     reply({ jsonrpc: "2.0", id: message.id, result: { echo: params.text } }, params.splitUtf8);
     return;
@@ -56,6 +96,42 @@ function handle(message) {
       write(line({ jsonrpc: "2.0", id: 999, method: "session/request_permission", params: { options: "not-an-array" } }));
     }
     reply({ jsonrpc: "2.0", id: message.id, result: { emitted: params.kind } });
+    return;
+  }
+  if (message.method === "test/serverRequest") {
+    const serverId = "srv-" + (++serverRequestSeq);
+    let method = "test/unknownMethod";
+    let reqParams = { x: 1 };
+    if (params.kind === "permission") {
+      method = "session/request_permission";
+      reqParams = {
+        sessionId: "s1",
+        toolCall: { toolCallId: "call_perm", title: "Run command" },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" }
+        ]
+      };
+    } else if (params.kind === "elicitation") {
+      method = "elicitation/create";
+      reqParams = {
+        mode: "form",
+        sessionId: "s1",
+        message: "Pick an option",
+        requestedSchema: {
+          type: "object",
+          properties: { choice: { type: "string", title: "Choice" } }
+        }
+      };
+    }
+    waitForClientReply(serverId, { jsonrpc: "2.0", id: serverId, method, params: reqParams }).then((received) => {
+      reply({ jsonrpc: "2.0", id: message.id, result: { sentMethod: method, serverId, reply: received } });
+    });
+    return;
+  }
+  if (message.method === "test/emitUpdate") {
+    write(line({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId || "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: params.text || "" } } } }));
+    reply({ jsonrpc: "2.0", id: message.id, result: { sent: true } });
     return;
   }
   if (message.method === "test/crash") {
@@ -94,6 +170,8 @@ type Action =
   | { readonly op: "hold" }
   | { readonly op: "flushReverse"; readonly duplicate: boolean }
   | { readonly op: "emitNoise"; readonly kind: NoiseKind }
+  | { readonly op: "serverRequestReplies" }
+  | { readonly op: "rebindMidFlight" }
   | { readonly op: "crashChild" }
   | { readonly op: "disposeNow" };
 
@@ -104,6 +182,22 @@ interface AcpApp {
   exitCount: number;
   inFlightRequests: number;
   doubleSettledCount: number;
+  readonly updateCalls: Array<{ readonly handler: string; readonly sessionID: string; readonly text: string }>;
+  scenarioQueue: Promise<void>;
+}
+
+async function withScenarioLock<T>(app: AcpApp, fn: () => Promise<T>): Promise<T> {
+  const previous = app.scenarioQueue;
+  let release!: () => void;
+  app.scenarioQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 interface AcpSnapshot {
@@ -150,11 +244,15 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       exitCount: 0,
       inFlightRequests: 0,
       doubleSettledCount: 0,
+      updateCalls: [],
+      scenarioQueue: Promise.resolve(),
     };
     app.proc = new AcpProcess({
       command: process.execPath,
       args: ["-e", FAKE_CHILD_SCRIPT],
-      onUpdate: () => {},
+      onUpdate: (sessionID, update) => {
+        app.updateCalls.push({ handler: "initial", sessionID: String(sessionID ?? ""), text: String((update as any)?.content?.text ?? "") });
+      },
       onExit: () => {
         app.exitCount += 1;
       },
@@ -242,6 +340,151 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       return;
     }
 
+    if (action.op === "serverRequestReplies") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      const rebind = (label: string, permission?: (params: any) => Promise<any>, elicitation?: (params: any) => Promise<any>) => {
+        app.proc.rebindHandlers({
+          onUpdate: (sessionID, update) => {
+            app.updateCalls.push({ handler: label, sessionID: String(sessionID ?? ""), text: String((update as any)?.content?.text ?? "") });
+          },
+          onPermissionRequest: permission,
+          onElicitationRequest: elicitation,
+          onExit: () => {
+            app.exitCount += 1;
+          },
+        } as any);
+      };
+      const sendServerRequest = async (kind: string): Promise<{ readonly sentMethod?: string; readonly serverId?: string; readonly reply?: any }> => {
+        return await track(app, app.proc.request("test/serverRequest", { kind }, 3000));
+      };
+      const sameJson = (actual: unknown, expected: unknown) => JSON.stringify(actual) === JSON.stringify(expected);
+      try {
+        rebind("fallback", undefined, undefined);
+        const permFallback = await sendServerRequest("permission");
+        assert(
+          sameJson(permFallback?.reply, {
+            jsonrpc: "2.0",
+            id: permFallback?.serverId,
+            result: { outcome: { outcome: "selected", optionId: "reject" } },
+          }),
+          "permission-fallback-reply-exact",
+          `unexpected permission fallback reply: ${JSON.stringify(permFallback?.reply)}`,
+        );
+        const elicFallback = await sendServerRequest("elicitation");
+        assert(
+          sameJson(elicFallback?.reply, { jsonrpc: "2.0", id: elicFallback?.serverId, result: { action: "cancel" } }),
+          "elicitation-fallback-reply-exact",
+          `unexpected elicitation fallback reply: ${JSON.stringify(elicFallback?.reply)}`,
+        );
+        const unsupportedFallback = await sendServerRequest("unsupported");
+        assert(
+          sameJson(unsupportedFallback?.reply, {
+            jsonrpc: "2.0",
+            id: unsupportedFallback?.serverId,
+            error: { code: -32601, message: "Unsupported client method: test/unknownMethod" },
+          }),
+          "unsupported-method-reply-exact",
+          `unexpected unsupported reply: ${JSON.stringify(unsupportedFallback?.reply)}`,
+        );
+
+        rebind(
+          "server-requests",
+          async () => ({ outcome: "selected", optionId: "allow" }),
+          async () => ({ action: "accept", content: { choice: "A" } }),
+        );
+        const permCallback = await sendServerRequest("permission");
+        assert(
+          sameJson(permCallback?.reply, {
+            jsonrpc: "2.0",
+            id: permCallback?.serverId,
+            result: { outcome: { outcome: "selected", optionId: "allow" } },
+          }),
+          "permission-callback-reply-exact",
+          `unexpected permission callback reply: ${JSON.stringify(permCallback?.reply)}`,
+        );
+        const elicCallback = await sendServerRequest("elicitation");
+        assert(
+          sameJson(elicCallback?.reply, {
+            jsonrpc: "2.0",
+            id: elicCallback?.serverId,
+            result: { action: "accept", content: { choice: "A" } },
+          }),
+          "elicitation-callback-reply-exact",
+          `unexpected elicitation callback reply: ${JSON.stringify(elicCallback?.reply)}`,
+        );
+        const unsupportedCallback = await sendServerRequest("unsupported");
+        assert(
+          sameJson(unsupportedCallback?.reply, {
+            jsonrpc: "2.0",
+            id: unsupportedCallback?.serverId,
+            error: { code: -32601, message: "Unsupported client method: test/unknownMethod" },
+          }),
+          "unsupported-method-reply-exact-with-callbacks",
+          `unexpected unsupported callback reply: ${JSON.stringify(unsupportedCallback?.reply)}`,
+        );
+      } catch (err) {
+        if (app.disposed || app.proc.isClosed) return;
+        throw err;
+      }
+      });
+      return;
+    }
+
+    if (action.op === "rebindMidFlight") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+        const held = track(app, app.proc.request("test/hold", {}, 3000));
+        void held.catch(() => undefined);
+        await yieldTick();
+        const beforeCount = app.updateCalls.length;
+        app.proc.rebindHandlers({
+          onUpdate: (sessionID, update) => {
+            app.updateCalls.push({ handler: "rebound", sessionID: String(sessionID ?? ""), text: String((update as any)?.content?.text ?? "") });
+          },
+          onPermissionRequest: async () => ({ outcome: "selected", optionId: "allow" }),
+          onElicitationRequest: async () => ({ action: "accept", content: { choice: "A" } }),
+          onExit: () => {
+            app.exitCount += 1;
+          },
+        } as any);
+        const emitted = await track(app, app.proc.request("test/emitUpdate", { text: "rebound-note", sessionId: "s1" }, 3000));
+        assert(emitted?.sent === true, "rebind-update-emitted", `test/emitUpdate resolved unexpectedly: ${JSON.stringify(emitted)}`);
+        const addedUpdates = app.updateCalls.slice(beforeCount);
+        assert(
+          addedUpdates.some((entry) => entry.handler === "rebound" && entry.sessionID === "s1" && entry.text === "rebound-note"),
+          "rebind-routes-updates-to-new-handler",
+          `rebound onUpdate did not receive notification: ${JSON.stringify(addedUpdates)}`,
+        );
+        assert(
+          !addedUpdates.some((entry) => entry.handler === "initial" && entry.text === "rebound-note"),
+          "rebind-stops-old-update-handler",
+          `old onUpdate still received notification: ${JSON.stringify(addedUpdates)}`,
+        );
+        const requestResult = await track(app, app.proc.request("test/serverRequest", { kind: "permission" }, 3000));
+        assert(
+          JSON.stringify(requestResult?.reply) ===
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: requestResult?.serverId,
+              result: { outcome: { outcome: "selected", optionId: "allow" } },
+            }),
+          "rebind-routes-server-request-to-new-handler",
+          `unexpected server request reply after rebind: ${JSON.stringify(requestResult?.reply)}`,
+        );
+        const flushed = await track(app, app.proc.request("test/flushReverse", { duplicate: false }, 3000));
+        assert(typeof flushed?.flushed === "number", "rebind-flush-ack", `flushReverse failed: ${JSON.stringify(flushed)}`);
+        const heldResult = await held;
+        assert(heldResult?.flushed !== undefined, "rebind-preserves-in-flight-request", `held request lost after rebind: ${JSON.stringify(heldResult)}`);
+      } catch (err) {
+        if (app.disposed || app.proc.isClosed) return;
+        throw err;
+      }
+      });
+      return;
+    }
+
     if (action.op === "crashChild") {
       app.crashed = true;
       let outcome: "resolved" | "rejected" = "resolved";
@@ -293,6 +536,8 @@ export default test<Action>({
       choice({ op: "emitNoise", kind: "number" }, 2),
       choice({ op: "emitNoise", kind: "array" }, 2),
       choice({ op: "emitNoise", kind: "badPermOptions" }, 3),
+      choice({ op: "serverRequestReplies" }, 3),
+      choice({ op: "rebindMidFlight" }, 3),
       choice({ op: "crashChild" }, 1),
       choice({ op: "disposeNow" }, 1),
     ];

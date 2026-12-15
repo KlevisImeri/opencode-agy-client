@@ -6,6 +6,7 @@ import { createNdjsonLineParser } from "../src/mcp-http.js";
 import {
   buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
+  buildThinPromptBlocks,
   canonicalJson,
   capHistoryWindowAtToolBoundary,
   capSubagentBackgroundResults,
@@ -14,16 +15,26 @@ import {
   extractPriorPromptMessages,
   findSafeSyncBoundary,
   fingerprintPromptGroups,
+  flagAcpToolErrors,
   formatCooldownDuration,
   isGlobalBreakerError,
   isQuotaFailureError,
   isTosDisabledError,
   parseQuotaRetrySeconds,
+  sanitizeForAcpModel,
+  sanitizeForNonAcpModel,
+  sliceDeltaMessages,
   summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
 import { isSensitiveRelativePath } from "../src/security.mjs";
 import { clearAgyQuotaCache, shouldFallbackToPlainAgyUsage } from "../src/binary.js";
-import { deriveSafeShellSavePattern } from "../src/session-permissions.js";
+import {
+  PERMISSION_CONTINUE_PREFIX,
+  buildPermissionContinuationPrompt,
+  buildPermissionStopNotice,
+  classifyPermissionAssertError,
+  deriveSafeShellSavePattern,
+} from "../src/session-permissions.js";
 import { serializeCappedToolInput } from "../src/session-tools.js";
 import {
   createAcpApiCallError,
@@ -1655,4 +1666,738 @@ propTest(
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "partial-with-unmatched-tool-call" }])
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "partial-with-completed-acp-tool" }])
     .example([{ prefixTexts: ["first prompt"], partialTexts: ["partial reply"], scenario: "unmatched-tool-in-prefix" }]),
+);
+
+const permissionTagGen = gen.constantFrom(
+  "BlockedError",
+  "CorrectedError",
+  "DeclinedError",
+  "Tool.Error",
+  "Permission.BlockedError",
+  "Permission.CorrectedError",
+  "Permission.DeclinedError",
+  "UnknownError",
+);
+
+const permissionSecretGen = gen
+  .tuple(gen.string({ charset: "alphanumeric", minLength: 12, maxLength: 16 }), gen.constantFrom("ghp_", "sk-"))
+  .map(([token, prefix]) => ({ token, raw: `${prefix}${token}` }));
+
+const permissionArbitraryGen = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(null),
+  gen.bool(),
+  gen.int({ min: -100, max: 100 }),
+  gen.constantFrom("", "  ", "BlockedError", "Permission.CorrectedError", "plain"),
+  gen.array(
+    gen.oneOf(gen.constant(undefined), gen.constant(null), gen.int({ min: -5, max: 5 }), gen.constantFrom("x", "DeclinedError")),
+    { minLength: 0, maxLength: 3 },
+  ),
+  gen.record({
+    _tag: gen.constantFrom("BlockedError", "Permission.CorrectedError", "Permission.DeclinedError", "Other", ""),
+    name: gen.constantFrom("BlockedError", "CorrectedError", "DeclinedError", "Error", ""),
+    message: gen.constantFrom("", "  ", "denied", "token=ghp_abcdef1234567890"),
+  }),
+);
+
+propTest(
+  "classifyPermissionAssertError is total, respects the 3-level cause depth cap with cycles, and scrubs/caps messages",
+  property(
+    gen.record({
+      mode: gen.constantFrom("arbitrary", "chain"),
+      arbitrary: permissionArbitraryGen,
+      tag: permissionTagGen,
+      useName: gen.bool(),
+      tagDepth: gen.int({ min: 0, max: 4 }),
+      cyclic: gen.bool(),
+      padLen: gen.int({ min: 0, max: 650 }),
+      secret: permissionSecretGen,
+    }),
+    ({ mode, arbitrary, tag, useName, tagDepth, cyclic, padLen, secret }) => {
+      if (mode === "arbitrary") {
+        const result = classifyPermissionAssertError(arbitrary);
+        expect(["blocked", "corrected", "declined"]).toContain(result.kind);
+        if (result.message !== undefined) {
+          expect(result.message).toBe(result.message.trim());
+          expect(result.message.length).toBeLessThanOrEqual(500);
+          expect(result.message).not.toContain("ghp_abcdef1234567890");
+        }
+        return;
+      }
+
+      const rawField = `  prefix ${secret.raw} ${"x".repeat(padLen)}  `;
+      const root: Record<string, unknown> = {};
+      let node = root;
+      for (let depth = 1; depth <= tagDepth; depth++) {
+        const child: Record<string, unknown> = {};
+        node.cause = child;
+        node = child;
+      }
+      node[useName ? "name" : "_tag"] = tag;
+      const normalized = tag.replace(/^.*\./, "").trim();
+      if (normalized === "BlockedError") node.reason = rawField;
+      else if (normalized === "CorrectedError") node.feedback = rawField;
+      else node.message = rawField;
+      if (cyclic) node.cause = root;
+
+      const result = classifyPermissionAssertError(root);
+      const recognized =
+        tagDepth <= 2
+          ? ({ BlockedError: "blocked", CorrectedError: "corrected", DeclinedError: "declined" } as const)[
+              normalized as "BlockedError" | "CorrectedError" | "DeclinedError"
+            ]
+          : undefined;
+      if (recognized === undefined || recognized === "declined") {
+        expect(result).toEqual({ kind: "declined" });
+        return;
+      }
+      expect(result.kind).toBe(recognized);
+      expect(result.message).toBeDefined();
+      expect(result.message!.startsWith("prefix [REDACTED]")).toBe(true);
+      expect(result.message!.length).toBeLessThanOrEqual(500);
+      expect(result.message).toBe(result.message!.trim());
+      expect(result.message).not.toContain(secret.token);
+      expect(result.message).not.toContain(secret.raw);
+    },
+  )
+    .example([
+      {
+        mode: "arbitrary",
+        arbitrary: undefined,
+        tag: "BlockedError",
+        useName: false,
+        tagDepth: 0,
+        cyclic: true,
+        padLen: 0,
+        secret: { token: "abcdef123456", raw: "ghp_abcdef123456" },
+      },
+    ])
+    .example([
+      {
+        mode: "chain",
+        arbitrary: null,
+        tag: "Permission.CorrectedError",
+        useName: false,
+        tagDepth: 2,
+        cyclic: true,
+        padLen: 650,
+        secret: { token: "abcdef123456", raw: "ghp_abcdef123456" },
+      },
+    ]),
+);
+
+const permissionBuilderCaseGen = gen.record({
+  kind: gen.constantFrom("blocked", "corrected", "declined"),
+  action: gen.constantFrom("", "   ", "edit", " edit ", "run tests", "line1\nline2"),
+  tool: gen.constantFrom("", "  ", "read", " read ", "shell", "line1\nline2"),
+  hasResource: gen.bool(),
+  resource: gen.constantFrom("", "   ", "src/app.ts", "a|b\nc"),
+  hasAgent: gen.bool(),
+  agent: gen.constantFrom("", "   ", "build"),
+  hasMessage: gen.bool(),
+  message: gen.constantFrom("", "  ", "Use staging", "line1\nline2"),
+  secret: permissionSecretGen,
+  secretSlot: gen.constantFrom("none", "action", "tool", "resource", "agent", "message"),
+  padLen: gen.constantFrom(0, 520),
+});
+
+propTest(
+  "buildPermissionContinuationPrompt and buildPermissionStopNotice apply kind branches, fallbacks, and secret scrubbing",
+  property(permissionBuilderCaseGen, (c) => {
+    let action = c.action;
+    let tool = c.tool;
+    let resource: string | undefined = c.hasResource ? c.resource : undefined;
+    let agent: string | undefined = c.hasAgent ? c.agent : undefined;
+    let message: string | undefined = c.hasMessage ? c.message : undefined;
+    const longSecret = `  marker ${c.secret.raw} ${"z".repeat(c.padLen)}  `;
+    if (c.secretSlot === "action") action = longSecret;
+    else if (c.secretSlot === "tool") tool = longSecret;
+    else if (c.secretSlot === "resource") resource = longSecret;
+    else if (c.secretSlot === "agent") agent = longSecret;
+    else if (c.secretSlot === "message") message = longSecret;
+
+    const denial = {
+      kind: c.kind,
+      action,
+      tool,
+      ...(resource !== undefined ? { resource } : {}),
+      ...(agent !== undefined ? { agent } : {}),
+      ...(message !== undefined ? { message } : {}),
+    };
+    const prompt = buildPermissionContinuationPrompt(denial);
+    const notice = buildPermissionStopNotice(denial);
+
+    expect(prompt.startsWith(PERMISSION_CONTINUE_PREFIX)).toBe(true);
+    for (const text of [prompt, notice]) {
+      expect(typeof text).toBe("string");
+      expect(text).not.toContain(c.secret.token);
+      expect(text).not.toContain(c.secret.raw);
+    }
+    expect(notice).toContain("Antigravity stopped this turn.");
+    expect(notice).toContain("Send a follow-up message to continue or switch agents.");
+
+    const fragment = (slot: string, value: string | undefined) =>
+      value === undefined ? "" : slot === c.secretSlot ? "marker [REDACTED]" : value.trim();
+    const actionFragment = fragment("action", action);
+    const toolFragment = fragment("tool", tool);
+    const resourceFragment = fragment("resource", resource);
+    const agentFragment = fragment("agent", agent);
+    const messageFragment = fragment("message", message);
+
+    if (!actionFragment) {
+      expect(prompt).toContain("the requested action");
+      expect(notice).toContain("the requested action");
+    } else {
+      expect(prompt).toContain(actionFragment);
+      expect(notice).toContain(actionFragment);
+      if (c.kind === "corrected") expect(prompt).toContain(`for action ${actionFragment} `);
+      else expect(prompt).toContain(`denied ${actionFragment} `);
+    }
+    if (!toolFragment) expect(prompt).toContain("tool unknown");
+    else expect(prompt).toContain(`tool ${toolFragment}`);
+    if (resourceFragment) {
+      expect(prompt).toContain(`, target ${resourceFragment}`);
+      expect(notice).toContain(`(${resourceFragment}`);
+    } else {
+      expect(prompt).not.toContain(", target ");
+    }
+    if (agentFragment) {
+      expect(notice).toContain(` Active agent: ${agentFragment}`);
+      if (c.kind === "corrected") expect(prompt).not.toContain(", active agent ");
+      else expect(prompt).toContain(`, active agent ${agentFragment}`);
+    } else {
+      expect(prompt).not.toContain(", active agent ");
+    }
+
+    if (c.kind === "corrected") {
+      expect(prompt).toContain("The user rejected permission for action");
+      expect(prompt).toContain("Follow the user's feedback and continue the task");
+      expect(notice).toContain("The user rejected permission for ");
+      if (messageFragment) {
+        expect(prompt).toContain(`with feedback: ${messageFragment}`);
+        expect(notice).toContain(` Reason: ${messageFragment}`);
+      } else {
+        expect(prompt).toContain("without feedback");
+        expect(notice).not.toContain(" Reason: ");
+      }
+    } else {
+      expect(prompt).toContain("OpenCode's permission policy denied");
+      expect(prompt).toContain("Do not repeat or circumvent");
+      expect(notice).toContain("OpenCode's permission policy denied ");
+      if (messageFragment) {
+        expect(prompt).toContain(`with reason: ${messageFragment}`);
+        expect(notice).toContain(` Reason: ${messageFragment}`);
+      } else {
+        expect(prompt).not.toContain("with reason:");
+        expect(notice).not.toContain(" Reason: ");
+      }
+    }
+  }),
+);
+
+const thinPartSpecGen = gen.constantFrom(
+  { kind: "text", text: "alpha" },
+  { kind: "text", text: "beta 🚀" },
+  { kind: "text", text: "" },
+  { kind: "text", text: "  spaced  " },
+  { kind: "other", text: "ignored part" },
+);
+
+const thinPromptCaseGen = gen.record({
+  systemBefore: gen.int({ min: 0, max: 2 }),
+  priorTurns: gen.int({ min: 0, max: 3 }),
+  trailingUsers: gen.array(gen.array(thinPartSpecGen, { minLength: 0, maxLength: 3 }), { minLength: 0, maxLength: 3 }),
+  trailingSystem: gen.bool(),
+});
+
+propTest(
+  "buildThinPromptBlocks emits only trailing user text blocks (or Continue) and ignores prior/system turns",
+  property(thinPromptCaseGen, ({ systemBefore, priorTurns, trailingUsers, trailingSystem }) => {
+    const prompt: any[] = [];
+    for (let i = 0; i < systemBefore; i++) {
+      prompt.push({ role: "system", content: [{ type: "text", text: `system-${i}` }] });
+    }
+    for (let i = 0; i < priorTurns; i++) {
+      prompt.push({ role: "user", content: [{ type: "text", text: `prior-user-${i}` }] });
+      prompt.push({ role: "assistant", content: [{ type: "text", text: `prior-assistant-${i}` }] });
+    }
+    for (const parts of trailingUsers) {
+      prompt.push({
+        role: "user",
+        content: parts.map((part) => (part.kind === "text" ? { type: "text", text: part.text } : { type: "reasoning", text: part.text })),
+      });
+    }
+    if (trailingSystem) prompt.push({ role: "system", content: [{ type: "text", text: "trailing-system" }] });
+
+    const before = JSON.stringify(prompt);
+    const blocks = buildThinPromptBlocks(prompt);
+    expect(JSON.stringify(prompt)).toBe(before);
+
+    const expectedTexts = trailingUsers.flatMap((parts) =>
+      parts.filter((part) => part.kind === "text" && part.text.length > 0).map((part) => part.text),
+    );
+    if (expectedTexts.length === 0) {
+      expect(blocks).toEqual([{ type: "text", text: "Continue." }]);
+    } else {
+      expect(blocks).toEqual(expectedTexts.map((text) => ({ type: "text", text })));
+    }
+    for (const block of blocks) {
+      const text = (block as any).text ?? "";
+      expect(text).not.toContain("prior-user-");
+      expect(text).not.toContain("prior-assistant-");
+      expect(text).not.toContain("system-");
+      expect(text).not.toContain("trailing-system");
+    }
+  }),
+);
+
+const deltaMessageSpecGen = gen.record({
+  role: gen.constantFrom("user", "assistant", "system"),
+  variant: gen.constantFrom("text", "empty", "localMeta", "localCompaction", "nonString"),
+  text: gen.constantFrom("a", "b", "note"),
+});
+
+propTest(
+  "sliceDeltaMessages respects count bounds, eligible assistant filtering, and user-boundary retreat",
+  property(
+    gen.record({
+      specs: gen.array(deltaMessageSpecGen, { minLength: 0, maxLength: 9 }),
+      count: gen.int({ min: -1, max: 6 }),
+    }),
+    ({ specs, count }) => {
+      const prior = specs.map((spec) => {
+        if (spec.variant === "empty") return { role: spec.role, content: [] };
+        if (spec.variant === "nonString") return { role: spec.role, content: "string-content" };
+        if (spec.variant === "localMeta") {
+          return {
+            role: spec.role,
+            providerMetadata: { "agy-client": { localStatus: true } },
+            content: [{ type: "text", text: spec.text }],
+          };
+        }
+        if (spec.variant === "localCompaction") {
+          return {
+            role: spec.role,
+            content: [{ type: "compaction", provider: "agy-client", text: spec.text }],
+          };
+        }
+        return { role: spec.role, content: [{ type: "text", text: spec.text }] };
+      });
+      const eligible = prior.flatMap((msg, index) =>
+        msg.role === "assistant" &&
+        Array.isArray(msg.content) &&
+        msg.content.length > 0 &&
+        !(msg as any).providerMetadata?.["agy-client"]?.localStatus &&
+        !(Array.isArray(msg.content) && msg.content.some((p: any) => p?.provider === "agy-client"))
+          ? [index]
+          : [],
+      );
+      let expected: any[] = [];
+      if (count > 0 && eligible.length > 0) {
+        let start = eligible[Math.max(0, eligible.length - count)];
+        while (start > 0 && prior[start - 1]?.role === "user") start--;
+        expected = prior.slice(start);
+      }
+      expect(sliceDeltaMessages(prior, count)).toEqual(expected);
+    },
+  ),
+);
+
+const acpSanitizePartSpecGen = gen.oneOf(
+  gen.constant({ type: "text", text: "alpha" }),
+  gen.constant({ type: "text", text: "beta" }),
+  gen.constant({ type: "compaction", provider: "agy-client", text: "summary" }),
+  gen.constant({ type: "compaction", provider: "other", text: "" }),
+  gen.constant({ type: "effort", text: "high" }),
+  gen.constant({ type: "media", media: { source: { type: "ref", provider: "gemini", id: "id-1" } } }),
+  gen.constant({ type: "media", media: { source: { type: "base64", data: "abc" } } }),
+  gen.constant({ type: "tool-call", toolCallId: "tc1", toolName: "read", input: { path: "a" } }),
+);
+
+propTest(
+  "sanitizeForAcpModel is idempotent and leaves no compaction, effort, or media-ref parts",
+  property(
+    gen.record({
+      messages: gen.array(
+        gen.record({
+          role: gen.constantFrom("user", "assistant", "tool", "system"),
+          localMeta: gen.bool(),
+          parts: gen.array(acpSanitizePartSpecGen, { minLength: 0, maxLength: 4 }),
+        }),
+        { minLength: 0, maxLength: 4 },
+      ),
+    }),
+    ({ messages: specs }) => {
+      const messages: any[] = specs.map((spec) => ({
+        role: spec.role,
+        ...(spec.localMeta ? { providerMetadata: { "agy-client": { localStatus: true } } } : {}),
+        content: spec.parts.map((part) => JSON.parse(JSON.stringify(part))),
+      }));
+      const originalAssistantNonEmpty = messages.map((m) => m.role === "assistant" && m.content.length > 0);
+      sanitizeForAcpModel(messages);
+      const afterFirst = JSON.parse(JSON.stringify(messages));
+      sanitizeForAcpModel(messages);
+      expect(messages).toEqual(afterFirst);
+      for (const msg of messages) {
+        if (!Array.isArray(msg.content)) continue;
+        for (const part of msg.content) {
+          expect(part?.type).not.toBe("compaction");
+          expect(part?.type).not.toBe("effort");
+          expect(part?.type === "media" && part.media?.source?.type === "ref").toBe(false);
+        }
+      }
+      messages.forEach((msg, index) => {
+        if (originalAssistantNonEmpty[index]) expect(msg.content.length).toBeGreaterThan(0);
+      });
+    },
+  ),
+);
+
+propTest(
+  "sanitizeForNonAcpModel is idempotent, rewrites and scrubs ACP tool parts, and leaves external messages intact",
+  property(
+    gen.record({
+      acpToolName: gen.constantFrom("read", "acp_custom", "mcp_custom"),
+      resultKind: gen.constantFrom("text", "error", "aborted"),
+      includeExtraText: gen.bool(),
+      secret: permissionSecretGen,
+    }),
+    ({ acpToolName, resultKind, includeExtraText, secret }) => {
+      const callId = "tc_1";
+      const payload =
+        resultKind === "text"
+          ? { type: "text", value: `out ${secret.raw}` }
+          : resultKind === "error"
+            ? { type: "error", value: `fail ${secret.raw}` }
+            : { type: "error", value: { error: { type: "aborted" }, detail: `abort ${secret.raw}` } };
+      const userMsg = { role: "user", content: [{ type: "text", text: "user note" }] };
+      const acpMsg = {
+        role: "assistant",
+        providerMetadata: { "agy-client": { acp: true } },
+        content: [
+          ...(includeExtraText ? [{ type: "text", text: "before" }] : []),
+          { type: "tool-call", toolCallId: callId, toolName: acpToolName, providerExecuted: true, input: { note: `note ${secret.raw}` } },
+          { type: "tool-result", toolCallId: callId, toolName: acpToolName, output: payload },
+        ],
+      };
+      const externalMsg = {
+        role: "assistant",
+        content: [
+          { type: "text", text: "external text" },
+          { type: "tool-call", toolCallId: "ext-1", toolName: "read", input: { path: "README.md" } },
+        ],
+      };
+      const originalExternal = JSON.parse(JSON.stringify(externalMsg));
+      const messages: any[] = [userMsg, acpMsg, externalMsg];
+      sanitizeForNonAcpModel(messages);
+      const afterFirst = JSON.parse(JSON.stringify(messages));
+      sanitizeForNonAcpModel(messages);
+      expect(messages).toEqual(afterFirst);
+      expect(messages[0]).toEqual(userMsg);
+      expect(messages[2]).toEqual(originalExternal);
+
+      const rewritten = messages[1];
+      expect(rewritten.content.every((part: any) => part.type === "text")).toBe(true);
+      const joined = rewritten.content.map((part: any) => part.text).join("\n");
+      const expectedStatus = resultKind === "text" ? "result" : resultKind === "error" ? "error" : "aborted";
+      expect(joined).toContain(`[Antigravity tool call \`${acpToolName}\`: `);
+      expect(joined).toContain(`[Antigravity tool \`${acpToolName}\` ${expectedStatus}: `);
+      expect(joined).not.toContain(secret.token);
+      expect(joined).not.toContain(secret.raw);
+      expect(joined).toContain("[REDACTED]");
+    },
+  ),
+);
+
+const acpToolPartSpecGen = gen.record({
+  kind: gen.constantFrom("tool-result", "tool-call", "text"),
+  field: gen.constantFrom("result", "output", "content"),
+  payloadKind: gen.constantFrom("error", "error-text", "error-json", "json", "text", "content"),
+  aborted: gen.bool(),
+  existingFlag: gen.bool(),
+  errText: gen.constantFrom("boom", "failed"),
+});
+
+propTest(
+  "flagAcpToolErrors marks only error tool-results with toolError/toolAborted, preserves flags, and is idempotent",
+  property(gen.array(acpToolPartSpecGen, { minLength: 0, maxLength: 5 }), (specs) => {
+    const errorKinds = new Set(["error", "error-text", "error-json"]);
+    const expected: Array<{ isError: boolean; aborted: boolean }> = [];
+    const parts = specs.map((spec) => {
+      const isError = errorKinds.has(spec.payloadKind);
+      const aborted = isError && spec.aborted;
+      expected.push({ isError, aborted });
+      const payload = !isError
+        ? spec.payloadKind === "json"
+          ? { type: "json", value: { ok: true } }
+          : spec.payloadKind === "text"
+            ? { type: "text", value: "ok" }
+            : { type: "content", value: [{ type: "text", text: "ok" }] }
+        : aborted
+          ? { type: spec.payloadKind, value: { error: { type: "aborted" }, detail: spec.errText } }
+          : spec.payloadKind === "error-text"
+            ? { type: "error-text", value: spec.errText }
+            : { type: spec.payloadKind, value: { error: { type: "failed" } } };
+      if (spec.kind === "tool-result") {
+        return {
+          type: "tool-result",
+          toolCallId: "tc-1",
+          toolName: "read",
+          [spec.field]: payload,
+          ...(spec.existingFlag
+            ? { providerMetadata: { "other-provider": { keep: true }, "agy-client": { localStatus: true } } }
+            : {}),
+        };
+      }
+      if (spec.kind === "tool-call") {
+        return { type: "tool-call", toolCallId: "tc-1", toolName: "read", input: { path: "a" } };
+      }
+      return { type: "text", text: "plain" };
+    });
+    const originalParts = JSON.parse(JSON.stringify(parts));
+    const messages: any[] = [{ role: "assistant", content: parts }];
+    flagAcpToolErrors(messages);
+    const afterFirst = JSON.parse(JSON.stringify(messages));
+    flagAcpToolErrors(messages);
+    expect(messages).toEqual(afterFirst);
+    parts.forEach((_originalPart, index) => {
+      const after = messages[0].content[index];
+      if (specs[index].kind === "tool-result" && expected[index].isError) {
+        expect(after.providerMetadata?.["agy-client"]?.toolError).toBe(true);
+        expect(after.providerMetadata?.["agy-client"]?.toolAborted).toBe(expected[index].aborted);
+        if (specs[index].existingFlag) {
+          expect(after.providerMetadata?.["other-provider"]?.keep).toBe(true);
+          expect(after.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+        }
+      } else {
+        expect(after).toEqual(originalParts[index]);
+      }
+    });
+  }),
+);
+
+const summarizedHistoryCase = gen
+  .tuple(
+    gen.int({ min: 3, max: 7 }),
+    gen.int({ min: 1, max: 3 }),
+    gen.bool(),
+    gen.constantFrom(
+      "valid",
+      "continueTail",
+      "externalTail",
+      "mutatePrefix",
+      "mutateWindow",
+      "badDigest",
+      "zeroPrefixMessages",
+      "oversizedPrefixMessages",
+      "emptySaved",
+    ),
+    gen.constantFrom("alpha", "beta", "gamma"),
+  )
+  .map(([turns, maxEntries, withSystem, scenario, marker]) => ({ turns, maxEntries, withSystem, scenario, marker }));
+
+propTest(
+  "decideHistorySync summarized-prefix branch verifies digest stability, catches edits, and handles external tails",
+  property(summarizedHistoryCase, ({ turns, maxEntries, withSystem, scenario, marker }) => {
+    const prompt: any[] = [];
+    if (withSystem) prompt.push({ role: "system", content: [{ type: "text", text: "system base" }] });
+    for (let i = 0; i < turns; i++) {
+      prompt.push({ role: "user", content: [{ type: "text", text: `${marker} user ${i}` }] });
+      prompt.push({
+        role: "assistant",
+        providerMetadata: { "agy-client": { acp: true } },
+        content: [{ type: "text", text: `${marker} reply ${i}` }],
+      });
+    }
+    const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [], maxEntries });
+    expect(window.prefixCount).toBe(2 * turns - maxEntries);
+    expect(window.prefixCount).toBeGreaterThan(0);
+    expect(window.checkpoints.length).toBe(maxEntries);
+    expect(window.prefixDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(window.prefixMessages).toBe(window.prefixCount);
+    const options = {
+      interrupted: false,
+      prefixCount: window.prefixCount,
+      prefixDigest: window.prefixDigest,
+      prefixMessages: window.prefixMessages,
+    };
+
+    if (scenario === "valid") {
+      expect(decideHistorySync(prompt, window.checkpoints, options)).toEqual({ kind: "continue" });
+      return;
+    }
+    if (scenario === "continueTail") {
+      const extended = [
+        ...prompt,
+        { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "extra acp" }] },
+      ];
+      expect(decideHistorySync(extended, window.checkpoints, options)).toEqual({ kind: "continue" });
+      return;
+    }
+    if (scenario === "externalTail") {
+      const extended = [
+        ...prompt,
+        { role: "user", content: [{ type: "text", text: "external user" }] },
+        { role: "assistant", content: [{ type: "text", text: "external reply" }] },
+      ];
+      expect(decideHistorySync(extended, window.checkpoints, options)).toEqual({ kind: "catch-up", deltaStart: prompt.length });
+      return;
+    }
+    if (scenario === "mutatePrefix") {
+      const userIndex = withSystem ? 1 : 0;
+      const mutated = prompt.map((msg, index) =>
+        index === userIndex ? { ...msg, content: [{ type: "text", text: "tampered" }] } : msg,
+      );
+      expect(decideHistorySync(mutated, window.checkpoints, options)).toEqual({ kind: "changed" });
+      return;
+    }
+    if (scenario === "mutateWindow") {
+      const mutated = prompt.map((msg, index) =>
+        index === prompt.length - 1 ? { ...msg, content: [{ type: "text", text: "changed reply" }] } : msg,
+      );
+      expect(decideHistorySync(mutated, window.checkpoints, options)).toEqual({ kind: "changed" });
+      return;
+    }
+    if (scenario === "badDigest") {
+      const badDigest = options.prefixDigest.slice(0, -1) + (options.prefixDigest.endsWith("0") ? "1" : "0");
+      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixDigest: badDigest })).toEqual({ kind: "changed" });
+      return;
+    }
+    if (scenario === "zeroPrefixMessages") {
+      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixMessages: 0 })).toEqual({ kind: "changed" });
+      return;
+    }
+    if (scenario === "oversizedPrefixMessages") {
+      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixMessages: 2 * turns + 1 })).toEqual({
+        kind: "changed",
+      });
+      return;
+    }
+    expect(decideHistorySync(prompt, [], options)).toEqual({ kind: "untracked" });
+  }),
+);
+
+const capBlockSpecGen = gen.record({
+  userCount: gen.int({ min: 1, max: 3 }),
+  userLabel: gen.constantFrom("u-a", "u-b", "u-c"),
+  assistantTool: gen.constantFrom("none", "closed", "dangling"),
+});
+
+propTest(
+  "capHistoryWindowAtToolBoundary honors savedPrefix grouping and truncates at the last closed tool boundary",
+  property(
+    gen.record({
+      blocks: gen.array(capBlockSpecGen, { minLength: 1, maxLength: 3 }),
+      useSavedPrefix: gen.bool(),
+      maxEntries: gen.int({ min: 1, max: 4 }),
+    }),
+    ({ blocks, useSavedPrefix, maxEntries }) => {
+      const prompt: any[] = [];
+      let danglingAssistantIndex = -1;
+      blocks.forEach((block, blockIndex) => {
+        for (let i = 0; i < block.userCount; i++) {
+          prompt.push({ role: "user", content: [{ type: "text", text: `${block.userLabel}-${blockIndex}-${i}` }] });
+        }
+        let content: any[];
+        if (block.assistantTool === "none") {
+          content = [{ type: "text", text: `reply-${blockIndex}` }];
+        } else if (block.assistantTool === "closed") {
+          const id = `tc-${blockIndex}`;
+          content = [
+            { type: "tool-call", toolCallId: id, toolName: "read", input: { path: "a" } },
+            { type: "tool-result", toolCallId: id, toolName: "read", output: { type: "text", value: "ok" } },
+          ];
+        } else {
+          content = [{ type: "tool-call", toolCallId: `tc-${blockIndex}`, toolName: "read", input: { path: "a" } }];
+          if (danglingAssistantIndex === -1) danglingAssistantIndex = prompt.length;
+        }
+        prompt.push({ role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content });
+      });
+      const savedPrefix = useSavedPrefix
+        ? fingerprintPromptGroups([prompt[0]]).map(({ hash, role }) => ({ hash, role }))
+        : [];
+      const window = buildHistoryCheckpointWindow(prompt, { savedPrefix, maxEntries });
+      const result = capHistoryWindowAtToolBoundary(prompt, window, { savedPrefix });
+      if (danglingAssistantIndex === -1) {
+        expect(result).toEqual(window);
+      } else {
+        const expectedPrefix = prompt.slice(0, danglingAssistantIndex);
+        const expected = buildHistoryCheckpointWindow(expectedPrefix, { savedPrefix });
+        expect(result).toEqual(expected);
+        const allGroups = fingerprintPromptGroups(prompt, savedPrefix);
+        expect(result.checkpoints.length).toBeLessThan(allGroups.length);
+      }
+      expect(result.checkpoints.length).toBeLessThanOrEqual(fingerprintPromptGroups(prompt, savedPrefix).length);
+    },
+  ),
+);
+
+const retryAfterBoundaryGen = gen.oneOf(
+  gen.constant(undefined as number | undefined),
+  gen.constantFrom(
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    0,
+    -0,
+    -1,
+    -0.5,
+    Number.MIN_VALUE,
+    1e-9,
+    0.0001,
+    0.5,
+    0.999999,
+    1,
+    1.000001,
+    1.5,
+    2,
+    59,
+    59.0001,
+    60,
+    60.5,
+    120.2,
+    3_599.9,
+    3_600,
+    86_400,
+    1e21,
+    Number.MAX_VALUE,
+  ),
+  gen.int({ min: 1, max: 100_000 }).map((n) => n / 100),
+);
+
+propTest(
+  "createAcpApiCallError emits retry-after only for finite positive seconds using ceil boundaries and scrubs messages",
+  property(
+    gen.record({
+      message: gen.constantFrom("", "   ", "  Rate limited  ", "denied token=ghp_1234567890abcdef123456", "Bearer abcdef1234567890"),
+      statusCode: gen.constantFrom(400, 401, 403, 429, 500, 503),
+      errorCode: gen.constantFrom(undefined, "", "rate_limit_exceeded", "permission_denied"),
+      retryAfterSeconds: retryAfterBoundaryGen,
+    }),
+    ({ message, statusCode, errorCode, retryAfterSeconds }) => {
+      const err = createAcpApiCallError({
+        message,
+        statusCode,
+        retryAfterSeconds,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+      });
+      expect(err.isRetryable).toBe(false);
+      expect(err.statusCode).toBe(statusCode);
+      expect(err.message.length).toBeGreaterThan(0);
+      expect(err.message).toBe(err.message.trim());
+      expect(err.message).not.toContain("ghp_1234567890abcdef123456");
+      expect(err.message).not.toContain("abcdef1234567890");
+      if (message.trim() === "") expect(err.message).toBe("Antigravity API error");
+      else if (message === "  Rate limited  ") expect(err.message).toBe("Rate limited");
+
+      const retryHeader = err.responseHeaders?.["retry-after"];
+      const valid = typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0;
+      expect(retryHeader).toBe(valid ? String(Math.ceil(retryAfterSeconds as number)) : undefined);
+
+      const body = JSON.parse(err.responseBody ?? "{}");
+      expect(body.error?.message).toBe(err.message);
+      if (errorCode) expect(body.error?.code).toBe(errorCode);
+      else expect(body.error?.code).toBeUndefined();
+    },
+  ),
 );
