@@ -1,8 +1,9 @@
 import path from "node:path";
-import { Plugin } from "@opencode/plugin";
+import { Plugin, type Integration, type Provider } from "@opencode/plugin";
+import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
+import { abortError, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, scrubSecrets } from "./binary.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -86,11 +87,6 @@ const stripLocalReports = (input: any): boolean => {
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
 const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
-const abortError = (signal: AbortSignal): Error =>
-  signal.reason instanceof Error
-    ? signal.reason
-    : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
-const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -117,36 +113,38 @@ export default Plugin.define({
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
     let stopped = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
-    const transforms: Array<{ dispose(): Promise<void> }> = [
-      await ctx.mcp.transform((ed) => {
-        openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
-        if (bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
-      }),
-      await ctx.websearch.transform((ed) => {
-        websearchDisabled = ed.default.get() === false;
-        if (bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
-      }),
-      await ctx.tool.transform((ed) => { todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite"); }),
-    ];
+    const registrations: Array<{ dispose(): Promise<void> }> = [];
+    const trackRegistration = (reg: { dispose(): Promise<void> } | undefined | void) => {
+      if (reg && typeof reg.dispose === "function") registrations.push(reg);
+    };
+    trackRegistration(await ctx.mcp.transform((ed) => {
+      openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
+      if (bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
+    }));
+    trackRegistration(await ctx.websearch.transform((ed) => {
+      websearchDisabled = ed.default.get() === false;
+      if (bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
+    }));
+    trackRegistration(await ctx.tool.transform((ed) => { todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite"); }));
 
     const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
-      const session = await Promise.resolve(ctx.session.get({ sessionID })).catch(() => undefined);
+      const session = await ctx.session.get({ sessionID }).catch(() => undefined);
       const fromSession = extractProviderID(session?.model);
       if (fromSession) return fromSession;
       const agentID = typeof session?.agent === "string" ? session.agent.trim() : "";
       if (agentID) {
-        const agent = await Promise.resolve(ctx.agent.get({ agentID })).catch(() => undefined);
+        const agent = await ctx.agent.get({ agentID }).catch(() => undefined);
         const fromAgent = extractProviderID(agent?.data?.model);
         if (fromAgent) return fromAgent;
       }
-      return extractProviderID((await Promise.resolve(ctx.model.default({ location: { directory: ctx.location.directory } })).catch(() => undefined))?.data);
+      return extractProviderID((await ctx.model.default({ location: { directory: ctx.location.directory } }).catch(() => undefined))?.data);
     };
 
     let subagentBroker: SubagentBroker | undefined, subagentWarning: string | undefined;
     try { subagentBroker = new SubagentBroker(ctx, ctx.location.directory, { resolveSessionProviderID }); await subagentBroker.hydrateReloadCancelledChildren().catch(() => {}); }
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
-    let rpcRegistration: { readonly events: { readonly emit: (...args: any[]) => Promise<void> }; readonly dispose: () => Promise<void> } | undefined;
+    let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
     const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
       rpcRegistration?.events.emit("quota_updated", {
         count: entries.length, text, updatedAt,
@@ -166,7 +164,7 @@ export default Plugin.define({
       isWebsearchDisabled: () => websearchDisabled,
       isTodoToolEnabled: () => todoToolEnabled,
       subagentBroker, subagentWarning, resolveSessionProviderID,
-      onBlockStateChanged: (state: AgyBlockState) => { void rpcRegistration?.events.emit("state_changed", state).catch(() => {}); },
+      onBlockStateChanged: (state: AgyBlockState) => { void rpcRegistration?.events.emit("state_changed", { ...state }).catch(() => {}); },
     });
     bridgeRef = bridge;
     if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
@@ -215,10 +213,13 @@ export default Plugin.define({
     };
     await reconcileQuotaBridge({ recordStartupWarning: true });
 
-    await ctx.integration.transform((ed: any) => {
-      ed.update(ACP_PROVIDER_ID, (intg: any) => { intg.name = "Antigravity Client (ACP)"; });
-      for (const method of AUTH_METHODS) ed.method.update({ integrationID: ACP_PROVIDER_ID, method });
-    });
+    trackRegistration(await ctx.integration.transform((ed) => {
+      ed.update(ACP_PROVIDER_ID, (intg) => { intg.name = "Antigravity Client (ACP)"; });
+      for (const method of AUTH_METHODS) {
+        if ("id" in method) ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { id: method.id, type: "external", label: method.label } });
+        else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
+      }
+    }));
     let providerFallbackEnabled = (await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }))).fallbackEnabled;
     await bridge.resolveAuth().catch(() => {});
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string }) => {
@@ -232,24 +233,24 @@ export default Plugin.define({
       if (!stopped && activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
     };
 
-    await ctx.provider.transform((ed: any) => {
+    trackRegistration(await ctx.provider.transform((ed) => {
       const pp = bridge.getPricingProviderId(), pModels = pp ? ed.get(pp)?.models : undefined;
       const gModels = pp === "google" ? pModels : ed.get("google")?.models;
       if (ed.get(ACP_PROVIDER_ID)) ed.remove(ACP_PROVIDER_ID);
-      const sourceConnection = bridge.getSourceConnection();
+      const sourceConnection = bridge.getSourceConnection() as Parameters<typeof ed.add>[0]["sourceConnection"];
       ed.add({
-        info: { id: ACP_PROVIDER_ID, name: "Antigravity Client (ACP)", activation: providerFallbackEnabled ? "enabled" : "auto", integrationID: ACP_PROVIDER_ID, package: "aisdk:agy-client" },
+        info: { id: ACP_PROVIDER_ID as Provider.ID, name: "Antigravity Client (ACP)", activation: providerFallbackEnabled ? "enabled" : "auto", integrationID: ACP_PROVIDER_ID as Integration.ID, package: "aisdk:agy-client" },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration, { pricingProviderId: pp, pricingModels: pModels, referenceModels: gModels }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });
       bridge.markCatalogApplied();
-    });
+    }));
     await bridge.syncConnectionHealth().catch(() => {});
 
-    await ctx.aisdk.hook("sdk", (input: any) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID });
-    await ctx.aisdk.hook("language", (input: any) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID });
+    trackRegistration(await ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }));
+    trackRegistration(await ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }));
 
-    await ctx.session.hook("context", async (input: any) => {
+    trackRegistration(await ctx.session.hook("context", async (input) => {
       stripLocalReports(input);
       if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
       flagAcpToolErrors(input.messages);
@@ -264,54 +265,54 @@ export default Plugin.define({
       writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
       input.system = [];
       input.tools = {};
-    });
+    }));
 
-    await ctx.session.hook("model.request", async (input: any) => {
+    trackRegistration(await ctx.session.hook("model.request", async (input) => {
       input.headers["x-opencode-session-id"] = input.sessionID;
       input.headers["x-opencode-request-kind"] = input.kind;
       input.headers["x-opencode-agent"] = input.agent;
       input.headers["x-opencode-variant"] = input.model?.variant ?? "";
       if (input.kind === "primary") {
-        const forkID = (await Promise.resolve(ctx.session.get({ sessionID: input.sessionID })).catch(() => undefined))?.fork?.sessionID?.trim();
+        const forkID = (await ctx.session.get({ sessionID: input.sessionID }).catch(() => undefined))?.fork?.sessionID?.trim();
         if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
       }
-    }, { providerID: ACP_PROVIDER_ID });
+    }, { providerID: ACP_PROVIDER_ID }));
 
-    for (const h of ["compaction", "generate"] as const) await ctx.session.hook(h, (input: any) => { stripLocalReports(input); });
-    await ctx.session.hook("title", (input: any) => {
-      const hasText = input.messages.some((m: any) => Array.isArray(m?.content) && m.content.some((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() !== ""));
+    for (const h of ["compaction", "generate"] as const) trackRegistration(await ctx.session.hook(h, (input) => { stripLocalReports(input); }));
+    trackRegistration(await ctx.session.hook("title", (input) => {
+      const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
       if (stripLocalReports(input) && !hasText && input.result === undefined) input.result = "";
-    });
-    await ctx.session.hook("title", (input: any) => {
+    }));
+    trackRegistration(await ctx.session.hook("title", (input) => {
       if (input.result !== undefined) return;
       const sid = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
       const known = bridge.getKnownAcpTitle(sid);
       if (known) { input.result = known; return; }
       const fallback = summarizeTitleFromMessages(input.messages);
       if (fallback) { bridge.markAutoTitle(sid, fallback); input.result = fallback; }
-    }, { providerID: ACP_PROVIDER_ID });
-    await ctx.session.hook("compaction", async (input: any) => {
+    }, { providerID: ACP_PROVIDER_ID }));
+    trackRegistration(await ctx.session.hook("compaction", async (input) => {
       if (input.result) return;
       const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "" }));
       input.result = res.compacted
         ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } } }
         : { summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
-    }, { providerID: ACP_PROVIDER_ID });
-    await ctx.session.hook("retry", (input: any) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID });
-    await ctx.session.hook("experimental.idle", async (input: any) => {
+    }, { providerID: ACP_PROVIDER_ID }));
+    trackRegistration(await ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }));
+    trackRegistration(await ctx.session.hook("experimental.idle", async (input) => {
       await bridge.retireIdleChildSession(typeof input?.sessionID === "string" ? input.sessionID : "", Array.isArray(input?.background) ? input.background.length : 0).catch(() => {});
-    }).catch(() => {});
+    }).catch(() => {}));
     try {
-      await Promise.resolve(ctx.session.hook("fork", async (input: any) => {
+      trackRegistration(await ctx.session.hook("fork", async (input) => {
         const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
         if (!sid) return;
-        const sess = await Promise.resolve(ctx.session.get({ sessionID: sid })).catch(() => undefined);
+        const sess = await ctx.session.get({ sessionID: sid }).catch(() => undefined);
         const fork = sess?.fork;
         const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
         if (!parentID) return;
         const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
         await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
-      })).catch(() => {});
+      }).catch(() => {}));
     } catch {}
 
     const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) => {
@@ -341,13 +342,13 @@ export default Plugin.define({
         try { await ctx.session.synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true }); return; }
         catch { bridge.consumePendingCommandReply(sessionID); }
       }
-      await Promise.resolve(ctx.session.wait({ sessionID })).catch(() => {});
-      await Promise.resolve(ctx.session.prompt({ sessionID, text: `/${commandName}\n\n${text}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } }, delivery: "steer", resume: false })).catch(() => {});
+      await ctx.session.wait({ sessionID }).catch(() => {});
+      await ctx.session.prompt({ sessionID, text: `/${commandName}\n\n${text}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } }, delivery: "steer", resume: false }).catch(() => {});
     };
 
     const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
-    await ctx.command.transform((ed: any) => {
-      const addCmd = (name: string, description: string, execute: (input: any) => Promise<void>) => ed.add({ name, description, execute });
+    trackRegistration(await ctx.command.transform((ed) => {
+      const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
       addCmd("agy-status", "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).", async (input) => {
         await bridge.resolveAuth().catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
@@ -361,7 +362,8 @@ export default Plugin.define({
         await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
       });
       for (const { name, acpCommand, description } of commandTargets) {
-        if (typeof ed.get === "function" && ed.get(name)) continue;
+        const get = (ed as { readonly get?: (name: string) => unknown }).get;
+        if (typeof get === "function" && get.call(ed, name)) continue;
         addCmd(name, description, async (input) => {
           const sid = input?.sessionID;
           if (typeof sid !== "string" || !sid) return;
@@ -372,12 +374,13 @@ export default Plugin.define({
           await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});
         });
       }
-    });
+    }));
 
     const settingsMutationQueue = createSettingsMutationQueue();
-    const buildCurrentSettingsSnapshot = async (): Promise<AgySettingsSnapshot> => {
+    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal): Promise<AgySettingsSnapshot> => {
+      if (signal?.aborted) throw abortError(signal);
       const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
-      const liveList = await Promise.resolve(ctx.mcp.list()).catch(() => undefined);
+      const liveList = await ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined);
       return {
         effective: mergeEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
@@ -417,7 +420,7 @@ export default Plugin.define({
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
           if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
-          const snapshot = await buildCurrentSettingsSnapshot();
+          const snapshot = await buildCurrentSettingsSnapshot(rpcCtx?.signal);
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {
@@ -429,7 +432,7 @@ export default Plugin.define({
 
     try {
       rpcRegistration = await ctx.rpc.register(AgyRpc, {
-        status: async (input: any, rpcCtx: any) => {
+        status: async (input: any, rpcCtx) => {
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
           const auth = await bridge.resolveAuth().catch(() => undefined);
@@ -445,12 +448,12 @@ export default Plugin.define({
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           return result;
         },
-        quota: async (_input: any, rpcCtx: any) => {
+        quota: async (_input, rpcCtx) => {
           const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000, signal: rpcCtx?.signal });
           if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
           return { text: r.text, entries: r.entries };
         },
-        reset: async (input: any, rpcCtx: any) => {
+        reset: async (input: any, rpcCtx) => {
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
           if (!sessionID) return { reset: false, sessionID };
@@ -458,9 +461,9 @@ export default Plugin.define({
           await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
           return { reset: true, sessionID };
         },
-        getSettings: buildCurrentSettingsSnapshot,
-        updateSettings: (input: any, rpcCtx: any) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
-        resetSettings: (input: any, rpcCtx: any) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
+        getSettings: (_input: any, rpcCtx?: any) => buildCurrentSettingsSnapshot(rpcCtx?.signal),
+        updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
+        resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
       });
     } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
 
@@ -477,7 +480,7 @@ export default Plugin.define({
       lifecycleAbort.abort();
       disposePromise = (async () => {
         await settingsMutationQueue.drain();
-        for (const reg of transforms) await reg.dispose().catch(() => {});
+        for (const reg of registrations) await reg.dispose().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll({ allowHandover });

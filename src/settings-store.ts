@@ -1,4 +1,5 @@
 import { isKnownAcpAuthMethod } from "./binary.js";
+import { AUTH_METHODS } from "./rpc.js";
 import { buildForwardedMcpServers, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { isValidQuotaBridgePort, isValidQuotaBridgeToken, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
 import type {
@@ -118,7 +119,7 @@ const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknow
   boolean: { sanitize: (v) => (typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be a boolean.`] },
   quotaIndicator: { sanitize: (v) => (isQuotaIndicator(v) ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
-  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", 'authMethod must be "", "oauth-personal", "oauth-business", "gemini-api-key", or "agent-platform".'] },
+  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
   port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)."] },
 };
 
@@ -270,6 +271,8 @@ export function mergeImportedOverrides(existing: StoredSettingsOverrides, import
   return pruneEmptyOverrides(out as StoredSettingsOverrides);
 }
 
+const SETTING_FIELD_ORDER = new Map(SETTING_FIELDS.map((spec, index) => [spec.key, index]));
+
 export function diffEffectiveSettings(
   prev: AgyEffectiveSettings,
   next: AgyEffectiveSettings,
@@ -282,7 +285,11 @@ export function diffEffectiveSettings(
     const b = readSpec(next as unknown as Record<string, any>, spec);
     const same = spec.kind === "stringList" ? Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
     if (!same) changed.push(spec.key);
-    if (spec.key === "quotaBridge.enabled" && prevToken !== nextToken) changed.push("quotaBridge.token");
+  }
+  if (prevToken !== nextToken) {
+    const tokenPosition = SETTING_FIELD_ORDER.get("quotaBridge.enabled") ?? changed.length;
+    const insertAt = changed.findIndex((key) => (SETTING_FIELD_ORDER.get(key) ?? -1) > tokenPosition);
+    changed.splice(insertAt === -1 ? changed.length : insertAt, 0, "quotaBridge.token");
   }
   return changed;
 }

@@ -180,7 +180,7 @@ function collectPermissionErrorNodes(error: unknown, depth = 0, nodes: Array<Rec
   const record = error as Record<string, unknown>;
   if (nodes.includes(record)) return nodes;
   nodes.push(record);
-  for (const key of ["error", "cause"] as const) {
+  for (const key of ["error", "cause", "metadata"] as const) {
     if (record[key] && typeof record[key] === "object") collectPermissionErrorNodes(record[key], depth + 1, nodes);
   }
   return nodes;
@@ -196,12 +196,21 @@ function readPermissionErrorText(value: unknown): string {
 export function classifyPermissionAssertError(error: unknown): ClassifiedPermissionRejection {
   const root = error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
   const outer = readPermissionErrorText(root?.message);
-  for (const rec of collectPermissionErrorNodes(error)) {
+  const nodes = collectPermissionErrorNodes(error);
+  for (const rec of nodes) {
     const kind = [rec._tag, rec.name].map((r) => (typeof r === "string" ? TAG_KIND_MAP[r.trim().replace(/^.*\./, "")] : undefined)).find(Boolean);
     if (!kind) continue;
     if (kind === "declined") return { kind: "declined" };
     const message = [rec[kind === "blocked" ? "reason" : "feedback"], rec.message, outer].map(readPermissionErrorText).find(Boolean);
     return message ? { kind, message } : { kind };
+  }
+  for (const rec of nodes) {
+    const feedback = typeof rec.feedback === "string" ? readPermissionErrorText(rec.feedback) : "";
+    if (feedback) return { kind: "corrected", message: feedback };
+  }
+  for (const rec of nodes) {
+    const reason = typeof rec.reason === "string" ? readPermissionErrorText(rec.reason) : "";
+    if (reason) return { kind: "blocked", message: reason };
   }
   return { kind: "declined" };
 }

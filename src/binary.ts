@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AUTH_METHODS } from "./rpc.js";
 import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 
 export class AgyNotFoundError extends Error {
@@ -118,7 +119,7 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform:
 /** Redacts common credential shapes and known secret values before surfacing child output. */
 export const scrubSecrets = (text: string, secrets?: Iterable<string>): string => scrubSecretsImpl(text, secrets);
 
-const KNOWN_AUTH_METHODS = new Set(["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+const KNOWN_AUTH_METHODS = new Set<string>(AUTH_METHODS.filter((method) => method !== ""));
 export const isKnownAcpAuthMethod = (value: string): boolean => KNOWN_AUTH_METHODS.has(value);
 
 /** Resolves the ACP auth method with its source, warning when a configured value is unknown. */
@@ -268,33 +269,52 @@ function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
   return buckets;
 }
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+
 function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
-  let parsed: any;
+  let parsed: unknown;
   try { parsed = JSON.parse(rawJson); } catch { return undefined; }
-  const groups = parsed?.command?.data?.groups;
+  const parsedRecord = asRecord(parsed);
+  const command = asRecord(parsedRecord?.command);
+  const data = asRecord(command?.data);
+  const groups = data?.groups;
   if (Array.isArray(groups) && groups.length > 0) {
     const buckets: AgyQuotaBucket[] = [], textRows: AgyQuotaTextRow[] = [], info: AgyQuotaInfoSection[] = [];
-    for (const g of groups) {
-      const groupName = typeof g?.name === "string" ? g.name.trim() : String(g?.name ?? "");
-      const groupBuckets = Array.isArray(g?.buckets) ? g.buckets : [];
-      for (const b of groupBuckets) {
-        const win = typeof b?.name === "string" && b.name.trim() ? stripRemainingSuffix(b.name.trim()) : String(b?.window ?? "").trim();
-        const resetTimeIso = typeof b?.reset_time === "string" ? parseResetTimeIso(b.reset_time) : undefined;
-        if (typeof b?.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)) {
-          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, b.remaining_fraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
-        } else if (typeof b?.remaining_amount === "number" && Number.isFinite(b.remaining_amount)) {
-          textRows.push({ group: groupName, window: win, remaining: `${b.remaining_amount} remaining`, ...(resetTimeIso ? { resetTimeIso } : {}) });
+    for (const gRaw of groups) {
+      const g = asRecord(gRaw);
+      const groupNameRaw = g?.name;
+      const groupName = typeof groupNameRaw === "string" ? groupNameRaw.trim() : String(groupNameRaw ?? "");
+      const groupBucketsRaw = g?.buckets;
+      const groupBuckets: readonly unknown[] = Array.isArray(groupBucketsRaw) ? groupBucketsRaw : [];
+      for (const bRaw of groupBuckets) {
+        const b = asRecord(bRaw);
+        const bucketName = b?.name;
+        const bucketWindow = b?.window;
+        const win = typeof bucketName === "string" && bucketName.trim() ? stripRemainingSuffix(bucketName.trim()) : String(bucketWindow ?? "").trim();
+        const resetTime = b?.reset_time;
+        const resetTimeIso = typeof resetTime === "string" ? parseResetTimeIso(resetTime) : undefined;
+        const remainingFraction = b?.remaining_fraction;
+        if (typeof remainingFraction === "number" && Number.isFinite(remainingFraction)) {
+          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, remainingFraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
         } else {
-          textRows.push({ group: groupName, window: win, remaining: "Unavailable", ...(resetTimeIso ? { resetTimeIso } : {}) });
+          const remainingAmount = b?.remaining_amount;
+          if (typeof remainingAmount === "number" && Number.isFinite(remainingAmount)) {
+            textRows.push({ group: groupName, window: win, remaining: `${remainingAmount} remaining`, ...(resetTimeIso ? { resetTimeIso } : {}) });
+          } else {
+            textRows.push({ group: groupName, window: win, remaining: "Unavailable", ...(resetTimeIso ? { resetTimeIso } : {}) });
+          }
         }
       }
-      const description = typeof g?.description === "string" ? g.description.trim() : "";
+      const descriptionRaw = g?.description;
+      const description = typeof descriptionRaw === "string" ? descriptionRaw.trim() : "";
       if (groupBuckets.length === 0 && description) info.push({ title: groupName, body: description });
     }
     if (buckets.length > 0 || textRows.length > 0 || info.length > 0) return { buckets, textRows, info };
   }
-  if (typeof parsed?.response === "string" && parsed.response.trim()) {
-    const response = parsed.response.trim(), tsvBuckets = parseAgyUsageTsv(parsed.response);
+  const responseRaw = parsedRecord?.response;
+  if (typeof responseRaw === "string" && responseRaw.trim()) {
+    const response = responseRaw.trim(), tsvBuckets = parseAgyUsageTsv(responseRaw);
     if (tsvBuckets.length > 0) return { buckets: tsvBuckets, textRows: [], info: [] };
     return { buckets: [], textRows: [], info: [], responseText: response };
   }
@@ -329,11 +349,11 @@ export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs 
   return scrubSecrets(["## Antigravity Quota", "", "| Model Group | Window | Remaining | Resets |", "| --- | --- | --- | --- |", ...rows].join("\n"));
 }
 
-const abortError = (signal: AbortSignal): Error =>
+export const abortError = (signal: AbortSignal): Error =>
   signal.reason instanceof Error
     ? signal.reason
     : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
-const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
+export const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
 function runAgyUsage(binary: string, args: readonly string[], cwd: string | undefined, env: Record<string, string | undefined>, timeoutMs: number, apiKey?: string, signal?: AbortSignal): Promise<string> {
   return new Promise<string>((resolve, reject) => {
