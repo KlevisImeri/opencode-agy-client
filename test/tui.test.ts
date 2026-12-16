@@ -421,4 +421,195 @@ describe("src/tui.tsx", () => {
       await Promise.resolve();
     }
   });
+
+  test("runQuota opens dialog when quota_updated arrives while rpc.quota is in flight", async () => {
+    const h = createHarness();
+    let quotaMemory: any;
+    h.context.storage.memory = (_key: string, { initial }: any) => {
+      quotaMemory = initial;
+      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const pending = deferred<any>();
+      h.rpc.quota = () => pending.promise;
+      const run = globalCommand(h, "agy-client.quota").run();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: {
+          entries: [{ name: "claude", label: "Claude", percentRemaining: 40 }],
+          updatedAt: 123,
+        },
+      });
+      pending.resolve({
+        text: "manual quota",
+        entries: [{ name: "gemini", label: "Gemini", percentRemaining: 70 }],
+      });
+      await run;
+      expect(h.dialogShows).toHaveLength(1);
+      expect(h.dialogSets.at(-1)).toMatchObject({ size: "large", centered: true });
+      const texts = findAll(h.dialogShows[0]!(), "text").map((node) => node.props.children);
+      expect(texts).toContain("Antigravity Quota");
+      expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["claude"]);
+      expect(h.toasts).toHaveLength(0);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("runQuota generic RPC error preserves active tos_disabled block and keeps polling paused", async () => {
+    const h = createHarness();
+    let quotaMemory: any;
+    h.context.storage.memory = (_key: string, { initial }: any) => {
+      quotaMemory = initial;
+      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+    };
+    h.rpc.status = async () => ({
+      ...baseStatus,
+      block: { kind: "tos_disabled", message: "Account disabled for Terms of Service violation." },
+    });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    let poll: (() => void) | undefined;
+    globalThis.setInterval = ((fn: any) => {
+      poll = () => fn();
+      return { unref: () => {} } as any;
+    }) as typeof setInterval;
+    globalThis.clearInterval = (() => {}) as typeof clearInterval;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(poll).toBeDefined();
+      let quotaCalls = 0;
+      h.rpc.quota = async () => { quotaCalls += 1; throw new Error("Network glitch"); };
+      await globalCommand(h, "agy-client.quota").run();
+      expect(quotaCalls).toBe(1);
+      expect(quotaMemory.block).toEqual({ kind: "tos_disabled", message: "Account disabled for Terms of Service violation." });
+      expect(quotaMemory.alert).toBe("Account disabled for Terms of Service violation.");
+      expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity Quota", message: "Network glitch", variant: "error" });
+      poll!();
+      await Promise.resolve();
+      expect(quotaCalls).toBe(1);
+    } finally {
+      cleanup();
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
+      await Promise.resolve();
+    }
+  });
+
+  test("refreshQuota generic RPC error preserves active cooldown block and keeps polling paused", async () => {
+    const h = createHarness();
+    let quotaMemory: any;
+    h.context.storage.memory = (_key: string, { initial }: any) => {
+      quotaMemory = initial;
+      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+    };
+    const cooldownBlock = { kind: "cooldown" as const, untilMs: Date.now() + 60_000, message: "Rate limited; retry later." };
+    h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    let poll: (() => void) | undefined;
+    globalThis.setInterval = ((fn: any) => {
+      poll = () => fn();
+      return { unref: () => {} } as any;
+    }) as typeof setInterval;
+    globalThis.clearInterval = (() => {}) as typeof clearInterval;
+    const cleanup = await plugin.setup(h.context);
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    try {
+      expect(poll).toBeDefined();
+      h.rpc.status = async () => ({ ...baseStatus });
+      const pending = deferred<any>();
+      let quotaCalls = 0;
+      h.rpc.quota = () => { quotaCalls += 1; return pending.promise; };
+      let debounce: (() => void) | undefined;
+      globalThis.setTimeout = ((fn: any, delay?: number) => {
+        if (delay === 2_000) debounce = () => fn();
+        return { unref: () => {} } as any;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
+      h.handlers.get("server.connected")?.[0]?.();
+      expect(debounce).toBeDefined();
+      debounce!();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(quotaCalls).toBe(1);
+      pending.reject(new Error("Network glitch"));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(quotaMemory.block).toEqual(cooldownBlock);
+      expect(quotaMemory.alert).toBe("Rate limited; retry later.");
+      expect(h.toasts).toHaveLength(0);
+      poll!();
+      await Promise.resolve();
+      expect(quotaCalls).toBe(1);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      cleanup();
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
+      await Promise.resolve();
+    }
+  });
+
+  test("settings dialog uses latest snapshot after settings_changed arrives while select is awaiting", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const patches: any[] = [];
+      h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+      const updatedSettings = {
+        ...baseSettings,
+        effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, sidebar: false } },
+        updatedAt: 2,
+      };
+      const selections: Array<string | undefined> = ["tui.sidebar", undefined];
+      let fired = false;
+      h.context.ui.dialog.select = async () => {
+        if (!fired) {
+          fired = true;
+          for (const handler of h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged) ?? []) {
+            handler({ type: AGY_RPC_EVENT_TYPES.settingsChanged, data: updatedSettings });
+          }
+        }
+        return selections.shift();
+      };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(patches).toEqual([{ tui: { sidebar: true } }]);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("quota bridge token rejects whitespace-only input and clears only empty input", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const patches: any[] = [];
+      h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+      const selections: Array<string | undefined> = ["quotaBridge.token", "quotaBridge.token", undefined];
+      h.context.ui.dialog.select = async () => selections.shift();
+      const rawInputs = ["   ", ""];
+      h.context.ui.dialog.prompt = async () => rawInputs.shift();
+      await globalCommand(h, "agy-client.settings").run();
+      expect(patches).toEqual([{ quotaBridge: { token: null } }]);
+      expect(h.toasts).toContainEqual(expect.objectContaining({
+        title: "Quota Bridge Token",
+        message: "Quota Bridge token must not contain leading or trailing whitespace.",
+        variant: "error",
+      }));
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("settings dialog binds Reset all action to ctrl+r", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      let actions: any[] = [];
+      h.context.ui.dialog.select = async (opts: any) => {
+        if (opts.title === "Antigravity Settings") actions = opts.actions;
+        return undefined;
+      };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(actions).toHaveLength(1);
+      expect(actions[0]).toMatchObject({ bind: "ctrl+r", title: "Reset all" });
+    } finally { cleanup(); await Promise.resolve(); }
+  });
 });
