@@ -1616,6 +1616,7 @@ export class AgySessionBridge {
       assertP.then(
         () => finish(allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "cancelled" }),
         (err: unknown) => {
+          if (settled) return;
           const classified = classifyPermissionAssertError(err);
           if (s.activeTurn) {
             s.activeTurn.lastPermissionDenial = {
