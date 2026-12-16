@@ -11,7 +11,6 @@ export {
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
   createQuotaSequenceGuard,
-  describeQuotaPace,
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
   formatLocalInstallMessage,

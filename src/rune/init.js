@@ -84,8 +84,12 @@ module.exports = plugin.defineWindow((ctx) => {
         const s = Sessions.Get(sessionId);
         return s && s.providerId === PROVIDER_ID ? s : undefined;
     };
-    const isCommandsEnabled = () => !state.snapshot || state.snapshot.effective.gui.commands !== false;
-    const isQuotaPillEnabled = () => !state.snapshot || state.snapshot.effective.gui.quotaPill !== false;
+    let lastRoutedKey = (() => {
+        const s = routedSession();
+        return s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
+    })();
+    const isCommandsEnabled = () => { changed.Version(); return !state.snapshot || state.snapshot.effective.gui.commands !== false; };
+    const isQuotaPillEnabled = () => { changed.Version(); return !state.snapshot || state.snapshot.effective.gui.quotaPill !== false; };
 
     async function callAgyRpc(method, input, directory) {
         const response = await Server.RpcAsync(RPC_ID, method, input || {}, { ...(directory ? { directory } : {}), timeout: RPC_TIMEOUT_SECONDS });
@@ -267,7 +271,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         cancelRetry("quota");
         const session = routedSession();
-        if (!session || helpers.isBlockActive(state.block, System.Now())) return;
+        if (!session || (!showErrors && session.providerId !== PROVIDER_ID) || helpers.isBlockActive(state.block, System.Now())) return;
         state.quotaLoading = true;
         state.quotaSessionId = session.id;
         fire();
@@ -429,7 +433,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         const rowKey = "agy-mcp-" + opts.scope + "-" + row.name;
                         const onMode = (mode) => { void mutateSettings(opts.patch(helpers.applyMcpServerMode(lists.allow, lists.deny, row.name, mode))); };
                         return ui.settingsRow(
-                            { key: rowKey, title: row.name, description: row.description },
+                            { id: rowKey, key: rowKey, title: row.name, description: row.description },
                             !row.available
                                 ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => onMode("default") })
                                 : ui.select({
@@ -475,11 +479,11 @@ module.exports = plugin.defineWindow((ctx) => {
             const { effective, overrides, quotaBridgePort: portInfo, quotaBridgeToken: tokenInfo } = snap;
             const sections = [];
             const noticeRows = [];
-            if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ key: "agy-notice-legacy", title: "Old opencode.json(c) options", description: snap.legacyOptionsNotice }));
-            if (state.settingsError) noticeRows.push(ui.settingsRow({ key: "agy-notice-error", title: "Settings error", description: state.settingsError }));
+            if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Old opencode.json(c) options", description: snap.legacyOptionsNotice }));
+            if (state.settingsError) noticeRows.push(ui.settingsRow({ id: "agy-notice-error", key: "agy-notice-error", title: "Settings error", description: state.settingsError }));
             if (state.needsRefresh) {
                 noticeRows.push(ui.settingsRow(
-                    { key: "agy-notice-refresh", title: "Active ACP sessions need refresh", description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions." },
+                    { id: "agy-notice-refresh", key: "agy-notice-refresh", title: "Active ACP sessions need refresh", description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions." },
                     routedSession() ? ui.button({ key: "agy-notice-refresh-button", text: "Refresh active session", icon: "refresh", variant: "contrast", size: "small", onPress: () => { void runRefresh(); } }) : undefined,
                 ));
             }
@@ -509,7 +513,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
                     patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
                     leadingRows: () => renderControlRows("mcp-forward", effective),
-                    emptyRow: () => ui.settingsRow({ key: "agy-mcp-forward-empty", title: "No OpenCode MCP servers detected", description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists." }),
+                    emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No OpenCode MCP servers detected", description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists." }),
                 }),
                 renderSection("agy-section-quota-bridge", "Quota Bridge", [
                     ...renderControlRows("quota-bridge", effective),
@@ -565,8 +569,8 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "quota",
         show: (props) => (!isQuotaPillEnabled() ? null : buildPillViewForSession(props.sessionId) ?? null),
         renderMenu: (view, props) => {
-            const entries = state.quotaSessionId === props.sessionId ? state.quotaEntries : [];
-            const version = [changed.Version(), props.sessionId, state.quotaSessionId, state.quotaLoading ? "loading" : "idle", state.alert, state.block.kind + ":" + String(state.block.untilMs), state.updateStatus, state.updateAvailable ? "update" : "current", String(state.quotaUpdatedAt), entries.map((e) => String(e.percentRemaining)).join(",")].join("|");
+            const session = providerModel(props.sessionId);
+            const version = [changed.Version(), props.sessionId, session ? session.modelId || "" : ""].join("|");
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 const pillView = buildPillViewForSession(props.sessionId);
                 if (!pillView) return null;
@@ -683,10 +687,26 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
         if (disposed) return;
+        const s = routedSession();
+        lastRoutedKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
         quotaSeq.invalidate();
         fire();
         void refreshQuota(false);
     });
+    const stopSessionChanged = Sessions.Changed && typeof Sessions.Changed.Connect === "function" ? Sessions.Changed.Connect((updated) => {
+        if (disposed || !updated) return;
+        const routed = routedSession();
+        if (!routed || updated.id !== routed.id) return;
+        const nextKey = [updated.id, updated.providerId || "", updated.modelId || ""].join("|");
+        if (nextKey === lastRoutedKey) return;
+        const prevProvider = lastRoutedKey.split("|")[1] || "";
+        lastRoutedKey = nextKey;
+        fire();
+        if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID) {
+            quotaSeq.invalidate();
+            void refreshQuota(false);
+        }
+    }) : null;
     void loadSettings();
     void refreshQuota(false);
 
@@ -718,7 +738,10 @@ module.exports = plugin.defineWindow((ctx) => {
         stopRpcEvents();
         if (stopServerConnected && typeof stopServerConnected.Disconnect === "function") stopServerConnected.Disconnect();
         if (stopRoutedChanged && typeof stopRoutedChanged.Disconnect === "function") stopRoutedChanged.Disconnect();
-        for (const t of tasks) t.cancel();
+        if (stopSessionChanged && typeof stopSessionChanged.Disconnect === "function") stopSessionChanged.Disconnect();
+        for (const t of tasks) {
+            if (t && typeof t.cancel === "function") { try { t.cancel(); } catch {} }
+        }
         tasks.length = 0;
     });
 });

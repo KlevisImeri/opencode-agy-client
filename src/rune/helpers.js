@@ -56,7 +56,6 @@ __export(exports_rune_helpers_entry, {
   createQuotaSequenceGuard: () => createQuotaSequenceGuard,
   describeQuotaBridgePort: () => formatQuotaBridgePortDescription,
   describeQuotaBridgeToken: () => formatQuotaBridgeTokenDescription,
-  describeQuotaPace: () => describeQuotaPace,
   extractPluginList: () => extractPluginList,
   extractRpcError: () => extractBlockStateFromRpcError,
   formatLocalInstallMessage: () => formatLocalInstallMessage,

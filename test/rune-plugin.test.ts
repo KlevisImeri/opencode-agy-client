@@ -628,7 +628,7 @@ function createRuneHarness(
   const popoverCloses: string[] = [];
   const commands: any[] = [];
   const dialogs: any[] = [];
-  const signals: { fireCount: number }[] = [];
+  const signals: { fireCount: number; versionReads: number }[] = [];
   const taskHandles: { cancelled: boolean; cancel: () => void }[] = [];
   const taskWaits: number[] = [];
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
@@ -639,14 +639,17 @@ function createRuneHarness(
   const sessions: { routed: any; byId: Map<string, any> } = { routed: undefined, byId: new Map() };
   let disposingHandler: (() => void) | undefined;
   let connectedHandler: ((connected: boolean) => void) | undefined;
+  let sessionChangedHandler: ((updated: any) => void) | undefined;
 
   function createSignal() {
     const signal = {
       fireCount: 0,
+      versionReads: 0,
       Fire() {
         signal.fireCount += 1;
       },
       Version() {
+        signal.versionReads += 1;
         return signal.fireCount;
       },
     };
@@ -723,6 +726,20 @@ function createRuneHarness(
             active = false;
             if (eventHandlers.get("routed-changed") === handler) eventHandlers.delete("routed-changed");
             disconnected.push("routed-changed");
+          };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
+        },
+      },
+      Changed: {
+        Connect(handler: (updated: any) => void) {
+          sessionChangedHandler = handler;
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (sessionChangedHandler === handler) sessionChangedHandler = undefined;
+            disconnected.push("session-changed");
           };
           hostDisconnects.push(disconnect);
           return { Disconnect: disconnect };
@@ -963,6 +980,9 @@ function createRuneHarness(
       const handler = eventHandlers.get("routed-changed");
       if (handler) handler();
     },
+    emitSessionChanged(session: any) {
+      if (sessionChangedHandler) sessionChangedHandler(session);
+    },
     setConnected(value: boolean) {
       if (connectedHandler) connectedHandler(value);
     },
@@ -972,6 +992,9 @@ function createRuneHarness(
     },
     signalFires() {
       return signals.reduce((total, signal) => total + signal.fireCount, 0);
+    },
+    versionReads() {
+      return signals.reduce((total, signal) => total + signal.versionReads, 0);
     },
     storeValue(name: string) {
       const api = storeApis.get(name);
@@ -1041,7 +1064,7 @@ describe("Rune host runtime", () => {
       .filter((node) => node.type === "settingsRow" && typeof node.props.id === "string")
       .map((node) => node.props.id)
       .sort();
-    expect(renderedIds).toEqual(manifestIds);
+    expect(renderedIds).toEqual([...manifestIds, "agy-mcp-forward-empty"].sort());
   });
 
   test("settings MCP rows render through ui.each for both scopes", async () => {
@@ -2264,6 +2287,7 @@ describe("Rune host runtime", () => {
       "rpc.agy-client.settings_changed",
       "connected",
       "routed-changed",
+      "session-changed",
     ]);
 
     const fires = harness.signalFires();
@@ -2273,11 +2297,206 @@ describe("Rune host runtime", () => {
     expect(harness.signalFires()).toBe(fires);
   });
 
-  test("ctx.Disposing disconnects Server.Connected and Sessions.RoutedChanged listeners", async () => {
+  test("ctx.Disposing disconnects Server.Connected, Sessions.RoutedChanged, and Sessions.Changed listeners", async () => {
     const harness = await bootWithSettings();
     harness.dispose(false);
     expect(harness.disconnected).toContain("connected");
     expect(harness.disconnected).toContain("routed-changed");
+    expect(harness.disconnected).toContain("session-changed");
+  });
+
+  test("commands and quota pill gates read changed.Version()", async () => {
+    const harness = await bootWithSettings();
+    harness.sessions.byId.set("s2", { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" });
+
+    const readsBeforeCommand = harness.versionReads();
+    harness.commands[0].enabled();
+    expect(harness.versionReads()).toBe(readsBeforeCommand + 1);
+
+    const readsBeforePill = harness.versionReads();
+    harness.composerPills[0].show({ sessionId: "s2" });
+    expect(harness.versionReads()).toBe(readsBeforePill + 1);
+  });
+
+  test("ComposerPill renderMenu memo key tracks the session modelId", async () => {
+    const harness = await bootWithSettings();
+    harness.sessions.byId.set("s2", { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" });
+    const pill = harness.composerPills[0];
+    const menuVersions = () =>
+      harness.memoCalls.filter((call) => call.key === "agy-quota-pill-menu-s2").map((call) => call.version);
+
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(menuVersions()).toHaveLength(2);
+    expect(menuVersions()[1]).toBe(menuVersions()[0]);
+    expect(menuVersions()[0]).toContain("gemini-2.5-pro");
+
+    harness.sessions.byId.set("s2", { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro-next" });
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(menuVersions()).toHaveLength(3);
+    expect(menuVersions()[2]).not.toBe(menuVersions()[1]);
+    expect(menuVersions()[2]).toContain("gemini-2.5-pro-next");
+  });
+
+  test("Sessions.Changed fires on routed model changes and refreshes quota when switching onto agy-client", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    const baselineQuota = quotaCalls();
+    const fires = harness.signalFires();
+
+    const otherSession = { id: "s9", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" };
+    harness.sessions.byId.set("s9", otherSession);
+    harness.emitSessionChanged(otherSession);
+    expect(harness.signalFires()).toBe(fires);
+    expect(quotaCalls()).toBe(baselineQuota);
+
+    const unchanged = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.emitSessionChanged(unchanged);
+    expect(harness.signalFires()).toBe(fires);
+    expect(quotaCalls()).toBe(baselineQuota);
+
+    const nextModel = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro-next", directory: "C:\\ws" };
+    harness.sessions.routed = nextModel;
+    harness.sessions.byId.set("s2", nextModel);
+    harness.emitSessionChanged(nextModel);
+    expect(harness.signalFires()).toBe(fires + 1);
+    expect(quotaCalls()).toBe(baselineQuota);
+
+    const providerSwitch = createRuneHarness();
+    providerSwitch.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    providerSwitch.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    providerSwitch.sessions.routed = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
+    providerSwitch.sessions.byId.set("s1", providerSwitch.sessions.routed);
+    providerSwitch.boot();
+    await flushMicrotasks();
+    const switchQuotaCalls = () => providerSwitch.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(switchQuotaCalls()).toBe(0);
+    const switchFires = providerSwitch.signalFires();
+
+    const ontoAgy = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    providerSwitch.sessions.routed = ontoAgy;
+    providerSwitch.sessions.byId.set("s1", ontoAgy);
+    providerSwitch.emitSessionChanged(ontoAgy);
+    await flushMicrotasks();
+    expect(providerSwitch.signalFires()).toBeGreaterThan(switchFires);
+    expect(switchQuotaCalls()).toBe(1);
+  });
+
+  test("background refreshQuota skips non-agy-client routed sessions while explicit quota runs", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
+    );
+    harness.sessions.routed = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(0);
+
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+    expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
+  });
+
+  test("ctx.Disposing tolerates a throwing task cancel and continues cleanup", async () => {
+    const harness = await bootWithSettings();
+    const first = harness.taskHandles[0];
+    const second = harness.taskHandles[1];
+    let secondCancelled = false;
+    first.cancel = () => {
+      throw new Error("cancel failed");
+    };
+    second.cancel = () => {
+      secondCancelled = true;
+    };
+
+    expect(() => harness.dispose()).not.toThrow();
+    expect(secondCancelled).toBe(true);
+    expect(harness.disconnected).toContain("routed-changed");
+    expect(harness.disconnected).toContain("session-changed");
+  });
+
+  test("every rendered settingsRow includes a non-empty string id", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () =>
+      rpcOutput(
+        settingsPayload({
+          availableMcpServers: [
+            {
+              name: "fs",
+              type: "local",
+              status: "connected",
+              codeModeEligible: true,
+              forwardEligible: true,
+              disabled: false,
+              codemode: true,
+            },
+          ],
+          legacyOptionsNotice: "legacy options ignored",
+          requiresRefresh: true,
+        }),
+      ),
+    );
+    harness.rpcHandlers.set("updateSettings", async () => {
+      throw { type: "settings_error", data: { code: "storage_failed", message: "Settings storage is unavailable." } };
+    });
+    harness.boot();
+    await flushMicrotasks();
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+
+    const renderedRows = () =>
+      collectNodes(page.render(harness.view)).filter((node) => node.type === "settingsRow");
+    const rows = renderedRows();
+    expect(rows.map((row) => row.props.key)).toEqual(
+      expect.arrayContaining(["agy-notice-legacy", "agy-notice-error", "agy-mcp-codeMode-fs", "agy-mcp-mcpForward-fs"]),
+    );
+    for (const row of rows) {
+      expect(typeof row.props.id).toBe("string");
+      expect(row.props.id.length).toBeGreaterThan(0);
+    }
+
+    const refreshHarness = await bootWithSettings();
+    refreshHarness.emit("rpc.agy-client.settings_changed", settingsPayload({ requiresRefresh: true }));
+    const refreshRows = collectNodes(refreshHarness.settingsPages[0].render(refreshHarness.view)).filter(
+      (node) => node.type === "settingsRow",
+    );
+    expect(refreshRows.map((row) => row.props.key)).toContain("agy-notice-refresh");
+    for (const row of refreshRows) {
+      expect(typeof row.props.id).toBe("string");
+      expect(row.props.id.length).toBeGreaterThan(0);
+    }
+
+    const emptyHarness = await bootWithSettings();
+    const emptyRows = collectNodes(emptyHarness.settingsPages[0].render(emptyHarness.view)).filter(
+      (node) => node.type === "settingsRow",
+    );
+    expect(emptyRows.map((row) => row.props.key)).toContain("agy-mcp-forward-empty");
+    for (const row of emptyRows) {
+      expect(typeof row.props.id).toBe("string");
+      expect(row.props.id.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
+    expect("describeQuotaPace" in helpers).toBe(false);
+    expect(helpers.describeQuotaPace).toBeUndefined();
   });
 });
 
