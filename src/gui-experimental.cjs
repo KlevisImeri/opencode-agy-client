@@ -190,7 +190,7 @@ var COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted
 var isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var normalizeSingleLine = (text) => text.split(/\r?\n/).map((p) => p.trim()).filter(Boolean).join(" ");
 var optStr = (v) => typeof v === "string" && v.trim() ? v.trim() : undefined;
-var strArr2 = (v) => Array.isArray(v) ? v : [];
+var strArr2 = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
 var unwrapData = (raw, key) => !isRecord(raw) ? undefined : raw[key] === undefined && isRecord(raw.data) ? raw.data : raw;
 var isBlockKind = (v) => v === "cooldown" || v === "tos_disabled" || v === "none";
 var classifyAlertText = (raw) => TOS_DISABLED_PATTERN.test(raw) ? "tos_disabled" : COOLDOWN_PAUSE_PATTERN.test(raw) ? "cooldown" : "other";
@@ -249,7 +249,7 @@ function nextBlockAlertState(previous, event, nowMs = Date.now()) {
     block = event.block;
     alert = block.kind === "none" ? "" : block.message ?? "";
     notice = formatBlockTransitionNotice(prevBlock, block, nowMs);
-  } else if (event.kind === "session_reset" && prevBlock?.kind === "tos_disabled") {
+  } else if ((event.kind === "session_reset" || event.kind === "quota_updated") && prevBlock?.kind === "tos_disabled") {
     block = prevBlock;
     alert = previous?.alert ?? block.message ?? "";
   }
@@ -648,20 +648,64 @@ var SETTINGS_ERROR_CODES2 = /* @__PURE__ */ new Set([
   "invalid_input",
   "storage_failed"
 ]);
+var AUTH_METHODS2 = new Set(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+var QUOTA_BRIDGE_TOKEN_SOURCES = new Set(["env", "storage", "none"]);
+var QUOTA_BRIDGE_PORT_SOURCES = new Set(["env", "storage", "default"]);
+var MCP_SERVER_TYPES = new Set(["local", "remote", "unknown"]);
+var MCP_SERVER_STATUSES = new Set(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]);
+var isQuotaIndicatorSetting = (v) => typeof v === "boolean" || v === "auto";
+var isAuthMethodSetting = (v) => typeof v === "string" && AUTH_METHODS2.has(v);
+var isTokenSource = (v) => typeof v === "string" && QUOTA_BRIDGE_TOKEN_SOURCES.has(v);
+var isPortSource = (v) => typeof v === "string" && QUOTA_BRIDGE_PORT_SOURCES.has(v);
+function parseAvailableMcpServers(raw) {
+  if (!Array.isArray(raw))
+    return [];
+  const out = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim())
+      continue;
+    if (typeof item.type !== "string" || !MCP_SERVER_TYPES.has(item.type))
+      continue;
+    if (typeof item.status !== "string" || !MCP_SERVER_STATUSES.has(item.status))
+      continue;
+    const codeModeEligible = item.codeModeEligible;
+    if (codeModeEligible !== undefined && typeof codeModeEligible !== "boolean")
+      continue;
+    const forwardEligible = item.forwardEligible;
+    if (forwardEligible !== undefined && typeof forwardEligible !== "boolean")
+      continue;
+    const disabled = item.disabled;
+    if (disabled !== undefined && typeof disabled !== "boolean")
+      continue;
+    const codemode = item.codemode;
+    if (codemode !== undefined && typeof codemode !== "boolean")
+      continue;
+    out.push({
+      name: item.name,
+      type: item.type,
+      status: item.status,
+      ...disabled !== undefined ? { disabled } : {},
+      ...codemode !== undefined ? { codemode } : {},
+      ...codeModeEligible !== undefined ? { codeModeEligible } : {},
+      ...forwardEligible !== undefined ? { forwardEligible } : {}
+    });
+  }
+  return out;
+}
 function parseEffectiveSettings(raw) {
   if (!isRecord(raw))
     return;
   const g = (k) => isRecord(raw[k]) ? raw[k] : {};
   const tui = g("tui"), gui = g("gui"), upd = g("updates"), cm = g("codeMode"), qb = g("quotaBridge"), mf = g("mcpForward");
   return {
-    tui: { quotaIndicator: tui.quotaIndicator ?? "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
+    tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
     gui: { quotaPill: gui.quotaPill !== false, commands: gui.commands !== false },
     updates: { autoCheck: upd.autoCheck !== false },
     codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr2(cm.mcpAllow), mcpDeny: strArr2(cm.mcpDeny) },
     skills: raw.skills !== false,
     worktrees: raw.worktrees !== false,
     quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 },
-    authMethod: raw.authMethod ?? "",
+    authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
     mcpForward: { enabled: mf.enabled !== false, allow: strArr2(mf.allow), deny: strArr2(mf.deny) }
   };
 }
@@ -675,16 +719,16 @@ function parseSettingsSnapshot(raw) {
   return {
     effective,
     overrides: isRecord(payload.overrides) ? payload.overrides : {},
-    quotaBridgeToken: { configured: tRaw.configured === true, source: tRaw.source ?? "none", readOnly: tRaw.readOnly === true, ...masked ? { masked } : {} },
-    quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: pRaw.source ?? "default", readOnly: pRaw.readOnly === true },
+    quotaBridgeToken: { configured: tRaw.configured === true, source: isTokenSource(tRaw.source) ? tRaw.source : "none", readOnly: tRaw.readOnly === true, ...masked ? { masked } : {} },
+    quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: isPortSource(pRaw.source) ? pRaw.source : "default", readOnly: pRaw.readOnly === true },
     ...legacy ? { legacyOptionsNotice: legacy } : {},
-    availableMcpServers: Array.isArray(payload.availableMcpServers) ? payload.availableMcpServers.filter((x) => isRecord(x) && optStr(x.name)) : [],
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt: typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now()
   };
 }
 function parseSettingsChangedEvent(raw) {
   const payload = unwrapData(raw, "effective"), snapshot = payload ? parseSettingsSnapshot(payload) : undefined;
-  return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: strArr2(payload.changedKeys) } : undefined;
+  return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: Array.isArray(payload.changedKeys) ? payload.changedKeys : [] } : undefined;
 }
 var formatQuotaIndicatorLabel = (v) => v === "auto" ? "Auto" : v ? "On" : "Off";
 var formatAuthMethodLabel = (v) => v === "" ? "Auto (default)" : v;
@@ -734,13 +778,15 @@ var SETTINGS_ERROR_FALLBACKS = {
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
   port_env_locked: "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
   invalid_port: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
-  invalid_auth_method: "Invalid authentication method."
+  invalid_auth_method: "Invalid authentication method.",
+  invalid_input: "Invalid setting value.",
+  storage_failed: "Failed to save Antigravity settings."
 };
 function formatSettingsError(err) {
   const code = extractSettingsErrorCode(err);
   const rawDataMsg = isRecord(err) && isRecord(err.data) && typeof err.data.message === "string" ? normalizeSingleLine(err.data.message) : "";
   const rawErrMsg = err instanceof Error && err.message.trim() ? normalizeSingleLine(err.message) : isRecord(err) && typeof err.message === "string" && err.message.trim() ? normalizeSingleLine(err.message) : "";
-  if (!rawDataMsg && !rawErrMsg && code && SETTINGS_ERROR_FALLBACKS[code])
+  if (!rawDataMsg && !rawErrMsg && code)
     return SETTINGS_ERROR_FALLBACKS[code];
   const message = rawDataMsg || formatRpcError(err);
   if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message))
