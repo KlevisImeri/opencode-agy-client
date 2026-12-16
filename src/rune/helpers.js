@@ -974,7 +974,7 @@ function buildComposerPillView2(input) {
         ...rest,
         label: "Refresh quota",
         icon: "refresh",
-        ...input.loading ? { detail: "refreshing…" } : {},
+        ...input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" } : {},
         keepOpen: true,
         kind: "action"
       };

@@ -541,6 +541,56 @@ describe("Rune helper units", () => {
     });
   });
 
+  test("buildComposerPillView shows quota refresh feedback on the quota action row", () => {
+    const actions = {
+      showStatus() {},
+      showVerboseStatus() {},
+      showQuota() {},
+      refreshSession() {},
+      checkForUpdates() {},
+    };
+    const base = {
+      providerID: PROVIDER_ID,
+      nowMs: NOW,
+      idleIcon: "antigravity",
+      actions,
+    };
+    const refreshed = helpers.buildComposerPillView({ ...base, quotaRefreshed: true });
+    expect(refreshed.rows.find((row: any) => row.id === "quota")).toEqual({
+      id: "quota",
+      label: "Refresh quota",
+      icon: "refresh",
+      detail: "updated",
+      tone: "success",
+      keepOpen: true,
+      kind: "action",
+      run: actions.showQuota,
+    });
+
+    const loading = helpers.buildComposerPillView({ ...base, quotaRefreshed: true, loading: true });
+    const loadingQuota = loading.rows.find((row: any) => row.id === "quota");
+    expect(loadingQuota).toEqual({
+      id: "quota",
+      label: "Refresh quota",
+      icon: "refresh",
+      detail: "refreshing…",
+      keepOpen: true,
+      kind: "action",
+      run: actions.showQuota,
+    });
+    expect("tone" in loadingQuota).toBe(false);
+
+    const idle = helpers.buildComposerPillView(base);
+    expect(idle.rows.find((row: any) => row.id === "quota")).toEqual({
+      id: "quota",
+      label: "Refresh quota",
+      icon: "refresh",
+      keepOpen: true,
+      kind: "action",
+      run: actions.showQuota,
+    });
+  });
+
   test("formatQuotaDialogMessage aligns bars, percent, and reset text", () => {
     const message = helpers.formatQuotaDialogMessage(
       [
@@ -1440,6 +1490,170 @@ describe("Rune host runtime", () => {
     expect(harness.signalFires() - firesBeforeError).toBe(2);
     expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Quota", "Quota request failed."] });
     expect(pill.show({ sessionId: "s2" }).rows.some((row: any) => row.id === "alert")).toBe(true);
+  });
+
+  test("manual Refresh quota click shows updated feedback, keeps the popover open, fires changed twice, and clears after the 2.5s delay", async () => {
+    const harness = createRuneHarness();
+    let quotaCalls = 0;
+    let resolveQuota: ((value: any) => void) | undefined;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(
+          rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+        );
+      }
+      return new Promise((resolve) => {
+        resolveQuota = resolve;
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const firesBefore = harness.signalFires();
+    const handlesBefore = harness.taskHandles.length;
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    expect(resolveQuota).toBeDefined();
+    expect(harness.popoverCloses).toEqual([]);
+
+    let quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow).toMatchObject({ detail: "refreshing…" });
+    expect("tone" in quotaRow).toBe(false);
+
+    resolveQuota?.(
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 }], text: "" }),
+    );
+    await flushMicrotasks();
+    expect(harness.signalFires() - firesBefore).toBe(2);
+    expect(harness.popoverCloses).toEqual([]);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 60%");
+    quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow).toMatchObject({ detail: "updated", tone: "success" });
+
+    const feedbackHandle = (harness.taskHandles as any[])
+      .slice(handlesBefore)
+      .find((handle) => typeof handle.run === "function" && handle.seconds === 2.5);
+    expect(feedbackHandle).toBeDefined();
+    expect(feedbackHandle.cancelled).toBe(false);
+
+    const firesBeforeClear = harness.signalFires();
+    feedbackHandle.run();
+    expect(harness.signalFires() - firesBeforeClear).toBe(1);
+    quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow.detail).toBeUndefined();
+    expect("tone" in quotaRow).toBe(false);
+  });
+
+  test("manual Refresh quota click shows updated feedback when quota_updated SSE arrives before the RPC resolves", async () => {
+    const harness = createRuneHarness();
+    let quotaCalls = 0;
+    let resolveQuota: ((value: any) => void) | undefined;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(
+          rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+        );
+      }
+      return new Promise((resolve) => {
+        resolveQuota = resolve;
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    expect(resolveQuota).toBeDefined();
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "claude", label: "Claude", percentRemaining: 55 }],
+      updatedAt: NOW + 1000,
+    });
+    resolveQuota?.(
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 }], text: "" }),
+    );
+    await flushMicrotasks();
+
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 55%");
+    const quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow).toMatchObject({ detail: "updated", tone: "success" });
+  });
+
+  test("manual Refresh quota click during an active cooldown shows an info toast without issuing a quota RPC", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
+    const toastCountBefore = harness.toasts.length;
+    const handlesBefore = harness.taskHandles.length;
+    const pill = harness.composerPills[0];
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+
+    expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(quotaCallsBefore);
+    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(harness.toasts.slice(toastCountBefore)).toEqual([
+      { level: "info", args: ["Antigravity Quota", "Antigravity cooldown active."] },
+    ]);
+    const quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow.detail).toBeUndefined();
+    expect("tone" in quotaRow).toBe(false);
+  });
+
+  test("disposing while updated feedback is active cancels the 2.5s delay timer cleanly", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const handlesBefore = harness.taskHandles.length;
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    const activeQuotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(activeQuotaRow).toMatchObject({ detail: "updated", tone: "success" });
+
+    const feedbackHandle = (harness.taskHandles as any[])
+      .slice(handlesBefore)
+      .find((handle) => typeof handle.run === "function" && handle.seconds === 2.5);
+    expect(feedbackHandle).toBeDefined();
+    expect(feedbackHandle.cancelled).toBe(false);
+
+    const firesBeforeDispose = harness.signalFires();
+    harness.dispose();
+    expect(feedbackHandle.cancelled).toBe(true);
+    feedbackHandle.run();
+    expect(harness.signalFires()).toBe(firesBeforeDispose);
+    const quotaRow = pill.show({ sessionId: "s2" }).rows.find((row: any) => row.id === "quota");
+    expect(quotaRow.detail).toBeUndefined();
+    expect("tone" in quotaRow).toBe(false);
   });
 
   test("onQuotaUpdated binds pushed quota to the routed agy-client session when quotaSessionId is empty", async () => {
@@ -2383,7 +2597,7 @@ describe("Rune host runtime", () => {
     expect(harness.popoverCloses).toEqual(["closed"]);
     expect(harness.dialogOpens.length).toBe(dialogOpensBefore);
     const settledQuotaAction = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
-    expect(collectNodes(settledQuotaAction).filter((node) => node.type === "text").map((node) => node.props.text)).toEqual(["Refresh quota"]);
+    expect(collectNodes(settledQuotaAction).filter((node) => node.type === "text").map((node) => node.props.text)).toEqual(["Refresh quota", "updated"]);
 
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-refresh").props.onPress();
     await flushMicrotasks();

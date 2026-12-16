@@ -9,6 +9,7 @@ const helpers = require("./helpers.js");
 const RPC_ID = "agy-client";
 const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_SECONDS = helpers.QUOTA_REFRESH_INTERVAL_MS / 1000;
+const QUOTA_REFRESHED_FEEDBACK_SECONDS = 2.5;
 const RPC_RETRY_DELAY_SECONDS = 1.5;
 const RPC_RETRY_MAX_ATTEMPTS = 2;
 const RPC_TIMEOUT_SECONDS = 30;
@@ -45,6 +46,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     let disposed = false;
     let lastLoadedPort = -1;
+    let manualRefreshSeq = 0;
+    let quotaRefreshedHandle = null;
     const retryHandles = { settings: null, quota: null };
     const tasks = [];
 
@@ -54,7 +57,7 @@ module.exports = plugin.defineWindow((ctx) => {
         quotaSessionId: typeof storedQuota.quotaSessionId === "string" ? storedQuota.quotaSessionId : "",
         quotaEntries: Array.isArray(storedQuota.quotaEntries) ? storedQuota.quotaEntries : [],
         quotaUpdatedAt: typeof storedQuota.quotaUpdatedAt === "number" && Number.isFinite(storedQuota.quotaUpdatedAt) ? storedQuota.quotaUpdatedAt : 0,
-        quotaLoading: false, block: storedBlock,
+        quotaLoading: false, quotaRefreshed: false, block: storedBlock,
         alert: typeof storedQuota.alert === "string" ? storedQuota.alert : "", connected: true,
     };
 
@@ -66,6 +69,25 @@ module.exports = plugin.defineWindow((ctx) => {
         const h = retryHandles[kind];
         if (h && typeof h.cancel === "function") h.cancel();
         retryHandles[kind] = null;
+    };
+    const clearQuotaRefreshed = () => {
+        if (quotaRefreshedHandle && typeof quotaRefreshedHandle.cancel === "function") {
+            try { quotaRefreshedHandle.cancel(); } catch {}
+        }
+        quotaRefreshedHandle = null;
+        state.quotaRefreshed = false;
+    };
+    const markQuotaRefreshed = () => {
+        clearQuotaRefreshed();
+        if (disposed) return;
+        state.quotaRefreshed = true;
+        quotaRefreshedHandle = task.delay(QUOTA_REFRESHED_FEEDBACK_SECONDS, () => {
+            quotaRefreshedHandle = null;
+            if (!disposed && state.quotaRefreshed) {
+                state.quotaRefreshed = false;
+                fire();
+            }
+        });
     };
     const scheduleRetry = (kind, attempt, fn) => {
         retryHandles[kind] = task.delay(RPC_RETRY_DELAY_SECONDS, () => {
@@ -272,19 +294,36 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    async function refreshQuota(showErrors, attempt) {
+    async function refreshQuota(showErrors, attempt, manual) {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         cancelRetry("quota");
         const session = routedSession();
-        if (!session || (!showErrors && session.providerId !== PROVIDER_ID) || helpers.isBlockActive(state.block, System.Now())) return;
+        if (!session || (!showErrors && session.providerId !== PROVIDER_ID)) return;
+        if (helpers.isBlockActive(state.block, System.Now())) {
+            if (manual === true) {
+                Toast.Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Antigravity access is disabled on this account." : "Antigravity quota refresh is paused during cooldown."));
+            }
+            return;
+        }
+        const isManual = manual === true;
+        const manualSeq = isManual ? ++manualRefreshSeq : 0;
+        if (isManual) clearQuotaRefreshed();
         state.quotaLoading = true;
         state.quotaSessionId = session.id;
         fire();
         const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed || !quotaSeq.isLatest(seq)) return;
-            applyQuota(session.id, res.entries, System.Now());
+            if (disposed) return;
+            if (quotaSeq.isLatest(seq)) {
+                if (isManual && manualSeq === manualRefreshSeq) markQuotaRefreshed();
+                applyQuota(session.id, res.entries, System.Now());
+                return;
+            }
+            if (isManual && manualSeq === manualRefreshSeq) {
+                markQuotaRefreshed();
+                fire();
+            }
             return;
         } catch (err) {
             if (disposed || !quotaSeq.isLatest(seq)) return;
@@ -565,7 +604,8 @@ module.exports = plugin.defineWindow((ctx) => {
             providerID: s.providerId, modelID: s.modelId, entries: state.quotaSessionId === s.id ? state.quotaEntries : [],
             loading: state.quotaLoading && state.quotaSessionId === s.id, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(),
-            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void refreshQuota(true); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
+            quotaRefreshed: state.quotaRefreshed && state.quotaSessionId === s.id,
+            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void refreshQuota(true, 0, true); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
 
@@ -753,6 +793,7 @@ module.exports = plugin.defineWindow((ctx) => {
         quotaSeq.invalidate();
         cancelRetry("settings");
         cancelRetry("quota");
+        clearQuotaRefreshed();
         cancelAutoUpdateCheck();
         stopRpcEvents();
         if (stopServerConnected && typeof stopServerConnected.Disconnect === "function") stopServerConnected.Disconnect();

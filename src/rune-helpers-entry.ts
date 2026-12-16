@@ -76,7 +76,7 @@ function formatPillPaceText(summary: string): string | undefined {
   return summary;
 }
 
-export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {
+export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean }) {
   const view = buildGuiComposerPillView({
     ...input,
     actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
@@ -99,7 +99,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
         ...rest,
         label: "Refresh quota",
         icon: "refresh" as const,
-        ...(input.loading ? { detail: "refreshing…" } : {}),
+        ...(input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" as const } : {}),
         keepOpen: true as const,
         kind: "action" as const,
       };
