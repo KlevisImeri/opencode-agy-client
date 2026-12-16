@@ -233,7 +233,7 @@ function collectEligibleMcpEntries(
           ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
         });
       } else {
-        if (config.oauth && config.oauth !== false) continue;
+        if ((config.oauth && config.oauth !== false) || (typeof config.identity === "string" && config.identity.trim().length > 0)) continue;
         targets.push({ type: "http", name, url, headers: recordFromConfigMap(config.headers) });
       }
     }

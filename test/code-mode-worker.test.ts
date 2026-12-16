@@ -1040,4 +1040,37 @@ describe("code-mode-mcp worker subprocess", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "read preserves line counts when redacting multiline PEM secrets",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(
+          path.join(root, "cert-notes.txt"),
+          "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890\nabcdefghijklmnopqrstuvwxyz\n-----END RSA PRIVATE KEY-----\nvisible after pem",
+          "utf8",
+        );
+        const code = [
+          'const full = await tools.read({ path: "cert-notes.txt", lineNumbers: true });',
+          'const tail = await tools.read({ path: "cert-notes.txt", offset: 5, lineNumbers: true });',
+          "return { full, tail };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const { full, tail } = done.output.result;
+        expect(full.totalLines).toBe(5);
+        expect(full.truncated).toBe(false);
+        expect(full.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: [REDACTED]\n5: visible after pem");
+        expect(full.content).not.toContain("MIIEowIBAAKCAQEA");
+        expect(tail.totalLines).toBe(5);
+        expect(tail.truncated).toBe(false);
+        expect(tail.content).toBe("5: visible after pem");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });

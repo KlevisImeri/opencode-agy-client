@@ -286,8 +286,9 @@ class StdioMcpProxyClient {
     });
   }
 
-  static async connect(target: CodeModeStdioMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string): Promise<StdioMcpProxyClient> {
+  static async connect(target: CodeModeStdioMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string, signal?: AbortSignal): Promise<StdioMcpProxyClient> {
     if (target.protocol === "2026-07-28") throw new Error(`MCP server "${target.name}" protocol: "2026-07-28" is not supported by the Code Mode stdio fallback proxy`);
+    if (signal?.aborted) throw new Error(`MCP server "${target.name}" connection was aborted`);
     const resolved = resolveStdioSpawn(target.command, target.args);
     const proc = spawn(resolved.command, [...resolved.args], {
       cwd: target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir(),
@@ -295,10 +296,10 @@ class StdioMcpProxyClient {
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {
-      await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs());
+      await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs(), signal);
       if (proc.stdin.writable && !client.closed) proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       const initialGen = client.toolsGeneration;
-      client.applyTools((await client.request("tools/list", {}, client.getCatalogTimeoutMs())) as { readonly tools?: unknown }, initialGen);
+      client.applyTools((await client.request("tools/list", {}, client.getCatalogTimeoutMs(), signal)) as { readonly tools?: unknown }, initialGen);
       if (client.toolsGeneration !== initialGen) client.toolsStale = true;
       return client;
     } catch (error) { await terminateProcessTree(proc, 0).catch(() => {}); throw error; }
@@ -411,10 +412,10 @@ export class CodeModeHost {
   private activeExecutions = 0; private executionSeq = 0; private jobSeq = 0; private mcpCallSeq = 0;
   private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
-  private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean }>();
+  private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
-  private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0;
+  private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
 
   constructor(
     private readonly defaultCwd: string, rawOptions: CodeModeOptions | undefined, private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
@@ -450,20 +451,32 @@ export class CodeModeHost {
     for (const [name, client] of this.proxiedClients) if (!client.busy && now - client.lastUsedAt >= MCP_IDLE_TIMEOUT_MS) { this.proxiedClients.delete(name); void client.close().catch(() => {}); }
   }
 
-  async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
+  refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
     const seq = ++this.websearchRefreshSeq;
-    this.websearchStateInitialized = true;
     const ws = this.openCodeCtx?.websearch, reset = () => { this.websearchEnabled = false; this.websearchProviders = []; return false; };
-    if (!this.isWebsearchApiReady() || typeof ws?.providers !== "function") return reset();
-    try {
-      const raw = await ws.providers({ location: { directory } });
-      if (seq !== this.websearchRefreshSeq) return this.isWebsearchEnabledNow();
-      if (this.isWebsearchDisabledByHost()) return reset();
-      const providers: Array<{ readonly id: string; readonly name: string }> = [], seen = new Set<string>();
-      for (const item of raw.data) { const id = nonEmptyStr((item as any)?.id); if (id && !seen.has(id)) { seen.add(id); providers.push({ id, name: nonEmptyStr((item as any)?.name) ?? id }); } }
-      this.websearchProviders = providers; this.websearchEnabled = providers.length > 0;
-      return this.websearchEnabled;
-    } catch { return seq !== this.websearchRefreshSeq ? this.isWebsearchEnabledNow() : reset(); }
+    if (!this.isWebsearchApiReady() || typeof ws?.providers !== "function") {
+      this.websearchStateInitialized = true;
+      return Promise.resolve(reset());
+    }
+    this.websearchStateInitialized = false;
+    const refresh = (async () => {
+      try {
+        const raw = await ws.providers({ location: { directory } });
+        if (seq !== this.websearchRefreshSeq) return this.isWebsearchEnabledNow();
+        if (this.isWebsearchDisabledByHost()) { this.websearchStateInitialized = true; return reset(); }
+        const providers: Array<{ readonly id: string; readonly name: string }> = [], seen = new Set<string>();
+        for (const item of raw.data) { const id = nonEmptyStr((item as any)?.id); if (id && !seen.has(id)) { seen.add(id); providers.push({ id, name: nonEmptyStr((item as any)?.name) ?? id }); } }
+        this.websearchProviders = providers; this.websearchEnabled = providers.length > 0;
+        this.websearchStateInitialized = true;
+        return this.websearchEnabled;
+      } catch {
+        if (seq !== this.websearchRefreshSeq) return this.isWebsearchEnabledNow();
+        this.websearchStateInitialized = false;
+        return reset();
+      }
+    })().finally(() => { if (this.websearchRefreshPromise === refresh) this.websearchRefreshPromise = undefined; });
+    this.websearchRefreshPromise = refresh;
+    return refresh;
   }
 
   private getVcsActions(): VcsAction[] {
@@ -514,7 +527,7 @@ export class CodeModeHost {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
     this.lastResolvedNodeBinary ??= resolveNodeBinary();
-    if (!this.websearchStateInitialized) await this.refreshWebsearchState(resolvedCwd);
+    if (!this.websearchStateInitialized) await (this.websearchRefreshPromise ?? this.refreshWebsearchState(resolvedCwd));
     return this.server.issueSessionServer({ serverName: CODE_MODE_SERVER_NAME, sessionID, canReuse: (e) => normalizePathKey(e.cwd) === normalizePathKey(resolvedCwd), create: (base) => ({ ...base, cwd: resolvedCwd }) });
   }
 
@@ -543,9 +556,9 @@ export class CodeModeHost {
     clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down");
     for (const job of [...this.activeJobs.values()]) job.cancel();
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
-    const pendingConnects = [...this.proxiedConnectLocks.values()].map((lock) => lock.promise);
-    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache();
-    for (const lock of this.proxiedConnectLocks.values()) lock.stale = true; this.proxiedConnectLocks.clear();
+    const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
+    for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
+    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -604,7 +617,7 @@ export class CodeModeHost {
       const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
       if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); closing.push(this.trackTermination(client.close())); }
     }
-    for (const [name, lock] of this.proxiedConnectLocks) if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; this.proxiedConnectLocks.delete(name); }
+    for (const [name, lock] of this.proxiedConnectLocks) if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; lock.controller.abort(); this.proxiedConnectLocks.delete(name); }
     if (closing.length > 0) await Promise.allSettled(closing);
   }
 
@@ -636,9 +649,12 @@ export class CodeModeHost {
       const name = typeof tool.name === "string" ? tool.name.trim() : "";
       if (!name || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
-      const inputSchema: Record<string, unknown> = isPlainObject(tool.input) ? { ...tool.input } : { type: "object", properties: {} };
+      const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
+      const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+      const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
       delete inputSchema.$schema;
-      tools.push({ name, description: typeof tool.description === "string" ? scrubSecrets(tool.description, secrets).slice(0, 1_500) : "", inputSchema });
+      const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
+      tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, secrets).slice(0, 1_500) : "", inputSchema });
     }
     return { hasRegisteredTools: rawMatched.length > 0, tools, handlers };
   }
@@ -659,11 +675,11 @@ export class CodeModeHost {
     const inflight = this.proxiedConnectLocks.get(target.name);
     if (inflight) {
       if (!inflight.stale && inflight.signature === sig) return inflight.promise;
-      inflight.stale = true; this.proxiedConnectLocks.delete(target.name);
+      inflight.stale = true; inflight.controller.abort(); this.proxiedConnectLocks.delete(target.name);
     }
-    const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; stale: boolean } = { promise: undefined as any, signature: sig, stale: false };
+    const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean } = { promise: undefined as any, signature: sig, controller: new AbortController(), stale: false };
     const connectPromise = (async () => {
-      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd);
+      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
       this.proxiedClients.set(target.name, client); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
@@ -970,7 +986,10 @@ export class CodeModeHost {
   private async executeRegisteredMcpTool(cap: SessionCapability, target: CodeModeProxiedMcpTarget, tool: RegisteredOpenCodeTool, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown> {
     if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
     if (rawArgs !== undefined && !isPlainObject(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
-    const callArgs = (rawArgs ?? {}) as Record<string, unknown>, inputSchema: Record<string, unknown> = isPlainObject(tool.input) ? { ...tool.input } : { type: "object", properties: {} };
+    const callArgs = (rawArgs ?? {}) as Record<string, unknown>;
+    const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
+    const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+    const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
     delete inputSchema.$schema;
     const inputSummary = summarizeInputSchema(inputSchema), signature = Object.keys(inputSummary).length > 0 ? JSON.stringify(inputSummary) : "";
     for (const key of Array.isArray(inputSchema.required) ? inputSchema.required : []) {

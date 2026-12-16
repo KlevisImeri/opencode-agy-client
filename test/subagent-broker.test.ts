@@ -958,5 +958,41 @@ describe("SubagentBroker node tests", () => {
       }
     }
   });
+
+  test("beforeTool blocks opencode.session namespace tools and dot-prefixed names", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "session guard task", prompt: "do work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const beforeTool = harness.hookRefs.beforeTool;
+      expect(typeof beforeTool).toBe("function");
+      expect(() =>
+        beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode.session" } }, args: {} }),
+      ).toThrow(/disabled for OpenCode subagent sessions/);
+      expect(() => beforeTool!({ sessionID: childID, tool: "opencode.session.create", args: {} })).toThrow(
+        /disabled for OpenCode subagent sessions/,
+      );
+      expect(() => beforeTool!({ sessionID: childID, tool: "opencode.session.prompt", args: {} })).toThrow(
+        /disabled for OpenCode subagent sessions/,
+      );
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });
 

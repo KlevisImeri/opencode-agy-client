@@ -147,9 +147,19 @@ async function readTextFile(root, absolute, maxFileBytes) {
   return buffer.toString("utf8");
 }
 
+const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
+
+function redactMultilineSecrets(rawText) {
+  const replaced = rawText.replace(
+    /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
+    (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
+  );
+  return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
+}
+
 async function readTool(input, root, limits) {
   const absolute = await resolveExistingPath(root, requiredString(input, "path"));
-  const lines = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const lines = redactMultilineSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
   const offset = boundedNumber(input.offset, 1, 1, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000), selected = lines.slice(offset - 1, offset - 1 + limit);
   const content = (lineNumbers ? selected.map((line, idx) => `${offset + idx}: ${line}`) : selected).join("\n");
   return { path: path.relative(root, absolute).split(path.sep).join("/"), content, totalLines: lines.length, truncated: offset - 1 + selected.length < lines.length };

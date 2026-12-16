@@ -976,4 +976,215 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       await s.host.dispose().catch(() => {});
     }
   });
+
+  test("identity-authenticated remote MCP servers are excluded from ACP forwarding but stay eligible for remote proxying", () => {
+    const entries: Array<readonly [string, any]> = [
+      ["ident", { type: "remote", url: "https://mcp.example.com/ident", identity: "my-id" }],
+      ["plain", { type: "remote", url: "https://mcp.example.com/plain" }],
+    ];
+    const forwarded = buildForwardedMcpServers(entries, { allow: ["ident", "plain"] });
+    expect(forwarded.names).toEqual(["plain"]);
+    expect(forwarded.servers.map((s) => s.name)).toEqual(["plain"]);
+    const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: ["ident", "plain"] });
+    expect(targets.map((t) => t.name)).toEqual(["ident", "plain"]);
+    const ident = targets.find((t) => t.name === "ident")!;
+    expect(ident.type).toBe("remote");
+    if (ident.type === "remote") {
+      expect(ident.url).toBe("https://mcp.example.com/ident");
+      expect(ident.oauth).toBe(false);
+    }
+  });
+
+  test("registered MCP tools fall back on non-JSON-Schema input and honor codemode description and input overrides", async () => {
+    const cwd = process.cwd();
+    const executed: string[] = [];
+    const overrideTool: any = {
+      name: "lookup",
+      description: "base description",
+      options: {
+        namespace: "reg",
+        codemode: {
+          description: "override description",
+          input: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        },
+      },
+      input: { ast: {} },
+      execute: async (args: any) => {
+        executed.push("lookup:" + JSON.stringify(args));
+        return { output: { ok: true } };
+      },
+    };
+    const standardFallbackTool: any = {
+      name: "get_fallback",
+      description: "standard fallback description",
+      options: { namespace: "reg" },
+      input: { "~standard": {} },
+      execute: async () => {
+        executed.push("standard");
+        return { output: { ok: true } };
+      },
+    };
+    const astFallbackTool: any = {
+      name: "list_fallback",
+      description: "ast fallback description",
+      options: { namespace: "reg" },
+      input: { ast: {} },
+      execute: async () => {
+        executed.push("ast");
+        return { output: { ok: true } };
+      },
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => [overrideTool, standardFallbackTool, astFallbackTool] } } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const found = hostAny.findOpenCodeMcpTools(
+        { type: "remote", name: "reg", url: "https://mcp.example.com", oauth: false },
+        [overrideTool, standardFallbackTool, astFallbackTool],
+      );
+      const lookup = found.tools.find((t: any) => t.name === "lookup");
+      expect(lookup.description).toBe("override description");
+      expect(lookup.inputSchema).toEqual({
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+      });
+      for (const name of ["get_fallback", "list_fallback"]) {
+        const fallback = found.tools.find((t: any) => t.name === name);
+        expect(fallback.inputSchema).toEqual({ type: "object", properties: {} });
+      }
+      const missing = await hostAny
+        .handleProxiedCall(cap, { server: "reg", tool: "lookup", args: {} }, Date.now() + 5_000)
+        .catch((e: unknown) => e);
+      expect(missing).toBeInstanceOf(TypeError);
+      expect(String((missing as Error).message)).toContain("Missing required argument: query");
+      expect(
+        await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args: { query: "q" } }, Date.now() + 5_000),
+      ).toEqual({ ok: true });
+      expect(
+        await hostAny.handleProxiedCall(cap, { server: "reg", tool: "get_fallback", args: {} }, Date.now() + 5_000),
+      ).toEqual({ ok: true });
+      expect(
+        await hostAny.handleProxiedCall(cap, { server: "reg", tool: "list_fallback", args: {} }, Date.now() + 5_000),
+      ).toEqual({ ok: true });
+      expect(executed).toEqual(['lookup:{"query":"q"}', "standard", "ast"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("dispose promptly aborts a hung stdio MCP connect handshake", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["hung"] },
+      () => [["hung", { type: "local", command: [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000);"], timeout: { startup: 30_000 } }]],
+      undefined,
+      () => "build",
+    );
+    let call: Promise<unknown> | undefined;
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      call = hostAny
+        .handleProxiedCall(cap, { server: "hung", tool: "get_weather", args: {} }, Date.now() + 60_000)
+        .catch((e: unknown) => e);
+      const deadline = Date.now() + 3_000;
+      while (!hostAny.proxiedConnectLocks.has("hung") && Date.now() < deadline) await sleep(10);
+      expect(hostAny.proxiedConnectLocks.has("hung")).toBe(true);
+      const startedAt = Date.now();
+      await host.dispose();
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      const err = await call;
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toMatch(/abort|disposed/i);
+    } finally {
+      await host.dispose().catch(() => {});
+      await call;
+    }
+  });
+
+  test("transient websearch provider failure does not latch initialization, concurrent startups deduplicate refresh, and explicit refresh supersedes in-flight refresh", async () => {
+    const cwd = process.cwd();
+    let providerCalls = 0;
+    let failing = true;
+    const gates = new Map<number, { readonly promise: Promise<void>; readonly release: () => void }>();
+    const blockCall = (call: number) => {
+      let release = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      gates.set(call, { promise, release });
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      {
+        websearch: {
+          providers: async () => {
+            providerCalls += 1;
+            const call = providerCalls;
+            if (failing) throw new Error("transient websearch failure");
+            await gates.get(call)?.promise;
+            return {
+              data: call === 4 ? [{ id: "brave", name: "Brave" }] : [{ id: "tavily", name: "Tavily" }],
+            };
+          },
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: { assert: async () => {} },
+      } as any,
+      () => "build",
+    );
+    const releaseAll = () => {
+      for (const gate of gates.values()) gate.release();
+    };
+    try {
+      const first = await host.buildMcpServer("s1", cwd);
+      expect(first).toBeDefined();
+      expect(providerCalls).toBe(1);
+      expect(host.getOpenCodeToolNames().includes("websearch")).toBe(false);
+
+      failing = false;
+      blockCall(2);
+      const secondP = host.buildMcpServer("s2", cwd);
+      const thirdP = host.buildMcpServer("s3", cwd);
+      const deadline = Date.now() + 2_000;
+      while (providerCalls < 2 && Date.now() < deadline) await sleep(5);
+      expect(providerCalls).toBe(2);
+      gates.get(2)!.release();
+      const [second, third] = await Promise.all([secondP, thirdP]);
+      expect(second).toBeDefined();
+      expect(third).toBeDefined();
+      expect(providerCalls).toBe(2);
+      expect(host.getOpenCodeToolNames().includes("websearch")).toBe(true);
+
+      (host as any).websearchStateInitialized = false;
+      blockCall(3);
+      const staleBuildP = host.buildMcpServer("s4", cwd);
+      const staleDeadline = Date.now() + 2_000;
+      while (providerCalls < 3 && Date.now() < staleDeadline) await sleep(5);
+      expect(providerCalls).toBe(3);
+      expect(await host.refreshWebsearchState(cwd)).toBe(true);
+      expect(providerCalls).toBe(4);
+      gates.get(3)!.release();
+      expect(await staleBuildP).toBeDefined();
+      expect((host as any).websearchProviders).toEqual([{ id: "brave", name: "Brave" }]);
+      expect(host.getOpenCodeToolNames().includes("websearch")).toBe(true);
+    } finally {
+      releaseAll();
+      await host.dispose().catch(() => {});
+    }
+  });
 });

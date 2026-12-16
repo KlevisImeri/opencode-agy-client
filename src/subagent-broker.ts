@@ -64,8 +64,8 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
   "opencode-delegate", "opencode_delegate", "opencode-worktree", "opencode_worktree", "opencode_agy_client.delegate",
   "mcp_opencode-delegate_run", "mcp_opencode-delegate_status", "mcp_opencode-delegate_cancel",
 ]);
-const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree"]);
-const BLOCKED_PREFIXES = ["mcp_opencode-subagent_", "mcp_opencode-delegate_", "mcp_opencode-worktree_", "opencode_agy_client.", "opencode-subagent:", "opencode-subagent/", "opencode-delegate:", "opencode-delegate/", "opencode-worktree:", "opencode-worktree/", "antigravity."];
+const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree", "opencode.session"]);
+const BLOCKED_PREFIXES = ["mcp_opencode-subagent_", "mcp_opencode-delegate_", "mcp_opencode-worktree_", "opencode_agy_client.", "opencode-subagent:", "opencode-subagent/", "opencode-delegate:", "opencode-delegate/", "opencode-worktree:", "opencode-worktree/", "opencode.session.", "antigravity."];
 const BLOCKED_HASH_SUFFIX_RE = /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
 const AGY_COMMAND_PATTERN = /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?\b)(?=\s|$|[;&|)])/i;
 const AGY_EXECUTABLE_PATTERN = /^(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?)(?=$|[\s;&|)"'`])/i;
