@@ -407,7 +407,7 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
-const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
+export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
 export interface PersistedHistoryWindow { readonly checkpoints: readonly HistoryCheckpoint[]; readonly prefixCount: number; readonly prefixDigest: string; readonly prefixMessages: number; }
 
 function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Array<{ index: number; hash: string }> {

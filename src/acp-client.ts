@@ -3,6 +3,7 @@ import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServer } from "./code-mode-config.js";
 import { createNdjsonLineParser } from "./mcp-http.js";
+import { PLUGIN_VERSION } from "./prompt-guard.js";
 import {
   AgyNotFoundError,
   MIN_AGY_ACP_VERSION,
@@ -363,7 +364,7 @@ export class AcpProcess {
     const res = await this.request("initialize", {
       protocolVersion: 2,
       clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
-      clientInfo: { name: "opencode-agy-client", version: "0.8.0" },
+      clientInfo: { name: "opencode-agy-client", version: PLUGIN_VERSION },
     }, 15_000);
     if (res?.agentCapabilities && typeof res.agentCapabilities === "object") this._agentCapabilities = res.agentCapabilities;
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;

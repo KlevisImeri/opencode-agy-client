@@ -4,7 +4,7 @@ import { AGY_RPC_ID } from "./rpc-events.js";
 export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
 const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
-const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
+export const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
 const TOKEN_SOURCES = ["env", "storage", "none"] as const;
 const PORT_SOURCES = ["env", "storage", "default"] as const;
 const SETTINGS_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
