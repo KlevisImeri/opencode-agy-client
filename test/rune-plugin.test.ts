@@ -1293,6 +1293,98 @@ describe("Rune host runtime", () => {
     expect(quotaCalls()).toBe(blockedCalls + 1);
   });
 
+  test("running quota opens the quota dialog and clears loading when quota_updated arrives in flight", async () => {
+    const harness = createRuneHarness();
+    let quotaCalls = 0;
+    let resolveQuota: ((value: any) => void) | undefined;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(rpcOutput({ entries: [], text: "initial quota text" }));
+      }
+      return new Promise((resolve) => {
+        resolveQuota = resolve;
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
+
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(resolveQuota).toBeDefined();
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY …");
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [],
+      updatedAt: NOW + 1000,
+    });
+    resolveQuota?.(
+      rpcOutput({
+        entries: [
+          {
+            name: "claude",
+            label: "Claude",
+            percentRemaining: 40,
+            resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000).toISOString(),
+          },
+        ],
+        text: "raw quota text",
+      }),
+    );
+    await flushMicrotasks();
+
+    const quotaDialog = harness.dialogOpens.at(-1);
+    expect(quotaDialog?.id).toBe("quota");
+    expect(quotaDialog?.data.text).toContain("Claude");
+    expect(quotaDialog?.data.text).toContain("40%");
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
+  });
+
+  test("running quota still shows the quota error toast when state_changed arrives before RPC failure", async () => {
+    const harness = createRuneHarness();
+    let quotaCalls = 0;
+    let rejectQuota: ((err: any) => void) | undefined;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(
+          rpcOutput({
+            entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+            text: "initial quota text",
+          }),
+        );
+      }
+      return new Promise((_resolve, reject) => {
+        rejectQuota = reject;
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const toastCount = harness.toasts.length;
+
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(rejectQuota).toBeDefined();
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    rejectQuota?.({ type: "rpc.quota", message: "Quota RPC failed" });
+    await flushMicrotasks();
+
+    expect(harness.dialogOpens.some((dialog) => dialog.id === "quota")).toBe(false);
+    expect(harness.toasts.slice(toastCount)).toEqual([
+      { level: "error", args: ["Antigravity Quota", "Quota RPC failed"] },
+    ]);
+  });
+
   test("session_reset clears cached quota, toasts, and refreshes the active session", async () => {
     let percentRemaining = 82;
     const harness = createRuneHarness();

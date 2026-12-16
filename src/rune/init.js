@@ -117,6 +117,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function applyBlock(block) {
         if (!block) return undefined;
         const next = applyBlockEvent({ kind: "state_changed", block });
+        state.quotaLoading = false;
         fire();
         return next;
     }
@@ -126,6 +127,7 @@ module.exports = plugin.defineWindow((ctx) => {
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
         state.quotaUpdatedAt = updatedAt;
+        state.quotaLoading = false;
         persistQuotaMemory();
         fire();
     }
@@ -254,17 +256,20 @@ module.exports = plugin.defineWindow((ctx) => {
         const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed || !quotaSeq.isLatest(seq)) return;
+            if (disposed) return;
             const now = System.Now();
-            applyQuota(session ? session.id : "", res.entries, now);
+            if (quotaSeq.isLatest(seq)) applyQuota(session ? session.id : "", res.entries, now);
             Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
         } catch (err) {
-            if (disposed || !quotaSeq.isLatest(seq)) return;
-            applyBlock(helpers.extractRpcError(err));
+            if (disposed) return;
+            if (quotaSeq.isLatest(seq)) applyBlock(helpers.extractRpcError(err));
             Toast.Error("Antigravity Quota", helpers.formatRpcError(err));
+        } finally {
+            if (!disposed && quotaSeq.isLatest(seq) && state.quotaLoading) {
+                state.quotaLoading = false;
+                fire();
+            }
         }
-        state.quotaLoading = false;
-        fire();
     }
 
     async function refreshQuota(showErrors, attempt) {
