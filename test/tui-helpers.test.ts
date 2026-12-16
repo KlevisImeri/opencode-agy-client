@@ -60,6 +60,29 @@ import {
   type QuotaUpdatedEventPayload,
 } from "../src/tui-helpers.js";
 
+function createRpcEventSource() {
+  const handlersByType = new Map<string, Set<(event: any) => void>>();
+  let unsubCount = 0;
+  return {
+    handlersByType,
+    getUnsubCount: () => unsubCount,
+    data: {
+      on(type: string, handler: (event: any) => void) {
+        let set = handlersByType.get(type);
+        if (!set) {
+          set = new Set();
+          handlersByType.set(type, set);
+        }
+        set.add(handler);
+        return () => {
+          unsubCount += 1;
+          set?.delete(handler);
+        };
+      },
+    },
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -568,6 +591,42 @@ describe("structured RPC events and block state helpers", () => {
     expect(cleared.notice?.transition).toBe("unblocked");
   });
 
+  test("nextBlockAlertState preserves tos_disabled across quota_updated, still clears cooldown, and clears the latch on state_changed none", () => {
+    const now = 1_700_000_000_000;
+    const tos = { kind: "tos_disabled" as const, message: "Account disabled for a Terms of Service violation" };
+    const preserved = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "quota_updated" }, now);
+    expect(preserved.block).toEqual(tos);
+    expect(preserved.alert).toBe(tos.message);
+    expect(preserved.isBlocked).toBe(true);
+    expect(preserved.resumed).toBe(false);
+    expect(preserved.notice).toBeUndefined();
+
+    const cooldown = { kind: "cooldown" as const, untilMs: now + 60_000, message: "cooldown" };
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "quota_updated" }, now)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
+    );
+
+    const cleared = nextBlockAlertState(
+      { block: tos, alert: tos.message },
+      { kind: "state_changed", block: { kind: "none" } },
+      now,
+    );
+    expect(cleared).toEqual(
+      expect.objectContaining({
+        block: { kind: "none" },
+        alert: "",
+        wasBlocked: true,
+        isBlocked: false,
+        resumed: true,
+        notice: {
+          transition: "unblocked",
+          title: "Antigravity resumed",
+          message: "Antigravity quota requests are running again.",
+        },
+      }),
+    );
+  });
+
   test("formatBlockTransitionNotice reports one notice per block transition and none when nothing changed", () => {
     const now = 1_700_000_000_000;
     const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
@@ -611,22 +670,9 @@ describe("structured RPC events and block state helpers", () => {
     expect(parseSessionResetEvent(undefined)).toBeUndefined();
     expect(parseSessionResetEvent("ses_3")).toBeUndefined();
 
-    const handlersByType = new Map<string, Set<(event: any) => void>>();
+    const { data, handlersByType } = createRpcEventSource();
     const resets: Array<{ sessionID?: string; directory?: string }> = [];
-    const disposeOn = subscribeAgyRpcEvents(
-      {
-        on(type, handler) {
-          let set = handlersByType.get(type);
-          if (!set) {
-            set = new Set();
-            handlersByType.set(type, set);
-          }
-          set.add(handler);
-          return () => set?.delete(handler);
-        },
-      },
-      { onSessionReset: (payload) => resets.push(payload) },
-    );
+    const disposeOn = subscribeAgyRpcEvents(data, { onSessionReset: (payload) => resets.push(payload) });
 
     expect(handlersByType.has(AGY_RPC_EVENT_TYPES.sessionReset)).toBe(true);
     for (const handler of handlersByType.get(AGY_RPC_EVENT_TYPES.sessionReset) ?? []) {
@@ -637,23 +683,7 @@ describe("structured RPC events and block state helpers", () => {
   });
 
   test("subscribeAgyRpcEvents routes quota_updated and state_changed over shared data.on", () => {
-    const handlersByType = new Map<string, Set<(event: any) => void>>();
-    let unsubCount = 0;
-
-    const dataOn = {
-      on(type: string, handler: (event: any) => void) {
-        let set = handlersByType.get(type);
-        if (!set) {
-          set = new Set();
-          handlersByType.set(type, set);
-        }
-        set.add(handler);
-        return () => {
-          unsubCount += 1;
-          set?.delete(handler);
-        };
-      },
-    };
+    const { data: dataOn, handlersByType, getUnsubCount } = createRpcEventSource();
 
     const quotaUpdates: QuotaUpdatedEventPayload[] = [];
     const stateUpdates: AgyBlockState[] = [];
@@ -689,7 +719,7 @@ describe("structured RPC events and block state helpers", () => {
 
     disposeOn();
     disposeOn();
-    expect(unsubCount).toBe(2);
+    expect(getUnsubCount()).toBe(2);
   });
 });
 
@@ -1122,6 +1152,11 @@ describe("TUI settings helpers", () => {
     ).toBe("Token must be at least 32 characters");
   });
 
+  test("formatSettingsError falls back safely for invalid_input and storage_failed without a message", () => {
+    expect(formatSettingsError({ data: { code: "invalid_input" } })).toBe("Invalid setting value.");
+    expect(formatSettingsError({ data: { code: "storage_failed" } })).toBe("Failed to save Antigravity settings.");
+  });
+
   test("parseSettingsSnapshot defaults mcpForward.enabled to the built-in default when the section is absent", () => {
     const raw = {
       effective: {
@@ -1146,6 +1181,47 @@ describe("TUI settings helpers", () => {
       parseSettingsSnapshot({ ...raw, effective: { ...raw.effective, mcpForward: { enabled: false } } })?.effective
         .mcpForward.enabled,
     ).toBe(false);
+  });
+
+  test("parseSettingsSnapshot filters non-string array elements, falls back on invalid enums, and validates MCP server entries", () => {
+    const parsed = parseSettingsSnapshot({
+      effective: {
+        tui: { quotaIndicator: "invalid", sidebar: true, commands: true },
+        gui: { quotaPill: true, commands: true },
+        updates: { autoCheck: true },
+        codeMode: { enabled: true, mcpAllow: ["docs", 7, null, "api"], mcpDeny: [false, "blocked"] },
+        skills: true,
+        worktrees: true,
+        quotaBridge: { enabled: true, port: 0 },
+        authMethod: "not-a-method",
+        mcpForward: { enabled: true, allow: ["x", 1, "y"], deny: [{}, "z"] },
+      },
+      overrides: {},
+      quotaBridgeToken: { configured: false, source: "bogus", readOnly: false },
+      quotaBridgePort: { port: 0, source: "bogus", readOnly: false },
+      availableMcpServers: [
+        { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+        { name: "   ", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+        { name: "bad-type", type: "bogus", status: "connected", codeModeEligible: true, forwardEligible: true },
+        { name: "bad-status", type: "local", status: "bogus", codeModeEligible: true, forwardEligible: true },
+        { name: "bad-flag", type: "local", status: "connected", codeModeEligible: "yes", forwardEligible: true },
+        { name: "missing-flags", type: "remote", status: "needs_auth" },
+      ],
+      updatedAt: 123,
+    });
+
+    expect(parsed?.effective.tui.quotaIndicator).toBe("auto");
+    expect(parsed?.effective.authMethod).toBe("");
+    expect(parsed?.effective.codeMode.mcpAllow).toEqual(["docs", "api"]);
+    expect(parsed?.effective.codeMode.mcpDeny).toEqual(["blocked"]);
+    expect(parsed?.effective.mcpForward.allow).toEqual(["x", "y"]);
+    expect(parsed?.effective.mcpForward.deny).toEqual(["z"]);
+    expect(parsed?.quotaBridgeToken.source).toBe("none");
+    expect(parsed?.quotaBridgePort.source).toBe("default");
+    expect(parsed?.availableMcpServers).toEqual([
+      { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      { name: "missing-flags", type: "remote", status: "needs_auth" },
+    ]);
   });
 
   test("parseSettingsChangedEvent, parseSettingsSnapshot, and subscribeAgyRpcEvents route live settings_changed updates", () => {
@@ -1196,22 +1272,9 @@ describe("TUI settings helpers", () => {
     expect(withoutToken?.legacyOptionsNotice).toBeUndefined();
 
     // Subscribe via data.on
-    const handlersByType = new Map<string, Set<(event: any) => void>>();
+    const { data, handlersByType } = createRpcEventSource();
     const receivedOn: AgySettingsChangedEvent[] = [];
-    const disposeOn = subscribeAgyRpcEvents(
-      {
-        on(type, handler) {
-          let set = handlersByType.get(type);
-          if (!set) {
-            set = new Set();
-            handlersByType.set(type, set);
-          }
-          set.add(handler);
-          return () => set?.delete(handler);
-        },
-      },
-      { onSettingsChanged: (event) => receivedOn.push(event) },
-    );
+    const disposeOn = subscribeAgyRpcEvents(data, { onSettingsChanged: (event) => receivedOn.push(event) });
 
     expect(handlersByType.has(AGY_RPC_EVENT_TYPES.settingsChanged)).toBe(true);
     for (const h of handlersByType.get(AGY_RPC_EVENT_TYPES.settingsChanged) ?? []) {

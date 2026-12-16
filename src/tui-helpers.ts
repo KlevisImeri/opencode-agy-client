@@ -31,7 +31,7 @@ const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhaust
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export const normalizeSingleLine = (text: string): string => text.split(/\r?\n/).map((p) => p.trim()).filter(Boolean).join(" ");
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const strArr = (v: unknown): string[] => (Array.isArray(v) ? (v as string[]) : []);
+const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const unwrapData = (raw: unknown, key: string): Record<string, unknown> | undefined =>
   !isRecord(raw) ? undefined : raw[key] === undefined && isRecord(raw.data) ? raw.data : raw;
 const isBlockKind = (v: unknown): v is AgyBlockKind => v === "cooldown" || v === "tos_disabled" || v === "none";
@@ -97,7 +97,7 @@ export interface BlockAlertTransition {
   readonly block: AgyBlockState; readonly alert: string; readonly wasBlocked: boolean; readonly isBlocked: boolean; readonly resumed: boolean; readonly notice?: BlockTransitionNotice;
 }
 
-/** Computes the next block/alert state; a ToS latch survives `session_reset` while cooldowns clear. */
+/** Computes the next block/alert state; a ToS latch survives `session_reset` and `quota_updated` while cooldowns clear. */
 export function nextBlockAlertState(
   previous: { readonly block?: AgyBlockState; readonly alert?: string } | undefined,
   event: { readonly kind: "state_changed"; readonly block: AgyBlockState } | { readonly kind: "quota_updated" } | { readonly kind: "session_reset" },
@@ -109,7 +109,7 @@ export function nextBlockAlertState(
     block = event.block;
     alert = block.kind === "none" ? "" : (block.message ?? "");
     notice = formatBlockTransitionNotice(prevBlock, block, nowMs);
-  } else if (event.kind === "session_reset" && prevBlock?.kind === "tos_disabled") {
+  } else if ((event.kind === "session_reset" || event.kind === "quota_updated") && prevBlock?.kind === "tos_disabled") {
     block = prevBlock;
     alert = previous?.alert ?? block.message ?? "";
   }
@@ -542,18 +542,57 @@ const SETTINGS_ERROR_CODES = /* @__PURE__ */ new Set<AgySettingsErrorCode>([
   "token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed",
 ]);
 
+const AUTH_METHODS: ReadonlySet<string> = new Set<AgyAuthMethodSetting>(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+const QUOTA_BRIDGE_TOKEN_SOURCES: ReadonlySet<string> = new Set<AgyQuotaBridgeTokenSource>(["env", "storage", "none"]);
+const QUOTA_BRIDGE_PORT_SOURCES: ReadonlySet<string> = new Set<AgyQuotaBridgePortSource>(["env", "storage", "default"]);
+const MCP_SERVER_TYPES: ReadonlySet<string> = new Set<AgyAvailableMcpServer["type"]>(["local", "remote", "unknown"]);
+const MCP_SERVER_STATUSES: ReadonlySet<string> = new Set<AgyAvailableMcpServer["status"]>(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]);
+
+const isQuotaIndicatorSetting = (v: unknown): v is AgyQuotaIndicatorSetting => typeof v === "boolean" || v === "auto";
+const isAuthMethodSetting = (v: unknown): v is AgyAuthMethodSetting => typeof v === "string" && AUTH_METHODS.has(v);
+const isTokenSource = (v: unknown): v is AgyQuotaBridgeTokenSource => typeof v === "string" && QUOTA_BRIDGE_TOKEN_SOURCES.has(v);
+const isPortSource = (v: unknown): v is AgyQuotaBridgePortSource => typeof v === "string" && QUOTA_BRIDGE_PORT_SOURCES.has(v);
+
+function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AgyAvailableMcpServer[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    if (typeof item.type !== "string" || !MCP_SERVER_TYPES.has(item.type)) continue;
+    if (typeof item.status !== "string" || !MCP_SERVER_STATUSES.has(item.status)) continue;
+    const codeModeEligible = item.codeModeEligible;
+    if (codeModeEligible !== undefined && typeof codeModeEligible !== "boolean") continue;
+    const forwardEligible = item.forwardEligible;
+    if (forwardEligible !== undefined && typeof forwardEligible !== "boolean") continue;
+    const disabled = item.disabled;
+    if (disabled !== undefined && typeof disabled !== "boolean") continue;
+    const codemode = item.codemode;
+    if (codemode !== undefined && typeof codemode !== "boolean") continue;
+    out.push({
+      name: item.name,
+      type: item.type as AgyAvailableMcpServer["type"],
+      status: item.status as AgyAvailableMcpServer["status"],
+      ...(disabled !== undefined ? { disabled: disabled as boolean } : {}),
+      ...(codemode !== undefined ? { codemode: codemode as boolean } : {}),
+      ...(codeModeEligible !== undefined ? { codeModeEligible: codeModeEligible as boolean } : {}),
+      ...(forwardEligible !== undefined ? { forwardEligible: forwardEligible as boolean } : {}),
+    } as AgyAvailableMcpServer);
+  }
+  return out;
+}
+
 function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined {
   if (!isRecord(raw)) return undefined;
   const g = (k: string) => (isRecord(raw[k]) ? raw[k] : {});
   const tui = g("tui"), gui = g("gui"), upd = g("updates"), cm = g("codeMode"), qb = g("quotaBridge"), mf = g("mcpForward");
   return {
-    tui: { quotaIndicator: (tui.quotaIndicator ?? "auto") as AgyQuotaIndicatorSetting, sidebar: tui.sidebar !== false, commands: tui.commands !== false },
+    tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
     gui: { quotaPill: gui.quotaPill !== false, commands: gui.commands !== false },
     updates: { autoCheck: upd.autoCheck !== false },
     codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) },
     skills: raw.skills !== false, worktrees: raw.worktrees !== false,
     quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 },
-    authMethod: (raw.authMethod ?? "") as AgyAuthMethodSetting,
+    authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
     mcpForward: { enabled: mf.enabled !== false, allow: strArr(mf.allow), deny: strArr(mf.deny) },
   };
 }
@@ -566,17 +605,17 @@ export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undef
   const masked = optStr(tRaw.masked), legacy = optStr(payload.legacyOptionsNotice);
   return {
     effective, overrides: isRecord(payload.overrides) ? (payload.overrides as unknown as AgySettingsOverrides) : {},
-    quotaBridgeToken: { configured: tRaw.configured === true, source: (tRaw.source ?? "none") as AgyQuotaBridgeTokenSource, readOnly: tRaw.readOnly === true, ...(masked ? { masked } : {}) },
-    quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: (pRaw.source ?? "default") as AgyQuotaBridgePortSource, readOnly: pRaw.readOnly === true },
+    quotaBridgeToken: { configured: tRaw.configured === true, source: isTokenSource(tRaw.source) ? tRaw.source : "none", readOnly: tRaw.readOnly === true, ...(masked ? { masked } : {}) },
+    quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: isPortSource(pRaw.source) ? pRaw.source : "default", readOnly: pRaw.readOnly === true },
     ...(legacy ? { legacyOptionsNotice: legacy } : {}),
-    availableMcpServers: Array.isArray(payload.availableMcpServers) ? (payload.availableMcpServers.filter((x) => isRecord(x) && optStr(x.name)) as AgyAvailableMcpServer[]) : [],
+    availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt: typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now(),
   };
 }
 
 export function parseSettingsChangedEvent(raw: unknown): AgySettingsChangedEvent | undefined {
   const payload = unwrapData(raw, "effective"), snapshot = payload ? parseSettingsSnapshot(payload) : undefined;
-  return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: strArr(payload.changedKeys) } : undefined;
+  return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: Array.isArray(payload.changedKeys) ? (payload.changedKeys as string[]) : [] } : undefined;
 }
 
 export const isSettingsCommandReachable = (o: Pick<AgyTuiOptions, "enabled">) => o.enabled;
@@ -661,19 +700,21 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
   return typeof code === "string" && SETTINGS_ERROR_CODES.has(code as AgySettingsErrorCode) ? (code as AgySettingsErrorCode) : undefined;
 }
 
-const SETTINGS_ERROR_FALLBACKS: Partial<Record<AgySettingsErrorCode, string>> = {
+const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
   token_env_locked: "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
   port_env_locked: "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
   invalid_port: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
   invalid_auth_method: "Invalid authentication method.",
+  invalid_input: "Invalid setting value.",
+  storage_failed: "Failed to save Antigravity settings.",
 };
 
 export function formatSettingsError(err: unknown): string {
   const code = extractSettingsErrorCode(err);
   const rawDataMsg = isRecord(err) && isRecord(err.data) && typeof err.data.message === "string" ? normalizeSingleLine(err.data.message) : "";
   const rawErrMsg = err instanceof Error && err.message.trim() ? normalizeSingleLine(err.message) : isRecord(err) && typeof err.message === "string" && err.message.trim() ? normalizeSingleLine(err.message) : "";
-  if (!rawDataMsg && !rawErrMsg && code && SETTINGS_ERROR_FALLBACKS[code]) return SETTINGS_ERROR_FALLBACKS[code]!;
+  if (!rawDataMsg && !rawErrMsg && code) return SETTINGS_ERROR_FALLBACKS[code];
   const message = rawDataMsg || formatRpcError(err);
   if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
   if (code === "port_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_PORT/i.test(message)) return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_PORT)`;
@@ -819,3 +860,4 @@ export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
 ];
 
 export const AUTO_UPDATE_COMMAND_TITLES = { on: "Antigravity: Automatic update checks (On)", off: "Antigravity: Automatic update checks (Off)" } as const;
+export type AgyCommandId = (typeof AGY_COMMAND_DESCRIPTORS)[number]["id"];

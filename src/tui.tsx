@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { createElement, effect, setProp } from "@opentui/solid";
+import { useTerminalDimensions } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
@@ -12,7 +12,7 @@ import {
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribeServerReconnect, toggleMcpServerInList,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
-  type AgyMcpListKind, type AgyTuiOptions, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
+  type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
 } from "./tui-helpers.js";
 
@@ -52,11 +52,31 @@ export default Plugin.define({
   id: "opencode-agy-client.tui",
   async setup(context) {
     const rpc = context.client.rpc(AgyRpc);
+    const cleanups: Array<() => void> = [];
+    let disposed = false;
+    const quotaSeq = createQuotaSequenceGuard();
+    const runCleanups = () => {
+      if (disposed) return;
+      disposed = true;
+      quotaSeq.invalidate();
+      for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+        try { cleanups[i]?.(); } catch {}
+      }
+    };
     const serverStatus: any = await rpc.status({}).catch(() => undefined);
     const initialOpts = resolveTuiOptions({ tui: serverStatus?.tui });
     const initialBlock = parseStatusResponse(serverStatus).block;
     const markdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene);
+    if (markdownSyntaxStyle && typeof (markdownSyntaxStyle as { destroy?: unknown }).destroy === "function") {
+      cleanups.push(() => {
+        const style = markdownSyntaxStyle as { destroy: () => void };
+        const idle: unknown = (context.renderer as { idle?: () => unknown } | undefined)?.idle?.();
+        if (idle && typeof (idle as { then?: unknown }).then === "function") void (idle as Promise<unknown>).then(() => style.destroy(), () => style.destroy());
+        else style.destroy();
+      });
+    }
 
+    try {
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(initialOpts);
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
@@ -66,8 +86,6 @@ export default Plugin.define({
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
     let updateStatus: PluginUpdateStatus = "idle";
-    let disposed = false;
-    const quotaSeq = createQuotaSequenceGuard();
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0 } });
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
@@ -82,7 +100,9 @@ export default Plugin.define({
     const isQuotaIndicatorVisible = () => shouldShowQuotaIndicator(tuiOpts().quotaIndicator, quotaPluginActive());
     const isQuotaSurfaceActive = () => isQuotaIndicatorVisible() || tuiOpts().sidebar;
     const isQuotaPollingPaused = () => isBlockActive(quotaState.block, Date.now());
-    const quotaPollingActive = () => isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID && !isQuotaPollingPaused();
+    const isAgyModelActive = () => context.ui.model.current()?.providerID === PROVIDER_ID;
+    const isBlockedKind = (b: AgyBlockState): boolean => b.kind === "cooldown" || b.kind === "tos_disabled";
+    const quotaPollingActive = () => isQuotaSurfaceActive() && isAgyModelActive() && !isQuotaPollingPaused();
 
     async function ensureQuotaPluginChecked(): Promise<void> {
       if (checkedQuotaPlugin || disposed) return;
@@ -140,7 +160,7 @@ export default Plugin.define({
         if (!quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
         const block = extractBlockStateFromRpcError(err);
-        setQuotaAlert(block.kind === "cooldown" || block.kind === "tos_disabled" ? block : undefined, block.message);
+        setQuotaAlert(isBlockedKind(block) ? block : undefined, block.message);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
       }
@@ -150,6 +170,7 @@ export default Plugin.define({
       lastRefreshedAt = 0;
       const rpcOpts = currentRpcOptions(currentSessionID());
       const [status, latestRaw] = await Promise.all([rpc.status({}, rpcOpts).catch(() => undefined), rpc.getSettings({}, rpcOpts).catch(() => undefined)]);
+      if (disposed) return;
       const latestSettings = parseSettingsSnapshot(latestRaw);
       if (latestSettings) applySettingsSnapshot(latestSettings);
       if (status === undefined) {
@@ -162,7 +183,7 @@ export default Plugin.define({
           if (isBlockActive(block, Date.now())) return;
         }
       }
-      if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota({ force: true });
+      if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true });
     }
 
     const baseText = () => context.theme.text.base;
@@ -177,8 +198,8 @@ export default Plugin.define({
       return context.theme.text.feedback.warning.base;
     };
     const badgeColor = (b: QuotaBadgeView) => (b.isAlert && b.level !== "ok" ? alertColor(b.level) : quotaColor(b.level));
-    const toast = (title: string | undefined, message: string, variant: "info" | "success" | "warning" | "error", duration?: number) =>
-      context.ui.toast.show({ ...(title !== undefined ? { title } : {}), message, variant, ...(duration !== undefined ? { duration } : {}) });
+    const toast = (title: string | undefined, message: string, variant: "info" | "success" | "warning" | "error", duration?: number, sessionID?: string) =>
+      context.ui.toast.show({ ...(title !== undefined ? { title } : {}), message, variant, ...(duration !== undefined ? { duration } : {}), ...(sessionID ? { sessionID } : {}) });
 
     function currentBadge(): QuotaBadgeView | undefined {
       const model = context.ui.model.current();
@@ -188,7 +209,7 @@ export default Plugin.define({
     }
 
     function currentSidebar(): QuotaSidebarView | undefined {
-      return !tuiOpts().sidebar || context.ui.model.current()?.providerID !== PROVIDER_ID
+      return !tuiOpts().sidebar || !isAgyModelActive()
         ? undefined
         : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block });
     }
@@ -196,6 +217,7 @@ export default Plugin.define({
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
+        const dims = useTerminalDimensions();
         const scrollRef: { current: any } = { current: undefined };
         const scrollBy = (d: number) => scrollRef.current?.scrollBy?.(d);
         const scrollBinds: ReadonlyArray<readonly [string, string, () => void]> = [
@@ -208,25 +230,14 @@ export default Plugin.define({
         ];
         context.keymap.layer(() => ({ mode: "modal", commands: scrollBinds.map(([bind, t, run]) => ({ bind, title: t, group: "Dialog", run })) }));
 
-        let mdNode: any;
-        if (options?.markdown && markdownSyntaxStyle) {
-          try {
-            mdNode = createElement("markdown");
-            setProp(mdNode, "syntaxStyle", markdownSyntaxStyle);
-            setProp(mdNode, "content", message);
-            setProp(mdNode, "conceal", true);
-            effect(() => setProp(mdNode, "fg", mutedColor()));
-          } catch { mdNode = undefined; }
-        }
-
         return (
           <box flexDirection="column" paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
             <box flexDirection="row" justifyContent="space-between">
               <text fg={baseText()}>{title}</text>
               <text flexShrink={0} fg={mutedColor()} onMouseUp={close}>esc</text>
             </box>
-            <scrollbox ref={(el: any) => (scrollRef.current = el)} maxHeight={Math.max(8, (context.renderer?.height ?? 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
-              {mdNode ?? <text wrapMode="word" fg={mutedColor()}>{message}</text>}
+            <scrollbox ref={(el: any) => (scrollRef.current = el)} maxHeight={Math.max(8, (dims().height || context.renderer?.height || 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
+              {options?.markdown && markdownSyntaxStyle ? <markdown content={message} syntaxStyle={markdownSyntaxStyle as any} conceal fg={mutedColor()} /> : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
             </scrollbox>
             <box flexDirection="row" justifyContent="space-between" alignItems="center">
               <text fg={mutedColor()}>↑/↓ scroll · enter close</text>
@@ -245,9 +256,11 @@ export default Plugin.define({
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       try {
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
+        if (disposed) return;
         if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); }
         showTextDialog(title, res.markdown ?? res.summary, verbose ? "xlarge" : "large", { markdown: true });
       } catch (err) {
+        if (disposed) return;
         toast(title, formatRpcError(err), "error");
       }
     }
@@ -256,13 +269,15 @@ export default Plugin.define({
       const seq = quotaSeq.next();
       try {
         const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID())));
+        if (disposed) return;
         if (quotaSeq.isLatest(seq)) { lastRefreshedAt = Date.now(); applyBlockTransition({ kind: "quota_updated" }, res.entries); }
         showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
       } catch (err) {
+        if (disposed) return;
         if (quotaSeq.isLatest(seq)) {
           lastRefreshedAt = Date.now();
           const b = extractBlockStateFromRpcError(err);
-          setQuotaAlert(b.kind === "cooldown" || b.kind === "tos_disabled" ? b : undefined, b.message);
+          setQuotaAlert(isBlockedKind(b) ? b : undefined, b.message);
         }
         toast("Antigravity Quota", formatRpcError(err), "error");
       }
@@ -273,10 +288,12 @@ export default Plugin.define({
       if (!sessionID) { toast(undefined, "Open a session first to refresh its Antigravity ACP session.", "warning"); return; }
       try {
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
+        if (disposed) return;
         setRequiresRefresh(false);
-        toast(undefined, "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).", "success");
+        toast(undefined, "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).", "success", undefined, sessionID);
       } catch (err) {
-        toast(undefined, formatRpcError(err), "error");
+        if (disposed) return;
+        toast(undefined, formatRpcError(err), "error", undefined, sessionID);
       }
     }
 
@@ -434,7 +451,7 @@ export default Plugin.define({
       }
     }
 
-    const COMMAND_RUNNERS: Record<string, () => Promise<void>> = {
+    const COMMAND_RUNNERS: Record<AgyCommandId, () => Promise<void>> = {
       status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
       refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
       "update.auto": async () => {
@@ -450,12 +467,11 @@ export default Plugin.define({
         ...AGY_COMMAND_DESCRIPTORS.map((d) => ({
           id: `agy-client.${d.id}`,
           title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
-          group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id]!,
+          group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
         })),
       ],
     }));
 
-    const cleanups: Array<() => void> = [() => { disposed = true; }, () => quotaSeq.invalidate()];
     const shouldAutoUpdate = () => shouldRunAutoUpdateCheck({ autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt }, Date.now());
     if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
 
@@ -524,7 +540,7 @@ export default Plugin.define({
           quotaSeq.invalidate();
           const tr = applyBlockTransition({ kind: "state_changed", block });
           if (tr.notice) toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success");
-          if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota({ force: true }); }
+          if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true }); }
         },
         onSessionReset: (payload) => {
           const active = currentSessionID();
@@ -532,7 +548,7 @@ export default Plugin.define({
           quotaSeq.invalidate();
           applyBlockTransition({ kind: "session_reset" });
           lastRefreshedAt = 0;
-          toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info");
+          toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info", undefined, payload.sessionID ?? active);
         },
         onSettingsChanged: (event) => applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh }),
       }),
@@ -547,6 +563,10 @@ export default Plugin.define({
     timer.unref?.();
     cleanups.push(() => clearInterval(timer));
 
-    return () => { for (const cleanup of cleanups) try { cleanup(); } catch {} };
+    return runCleanups;
+    } catch (err) {
+      runCleanups();
+      throw err;
+    }
   },
 });
