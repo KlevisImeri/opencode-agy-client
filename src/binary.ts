@@ -486,15 +486,17 @@ export async function fetchAgyQuotaStructured(options?: {
     waiters: 0,
     promise: (async (): Promise<AgyQuotaSnapshot> => {
       try {
-        let buckets: AgyQuotaBucket[], text: string | undefined;
-        const now = nowMs();
+        let buckets: AgyQuotaBucket[], text: string | undefined, parsedJson: ParsedAgyUsage | undefined;
         if (tryJson) {
           try {
-            const out = await runUsage(["usage", "--json"]), parsed = parseAgyUsageJson(out);
-            if (parsed) { buckets = [...parsed.buckets]; text = formatParsedAgyUsage(parsed, now); }
+            const out = await runUsage(["usage", "--json"]);
+            parsedJson = parseAgyUsageJson(out);
+            if (parsedJson) buckets = [...parsedJson.buckets];
             else buckets = parseAgyUsageTsv(out);
           } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
         } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
+        const now = nowMs();
+        if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
         const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}) };
         agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
         agyQuotaFailureCache.delete(cacheKey);

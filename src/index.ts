@@ -1,6 +1,6 @@
 import path from "node:path";
 import { Plugin, type Integration, type Provider } from "@opencode/plugin";
-import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
+import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { abortError, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, scrubSecrets } from "./binary.js";
@@ -300,7 +300,9 @@ export default Plugin.define({
     }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("experimental.idle", async (input) => {
-      await bridge.retireIdleChildSession(typeof input?.sessionID === "string" ? input.sessionID : "", Array.isArray(input?.background) ? input.background.length : 0).catch(() => {});
+      const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
+      const ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
+      await bridge.retireIdleChildSession(sid, ownBackground).catch(() => {});
     }).catch(() => {}));
     try {
       trackRegistration(await ctx.session.hook("fork", async (input) => {
@@ -392,8 +394,9 @@ export default Plugin.define({
       };
     };
 
-    const settingsDisposingError = (rpcCtx: any) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
-    const runSettingsMutation = async (rpcCtx: any, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
+    type SettingsMutationRpcContext = RpcCallContext<typeof AgyRpc["methods"]["updateSettings" | "resetSettings"]>;
+    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
+    const runSettingsMutation = async (rpcCtx: SettingsMutationRpcContext, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
       if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
       if (stopped) {
         const applied = computeNext(storedOverrides);
@@ -420,7 +423,7 @@ export default Plugin.define({
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
           if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
-          const snapshot = await buildCurrentSettingsSnapshot(rpcCtx?.signal);
+          const snapshot = await buildCurrentSettingsSnapshot();
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {
@@ -461,7 +464,7 @@ export default Plugin.define({
           await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
           return { reset: true, sessionID };
         },
-        getSettings: (_input: any, rpcCtx?: any) => buildCurrentSettingsSnapshot(rpcCtx?.signal),
+        getSettings: (_input: any, rpcCtx) => buildCurrentSettingsSnapshot(rpcCtx.signal),
         updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
         resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
       });
@@ -479,13 +482,16 @@ export default Plugin.define({
       clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
-        await settingsMutationQueue.drain();
+        try {
+          await settingsMutationQueue.drain();
+        } finally {
+          await quotaBridgeHandle?.close().catch(() => {});
+        }
         for (const reg of registrations) await reg.dispose().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
-        await bridge.disposeAll({ allowHandover });
+        await bridge.disposeAll({ allowHandover }).catch(() => {});
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
-        await quotaBridgeHandle?.close().catch(() => {});
       })();
       return disposePromise;
     };
@@ -509,7 +515,7 @@ export default Plugin.define({
             if (stopped || lifecycleAbort.signal.aborted) break;
             received = true;
             if (evt.type === "location.shutdown") {
-              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false }); break; }
+              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false }).catch(() => {}); break; }
             } else if (evt.type === "websearch.updated") {
               await bridge.refreshCodeModeWebsearchState().catch(() => {});
             } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {

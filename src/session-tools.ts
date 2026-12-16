@@ -296,7 +296,7 @@ function unwrapStructuredToolOutput(value: unknown): unknown {
 }
 
 export function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return unwrapStructuredToolOutput(update.rawOutput);
+  if (update.rawOutput !== undefined && update.rawOutput !== null) return unwrapStructuredToolOutput(update.rawOutput);
   if (Array.isArray(update.content)) {
     const texts = (update.content as any[]).map((b) => {
       const txt = readBlockText(b);

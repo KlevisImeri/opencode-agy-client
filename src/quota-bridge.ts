@@ -179,6 +179,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
           return send(503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });
         }
       }
+      if (closed) return send(503, { error: "Quota bridge is closing." });
       try {
         const snapshot = await fetchAgyQuotaStructured({
           authMethod,
@@ -190,7 +191,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         });
         if (snapshot.buckets.length === 0) return send(503, { error: "No quota buckets returned by agy usage" });
         const payload = toQuotaV1Payload(snapshot.buckets);
-        fireCallback(options.onQuotaFetched, { entries: payload.entries, text: formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
+        fireCallback(options.onQuotaFetched, { entries: payload.entries, text: snapshot.text ?? formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
         return send(200, payload);
       } catch (err) {
         fireCallback(options.onQuotaError, err);

@@ -25,7 +25,7 @@ import {
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extractPriorPromptMessages, extractTrailingUserMessages, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isGlobalBreakerError, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
+  hasNonAcpAssistantHistory, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
@@ -1466,18 +1466,18 @@ export class AgySessionBridge {
           const appendedInstructionsHash = appendBlock ? ins.hash : undefined;
           let res: any, resumeFailed = false, forkedFromParentId: string | undefined;
           if (typeof storedId === "string" && storedId && proc.supportsResumeSession()) {
-            try { res = await proc.withAuthRetry(() => proc.resumeSession(storedId, s.cwd, sessionMeta), authed); } catch { res = undefined; resumeFailed = true; }
+            try { res = await proc.withAuthRetry(() => proc.resumeSession(storedId, s.cwd, sessionMeta, this.disposeAbort.signal), authed); } catch { res = undefined; resumeFailed = true; }
             if (res?.sessionId) sessionState = "resumed";
           } else if (typeof storedId === "string" && storedId && !proc.supportsResumeSession()) resumeFailed = true;
           if (!res?.sessionId && !storedId && forkParentId && proc.supportsForkSession()) {
             const parentAcpId = this.sessions.get(forkParentId)?.acpSessionId ?? (await this.storeGet<string>(`${KEY_PREFIX.session}${forkParentId}`));
             if (typeof parentAcpId === "string" && parentAcpId) {
-              try { res = await proc.withAuthRetry(() => proc.forkSession(parentAcpId, s.cwd, sessionMeta), authed); } catch { res = undefined; }
+              try { res = await proc.withAuthRetry(() => proc.forkSession(parentAcpId, s.cwd, sessionMeta, this.disposeAbort.signal), authed); } catch { res = undefined; }
               if (res?.sessionId) { sessionState = "resumed"; forkedFromParentId = forkParentId; }
             }
           }
           if (!res?.sessionId) {
-            res = await proc.withAuthRetry(() => proc.newSession(s.cwd, sessionMeta), authed); sessionState = "fresh";
+            res = await proc.withAuthRetry(() => proc.newSession(s.cwd, sessionMeta, this.disposeAbort.signal), authed); sessionState = "fresh";
           }
           const tier = extractAccountTier(res);
           if (tier) this.lastKnownAccountTier = tier;
@@ -1639,6 +1639,7 @@ export class AgySessionBridge {
     try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { return { action: "cancel" }; }
     const formID = String(created?.id ?? "");
     if (!formID) return { action: "cancel" };
+    if (this.disposed) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: "Session disposed" }).catch(() => {}); return { action: "cancel" }; }
     return new Promise<AcpElicitationOutcome>((resolve) => {
       let settled = false, pollTimer: ReturnType<typeof setInterval> | undefined, timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => { clearInterval(pollTimer); clearTimeout(timeoutTimer); pollTimer = timeoutTimer = undefined; };
@@ -2455,7 +2456,7 @@ export class AgySessionBridge {
       const list = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal });
       if (list) {
         contextList = list;
-        const assistants = list.filter((m: any) => m?.type === "assistant" && m.native?.localStatus !== true), isAgy = (m: any) => m.native?.acp === true || m.model?.providerID === ACP_PROVIDER_ID;
+        const assistants = list.filter((m: any) => m?.type === "assistant" && !isLocalStatusMessage(m)), isAgy = (m: any) => m.native?.[ACP_PROVIDER_ID]?.acp === true || m.native?.acp === true || m.model?.providerID === ACP_PROVIDER_ID;
         if (assistants.length > 0) {
           if (!assistants.some((m: any) => !isAgy(m))) return { hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList };
           let count = 0;
@@ -2478,8 +2479,8 @@ export class AgySessionBridge {
     let list = preloaded;
     if (!list) { try { list = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal }); } catch { return []; } }
     return extractPriorPromptMessages(list.flatMap((m: any) =>
-      !m || typeof m !== "object" ? [] : m.type === "user" && typeof m.text === "string" && m.text.trim() ? [{ role: "user", content: m.text }]
-        : m.type === "assistant" && m.native?.localStatus !== true && m.metadata?.[ACP_PROVIDER_ID]?.localStatus !== true && Array.isArray(m.content) && m.content.length > 0 ? [{ role: "assistant", content: m.content }] : [],
+      !m || typeof m !== "object" ? [] : m.type === "user" && !isLocalStatusMessage(m) && typeof m.text === "string" && m.text.trim() ? [{ role: "user", content: m.text }]
+        : m.type === "assistant" && !isLocalStatusMessage(m) && Array.isArray(m.content) && m.content.length > 0 ? [{ role: "assistant", content: m.content }] : [],
     ));
   }
 
@@ -2539,14 +2540,14 @@ export class AgySessionBridge {
     s.pendingModelId = target.baseModelId;
     try {
       const applyCfg = async () => {
-        const setRes = await raceAbort(proc.setConfigOption(acpSessionId, "model", target.baseModelId));
+        const setRes = await raceAbort(proc.setConfigOption(acpSessionId, "model", target.baseModelId, abortSignal));
         if (abortSignal?.aborted) throw new Error("Aborted");
         const cfgOpts = Array.isArray(setRes?.configOptions) ? setRes.configOptions : [];
         if (cfgOpts.length > 0) this.updateCatalogFromSessionData({ configOptions: cfgOpts }, target.baseModelId);
         const thOpt = cfgOpts.find((c: any) => c?.id === "thought_level");
-        if (target.thoughtLevel && (cfgOpts.length === 0 || (Array.isArray(thOpt?.options) && thOpt.options.length > 0))) await raceAbort(proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel));
+        if (target.thoughtLevel && (cfgOpts.length === 0 || (Array.isArray(thOpt?.options) && thOpt.options.length > 0))) await raceAbort(proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel, abortSignal));
       };
-      const applyLeg = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId));
+      const applyLeg = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId, abortSignal));
       const [pFn, fFn] = s.hasConfigModelOption ? [applyCfg, applyLeg] : [applyLeg, applyCfg];
       const failMsg = (err: unknown) => { const msg = err instanceof Error ? err.message : String(err); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
       try { await pFn(); s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel; return undefined; }
@@ -2722,15 +2723,14 @@ export class AgySessionBridge {
                     }
                     liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
                     if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }); if (h) promptBlocks = [h, ...promptBlocks]; }
-                    if (s.lastModelId !== target.acpModelId || s.lastAppliedThoughtLevel !== target.thoughtLevel) {
-                      try {
-                        if (s.hasConfigModelOption) {
-                          const setRes = await liveProc.setConfigOption(liveAcpSid, "model", target.baseModelId);
-                          const cfgOpts = Array.isArray(setRes?.configOptions) ? setRes.configOptions : [];
-                          if (target.thoughtLevel && (cfgOpts.length === 0 || cfgOpts.some((c: any) => c?.id === "thought_level" && Array.isArray(c?.options) && c.options.length > 0))) await liveProc.setConfigOption(liveAcpSid, "thought_level", target.thoughtLevel);
-                        } else await liveProc.setModel(liveAcpSid, target.acpModelId);
-                        s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel;
-                      } catch {}
+                    try {
+                      await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
+                    } catch (err) {
+                      if (!(turn.cancelled || abortSignal?.aborted)) throw err;
+                    }
+                    if (turn.cancelled || abortSignal?.aborted) {
+                      if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                      return;
                     }
                   }
                   turn.promptInFlight = true;

@@ -307,20 +307,22 @@ export class AcpProcess {
       return;
     }
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === "string") {
-      const replyAsync = <T>(p: Promise<T>, mapOk: (r: T) => unknown, fallback: unknown) =>
-        void Promise.resolve().then(() => p).then(
+      const replyAsync = <T>(fn: () => Promise<T>, mapOk: (r: T) => unknown, fallback: unknown) =>
+        void Promise.resolve().then(fn).then(
           (r) => this.write({ jsonrpc: "2.0", id: msg.id, result: mapOk(r) }),
           () => this.write({ jsonrpc: "2.0", id: msg.id, result: fallback }),
         );
       if (msg.method === "session/request_permission") {
-        if (this.options.onPermissionRequest) {
-          replyAsync(this.options.onPermissionRequest(msg.params as AcpPermissionRequestParams), (outcome) => ({ outcome }), { outcome: { outcome: "cancelled" } });
+        const handler = this.options.onPermissionRequest;
+        if (handler) {
+          replyAsync(() => handler(msg.params as AcpPermissionRequestParams), (outcome) => ({ outcome }), { outcome: { outcome: "cancelled" } });
         } else {
           const rej = (Array.isArray(msg.params?.options) ? msg.params.options : []).find((o: any) => typeof o?.kind === "string" && o.kind.toLowerCase().includes("reject"));
           this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: typeof rej?.optionId === "string" ? { outcome: "selected", optionId: rej.optionId } : { outcome: "cancelled" } } });
         }
       } else if (msg.method === "elicitation/create") {
-        if (this.options.onElicitationRequest) replyAsync(this.options.onElicitationRequest(msg.params as AcpElicitationRequestParams), (r) => r, { action: "cancel" });
+        const handler = this.options.onElicitationRequest;
+        if (handler) replyAsync(() => handler(msg.params as AcpElicitationRequestParams), (r) => r, { action: "cancel" });
         else this.write({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } });
       } else {
         this.write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } });
@@ -328,7 +330,7 @@ export class AcpProcess {
       return;
     }
     if (msg.method === "session/update" && msg.params?.update && typeof msg.params.update === "object") {
-      this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate);
+      try { this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate); } catch {}
     }
   }
 
@@ -375,11 +377,11 @@ export class AcpProcess {
     return res;
   }
 
-  newSession = (cwd: string, meta?: Record<string, unknown>) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 30_000);
-  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000);
-  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000);
-  setModel = (sessionId: string, modelId: string) => this.request("session/set_model", { sessionId, modelId }, 10_000);
-  setConfigOption = (sessionId: string, configId: string, value: string) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000);
+  newSession = (cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 30_000, signal);
+  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
+  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
+  setModel = (sessionId: string, modelId: string, signal?: AbortSignal) => this.request("session/set_model", { sessionId, modelId }, 10_000, signal);
+  setConfigOption = (sessionId: string, configId: string, value: string, signal?: AbortSignal) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000, signal);
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>
     this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal);
   notifyCancel = (sessionId: string): void => this.notify("session/cancel", { sessionId });

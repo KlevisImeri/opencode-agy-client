@@ -253,8 +253,14 @@ const hasAcpMeta = (obj: any): boolean =>
     obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
   ));
 const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
-const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (h[ACP_PROVIDER_ID]?.localStatus === true || (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID] ?? h.metadata?.[ACP_PROVIDER_ID] ?? h.native?.[ACP_PROVIDER_ID])?.localStatus === true));
-const isLocalStatusMessage = (msg: any) => isLocalStatusMeta(msg) || (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
+export const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (
+  h[ACP_PROVIDER_ID]?.localStatus === true ||
+  h.native?.[ACP_PROVIDER_ID]?.localStatus === true ||
+  h.metadata?.[ACP_PROVIDER_ID]?.localStatus === true ||
+  h.native?.localStatus === true ||
+  (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID])?.localStatus === true
+));
+export const isLocalStatusMessage = (msg: any) => isLocalStatusMeta(msg) || (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
 
 export const hasNonAcpAssistantHistory = (prompt: readonly any[]) =>
   prompt.some((m) => m?.role === "assistant" && Array.isArray(m.content) && m.content.length > 0 && !isLocalStatusMessage(m) && !hasAcpMarker(m));
@@ -651,7 +657,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         if (callId) rewrittenIds.add(callId);
         return { type: "text", text: scrubSecrets(`[Antigravity tool call \`${name}\`: ${stringifyCompact(p.input ?? p.args, 1200)}]`) };
       }
-      if (p.type === "tool-result" && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && rewrittenIds.has(callId)) || p.providerExecuted === true || embeddedIds.size > 0)) {
+      if (p.type === "tool-result" && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && rewrittenIds.has(callId)))) {
         changed = true;
         return { type: "text", text: scrubSecrets(`[Antigravity tool \`${name}\` ${toolResultStatus(p)}: ${summarizeToolResultValue(toolResultPayload(p))}]`) };
       }

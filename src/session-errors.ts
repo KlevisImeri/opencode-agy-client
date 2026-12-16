@@ -60,7 +60,7 @@ function readStructuredAcpError(error: unknown): StructuredAcpError {
   const data = isRecord(rawData) ? rawData : undefined;
   const nestedError = data && isRecord(data.error) ? data.error : undefined;
   const statusCode = validHttpStatusCode(data?.statusCode) ?? validHttpStatusCode(data?.status) ?? validHttpStatusCode(nestedError?.statusCode) ?? validHttpStatusCode(nestedError?.status);
-  const retryAfter = positiveFiniteNumber(data?.retryAfterSeconds) ?? positiveFiniteNumber(data?.retryAfter);
+  const retryAfter = positiveFiniteNumber(data?.retryAfterSeconds) ?? positiveFiniteNumber(data?.retryAfter) ?? positiveFiniteNumber(nestedError?.retryAfterSeconds) ?? positiveFiniteNumber(nestedError?.retryAfter);
   let serializedData = "";
   if (typeof rawData === "string") serializedData = rawData.trim();
   else if (rawData !== undefined) {
