@@ -416,22 +416,32 @@ export function subscribeAgyRpcEvents(
   if (!data) return () => {};
   let active = true;
   const cleanups: Array<() => void> = [];
+  const disposeAll = () => {
+    for (const c of cleanups) { try { c(); } catch {} }
+    cleanups.length = 0;
+  };
   const bindings: ReadonlyArray<readonly [string, ((p: any) => void) | undefined, (r: unknown) => unknown]> = [
     [AGY_RPC_EVENT_TYPES.quotaUpdated, handlers.onQuotaUpdated, (r) => parseQuotaUpdatedEventData(r)],
     [AGY_RPC_EVENT_TYPES.stateChanged, handlers.onStateChanged, (r) => parseBlockState(r)],
     [AGY_RPC_EVENT_TYPES.sessionReset, handlers.onSessionReset, (r) => parseSessionResetEvent(r)],
     [AGY_RPC_EVENT_TYPES.settingsChanged, handlers.onSettingsChanged, (r) => parseSettingsChangedEvent(r)],
   ];
-  for (const [type, handler, parse] of bindings) {
-    if (!handler) continue;
-    const dispose = data.on(type, (evt: unknown) => {
-      if (!active) return;
-      const payload = parse(evt);
-      if (payload !== undefined) handler(payload);
-    });
-    if (typeof dispose === "function") cleanups.push(dispose);
+  try {
+    for (const [type, handler, parse] of bindings) {
+      if (!handler) continue;
+      const dispose = data.on(type, (evt: unknown) => {
+        if (!active) return;
+        const payload = parse(evt);
+        if (payload !== undefined) handler(payload);
+      });
+      if (typeof dispose === "function") cleanups.push(dispose);
+    }
+  } catch (err) {
+    active = false;
+    disposeAll();
+    throw err;
   }
-  return () => { if (!active) return; active = false; for (const c of cleanups) { try { c(); } catch {} } };
+  return () => { if (!active) return; active = false; disposeAll(); };
 }
 
 export const AGY_PLUGIN_ID = "opencode-agy-client" as const;
@@ -685,6 +695,7 @@ export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo) {
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
   const parsed = Number(trimmed);
   return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
 }

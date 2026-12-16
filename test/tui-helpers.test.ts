@@ -560,7 +560,7 @@ describe("structured RPC events and block state helpers", () => {
     expect(QUOTA_COLOR_LEGEND).not.toContain("\n");
   });
 
-  test("nextBlockAlertState keeps an active latch across session_reset and clears it on quota pushes", () => {
+  test("nextBlockAlertState preserves tos_disabled latches, clears cooldowns, and reports unblock transitions", () => {
     const now = 1_700_000_000_000;
     const tos = { kind: "tos_disabled" as const, message: "Account disabled for a Terms of Service violation" };
     const reset = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "session_reset" }, now);
@@ -571,29 +571,6 @@ describe("structured RPC events and block state helpers", () => {
     expect(reset.resumed).toBe(false);
     expect(reset.notice).toBeUndefined();
 
-    const cooldown = { kind: "cooldown" as const, untilMs: now + 60_000, message: "cooldown" };
-    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now)).toEqual(
-      expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
-    );
-    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now + 120_000)).toEqual(
-      expect.objectContaining({ block: { kind: "none" }, alert: "", isBlocked: false }),
-    );
-    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "quota_updated" }, now)).toEqual(
-      expect.objectContaining({ block: { kind: "none" }, alert: "", resumed: true }),
-    );
-
-    const cleared = nextBlockAlertState(
-      { block: cooldown, alert: "cooldown" },
-      { kind: "state_changed", block: { kind: "none" } },
-      now,
-    );
-    expect(cleared.resumed).toBe(true);
-    expect(cleared.notice?.transition).toBe("unblocked");
-  });
-
-  test("nextBlockAlertState preserves tos_disabled across quota_updated, still clears cooldown, and clears the latch on state_changed none", () => {
-    const now = 1_700_000_000_000;
-    const tos = { kind: "tos_disabled" as const, message: "Account disabled for a Terms of Service violation" };
     const preserved = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "quota_updated" }, now);
     expect(preserved.block).toEqual(tos);
     expect(preserved.alert).toBe(tos.message);
@@ -602,9 +579,23 @@ describe("structured RPC events and block state helpers", () => {
     expect(preserved.notice).toBeUndefined();
 
     const cooldown = { kind: "cooldown" as const, untilMs: now + 60_000, message: "cooldown" };
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
+    );
+    expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "session_reset" }, now + 120_000)).toEqual(
+      expect.objectContaining({ block: { kind: "none" }, alert: "", isBlocked: false }),
+    );
     expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "quota_updated" }, now)).toEqual(
       expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
     );
+
+    const clearedCooldown = nextBlockAlertState(
+      { block: cooldown, alert: "cooldown" },
+      { kind: "state_changed", block: { kind: "none" } },
+      now,
+    );
+    expect(clearedCooldown.resumed).toBe(true);
+    expect(clearedCooldown.notice?.transition).toBe("unblocked");
 
     const cleared = nextBlockAlertState(
       { block: tos, alert: tos.message },
@@ -720,6 +711,41 @@ describe("structured RPC events and block state helpers", () => {
     disposeOn();
     disposeOn();
     expect(getUnsubCount()).toBe(2);
+  });
+
+  test("subscribeAgyRpcEvents unwinds earlier listeners when a later data.on throws", () => {
+    const bound: string[] = [];
+    const disposed: string[] = [];
+    const data = {
+      on(type: string) {
+        bound.push(type);
+        if (type === AGY_RPC_EVENT_TYPES.settingsChanged) throw new Error("bind failed");
+        return () => {
+          disposed.push(type);
+          if (type === AGY_RPC_EVENT_TYPES.quotaUpdated) throw new Error("cleanup failed");
+        };
+      },
+    };
+
+    expect(() =>
+      subscribeAgyRpcEvents(data, {
+        onQuotaUpdated: () => {},
+        onStateChanged: () => {},
+        onSessionReset: () => {},
+        onSettingsChanged: () => {},
+      }),
+    ).toThrow("bind failed");
+    expect(bound).toEqual([
+      AGY_RPC_EVENT_TYPES.quotaUpdated,
+      AGY_RPC_EVENT_TYPES.stateChanged,
+      AGY_RPC_EVENT_TYPES.sessionReset,
+      AGY_RPC_EVENT_TYPES.settingsChanged,
+    ]);
+    expect(disposed).toEqual([
+      AGY_RPC_EVENT_TYPES.quotaUpdated,
+      AGY_RPC_EVENT_TYPES.stateChanged,
+      AGY_RPC_EVENT_TYPES.sessionReset,
+    ]);
   });
 });
 
@@ -1115,6 +1141,12 @@ describe("TUI settings helpers", () => {
     expect(validateQuotaBridgePortInput("65535")).toEqual({ ok: true, port: 65535 });
     for (const invalidPort of ["65536", "-1", "1.5", "not-a-port"]) {
       expect(validateQuotaBridgePortInput(invalidPort).ok).toBe(false);
+    }
+    for (const nonDecimalPort of ["0x10", "1e3", "+80"]) {
+      expect(validateQuotaBridgePortInput(nonDecimalPort)).toEqual({
+        ok: false,
+        message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
+      });
     }
 
     expect(validateQuotaBridgeTokenInput("short")).toEqual({
