@@ -9,6 +9,9 @@ const SAFE_ENV_KEYS = Object.freeze(
   ]),
 );
 const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase()));
+const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
+const isSensitiveQueryName = (name) =>
+  name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
 
 function isAllowedEnvKey(key, extraLowerSet, extraSet) {
   return process.platform === "win32"
@@ -39,7 +42,12 @@ export function scrubSecrets(text, secrets) {
   }
   return scrubbed
     .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]:[REDACTED]@")
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m, scheme, _user, password) =>
+      password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+    )
+    .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match, sep, name) =>
+      isSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
+    )
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
     .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
@@ -68,7 +76,6 @@ const SENSITIVE_BASENAMES = new Set([
   "id_ed25519", "id_rsa", "known_hosts", "ntuser.dat", "oauth_creds.json", "secrets.json", "service-account.json", "service_account.json",
 ]);
 const SENSITIVE_EXTENSIONS = new Set([".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars"]);
-const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 
 export function isPathInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);
@@ -116,7 +123,7 @@ export function isSensitiveResource(resource) {
       const url = new URL(value);
       if (url.username || url.password) return true;
       for (const name of url.searchParams.keys()) {
-        if (name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w))) {
+        if (isSensitiveQueryName(name)) {
           return true;
         }
       }

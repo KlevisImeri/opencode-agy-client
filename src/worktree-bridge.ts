@@ -19,7 +19,7 @@ import {
   type McpSessionCapability,
   type McpTextToolResult,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveResource, scrubSecrets } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
 export const WORKTREE_TOOL_LIST = "worktree_list";
 export const WORKTREE_TOOL_CREATE = "worktree_create";
@@ -264,10 +264,20 @@ export class WorktreeBridgeHost {
     for (const field of ["name", "branch", "from", "directory"] as const) {
       const raw = parsed.value[field];
       if (raw === undefined) continue;
-      if (field === "name" || field === "branch") {
+      if (field === "name") {
         const v = validateMcpStringArg(raw, field);
         if ("error" in v) return fail(v.error);
-        input[field] = v.value;
+        const name = v.value;
+        if (name === "." || name === ".." || /[/\\:]/.test(name) || isSensitiveRelativePath(name, { blockGitDir: true, blockColonSegments: true })) {
+          return fail('Parameter "name" must be a single non-sensitive leaf folder name.');
+        }
+        input.name = name;
+        continue;
+      }
+      if (field === "branch") {
+        const v = validateMcpStringArg(raw, field);
+        if ("error" in v) return fail(v.error);
+        input.branch = v.value;
         continue;
       }
       const checked = this.validatePathArg(raw, field, cap.cwd);

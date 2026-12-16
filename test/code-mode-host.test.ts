@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CodeModeHost } from "../src/code-mode-host.js";
+import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -673,6 +674,304 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).activeWorkers.get("s1")?.size ?? 0).toBe(6);
       const results = await Promise.all(running);
       expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("config clamps execution timeout to background limit, preserves protocol, and excludes builtin MCP names", () => {
+    const builtinNames = ["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"];
+    const entries: Array<readonly [string, any]> = [
+      ["slow", { type: "local", command: ["node"], protocol: "2026-07-28", timeout: { startup: 500_000, catalog: 500_000, execution: 1_200_000 } }],
+      ["medium", { type: "remote", url: "https://mcp.example.com", timeout: { execution: 300_000 } }],
+      ...builtinNames.map((name) => [name, { type: "local", command: ["node"] }] as const),
+    ];
+    const allow = ["slow", "medium", ...builtinNames];
+    const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow });
+    expect(targets.map((t) => t.name)).toEqual(["slow", "medium"]);
+    const slow = targets.find((t) => t.name === "slow")!;
+    expect(slow.type).toBe("stdio");
+    if (slow.type === "stdio") {
+      expect(slow.protocol).toBe("2026-07-28");
+      expect(slow.startupTimeoutMs).toBe(120_000);
+      expect(slow.catalogTimeoutMs).toBe(120_000);
+      expect(slow.executionTimeoutMs).toBe(900_000);
+    }
+    expect(targets.find((t) => t.name === "medium")!.executionTimeoutMs).toBe(300_000);
+    expect(parseClampedTimeoutMs(1_200_000, CODE_MODE_BACKGROUND_TIMEOUT_MS)).toBe(900_000);
+    expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(allow);
+  });
+
+  test("protocol 2026-07-28 rejects the Code Mode stdio fallback proxy with a clear error", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["future"] },
+      () => [["future", { type: "local", command: [process.execPath, "-e", FAKE_MCP_INLINE], protocol: "2026-07-28" }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const err = await hostAny
+        .handleProxiedCall(cap, { server: "future", tool: "get_weather", args: {} }, Date.now() + 5_000)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain('protocol: "2026-07-28"');
+      expect(String((err as Error).message)).toContain("stdio fallback proxy");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("missing required registered MCP argument includes summarized input signature", async () => {
+    const cwd = process.cwd();
+    let executed = 0;
+    const handler: any = {
+      name: "lookup",
+      description: "Lookup",
+      options: { namespace: "reg" },
+      input: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"] },
+      execute: async () => {
+        executed += 1;
+        return {};
+      },
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => [handler] } } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const err = await hostAny
+        .handleProxiedCall(cap, { server: "reg", tool: "lookup", args: {} }, Date.now() + 5_000)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TypeError);
+      expect(String((err as Error).message)).toContain("Missing required argument: query");
+      expect(String((err as Error).message)).toContain('Expected input: {"query":"string (required)","limit":"integer"}');
+      expect(executed).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("tools.opencode.models returns raw modelID alongside id", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      { model: { list: async () => ({ data: [{ id: "m-1", providerID: "p", name: "Alpha", type: "chat", status: "active" }] }) } } as any,
+      () => "build",
+    );
+    try {
+      const res = await (host as any).executeOpenCodeModels(cwd, {});
+      expect(res.providers[0].models[0].id).toBe("p/m-1");
+      expect(res.providers[0].models[0].modelID).toBe("m-1");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("proxied env secrets are redacted from registered tool descriptions and worker formatError", async () => {
+    const secret = "envsecretvalue123456789";
+    const handler: any = {
+      name: "lookup",
+      description: `Lookup ${secret}`,
+      options: { namespace: "secretive" },
+      input: { type: "object", properties: {} },
+      execute: async () => {
+        throw new Error(`boom ${secret}`);
+      },
+    };
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["secretive"] },
+      () => [["secretive", { type: "local", command: ["node"], environment: { API_TOKEN: secret } }]],
+      { tool: { list: async () => [handler] } } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const found = await runExecute(target, 'return await search({ server: "secretive" });');
+      expect(found.ok).toBe(true);
+      const description = String(found.result[0].description);
+      expect(description).not.toContain(secret);
+      expect(description).toContain("[REDACTED]");
+      const failed = await runExecute(
+        target,
+        'try { await tools.secretive.lookup({}); return "no-error"; } catch (e) { return String(e && e.message || e); }',
+      );
+      expect(failed.ok).toBe(true);
+      expect(String(failed.result)).not.toContain(secret);
+      expect(String(failed.result)).toContain("[REDACTED]");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("abortSignal propagates to websearch and rejects pre-aborted proxied calls", async () => {
+    const cwd = process.cwd();
+    let querySignal: AbortSignal | undefined;
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      {
+        isWebsearchDisabled: () => false,
+        permission: { assert: async () => {} },
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async (_input: any, opts: any) => {
+            querySignal = opts.signal;
+            return await new Promise((_resolve, reject) => {
+              opts.signal.addEventListener("abort", () => reject(new Error("query aborted")), { once: true });
+            });
+          },
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      expect(await host.refreshWebsearchState(cwd)).toBe(true);
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const controller = new AbortController();
+      const pending = hostAny.handleProxiedCall(
+        cap,
+        { server: "opencode", tool: "websearch", args: { query: "abort me" } },
+        Date.now() + 5_000,
+        controller.signal,
+      );
+      const deadline = Date.now() + 1_000;
+      while (!querySignal && Date.now() < deadline) await sleep(5);
+      expect(querySignal).toBeDefined();
+      expect(querySignal!.aborted).toBe(false);
+      controller.abort();
+      const err = await pending.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("query aborted");
+      expect(querySignal!.aborted).toBe(true);
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const early = await hostAny
+        .handleProxiedCall(cap, { server: "opencode", tool: "models", args: {} }, Date.now() + 1_000, preAborted.signal)
+        .catch((e: unknown) => e);
+      expect(String((early as Error).message)).toContain("cancelled");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("aborting a proxied stdio call rejects immediately and clears client busy", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const host = s.host as any;
+      const cap = host.server.capabilities.get("s1");
+      const controller = new AbortController();
+      const call = host.handleProxiedCall(
+        cap,
+        { server: "fake", tool: "get_weather", args: { delayMs: 1500 } },
+        Date.now() + 5_000,
+        controller.signal,
+      );
+      const deadline = Date.now() + 3_000;
+      let client: any;
+      while (Date.now() < deadline) {
+        client = host.proxiedClients.get("fake");
+        if (client?.busy) break;
+        await sleep(10);
+      }
+      expect(client).toBeDefined();
+      expect(client.busy).toBe(true);
+      const abortedAt = Date.now();
+      controller.abort();
+      const err = await call.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toMatch(/abort|cancel/i);
+      expect(Date.now() - abortedAt).toBeLessThan(500);
+      expect(client.busy).toBe(false);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("buffered worker stdout lines after settlement do not dispatch host calls or tool events", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const host = s.host as any;
+      let searches = 0;
+      let events = 0;
+      let calls = 0;
+      const origSearch = host.handleProxiedSearch.bind(host);
+      const origEvent = host.applyToolEvent.bind(host);
+      const origCall = host.handleProxiedCall.bind(host);
+      host.handleProxiedSearch = (...args: any[]) => {
+        searches += 1;
+        return origSearch(...args);
+      };
+      host.applyToolEvent = (...args: any[]) => {
+        events += 1;
+        return origEvent(...args);
+      };
+      host.handleProxiedCall = (...args: any[]) => {
+        calls += 1;
+        return origCall(...args);
+      };
+      const runP = runExecute(target, "return await tools.fake.get_weather({ delayMs: 1500 });");
+      const deadline = Date.now() + 3_000;
+      let child: any;
+      while (Date.now() < deadline) {
+        const set = host.activeWorkers.get("s1");
+        if (set?.size) {
+          child = [...set][0];
+          break;
+        }
+        await sleep(10);
+      }
+      expect(child).toBeDefined();
+      child.stdout.emit(
+        "data",
+        Buffer.from(JSON.stringify({ type: "done", ok: true, output: { result: "settled-first" }, toolCalls: [] }) + "\n"),
+      );
+      const outcome = await runP;
+      expect(outcome.ok).toBe(true);
+      searches = 0;
+      events = 0;
+      calls = 0;
+      child.stdout.emit(
+        "data",
+        Buffer.from(JSON.stringify({ type: "tool_event", event: "start", callId: "late", tool: "late_tool", input: {} }) + "\n"),
+      );
+      child.stdout.emit("data", Buffer.from(JSON.stringify({ type: "mcp_search", id: 77, query: "late" }) + "\n"));
+      child.stdout.emit(
+        "data",
+        Buffer.from(JSON.stringify({ type: "mcp_call", id: 78, server: "fake", tool: "get_weather", args: { delayMs: 0 } }) + "\n"),
+      );
+      await sleep(50);
+      expect(events).toBe(0);
+      expect(searches).toBe(0);
+      expect(calls).toBe(0);
+      expect(host.getDiagnostics().activeCalls.length).toBe(0);
     } finally {
       await s.host.dispose().catch(() => {});
     }

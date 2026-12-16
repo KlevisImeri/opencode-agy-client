@@ -67,8 +67,8 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
 const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree"]);
 const BLOCKED_PREFIXES = ["mcp_opencode-subagent_", "mcp_opencode-delegate_", "mcp_opencode-worktree_", "opencode_agy_client.", "opencode-subagent:", "opencode-subagent/", "opencode-delegate:", "opencode-delegate/", "opencode-worktree:", "opencode-worktree/", "antigravity."];
 const BLOCKED_HASH_SUFFIX_RE = /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
-const AGY_COMMAND_PATTERN = /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
-const AGY_EXECUTABLE_PATTERN = /^(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?=$|[\s;&|)"'`])/i;
+const AGY_COMMAND_PATTERN = /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?\b)(?=\s|$|[;&|)])/i;
+const AGY_EXECUTABLE_PATTERN = /^(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?)(?=$|[\s;&|)"'`])/i;
 const SHELL_SEGMENT_SEPARATOR_RE = /&&|\|\||[;&|\n]|\$\(|`|\(|\)/;
 const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'`;&|()]*)\s*/;
 const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo"]);
@@ -127,13 +127,16 @@ function shellTokens(command: string): string[] {
 }
 
 function isSensitiveGlobToken(token: string): boolean {
-  const idx = token.search(/[*?\[]/);
-  if (idx === -1) return false;
-  const prefix = token.slice(0, idx).replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!prefix) return false;
-  if (isSensitiveRelativePath(prefix)) return true;
-  const base = (prefix.split("/").pop() ?? "").replace(/[. ]+$/, "");
-  return base.length > 0 && SENSITIVE_GLOB_BASENAME_RE.test(base);
+  if (!/[*?\[]/.test(token)) return false;
+  for (const segment of token.replaceAll("\\", "/").split("/")) {
+    for (const fragment of segment.split(/[*?]|\[[^\]]*\]/)) {
+      if (!fragment) continue;
+      if (isSensitiveRelativePath(fragment, { blockGitDir: true })) return true;
+      const base = fragment.replace(/[. ]+$/, "");
+      if (base.length > 0 && SENSITIVE_GLOB_BASENAME_RE.test(base)) return true;
+    }
+  }
+  return false;
 }
 
 function isSensitiveShellToken(token: string): boolean {
@@ -322,7 +325,6 @@ export class SubagentBroker {
         this.started = true;
       } catch (error) {
         await this.disposeHooks();
-        await this.mcpServer.dispose().catch(() => {});
         throw error;
       }
     })();
@@ -400,10 +402,16 @@ export class SubagentBroker {
     return Boolean(dir && normalizePathKey(canonicalizePath(dir)) === normalizePathKey(this.workspaceRoot));
   };
 
-  private async readStoredInterruptedRuns(storageKey: string): Promise<{ savedAt: number; runs: unknown[] } | undefined> {
-    const raw = (await this.ctx.storage?.get(storageKey).catch(() => undefined)) as { savedAt?: unknown; runs?: unknown } | undefined;
-    if (!isRecord(raw) || typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS || !Array.isArray(raw.runs) || raw.runs.length === 0) return undefined;
-    return { savedAt: raw.savedAt, runs: raw.runs };
+  private async readStoredInterruptedRuns(storageKey: string): Promise<
+    | { readonly status: "ok"; readonly savedAt: number; readonly runs: unknown[] }
+    | { readonly status: "missing" | "invalid" | "error" }
+  > {
+    if (!this.ctx.storage) return { status: "missing" };
+    let raw: unknown;
+    try { raw = await this.ctx.storage.get(storageKey); } catch { return { status: "error" }; }
+    if (raw === undefined || raw === null) return { status: "missing" };
+    if (!isRecord(raw) || typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS || !Array.isArray(raw.runs) || raw.runs.length === 0) return { status: "invalid" };
+    return { status: "ok", savedAt: raw.savedAt, runs: raw.runs };
   }
 
   private async scanInterruptedRunSources(visitor: (storageKey: string, workspaceOnly: boolean) => Promise<void>): Promise<void> {
@@ -417,7 +425,7 @@ export class SubagentBroker {
   async hydrateReloadCancelledChildren(): Promise<void> {
     await this.scanInterruptedRunSources(async (key, wsOnly) => {
       const rec = await this.readStoredInterruptedRuns(key);
-      if (!rec) return;
+      if (rec.status !== "ok") return;
       this.pruneMapByAge(this.reloadCancelledChildren, RELOAD_RESUME_TTL_MS);
       const now = Date.now();
       for (const item of rec.runs) {
@@ -576,7 +584,10 @@ export class SubagentBroker {
   async restoreInterruptedRuns(): Promise<void> {
     await this.scanInterruptedRunSources(async (storageKey, workspaceOnly) => {
       const rec = await this.readStoredInterruptedRuns(storageKey);
-      if (!rec) { await this.ctx.storage?.remove(storageKey).catch(() => {}); return; }
+      if (rec.status !== "ok") {
+        if (rec.status === "invalid") await this.ctx.storage?.remove(storageKey).catch(() => {});
+        return;
+      }
       const remaining = rec.runs.slice(), candidates = workspaceOnly ? remaining.filter((item) => this.runMatchesWorkspace(item)) : remaining.slice();
       if (candidates.length === 0) return;
       const dropItem = async (item: unknown) => {
@@ -596,12 +607,13 @@ export class SubagentBroker {
         if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
         seen.add(childSessionID);
 
-        const parent = await this.ctx.session.get({ sessionID: parentSessionID }).catch(() => undefined);
         const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
-        const parentProvider = resolvedProv ?? parent?.model?.providerID ?? (parent as any)?.data?.model?.providerID;
-        const child = parent && !parent.time?.archived && parentProvider === ACP_PROVIDER_ID ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
+        const parent = await this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false }).catch(() => undefined);
+        const child = parent ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
+        const childDir = child?.location?.directory;
+        const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, canonicalizePath(childDir));
         const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
-        if (!parent || !child || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
+        if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
 
         await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
         if (this.disposed) return;
@@ -646,6 +658,7 @@ export class SubagentBroker {
           const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID, autoAllowedByParentAgent: autoAllowed });
           const onDisconnect = () => { if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Subagent client disconnected").catch(() => {}); };
           abortSignal.addEventListener("abort", onDisconnect, { once: true });
+          if (abortSignal.aborted) onDisconnect();
           let launched = false;
           try {
             const started = await this.startChildPrompt(run, validated.prompt);
@@ -744,6 +757,10 @@ export class SubagentBroker {
           parentID: run.parentSessionID, title: Array.from(run.description).slice(0, 120).join(""), agent: run.agent, model: run.model, permissions: childPermissions,
           metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description } },
         });
+        if (this.disposed || run.abortCode === "DISPOSED") {
+          if (child?.id) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: child.id })), CHILD_SETTLE_MS).catch(() => {});
+          throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
+        }
         if (!child?.id || child.parentID !== run.parentSessionID) throw new SubagentFailure("CHILD_FAILED", "OpenCode did not return a linked child session");
       }
       run.childSessionID = child.id;
@@ -823,7 +840,10 @@ export class SubagentBroker {
     return `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`;
   }
 
-  private async revalidateParent(ref: { readonly parentSessionID: string; readonly parentCwd: string }): Promise<SessionInfo> {
+  private async revalidateParent(
+    ref: { readonly parentSessionID: string; readonly parentCwd: string },
+    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean },
+  ): Promise<SessionInfo> {
     try {
       const info = await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
       if (!info || info.id !== ref.parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Parent session was not found");
@@ -831,14 +851,16 @@ export class SubagentBroker {
         throw new SubagentFailure("DEPTH_LIMIT", info.parentID ? "SubagentRun is allowed only from a root session" : "SubagentRun is not allowed from a derived subagent session");
       }
       if (info.time?.archived) throw new SubagentFailure("INVALID_PARENT", "Parent session is archived");
-      if (info.model?.providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
-      if (isOrchestratorModel(info.model?.id ?? info.model?.modelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
+      const model = info.model ?? (info as any)?.data?.model;
+      const providerID = options?.resolvedProviderID ?? model?.providerID;
+      if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
+      if (isOrchestratorModel(model?.id ?? model?.modelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
       const dir = info.location?.directory;
       if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalizePath(dir))) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
       if (!isPathInsideRoot(canonicalizePath(dir), canonicalizePath(ref.parentCwd))) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
       return info;
     } catch (err) {
-      await this.revokeSession(ref.parentSessionID).catch(() => {});
+      if (options?.revokeOnFailure !== false) await this.revokeSession(ref.parentSessionID).catch(() => {});
       throw err;
     }
   }
@@ -879,7 +901,11 @@ export class SubagentBroker {
       if (!info) throw new SubagentFailure("CHILD_FAILED", "OpenCode subagent child session was not found");
       this.checkChildModel(run, info);
       if (info.outcome === "failed" || info.outcome === "interrupted") {
-        const detail = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
+        const outcomeMessages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
+        const lastAssistant = Array.isArray(outcomeMessages) ? outcomeMessages.filter((m) => m?.type === "assistant").at(-1) : undefined;
+        const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
+        const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
+        const detail = contextError || infoError;
         throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
       }
       const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => { throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context"); });
@@ -959,7 +985,8 @@ export class SubagentBroker {
     const run = this.childRuns.get(event.sessionID);
     if (!run) return;
     const rawTool = String(event.tool ?? "unknown"), lower = rawTool.toLowerCase(), toolName = sanitizeText(rawTool, [], 120) || "unknown";
-    const denied = this.isDeniedAction(lower, nonEmpty(event.info?.options?.namespace), run);
+    const denied = this.isDeniedAction(lower, nonEmpty(event.info?.options?.namespace), run)
+      ?? (run.readOnly ? this.isDeniedAction(nonEmpty(event.info?.options?.permission).toLowerCase(), "", run) : undefined);
     if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is disabled for OpenCode subagent sessions` : `Tool ${toolName} is disabled for read-only OpenCode subagent sessions`);
     const args = isRecord(event?.args) ? event.args : isRecord(event?.input) ? event.input : {};
     if (lower === "shell" || lower === "bash") {

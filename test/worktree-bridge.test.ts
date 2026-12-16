@@ -321,7 +321,17 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(sensitiveFromEnv.content[0].text).toContain("Refused sensitive path");
         expect(sensitiveFromEnv.content[0].text).not.toContain("does not exist");
 
-        expect(inputs.length).toBe(3);
+        for (const badName of ["../outside", "sub/dir", "sub\\dir", "C:leaf", ".", "..", ".env", ".git", ".ssh"]) {
+          const invalidName = await callTool(server!, "worktree_create", { name: badName });
+          expect(invalidName.isError).toBe(true);
+          expect(invalidName.content[0].text).toContain('"name"');
+        }
+
+        const validLeaf = await callTool(server!, "worktree_create", { name: "release.1" });
+        expect(validLeaf.isError).toBeUndefined();
+        expect(inputs[3]).toEqual({ projectID: "proj_1", name: "release.1" });
+
+        expect(inputs.length).toBe(4);
       } finally {
         await host.dispose();
       }

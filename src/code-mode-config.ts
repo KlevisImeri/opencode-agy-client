@@ -13,6 +13,9 @@ export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
+const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
+export type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
 
 interface AcpStdioMcpServer {
   readonly type?: "stdio";
@@ -56,6 +59,7 @@ export interface CodeModeStdioMcpTarget {
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly cwd?: string;
+  readonly protocol?: CodeModeLocalMcpProtocol;
   readonly startupTimeoutMs?: number;
   readonly catalogTimeoutMs?: number;
   readonly executionTimeoutMs?: number;
@@ -125,8 +129,8 @@ function recordFromConfigMap(raw: unknown): Record<string, string> {
   return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, String(v)]));
 }
 
-export function parseClampedTimeoutMs(raw: unknown): number | undefined {
-  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw))) : undefined;
+export function parseClampedTimeoutMs(raw: unknown, maxMs: number = CODE_MODE_TIMEOUT_MS): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(maxMs, Math.max(1_000, Math.floor(raw))) : undefined;
 }
 
 export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string): string {
@@ -204,12 +208,14 @@ function collectEligibleMcpEntries(
         continue;
       }
       const cwd = typeof config.cwd === "string" && config.cwd.trim() ? config.cwd.trim() : undefined;
+      const protocol = typeof config.protocol === "string" && CODE_MODE_LOCAL_MCP_PROTOCOLS.has(config.protocol) ? config.protocol as CodeModeLocalMcpProtocol : undefined;
       const startupTimeoutMs = parseClampedTimeoutMs(config.timeout?.startup);
       const catalogTimeoutMs = parseClampedTimeoutMs(config.timeout?.catalog);
-      const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
+      const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution, CODE_MODE_BACKGROUND_TIMEOUT_MS);
       targets.push({
         ...base,
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(protocol !== undefined ? { protocol } : {}),
         ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
         ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
         ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
@@ -218,7 +224,7 @@ function collectEligibleMcpEntries(
       const url = parseEligibleRemoteUrl(config.url);
       if (!url) continue;
       if (options.remoteCodeMode === true) {
-        const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
+        const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution, CODE_MODE_BACKGROUND_TIMEOUT_MS);
         targets.push({
           type: "remote",
           name,
@@ -239,7 +245,8 @@ export function resolveCodeModeMcpTargets(entries: ReadonlyArray<readonly [strin
   const norm = normalizeCodeModeOptions(options);
   return !norm.enabled || norm.mcpAllow.length === 0
     ? []
-    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { includeRemote: true, remoteCodeMode: true, respectCodeModeFlag: true });
+    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { includeRemote: true, remoteCodeMode: true, respectCodeModeFlag: true })
+      .filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
 }
 
 export function buildForwardedMcpServers(

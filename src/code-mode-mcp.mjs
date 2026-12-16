@@ -118,8 +118,9 @@ export function normalizeGlobPattern(pattern) {
 async function* iterateSafeFiles(root, start, pattern) {
   const startStat = await fs.stat(start);
   if (startStat.isFile()) {
-    const rel = path.relative(root, start);
-    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) yield { full: start, rel: rel.split(path.sep).join("/"), stat: startStat };
+    const rel = path.relative(root, start), normalized = rel.split(path.sep).join("/");
+    if (!path.matchesGlob(normalized, pattern) && !path.matchesGlob(path.posix.basename(normalized), pattern)) return;
+    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) yield { full: start, rel: normalized, stat: startStat };
     return;
   }
   if (!startStat.isDirectory()) return;
@@ -490,7 +491,7 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, re
   }
 }
 
-async function webfetchTool(input, limits) {
+export async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
   const format = optionalString(input, "format") ?? "markdown";
@@ -499,16 +500,7 @@ async function webfetchTool(input, limits) {
   const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const { target, status, responseHeaders, body, truncated: initialTruncated } = await fetchPinnedResponse({
     url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.8.0" }, timeoutMs, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
-    readBody: async (response, maxFileBytes) => {
-      const chunks = [], decoder = new TextDecoder();
-      let received = 0, truncated = false;
-      for await (const chunk of response) {
-        if ((received += chunk.byteLength) > maxFileBytes) { truncated = true; break; }
-        chunks.push(decoder.decode(chunk, { stream: true }));
-      }
-      if (!truncated) chunks.push(decoder.decode());
-      return { body: chunks.join(""), truncated };
-    },
+    readBody: readLimitedResponseBody,
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
   let content = scrubSecrets(body), truncated = initialTruncated;
@@ -520,6 +512,7 @@ async function webfetchTool(input, limits) {
     if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
     if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }
   }
+  content = scrubSecrets(content);
   if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
   if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) { content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8"); truncated = true; }
   return { url: target.url.href, status, contentType, content, truncated };
@@ -770,9 +763,12 @@ function startCodeModeWorker() {
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
-  let nextHostId = 1, runStarted = false;
+  let nextHostId = 1, runStarted = false, stdinClosed = false;
   const pendingHost = new Map();
-  const requestHost = (payload) => new Promise((resolve, reject) => { pendingHost.set(nextHostId, { resolve, reject }); writeNdjson({ ...payload, id: nextHostId++ }); });
+  const requestHost = (payload) => {
+    if (stdinClosed) return Promise.reject(new Error("Host closed worker stdin"));
+    return new Promise((resolve, reject) => { pendingHost.set(nextHostId, { resolve, reject }); writeNdjson({ ...payload, id: nextHostId++ }); });
+  };
   const failPending = (reason) => { for (const entry of pendingHost.values()) entry.reject(new Error(reason)); pendingHost.clear(); };
   const hostBridge = {
     search: (input) => requestHost({
@@ -785,10 +781,10 @@ function startCodeModeWorker() {
   };
 
   process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); process.stderr.write(`Code Mode worker stdout error: ${formatError(err)}\n`); });
-  process.stdin.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); failPending(`Host stdin error: ${formatError(err)}`); });
+  process.stdin.on("error", (err) => { stdinClosed = true; if (err.code === "EPIPE") process.exit(0); failPending(`Host stdin error: ${formatError(err)}`); });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("close", () => failPending("Host closed worker stdin"));
+  rl.on("close", () => { stdinClosed = true; failPending("Host closed worker stdin"); });
   rl.on("line", (rawLine) => {
     if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
     const line = rawLine.trim();

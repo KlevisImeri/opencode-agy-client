@@ -149,6 +149,25 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
+  test("buildOpenCodeSkillsInstructionBlock skips virtual URIs in detached fallback while keeping filesystem paths", async () => {
+    await withTempDir("agy-skill-detached-", (root) => {
+      const block = buildOpenCodeSkillsInstructionBlock(
+        [
+          { id: "virtual-skill", description: "Virtual skill", path: "skill://virtual-skill/SKILL.md" },
+          { id: "win-skill", description: "Windows skill", path: "C:\\skills\\win\\SKILL.md" },
+          { id: "posix-skill", description: "POSIX skill", path: "/opt/skills/posix/SKILL.md" },
+        ],
+        root,
+        { useMcp: false, homeDir: root },
+      );
+      expect(block).toBeDefined();
+      expect(block!).not.toContain("virtual-skill");
+      expect(block!).not.toContain("skill://");
+      expect(block!).toContain("C:\\skills\\win\\SKILL.md");
+      expect(block!).toContain("/opt/skills/posix/SKILL.md");
+    });
+  });
+
   test("resolveOpenCodeSkills drops catalog skills marked autoinvoke: false even when advertised", async () => {
     const resolved = await resolveOpenCodeSkills(
       [
@@ -1228,6 +1247,9 @@ describe("SkillBridgeHost regression hardening", () => {
         expect(text).toContain('<skill_content id="x&amp;y&quot;&lt;z&gt;">');
         expect(text).toContain("<file>refs/notes&amp;more.md</file>");
         expect(text).toContain("Body & <raw> \"kept\"");
+        const example = /with (\{ "id": .*?, "file": "<relative-path>" \})\./.exec(text)?.[1];
+        expect(example).toBeDefined();
+        expect(JSON.parse(example!)).toEqual({ id: skillId, file: "<relative-path>" });
 
         const companion = await callMcpRpc(server!.url, token, "tools/call", {
           name: "load",

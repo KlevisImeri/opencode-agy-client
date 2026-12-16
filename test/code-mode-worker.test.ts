@@ -1,5 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +21,7 @@ import {
   readLimitedResponseBody,
   resolvePinnedTarget,
   scrubJsonValue,
+  webfetchTool,
 } from "../src/code-mode-mcp.mjs";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
@@ -368,6 +371,42 @@ const fetchValidationCase = gen.oneOf(
 
 const FETCH_LIMITS = { maxFileBytes: 1024, maxOutputBytes: 1024, maxToolCalls: 4, timeoutMs: 5_000 };
 
+async function withWebfetchFixture(
+  body: string | Buffer,
+  contentType: string,
+  run: (url: string, limits: any) => Promise<void>,
+  limitOverrides: Record<string, number> = {},
+): Promise<void> {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": contentType });
+    res.end(body);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("expected TCP server address");
+  const origLookup = dns.lookup;
+  const origRequest = http.request;
+  dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
+  http.request = ((options: any, callback?: any) =>
+    origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
+  try {
+    await run("http://example.test/page", {
+      maxFileBytes: 1024,
+      maxOutputBytes: 4096,
+      maxToolCalls: 4,
+      timeoutMs: 5_000,
+      ...limitOverrides,
+    });
+  } finally {
+    dns.lookup = origLookup;
+    http.request = origRequest;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
 propTest(
   "fetchTool rejects invalid methods, bodies, headers, redirects, and private targets before any network request",
   property(fetchValidationCase, async (item) => {
@@ -411,6 +450,32 @@ describe("code-mode-mcp pure helpers", () => {
       },
     };
     expect(await readLimitedResponseBody(small as any, 8)).toEqual({ body: "hi", truncated: false });
+  });
+
+  test("webfetch re-scrubs secrets revealed after HTML-to-markdown conversion", async () => {
+    const secret = "sk-ant-api03-htmlconverted123456";
+    const encoded = "&#115;" + secret.slice(1);
+    expect(encoded).not.toContain(secret);
+    await withWebfetchFixture(`<p>${encoded}</p>`, "text/html", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "markdown" }, limits);
+      expect(result.status).toBe(200);
+      expect(result.content).not.toContain(secret);
+      expect(result.content).toContain("[REDACTED]");
+    });
+  });
+
+  test("webfetch truncates a single oversized response chunk to its byte-limit prefix", async () => {
+    const body = "a".repeat(256);
+    await withWebfetchFixture(
+      body,
+      "text/plain",
+      async (url, limits) => {
+        const result = await webfetchTool({ url, format: "raw" }, limits);
+        expect(result.truncated).toBe(true);
+        expect(result.content).toBe("a".repeat(64));
+      },
+      { maxFileBytes: 64 },
+    );
   });
 
   test("explicit challenge cases", () => {
@@ -920,6 +985,57 @@ describe("code-mode-mcp worker subprocess", () => {
         expect(typeof done.error).toBe("string");
         expect(done.error).toMatch(/closed worker stdin/i);
         expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "requestHost rejects immediately after worker stdin closes without writing another call",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: 'const errors = []; for (let i = 0; i < 2; i += 1) { try { await tools.mcp.echo({ value: i }); errors.push("resolved"); } catch (e) { errors.push(String(e && e.message || e)); } } return { errors };',
+        });
+        const first = await worker.next((message) => message.type === "mcp_call");
+        expect(first.args?.value).toBe(0);
+        worker.child.stdin.end();
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const errors = done.output.result.errors as string[];
+        expect(errors.length).toBe(2);
+        expect(errors[0]).toMatch(/closed worker stdin/i);
+        expect(errors[1]).toMatch(/closed worker stdin/i);
+        const calls = worker.messages.filter((message) => message.type === "mcp_call");
+        expect(calls.length).toBe(1);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "glob and grep on a single file path respect pattern and include filters",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          code: 'return { miss: await tools.glob({ pattern: "*.md", path: "notes.txt" }), hit: await tools.glob({ pattern: "*.txt", path: "notes.txt" }), grepMiss: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.md" }), grepHit: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.txt" }) };',
+        });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.miss.files).toEqual([]);
+        expect(result.hit.files).toEqual(["notes.txt"]);
+        expect(result.grepMiss.matches).toEqual([]);
+        expect(result.grepHit.matches.length).toBe(2);
       });
     },
     WORKER_TEST_TIMEOUT_MS,

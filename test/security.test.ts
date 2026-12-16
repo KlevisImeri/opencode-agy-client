@@ -77,6 +77,15 @@ propTest(
   }),
 );
 
+test("scrubSecrets redacts username-only URL userinfo and credential query parameters", () => {
+  expect(scrubSecrets("https://tok3nValue123@example.com/path")).toBe("https://[REDACTED]@example.com/path");
+  expect(scrubSecrets("https://user:pass@example.com/path")).toBe("https://[REDACTED]:[REDACTED]@example.com/path");
+  expect(scrubSecrets("https://api.example.com/v1?key=SECRET&sig=ABC&jwt=XYZ&page=2")).toBe(
+    "https://api.example.com/v1?key=[REDACTED]&sig=[REDACTED]&jwt=[REDACTED]&page=2",
+  );
+  expect(scrubSecrets("key=value auth=true")).toBe("key=value auth=true");
+});
+
 const caseMode = gen.constantFrom("lower", "upper", "mixed");
 const caseMask = gen.array(gen.bool(), { minLength: 24, maxLength: 24 });
 

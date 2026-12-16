@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, isAgyCommand, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -698,4 +698,265 @@ describe("SubagentBroker node tests", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("waitForChild surfaces the last assistant error from child context on failed outcome", async () => {
+    const harness = createHarness();
+    const childID = "failed-child";
+    harness.sessions.set(childID, {
+      id: childID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {},
+      permissions: [],
+      inFlightPrompts: 0,
+      waiters: [],
+      outcome: "failed",
+      messages: [
+        { type: "assistant", error: { message: "earlier failure" } },
+        { type: "assistant", error: { message: "assistant failure detail" } },
+      ],
+    });
+    try {
+      const run = { agent: "explore", model: { providerID: "openai", id: "gpt-5.4" }, controller: new AbortController() };
+      await expect((harness.broker as any).waitForChild(run, childID, 0)).rejects.toThrow("assistant failure detail");
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
+  test("beforeTool blocks read-only permission options and wildcard secret globs", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "readonly guard task", prompt: "do work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const beforeTool = harness.hookRefs.beforeTool;
+      expect(typeof beforeTool).toBe("function");
+      expect(() =>
+        beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "edit" } }, args: {} }),
+      ).toThrow(/disabled for read-only OpenCode subagent sessions/);
+      expect(() =>
+        beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "write" } }, args: {} }),
+      ).toThrow(/disabled for read-only OpenCode subagent sessions/);
+      for (const command of ["cat *.env", "cat foo/*.env", "cat *credentials*", "cat *id_rsa*", "cat .git*"]) {
+        expect(() => beforeTool!({ sessionID: childID, tool: "shell", args: { command } })).toThrow(/credential or secret paths/);
+      }
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("isAgyCommand detects quoted agy paths containing spaces", () => {
+    for (const command of [
+      '"C:\\Program Files\\agy.exe" status',
+      '& "C:\\Program Files\\agy.exe" status',
+      'cmd /c "C:\\Program Files\\agy.exe" status',
+      "& 'C:\\Program Files\\agy.exe'",
+    ]) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+    expect(isAgyCommand('echo "C:\\Program Files\\agy.exe"')).toBe(false);
+  });
+
+  test("dispose during session.create removes the orphaned child session", async () => {
+    const harness = createHarness();
+    const ctx = makeBrokerContext(harness) as any;
+    const originalCreate = ctx.session.create.bind(ctx.session);
+    const broker = new SubagentBroker(ctx, process.cwd());
+    let createdID = "";
+    ctx.session.create = async (input: any) => {
+      const child = await originalCreate(input);
+      createdID = child.id;
+      await broker.dispose();
+      return child;
+    };
+    harness.broker = broker;
+    try {
+      await broker.start();
+      harness.cap = await broker.issueCapability("p1", process.cwd(), "build");
+      const outcome = await callTool(harness, "run", { description: "dispose race", prompt: "do work", agent: "explore" });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.errorCode).toBe("DISPOSED");
+      expect(createdID).not.toBe("");
+      expect(harness.removedChildIDs.has(createdID)).toBe(true);
+      expect(harness.sessions.has(createdID)).toBe(false);
+    } finally {
+      await broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("already-aborted HTTP signal cancels the run with SHIM_DISCONNECTED", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const controller = new AbortController();
+      controller.abort();
+      const result = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "run", arguments: { description: "aborted signal", prompt: "do work", agent: "explore" } },
+        },
+        controller.signal,
+      )) as { isError?: boolean; content?: Array<{ text?: string }> };
+      expect(result.isError).toBe(true);
+      const error = JSON.parse(result.content?.[0]?.text ?? "{}").error;
+      expect(error.code).toBe("SHIM_DISCONNECTED");
+      expect([...harness.sessions.keys()].filter((id) => id !== "p1")).toEqual([]);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("transient startup failure leaves the broker retryable", async () => {
+    const harness = createHarness();
+    const ctx = makeBrokerContext(harness) as any;
+    const originalToolHook = ctx.tool.hook;
+    let failOnce = true;
+    ctx.tool.hook = async (...args: any[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("hook registration failed");
+      }
+      return originalToolHook(...args);
+    };
+    const broker = new SubagentBroker(ctx, process.cwd());
+    try {
+      await expect(broker.start()).rejects.toThrow("hook registration failed");
+      expect((broker as any).mcpServer.disposed).toBe(false);
+      expect(harness.activeHooks).toBe(0);
+      await broker.start();
+      expect(broker.isEnabled).toBe(true);
+      expect(broker.getStatusInfo().state).toBe("running");
+    } finally {
+      await broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("restoreInterruptedRuns preserves the stored record when storage.get fails transiently", async () => {
+    const harness = createHarness();
+    const ctx = makeBrokerContext(harness) as any;
+    const broker = new SubagentBroker(ctx, process.cwd());
+    const storageKey = (broker as any).interruptedRunsStorageKey() as string;
+    const record = {
+      savedAt: Date.now(),
+      runs: [
+        {
+          runID: "read-fail-run",
+          parentSessionID: "p1",
+          childSessionID: "read-fail-child",
+          parentCwd: process.cwd(),
+          description: "task",
+          agent: "explore",
+          model: { providerID: "openai", id: "gpt-5.4" },
+          readOnly: true,
+        },
+      ],
+    };
+    harness.store.set(storageKey, record);
+    const originalGet = ctx.storage.get;
+    let failed = false;
+    ctx.storage.get = async (key: string) => {
+      if (key === storageKey && !failed) {
+        failed = true;
+        throw new Error("transient storage read failure");
+      }
+      return originalGet(key);
+    };
+    let removeCalls = 0;
+    const originalRemove = ctx.storage.remove;
+    ctx.storage.remove = async (key: string) => {
+      removeCalls += 1;
+      return originalRemove(key);
+    };
+    try {
+      await broker.restoreInterruptedRuns();
+      expect(failed).toBe(true);
+      expect(removeCalls).toBe(0);
+      expect(harness.store.get(storageKey)).toEqual(record);
+      expect(broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  test("restoreInterruptedRuns rejects orchestrator, derived, and out-of-workspace parents", async () => {
+    const outside = path.dirname(process.cwd());
+    const cases: Array<{ name: string; mutate: (parent: any, run: any) => void }> = [
+      { name: "orchestrator", mutate: (parent) => { parent.model = { providerID: "agy-client", id: "gemini-4-orchestrator" }; } },
+      { name: "subagent", mutate: (parent) => { parent.parentID = "root-session"; } },
+      { name: "derived-metadata", mutate: (parent) => { parent.metadata = { opencodeAgyClientSubagent: { parentSessionID: "root-session" } }; } },
+      { name: "out-of-workspace-location", mutate: (parent) => { parent.location = { directory: outside }; } },
+      { name: "out-of-workspace-cwd", mutate: (_parent, run) => { run.parentCwd = outside; } },
+    ];
+    for (const item of cases) {
+      const harness = createHarness();
+      const childSessionID = "resume-rejected";
+      harness.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-rejected-run" },
+        },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      harness.seededResumeChildIDs.add(childSessionID);
+      const record = {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "resume-rejected-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      };
+      item.mutate(harness.sessions.get("p1"), record.runs[0]);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, record);
+      try {
+        await harness.broker.restoreInterruptedRuns();
+        expect(harness.promptedSeededChildIDs.has(childSessionID)).toBe(false);
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+        expect(harness.store.has(storageKey)).toBe(false);
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
 });
+

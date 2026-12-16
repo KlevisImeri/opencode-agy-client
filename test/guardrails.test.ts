@@ -6446,7 +6446,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect((invalidArgs as Error).message).toContain("Proxied MCP tool arguments must be an object");
         const missing = await (host as any).handleProxiedCall(cap, { server: "remote.docs", tool: "get_page", args: {} }, Date.now() + 10_000).catch((error: unknown) => error);
         expect(missing).toBeInstanceOf(TypeError);
-        expect((missing as Error).message).toBe("Missing required argument: id");
+        expect((missing as Error).message).toBe('Missing required argument: id. Expected input: {"id":"string (required)"}');
         expect(executeCalls).toBe(0);
 
         revokeInsideExecute = true;
