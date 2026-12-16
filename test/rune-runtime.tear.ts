@@ -1037,7 +1037,15 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     }
 
     if (action.op === "sseQuotaUpdated") {
-      assert(after.pillBlocked === "none" && after.pillAlert === null, "quota-event-clears-block-alert", "quota update left block/alert");
+      if (before.pillBlocked === "tos_disabled") {
+        assert(
+          after.pillBlocked === "tos_disabled" && after.pillAlert !== null,
+          "quota-event-preserves-tos-latch",
+          "quota update cleared tos_disabled latch",
+        );
+      } else {
+        assert(after.pillBlocked === "none" && after.pillAlert === null, "quota-event-clears-block-alert", "quota update left block/alert");
+      }
       assert(after.pillPercent === action.percent, "quota-event-applies-percent", "pillPercent=" + String(after.pillPercent));
       assert(after.toasts === before.toasts, "quota-event-does-not-toast", "quota update toasted");
     }

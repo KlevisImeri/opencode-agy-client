@@ -285,6 +285,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
             if (disposed || !quotaSeq.isLatest(seq)) return;
             applyQuota(session.id, res.entries, System.Now());
+            return;
         } catch (err) {
             if (disposed || !quotaSeq.isLatest(seq)) return;
             if (!showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
@@ -297,11 +298,9 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             const block = helpers.extractRpcError(err);
             if (block.kind !== "none") applyBlock(block);
-            else { state.alert = helpers.formatRpcError(err); fire(); }
+            else { state.alert = helpers.formatRpcError(err); state.quotaLoading = false; fire(); }
             if (showErrors) Toast.Error("Antigravity Quota", helpers.formatRpcError(err));
         }
-        state.quotaLoading = false;
-        fire();
     }
 
     async function runRefresh() {
@@ -588,7 +587,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 return ui.col({ key: "agy-pill-menu", w: "full", gap: 1, pad: 6 }, [
                     ...infoRows.map((row) =>
                         typeof row.percent === "number" && typeof row.paceText === "string" && row.paceText !== ""
-                            ? ui.col({ key: "agy-pill-row-" + row.id, w: "full", gap: 1, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
+                            ? ui.col({ key: "agy-pill-row-" + row.id, w: "full", gap: 1, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { help: row.tooltip } : {}) }, [
                                 ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
                                     ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }),
                                     ui.text(row.label, { size: 11, truncate: true, grow: 1 }),
@@ -596,7 +595,7 @@ module.exports = plugin.defineWindow((ctx) => {
                                 ]),
                                 ui.text(row.paceText, { size: 10, truncate: true, pl: 22, color: row.paceLevel === "ok" ? "text-weak" : (row.color || pillDetailColor(row.tone)) }),
                             ])
-                            : ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
+                            : ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { help: row.tooltip } : {}) }, [
                                 ...(typeof row.percent === "number" ? [ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }), ui.text(row.label, { size: 11, truncate: true, grow: 1 })] : lead(row, 11)),
                                 ...(row.detail !== undefined ? [row.id === "alert" && row.detail !== "" ? ui.badge({ text: row.detail }) : ui.text(row.detail, { size: 11, tabular: true, color: row.color || pillDetailColor(row.tone) })] : []),
                             ]),
@@ -657,7 +656,13 @@ module.exports = plugin.defineWindow((ctx) => {
         { on: (type, handler) => { const conn = Server.OnEvent(type).Connect((e) => handler(e)); return () => { if (conn && typeof conn.Disconnect === "function") conn.Disconnect(); }; } },
         {
             onSettingsChanged: (event) => { if (!disposed) { state.settingsError = ""; commitSnapshot(event); fire(); } },
-            onQuotaUpdated: (p) => { if (!disposed) { quotaSeq.invalidate(); applyQuota(state.quotaSessionId, p.entries, p.updatedAt); } },
+            onQuotaUpdated: (p) => {
+                if (disposed) return;
+                quotaSeq.invalidate();
+                const routed = routedSession();
+                const sid = state.quotaSessionId || (routed && routed.providerId === PROVIDER_ID ? routed.id : "");
+                applyQuota(sid, p.entries, p.updatedAt);
+            },
             onStateChanged: (nextBlock) => {
                 if (disposed) return;
                 quotaSeq.invalidate();

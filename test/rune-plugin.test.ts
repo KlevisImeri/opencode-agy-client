@@ -370,13 +370,12 @@ describe("Rune helper units", () => {
         paceText: "healthy",
         paceLevel: "ok",
       },
-      { id: "status", label: "Show status", icon: "info", kind: "action", actionId: "status", run: actions.showStatus },
+      { id: "status", label: "Show status", icon: "info", kind: "action", run: actions.showStatus },
       {
         id: "status-verbose",
         label: "Show verbose status",
         icon: "code-lines",
         kind: "action",
-        actionId: "statusVerbose",
         run: actions.showVerboseStatus,
       },
       {
@@ -385,7 +384,6 @@ describe("Rune helper units", () => {
         icon: "refresh",
         keepOpen: true,
         kind: "action",
-        actionId: "quota",
         run: actions.showQuota,
       },
       {
@@ -393,7 +391,6 @@ describe("Rune helper units", () => {
         label: "Refresh ACP session",
         icon: "refresh",
         kind: "action",
-        actionId: "refreshSession",
         run: actions.refreshSession,
       },
       {
@@ -401,7 +398,6 @@ describe("Rune helper units", () => {
         label: "Check for updates",
         icon: "download",
         kind: "action",
-        actionId: "checkForUpdates",
         run: actions.checkForUpdates,
       },
     ]);
@@ -522,7 +518,6 @@ describe("Rune helper units", () => {
       icon: "refresh",
       keepOpen: true,
       kind: "action",
-      actionId: "quota",
       run: actions.showQuota,
     });
     const loadingWithActions = helpers.buildComposerPillView({ providerID: PROVIDER_ID, nowMs: NOW, loading: true, idleIcon: "antigravity", actions });
@@ -533,7 +528,6 @@ describe("Rune helper units", () => {
       detail: "refreshing…",
       keepOpen: true,
       kind: "action",
-      actionId: "quota",
       run: actions.showQuota,
     });
     expect(updateAvailable.rows[4]).toEqual({
@@ -543,7 +537,6 @@ describe("Rune helper units", () => {
       icon: "download",
       tone: "success",
       kind: "action",
-      actionId: "checkForUpdates",
       run: actions.checkForUpdates,
     });
   });
@@ -570,7 +563,7 @@ describe("Rune helper units", () => {
     expect(lines[1].startsWith("Claude" + " ".repeat(10) + "██████████")).toBe(true);
     expect(lines[1]).toContain("100%");
     expect(lines[1].endsWith("100%  full")).toBe(true);
-    expect(message).not.toContain(helpers.QUOTA_COLOR_LEGEND);
+    expect(message).not.toContain("Colors shift automatically");
 
     expect(helpers.formatQuotaDialogMessage([], "fallback text", NOW)).toBe("fallback text");
     expect(helpers.formatQuotaDialogMessage(undefined, undefined, NOW)).toBe("No Antigravity quota data available.");
@@ -1408,6 +1401,91 @@ describe("Rune host runtime", () => {
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
   });
 
+  test("refreshQuota fires changed once on success and once on error", async () => {
+    const harness = createRuneHarness();
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" });
+      }
+      if (quotaCalls === 2) {
+        return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" });
+      }
+      throw { message: "Quota request failed." };
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const clickRefreshQuota = () => {
+      const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
+      findByKey(menu, "agy-pill-action-quota").props.onPress();
+    };
+
+    const firesBeforeSuccess = harness.signalFires();
+    clickRefreshQuota();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+    expect(harness.signalFires() - firesBeforeSuccess).toBe(2);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 50%");
+
+    const firesBeforeError = harness.signalFires();
+    clickRefreshQuota();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(3);
+    expect(harness.signalFires() - firesBeforeError).toBe(2);
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Quota", "Quota request failed."] });
+    expect(pill.show({ sessionId: "s2" }).rows.some((row: any) => row.id === "alert")).toBe(true);
+  });
+
+  test("onQuotaUpdated binds pushed quota to the routed agy-client session when quotaSessionId is empty", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [], text: "" }));
+    harness.boot();
+    await flushMicrotasks();
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("");
+    harness.dispose();
+
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(0);
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("");
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "claude", label: "Claude", percentRemaining: 55 }],
+      updatedAt: NOW + 1000,
+    });
+
+    const pill = harness.composerPills.at(-1).show({ sessionId: "s2" });
+    expect(pill.label).toBe("AGY 55%");
+    expect(pill.rows.some((row: any) => row.id === "alert")).toBe(false);
+    expect(pill.rows.find((row: any) => row.id === "bucket-0")).toMatchObject({
+      label: "Claude",
+      detail: "55%",
+      percent: 55,
+    });
+    expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
+      quotaSessionId: "s2",
+      quotaEntries: [{ name: "claude", label: "Claude", percentRemaining: 55 }],
+      quotaUpdatedAt: NOW + 1000,
+      block: { kind: "none" },
+      alert: "",
+    });
+  });
+
   test("running quota still shows the quota error toast when state_changed arrives before RPC failure", async () => {
     const harness = createRuneHarness();
     let quotaCalls = 0;
@@ -2094,8 +2172,9 @@ describe("Rune host runtime", () => {
       gap: 1,
       px: 8,
       py: 4,
-      tooltip: "Gemini 2.5 Pro: 82% left (healthy).",
+      help: "Gemini 2.5 Pro: 82% left (healthy).",
     });
+    expect(bucketRow.props.tooltip).toBeUndefined();
     expect(bucketRow.children.map((node: any) => node.type)).toEqual(["row", "text"]);
     const bucketTop = bucketRow.children[0];
     expect(bucketTop.props).toMatchObject({ w: "full", align: "center", justify: "between", gap: 8 });
@@ -2213,8 +2292,10 @@ describe("Rune host runtime", () => {
     const rowB = findByKey(menu, "agy-pill-row-bucket-1");
     expect(rowA.type).toBe("col");
     expect(rowB.type).toBe("col");
-    expect(rowA.props.tooltip).toBe("Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
-    expect(rowB.props.tooltip).toBe("Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
+    expect(rowA.props.help).toBe("Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
+    expect(rowB.props.help).toBe("Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
+    expect(rowA.props.tooltip).toBeUndefined();
+    expect(rowB.props.tooltip).toBeUndefined();
     const topA = rowA.children[0];
     const topB = rowB.children[0];
     const circleA = collectNodes(topA).find((node) => node.type === "progressCircle");
@@ -2733,5 +2814,6 @@ describe("Rune host runtime", () => {
   test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
     expect("describeQuotaPace" in helpers).toBe(false);
     expect(helpers.describeQuotaPace).toBeUndefined();
+    expect(helpers.QUOTA_COLOR_LEGEND).toBeUndefined();
   });
 });

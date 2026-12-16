@@ -46,7 +46,6 @@ __export(exports_rune_helpers_entry, {
   AGY_SETTINGS_CONTROL_ROWS: () => AGY_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS: () => AUTO_UPDATE_DELAY_MS,
   MCP_ACCESS_SELECT_OPTIONS: () => MCP_ACCESS_SELECT_OPTIONS,
-  QUOTA_COLOR_LEGEND: () => QUOTA_COLOR_LEGEND,
   QUOTA_REFRESH_INTERVAL_MS: () => QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS: () => UPDATE_CHECK_INTERVAL_MS,
   applyMcpServerMode: () => applyMcpServerMode,
@@ -319,7 +318,6 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
 function quotaLevel(pct, entry, nowMs = Date.now()) {
   return describeQuotaPace(pct, entry, nowMs).level;
 }
-var QUOTA_COLOR_LEGEND = "Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.";
 var buildBarCells = (pct, cells) => {
   const n = Math.max(0, Math.min(cells, Math.round(pct / 100 * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -941,7 +939,6 @@ function unwrapRpcPayload(method, response) {
     err.status = response.status;
   throw err;
 }
-var PILL_ACTION_IDS = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 var quotaLevelToRuneColor = (level) => level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote";
 function formatPillPaceText(summary) {
   if (!summary)
@@ -979,11 +976,10 @@ function buildComposerPillView2(input) {
         icon: "refresh",
         ...input.loading ? { detail: "refreshing…" } : {},
         keepOpen: true,
-        kind: "action",
-        actionId: PILL_ACTION_IDS[row.id] ?? row.id
+        kind: "action"
       };
     }
-    return { ...row, kind: "action", actionId: PILL_ACTION_IDS[row.id] ?? row.id };
+    return { ...row, kind: "action" };
   });
   const capsuleTone = view.tone !== undefined ? view.tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" : undefined;
   return {

@@ -6,7 +6,6 @@ export {
   AGY_COMMAND_DESCRIPTORS,
   AGY_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
-  QUOTA_COLOR_LEGEND,
   QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   countSettingsOverrides,
@@ -68,7 +67,6 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
   throw err;
 }
 
-const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
 
 function formatPillPaceText(summary: string): string | undefined {
@@ -104,10 +102,9 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
         ...(input.loading ? { detail: "refreshing…" } : {}),
         keepOpen: true as const,
         kind: "action" as const,
-        actionId: PILL_ACTION_IDS[row.id] ?? row.id,
       };
     }
-    return { ...row, kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
+    return { ...row, kind: "action" as const };
   });
   const capsuleTone = view.tone !== undefined ? view.tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" as const : undefined;
   return {
