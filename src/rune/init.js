@@ -566,7 +566,7 @@ module.exports = plugin.defineWindow((ctx) => {
             providerID: s.providerId, modelID: s.modelId, entries: state.quotaSessionId === s.id ? state.quotaEntries : [],
             loading: state.quotaLoading && state.quotaSessionId === s.id, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(),
-            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void runQuota(); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
+            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void refreshQuota(true); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
 
@@ -587,14 +587,23 @@ module.exports = plugin.defineWindow((ctx) => {
                 ];
                 return ui.col({ key: "agy-pill-menu", w: "full", gap: 1, pad: 6 }, [
                     ...infoRows.map((row) =>
-                        ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
-                            ...(typeof row.percent === "number" ? [ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }), ui.text(row.label, { size: 11, truncate: true, grow: 1 })] : lead(row, 11)),
-                            ...(row.detail !== undefined ? [row.id === "alert" && row.detail !== "" ? ui.badge({ text: row.detail }) : ui.text(row.detail, { size: 11, tabular: true, color: row.color || pillDetailColor(row.tone) })] : []),
-                        ]),
+                        typeof row.percent === "number" && typeof row.paceText === "string" && row.paceText !== ""
+                            ? ui.col({ key: "agy-pill-row-" + row.id, w: "full", gap: 1, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
+                                ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
+                                    ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }),
+                                    ui.text(row.label, { size: 11, truncate: true, grow: 1 }),
+                                    ...(row.detail !== undefined ? [ui.text(row.detail, { size: 11, tabular: true, color: row.color || pillDetailColor(row.tone) })] : []),
+                                ]),
+                                ui.text(row.paceText, { size: 10, truncate: true, pl: 22, color: row.paceLevel === "ok" ? "text-weak" : (row.color || pillDetailColor(row.tone)) }),
+                            ])
+                            : ui.row({ key: "agy-pill-row-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 4, ...(typeof row.tooltip === "string" && row.tooltip !== "" ? { tooltip: row.tooltip } : {}) }, [
+                                ...(typeof row.percent === "number" ? [ui.progressCircle({ percentage: row.percent, size: 14, track: "border-weak", progress: row.color || pillDetailColor(row.tone) }), ui.text(row.label, { size: 11, truncate: true, grow: 1 })] : lead(row, 11)),
+                                ...(row.detail !== undefined ? [row.id === "alert" && row.detail !== "" ? ui.badge({ text: row.detail }) : ui.text(row.detail, { size: 11, tabular: true, color: row.color || pillDetailColor(row.tone) })] : []),
+                            ]),
                     ),
                     ...(infoRows.length > 0 && actionRows.length > 0 ? [ui.divider({ key: "agy-pill-divider", mx: 6, my: 4 })] : []),
                     ...actionRows.map((row) =>
-                        ui.row({ key: "agy-pill-action-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 5, radius: 6, cursor: "pointer", hover: "surface-hover", onPress: () => { Popover.Close(); row.run(); } },
+                        ui.row({ key: "agy-pill-action-" + row.id, w: "full", align: "center", justify: "between", gap: 8, px: 8, py: 5, radius: 6, cursor: "pointer", hover: "surface-hover", onPress: () => { if (!row.keepOpen) Popover.Close(); row.run(); } },
                             [...lead(row, 12), ...(row.detail !== undefined ? [ui.text(row.detail, { size: 11, color: row.color || pillDetailColor(row.tone) })] : [])]),
                     ),
                 ]);

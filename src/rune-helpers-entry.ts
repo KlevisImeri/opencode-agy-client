@@ -71,6 +71,13 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
 const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
 
+function formatPillPaceText(summary: string): string | undefined {
+  if (!summary) return undefined;
+  if (summary === "steady pace (lasts to reset)") return "lasts to reset";
+  if (summary.startsWith("steady pace (") && summary.endsWith(")")) return summary.slice("steady pace (".length, -1);
+  return summary;
+}
+
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {
   const view = buildGuiComposerPillView({
     ...input,
@@ -85,10 +92,20 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const entry = input.entries[Number(row.id.slice(7))];
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
-      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}) };
+      const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
+      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}) };
     }
-    if (row.id === "quota" && quotaBadge && !quotaBadge.isAlert) {
-      return { ...row, color: quotaLevelToRuneColor(quotaBadge.level), kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
+    if (row.id === "quota") {
+      const { detail: _detail, tone: _tone, ...rest } = row;
+      return {
+        ...rest,
+        label: "Refresh quota",
+        icon: "refresh" as const,
+        ...(input.loading ? { detail: "refreshing…" } : {}),
+        keepOpen: true as const,
+        kind: "action" as const,
+        actionId: PILL_ACTION_IDS[row.id] ?? row.id,
+      };
     }
     return { ...row, kind: "action" as const, actionId: PILL_ACTION_IDS[row.id] ?? row.id };
   });

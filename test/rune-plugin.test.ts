@@ -353,7 +353,18 @@ describe("Rune helper units", () => {
     expect(healthy.icon).toBe("antigravity");
     expect(healthy.tone).toBeUndefined();
     expect(healthy.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "82%", color: "markdown-quote", percent: 82, kind: "info", tooltip: "Gemini 2.5 Pro: 82% left (healthy)." },
+      {
+        id: "bucket-0",
+        label: "Gemini 2.5 Pro",
+        icon: "status",
+        detail: "82%",
+        color: "markdown-quote",
+        percent: 82,
+        kind: "info",
+        tooltip: "Gemini 2.5 Pro: 82% left (healthy).",
+        paceText: "healthy",
+        paceLevel: "ok",
+      },
       { id: "status", label: "Show status", icon: "info", kind: "action", actionId: "status", run: actions.showStatus },
       {
         id: "status-verbose",
@@ -365,10 +376,9 @@ describe("Rune helper units", () => {
       },
       {
         id: "quota",
-        label: "Show quota",
-        icon: "speed-test",
-        detail: "82%",
-        color: "markdown-quote",
+        label: "Refresh quota",
+        icon: "refresh",
+        keepOpen: true,
         kind: "action",
         actionId: "quota",
         run: actions.showQuota,
@@ -402,11 +412,39 @@ describe("Rune helper units", () => {
     expect(low.tone).toBe("accent");
     expect(low.icon).toBe("antigravity");
     expect(low.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "5%", color: "markdown-heading", percent: 5, kind: "info", tooltip: "Gemini 2.5 Pro: 5% left (critically low)." },
+      {
+        id: "bucket-0",
+        label: "Gemini 2.5 Pro",
+        icon: "status",
+        detail: "5%",
+        color: "markdown-heading",
+        percent: 5,
+        kind: "info",
+        tooltip: "Gemini 2.5 Pro: 5% left (critically low).",
+        paceText: "critically low",
+        paceLevel: "low",
+      },
     ]);
 
     const otherProvider = helpers.buildComposerPillView({ providerID: "opencode", entries: [], nowMs: NOW });
     expect(otherProvider).toBeUndefined();
+  });
+
+  test("buildComposerPillView compacts pace summaries for bucket rows", () => {
+    const hour = 60 * 60 * 1000;
+    const view = helpers.buildComposerPillView({
+      providerID: PROVIDER_ID,
+      entries: [
+        { name: "gemini-5h", label: "Gemini 5h", percentRemaining: 80, resetTimeIso: new Date(NOW + 4 * hour).toISOString() },
+        { name: "gemini-empty", label: "Gemini Empty", percentRemaining: 0 },
+        { name: "gemini-full", label: "Gemini Full", percentRemaining: 100 },
+      ],
+      nowMs: NOW,
+    });
+    expect(view.rows.map((row: any) => row.id)).toEqual(["bucket-0", "bucket-1", "bucket-2"]);
+    expect(view.rows[0]).toMatchObject({ paceText: "lasts to reset", paceLevel: "ok", color: "markdown-quote" });
+    expect(view.rows[1]).toMatchObject({ paceText: "empty", paceLevel: "low", color: "markdown-heading" });
+    expect("paceText" in view.rows[2]).toBe(false);
   });
 
   test("buildComposerPillView renders alerts, loading, idle, and update rows", () => {
@@ -473,6 +511,26 @@ describe("Rune helper units", () => {
       updateAvailable: true,
     });
     expect(updateAvailable.rows.map((row: any) => row.id)).toEqual(["status", "status-verbose", "quota", "refresh", "update"]);
+    expect(updateAvailable.rows[2]).toEqual({
+      id: "quota",
+      label: "Refresh quota",
+      icon: "refresh",
+      keepOpen: true,
+      kind: "action",
+      actionId: "quota",
+      run: actions.showQuota,
+    });
+    const loadingWithActions = helpers.buildComposerPillView({ providerID: PROVIDER_ID, nowMs: NOW, loading: true, idleIcon: "antigravity", actions });
+    expect(loadingWithActions.rows.find((row: any) => row.id === "quota")).toEqual({
+      id: "quota",
+      label: "Refresh quota",
+      icon: "refresh",
+      detail: "refreshing…",
+      keepOpen: true,
+      kind: "action",
+      actionId: "quota",
+      run: actions.showQuota,
+    });
     expect(updateAvailable.rows[4]).toEqual({
       id: "update",
       label: "Update available",
@@ -2025,21 +2083,26 @@ describe("Rune host runtime", () => {
     expect(collectNodes(menu).filter((node) => node.type === "divider")).toHaveLength(1);
 
     const bucketRow = findByKey(menu, "agy-pill-row-bucket-0");
+    expect(bucketRow.type).toBe("col");
     expect(bucketRow.props).toMatchObject({
       w: "full",
-      align: "center",
-      justify: "between",
+      gap: 1,
       px: 8,
       py: 4,
       tooltip: "Gemini 2.5 Pro: 82% left (healthy).",
     });
-    const circle = collectNodes(bucketRow).find((node) => node.type === "progressCircle");
+    expect(bucketRow.children.map((node: any) => node.type)).toEqual(["row", "text"]);
+    const bucketTop = bucketRow.children[0];
+    expect(bucketTop.props).toMatchObject({ w: "full", align: "center", justify: "between", gap: 8 });
+    const circle = collectNodes(bucketTop).find((node) => node.type === "progressCircle");
     expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "markdown-quote" });
-    expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
-    const bucketTexts = collectNodes(bucketRow).filter((node) => node.type === "text");
+    expect(bucketTop.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
+    const bucketTexts = collectNodes(bucketTop).filter((node) => node.type === "text");
     expect(bucketTexts.map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "82%"]);
     expect(bucketTexts[0].props).toMatchObject({ size: 11, truncate: true, grow: 1 });
     expect(bucketTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "markdown-quote" });
+    const paceLine = bucketRow.children[1];
+    expect(paceLine.props).toMatchObject({ text: "healthy", size: 10, truncate: true, pl: 22, color: "text-weak" });
     expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
 
     const menuTexts = collectNodes(menu)
@@ -2047,7 +2110,8 @@ describe("Rune host runtime", () => {
       .map((node) => node.props.text);
     expect(menuTexts).toContain("Show status");
     expect(menuTexts).toContain("Show verbose status");
-    expect(menuTexts).toContain("Show quota");
+    expect(menuTexts).toContain("Refresh quota");
+    expect(menuTexts).not.toContain("Show quota");
     expect(menuTexts).toContain("Refresh ACP session");
     expect(menuTexts).toContain("Check for updates");
 
@@ -2064,7 +2128,22 @@ describe("Rune host runtime", () => {
       hover: "surface-hover",
     });
     expect(typeof statusAction.props.onPress).toBe("function");
-    expect(findByKey(menu, "agy-pill-action-quota")).not.toBeUndefined();
+    const quotaAction = findByKey(menu, "agy-pill-action-quota");
+    expect(quotaAction.props).toMatchObject({
+      w: "full",
+      align: "center",
+      justify: "between",
+      gap: 8,
+      px: 8,
+      py: 5,
+      radius: 6,
+      cursor: "pointer",
+      hover: "surface-hover",
+    });
+    const quotaIcon = collectNodes(quotaAction).find((node) => node.type === "icon");
+    expect(quotaIcon?.props).toEqual({ size: 13, name: "refresh" });
+    const quotaActionTexts = collectNodes(quotaAction).filter((node) => node.type === "text");
+    expect(quotaActionTexts.map((node) => node.props.text)).toEqual(["Refresh quota"]);
 
     harness.emit("rpc.agy-client.state_changed", {
       kind: "cooldown",
@@ -2072,6 +2151,7 @@ describe("Rune host runtime", () => {
       message: "Antigravity cooldown active.",
     });
     const alertRow = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-row-alert");
+    expect(alertRow.type).toBe("row");
     const alertTexts = collectNodes(alertRow).filter((node) => node.type === "text");
     expect(alertTexts.map((node) => node.props.text)).toEqual(["Antigravity cooldown active."]);
     const badge = collectNodes(alertRow).find((node) => node.type === "badge");
@@ -2111,34 +2191,78 @@ describe("Rune host runtime", () => {
       color: "markdown-code",
       percent: 50,
       tooltip: "Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).",
+      paceText: "fast pace (~2d 0h left)",
+      paceLevel: "warn",
     });
     expect(pillView.rows[1]).toMatchObject({
       id: "bucket-1",
       color: "markdown-heading",
       percent: 40,
       tooltip: "Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).",
+      paceText: "very fast pace (~16h 0m left)",
+      paceLevel: "low",
     });
 
     const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
     const rowA = findByKey(menu, "agy-pill-row-bucket-0");
     const rowB = findByKey(menu, "agy-pill-row-bucket-1");
+    expect(rowA.type).toBe("col");
+    expect(rowB.type).toBe("col");
     expect(rowA.props.tooltip).toBe("Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
     expect(rowB.props.tooltip).toBe("Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
-    const circleA = collectNodes(rowA).find((node) => node.type === "progressCircle");
-    const circleB = collectNodes(rowB).find((node) => node.type === "progressCircle");
+    const topA = rowA.children[0];
+    const topB = rowB.children[0];
+    const circleA = collectNodes(topA).find((node) => node.type === "progressCircle");
+    const circleB = collectNodes(topB).find((node) => node.type === "progressCircle");
     expect(circleA?.props.progress).toBe("markdown-code");
     expect(circleB?.props.progress).toBe("markdown-heading");
-    expect(collectNodes(rowA).filter((node) => node.type === "text")[1]?.props.color).toBe("markdown-code");
-    expect(collectNodes(rowB).filter((node) => node.type === "text")[1]?.props.color).toBe("markdown-heading");
+    expect(collectNodes(topA).filter((node) => node.type === "text")[1]?.props.color).toBe("markdown-code");
+    expect(collectNodes(topB).filter((node) => node.type === "text")[1]?.props.color).toBe("markdown-heading");
+    const paceA = rowA.children[1];
+    const paceB = rowB.children[1];
+    expect(paceA.props).toMatchObject({ text: "fast pace (~2d 0h left)", size: 10, truncate: true, pl: 22, color: "markdown-code" });
+    expect(paceB.props).toMatchObject({ text: "very fast pace (~16h 0m left)", size: 10, truncate: true, pl: 22, color: "markdown-heading" });
   });
 
-  test("ComposerPill renderMenu action rows close the popover and run their action", async () => {
+  test("ComposerPill renderMenu keeps 100% bucket rows single-line with no pace subline", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 100 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const pillView = pill.show({ sessionId: "s2" });
+    expect(pillView.rows[0]).toMatchObject({ id: "bucket-0", detail: "100%", percent: 100 });
+    expect("paceText" in pillView.rows[0]).toBe(false);
+
+    const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
+    const bucketRow = findByKey(menu, "agy-pill-row-bucket-0");
+    expect(bucketRow.type).toBe("row");
+    expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "text", "text"]);
+    expect(collectNodes(bucketRow).filter((node) => node.type === "text").map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "100%"]);
+    expect(collectNodes(bucketRow).some((node) => node.type === "text" && node.props.pl === 22)).toBe(false);
+  });
+
+  test("ComposerPill renderMenu action rows close the popover unless keepOpen and run their action", async () => {
     const harness = createRuneHarness();
     harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
     harness.rpcHandlers.set("status", async () => rpcOutput({ summary: "Bridge ready", markdown: "# Antigravity" }));
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
-    );
+    let quotaCalls = 0;
+    let resolveQuota: ((value: any) => void) | undefined;
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }));
+      }
+      return new Promise((resolve) => {
+        resolveQuota = resolve;
+      });
+    });
     harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
     harness.sessions.byId.set("s2", harness.sessions.routed);
     harness.boot();
@@ -2153,15 +2277,31 @@ describe("Rune host runtime", () => {
     expect(harness.dialogOpens.at(-1)?.id).toBe("status");
 
     const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
+    const dialogOpensBefore = harness.dialogOpens.length;
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
     await flushMicrotasks();
-    expect(harness.popoverCloses).toEqual(["closed", "closed"]);
+    expect(resolveQuota).toBeDefined();
+    expect(harness.popoverCloses).toEqual(["closed"]);
     expect(harness.rpcCalls.filter((call) => call.method === "quota").length).toBe(quotaCallsBefore + 1);
-    expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
+    expect(harness.dialogOpens.length).toBe(dialogOpensBefore);
+    expect(harness.dialogOpens.some((dialog) => dialog.id === "quota")).toBe(false);
+
+    const loadingQuotaAction = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
+    expect(collectNodes(loadingQuotaAction).filter((node) => node.type === "text").map((node) => node.props.text)).toEqual([
+      "Refresh quota",
+      "refreshing…",
+    ]);
+
+    resolveQuota?.(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }));
+    await flushMicrotasks();
+    expect(harness.popoverCloses).toEqual(["closed"]);
+    expect(harness.dialogOpens.length).toBe(dialogOpensBefore);
+    const settledQuotaAction = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
+    expect(collectNodes(settledQuotaAction).filter((node) => node.type === "text").map((node) => node.props.text)).toEqual(["Refresh quota"]);
 
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-refresh").props.onPress();
     await flushMicrotasks();
-    expect(harness.popoverCloses).toEqual(["closed", "closed", "closed"]);
+    expect(harness.popoverCloses).toEqual(["closed", "closed"]);
     expect(lastInput(harness, "reset")).toEqual({ sessionID: "s2" });
     expect(harness.toasts.at(-1)).toEqual({
       level: "success",

@@ -943,6 +943,15 @@ function unwrapRpcPayload(method, response) {
 }
 var PILL_ACTION_IDS = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 var quotaLevelToRuneColor = (level) => level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote";
+function formatPillPaceText(summary) {
+  if (!summary)
+    return;
+  if (summary === "steady pace (lasts to reset)")
+    return "lasts to reset";
+  if (summary.startsWith("steady pace (") && summary.endsWith(")"))
+    return summary.slice("steady pace (".length, -1);
+  return summary;
+}
 function buildComposerPillView2(input) {
   const view = buildComposerPillView({
     ...input,
@@ -959,10 +968,20 @@ function buildComposerPillView2(input) {
       const entry = input.entries[Number(row.id.slice(7))];
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
-      return { ...row, ...percent !== undefined ? { percent } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {} };
+      const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
+      return { ...row, ...percent !== undefined ? { percent } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {}, ...paceText && pace ? { paceText, paceLevel: pace.level } : {} };
     }
-    if (row.id === "quota" && quotaBadge && !quotaBadge.isAlert) {
-      return { ...row, color: quotaLevelToRuneColor(quotaBadge.level), kind: "action", actionId: PILL_ACTION_IDS[row.id] ?? row.id };
+    if (row.id === "quota") {
+      const { detail: _detail, tone: _tone, ...rest } = row;
+      return {
+        ...rest,
+        label: "Refresh quota",
+        icon: "refresh",
+        ...input.loading ? { detail: "refreshing…" } : {},
+        keepOpen: true,
+        kind: "action",
+        actionId: PILL_ACTION_IDS[row.id] ?? row.id
+      };
     }
     return { ...row, kind: "action", actionId: PILL_ACTION_IDS[row.id] ?? row.id };
   });
