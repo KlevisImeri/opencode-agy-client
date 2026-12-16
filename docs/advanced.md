@@ -57,10 +57,6 @@ To load the plugin from a local checkout, add `{ "package": "./plugins/opencode-
 
 To try a working tree in Rune directly, pass `--plugin-dir <path>/src/rune`.
 
-### Legacy Electron Desktop GUI (`src/gui.ts`, `src/gui-experimental.cjs`)
-
-The legacy Electron Desktop GUI source (`src/gui.ts`, `src/gui-helpers.ts`, `src/solid-js.d.ts`) and its CommonJS bundle (`src/gui-experimental.cjs`, built with `npm run build:gui` and typechecked with `npm run typecheck:gui`) remain in the repository for reference while transitioning off Electron Desktop, while `./gui-experimental` now targets Rune (`./src/rune/plugin.toml`).
-
 ## Settings keys and runtime reconciliation
 
 - **Precedence**: Saved UI settings (`ctx.storage`) override built-in defaults. `OPENCODE_AGY_QUOTA_BRIDGE_PORT` and `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` override the matching quota bridge fields and lock them read-only. Resetting from the UI clears saved runtime overrides and reverts to built-in defaults.
