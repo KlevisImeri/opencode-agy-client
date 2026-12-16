@@ -336,7 +336,7 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
       if (Number.isFinite(resetMs)) {
         const remainingMs = resetMs - nowMs;
         if (remainingMs <= 0) {
-          return { level: "ok", mode: "pace", expectedPct: 0, delta: pct, summary: "resetting", tooltip: `${label}: ${pct}% left (window resetting).` };
+          return { level: "ok", mode: "pace", expectedPct: 0, delta: pct, summary: "resetting", tooltip: `${label}: ${pct}% left, resetting now.` };
         }
         const clampedRemainingMs = Math.max(0, Math.min(win.windowMs, remainingMs));
         const elapsedMs = win.windowMs - clampedRemainingMs;
@@ -344,22 +344,36 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
         const delta = pct - expectedPct;
         const level = delta <= -25 && pct < 75 || pct <= 10 && delta < 0 ? "low" : delta <= -10 && pct < 85 || pct <= 15 && delta < 0 ? "warn" : "ok";
         const usedPct = Math.max(0, Math.min(100, 100 - pct));
-        const elapsedPct = Math.round(elapsedMs / win.windowMs * 100);
         const resetText = formatDurationMinutes(Math.max(1, Math.floor(remainingMs / 60000)), " ");
         if (pct >= 100) {
-          return { level, mode: "pace", expectedPct, delta, summary: "unused", tooltip: `${label}: 100% left (unused).` };
+          return { level, mode: "pace", expectedPct, delta, summary: "", tooltip: `${label}: 100% left.` };
         }
         if (pct <= 0) {
-          return { level, mode: "pace", expectedPct, delta, summary: "exhausted", tooltip: `${label}: 0% left (exhausted, resets in ${resetText}).` };
+          return { level, mode: "pace", expectedPct, delta, summary: "empty", tooltip: `${label}: 0% left, resets in ${resetText}.` };
         }
         if (level === "ok") {
+          if (usedPct > 0 && elapsedMs >= win.windowMs * 0.05) {
+            const runwayMs = elapsedMs * (pct / usedPct);
+            if (runwayMs < clampedRemainingMs) {
+              const runwayMin = Math.max(1, Math.round(runwayMs / 60000));
+              const runwayText = formatDurationMinutes(runwayMin, " ");
+              return {
+                level,
+                mode: "pace",
+                expectedPct,
+                delta,
+                summary: `steady pace (~${runwayText} left)`,
+                tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, ~${runwayText} left).`
+              };
+            }
+          }
           return {
             level,
             mode: "pace",
             expectedPct,
             delta,
-            summary: `on track (${usedPct}% used, ${elapsedPct}% of ${win.windowLabel} elapsed)`,
-            tooltip: `${label}: ${pct}% left with ${resetText} until reset (on track: ${usedPct}% used, ${elapsedPct}% of ${win.windowLabel} elapsed).`
+            summary: "steady pace (lasts to reset)",
+            tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, lasts to reset).`
           };
         }
         const paceTag = level === "low" ? "very fast pace" : "fast pace";
@@ -371,8 +385,8 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
             mode: "pace",
             expectedPct,
             delta,
-            summary: `${paceTag} (~${runwayText} left at current pace)`,
-            tooltip: `${label}: ${pct}% left with ${resetText} until reset (${paceTag}, ~${runwayText} left at current pace).`
+            summary: `${paceTag} (~${runwayText} left)`,
+            tooltip: `${label}: ${pct}% left, resets in ${resetText} (${paceTag}, ~${runwayText} left).`
           };
         }
         return {
@@ -380,18 +394,18 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
           mode: "pace",
           expectedPct,
           delta,
-          summary: `${paceTag} (${usedPct}% used early in ${win.windowLabel} window)`,
-          tooltip: `${label}: ${pct}% left with ${resetText} until reset (${paceTag}, ${usedPct}% used early in ${win.windowLabel} window).`
+          summary: `${paceTag} (${usedPct}% used early)`,
+          tooltip: `${label}: ${pct}% left, resets in ${resetText} (${paceTag}, ${usedPct}% used early).`
         };
       }
     }
   }
   const level = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   if (pct >= 100) {
-    return { level, mode: "static", summary: "unused", tooltip: `${label}: 100% left (unused).` };
+    return { level, mode: "static", summary: "", tooltip: `${label}: 100% left.` };
   }
   if (pct <= 0) {
-    return { level, mode: "static", summary: "exhausted", tooltip: `${label}: 0% left (exhausted).` };
+    return { level, mode: "static", summary: "empty", tooltip: `${label}: 0% left.` };
   }
   const tag = level === "low" ? "critically low" : level === "warn" ? "running low" : "healthy";
   return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (${tag}).` };
@@ -399,7 +413,6 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
 function quotaLevel(pct, entry, nowMs = Date.now()) {
   return describeQuotaPace(pct, entry, nowMs).level;
 }
-var QUOTA_COLOR_LEGEND = "Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.";
 var buildBarCells = (pct, cells) => {
   const n = Math.max(0, Math.min(cells, Math.round(pct / 100 * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -456,11 +469,9 @@ function formatQuotaDialogMessage(entries, fallbackText, nowMs = Date.now()) {
   if (rows.length === 0)
     return fallbackText?.trim() || "No Antigravity quota data available.";
   const width = Math.max(...rows.map((r) => r.label.length));
-  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}  ·  ${r.pace}`);
-  return `${tableLines.join(`
-`)}
-
-${QUOTA_COLOR_LEGEND}`;
+  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`);
+  return tableLines.join(`
+`);
 }
 var truncateAlert = (line) => line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
 function formatSidebarAlert(rawAlert, block, nowMs = Date.now()) {

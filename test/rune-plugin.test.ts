@@ -499,16 +499,15 @@ describe("Rune helper units", () => {
       "fallback",
       NOW,
     );
-    const [tablePart, legendPart] = message.split("\n\n");
-    const lines = tablePart.split("\n");
+    const lines = message.split("\n");
     expect(lines).toHaveLength(2);
     expect(lines[0].startsWith("Gemini 2.5 Pro  ████░░░░░░")).toBe(true);
     expect(lines[0]).toContain(" 42%");
     expect(lines[0].endsWith("resets in 2h 0m  ·  healthy")).toBe(true);
     expect(lines[1].startsWith("Claude" + " ".repeat(10) + "██████████")).toBe(true);
     expect(lines[1]).toContain("100%");
-    expect(lines[1].endsWith("full  ·  unused")).toBe(true);
-    expect(legendPart).toBe(helpers.QUOTA_COLOR_LEGEND);
+    expect(lines[1].endsWith("100%  full")).toBe(true);
+    expect(message).not.toContain(helpers.QUOTA_COLOR_LEGEND);
 
     expect(helpers.formatQuotaDialogMessage([], "fallback text", NOW)).toBe("fallback text");
     expect(helpers.formatQuotaDialogMessage(undefined, undefined, NOW)).toBe("No Antigravity quota data available.");
@@ -2111,20 +2110,20 @@ describe("Rune host runtime", () => {
       id: "bucket-0",
       color: "markdown-code",
       percent: 50,
-      tooltip: "Weekly A: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).",
+      tooltip: "Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).",
     });
     expect(pillView.rows[1]).toMatchObject({
       id: "bucket-1",
       color: "markdown-heading",
       percent: 40,
-      tooltip: "Weekly B: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).",
+      tooltip: "Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).",
     });
 
     const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
     const rowA = findByKey(menu, "agy-pill-row-bucket-0");
     const rowB = findByKey(menu, "agy-pill-row-bucket-1");
-    expect(rowA.props.tooltip).toBe("Weekly A: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).");
-    expect(rowB.props.tooltip).toBe("Weekly B: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).");
+    expect(rowA.props.tooltip).toBe("Weekly A: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
+    expect(rowB.props.tooltip).toBe("Weekly B: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
     const circleA = collectNodes(rowA).find((node) => node.type === "progressCircle");
     const circleB = collectNodes(rowB).find((node) => node.type === "progressCircle");
     expect(circleA?.props.progress).toBe("markdown-code");

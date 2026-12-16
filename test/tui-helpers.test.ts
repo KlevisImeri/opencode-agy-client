@@ -458,41 +458,48 @@ describe("structured RPC events and block state helpers", () => {
       mode: "pace",
       expectedPct: 50,
       delta: 40,
-      summary: "on track (10% used, 50% of 5h elapsed)",
-      tooltip: "Gemini 5h: 90% left with 2h 30m until reset (on track: 10% used, 50% of 5h elapsed).",
+      summary: "steady pace (lasts to reset)",
+      tooltip: "Gemini 5h: 90% left, resets in 2h 30m (steady pace, lasts to reset).",
     });
+    const runway = describeQuotaPace(45, entry("Gemini 5h", 45, now + 2.5 * H), now);
+    expect(runway.level).toBe("ok");
+    expect(runway.mode).toBe("pace");
+    expect(runway.expectedPct).toBe(50);
+    expect(runway.delta).toBe(-5);
+    expect(runway.summary).toBe("steady pace (~2h 3m left)");
+    expect(runway.tooltip).toBe("Gemini 5h: 45% left, resets in 2h 30m (steady pace, ~2h 3m left).");
     const behind = describeQuotaPace(50, entry("Weekly", 50, now + 5 * D), now);
     expect(behind.level).toBe("warn");
     expect(behind.mode).toBe("pace");
-    expect(behind.summary).toBe("fast pace (~2d 0h left at current pace)");
-    expect(behind.tooltip).toBe("Weekly: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).");
+    expect(behind.summary).toBe("fast pace (~2d 0h left)");
+    expect(behind.tooltip).toBe("Weekly: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
     const critical = describeQuotaPace(40, entry("Weekly", 40, now + 6 * D), now);
     expect(critical.level).toBe("low");
     expect(critical.mode).toBe("pace");
-    expect(critical.summary).toBe("very fast pace (~16h 0m left at current pace)");
-    expect(critical.tooltip).toBe("Weekly: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).");
+    expect(critical.summary).toBe("very fast pace (~16h 0m left)");
+    expect(critical.tooltip).toBe("Weekly: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
     const early = describeQuotaPace(80, entry("Gemini 5h", 80, now + 5 * H), now);
     expect(early.level).toBe("warn");
     expect(early.mode).toBe("pace");
     expect(early.expectedPct).toBe(100);
     expect(early.delta).toBe(-20);
-    expect(early.summary).toBe("fast pace (20% used early in 5h window)");
-    expect(early.tooltip).toBe("Gemini 5h: 80% left with 5h 0m until reset (fast pace, 20% used early in 5h window).");
+    expect(early.summary).toBe("fast pace (20% used early)");
+    expect(early.tooltip).toBe("Gemini 5h: 80% left, resets in 5h 0m (fast pace, 20% used early).");
     expect(describeQuotaPace(100, entry("Gemini 5h", 100, now + 2.5 * H), now)).toEqual({
       level: "ok",
       mode: "pace",
       expectedPct: 50,
       delta: 50,
-      summary: "unused",
-      tooltip: "Gemini 5h: 100% left (unused).",
+      summary: "",
+      tooltip: "Gemini 5h: 100% left.",
     });
     expect(describeQuotaPace(0, entry("Gemini 5h", 0, now + 2.5 * H), now)).toEqual({
       level: "low",
       mode: "pace",
       expectedPct: 50,
       delta: -50,
-      summary: "exhausted",
-      tooltip: "Gemini 5h: 0% left (exhausted, resets in 2h 30m).",
+      summary: "empty",
+      tooltip: "Gemini 5h: 0% left, resets in 2h 30m.",
     });
     expect(describeQuotaPace(80, entry("Gemini 5h", 80, now - 1000), now)).toEqual({
       level: "ok",
@@ -500,7 +507,7 @@ describe("structured RPC events and block state helpers", () => {
       expectedPct: 0,
       delta: 80,
       summary: "resetting",
-      tooltip: "Gemini 5h: 80% left (window resetting).",
+      tooltip: "Gemini 5h: 80% left, resetting now.",
     });
     expect(describeQuotaPace(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
       level: "warn",
@@ -523,18 +530,18 @@ describe("structured RPC events and block state helpers", () => {
     expect(describeQuotaPace(100, entry("Gemini 2.5 Pro", 100), now)).toEqual({
       level: "ok",
       mode: "static",
-      summary: "unused",
-      tooltip: "Gemini 2.5 Pro: 100% left (unused).",
+      summary: "",
+      tooltip: "Gemini 2.5 Pro: 100% left.",
     });
     expect(describeQuotaPace(0, entry("Gemini 2.5 Pro", 0), now)).toEqual({
       level: "low",
       mode: "static",
-      summary: "exhausted",
-      tooltip: "Gemini 2.5 Pro: 0% left (exhausted).",
+      summary: "empty",
+      tooltip: "Gemini 2.5 Pro: 0% left.",
     });
   });
 
-  test("formatQuotaDialogMessage appends per-bucket pace summaries and the color legend", () => {
+  test("formatQuotaDialogMessage renders per-bucket pace summaries without the color legend", () => {
     const H = 60 * 60 * 1000;
     const now = Date.UTC(2026, 0, 1);
     const message = formatQuotaDialogMessage(
@@ -550,14 +557,44 @@ describe("structured RPC events and block state helpers", () => {
       "fallback",
       now,
     );
-    const [tablePart, legendPart] = message.split("\n\n");
-    expect(tablePart.split("\n")).toEqual([
-      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  on track (10% used, 50% of 5h elapsed)",
+    expect(message.split("\n")).toEqual([
+      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  steady pace (lasts to reset)",
       "Claude     ███░░░░░░░   30%  ·  running low",
     ]);
-    expect(legendPart).toBe(QUOTA_COLOR_LEGEND);
+    expect(message).not.toContain("\n\n");
+    expect(message).not.toContain(QUOTA_COLOR_LEGEND);
     expect(QUOTA_COLOR_LEGEND).toBe("Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.");
     expect(QUOTA_COLOR_LEGEND).not.toContain("\n");
+
+    const edgeMessage = formatQuotaDialogMessage(
+      [
+        {
+          name: "gemini",
+          label: "Ready 5h",
+          percentRemaining: 100,
+          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
+        },
+        {
+          name: "gemini",
+          label: "Empty 5h",
+          percentRemaining: 0,
+          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
+        },
+        {
+          name: "gemini",
+          label: "Resetting 5h",
+          percentRemaining: 80,
+          resetTimeIso: new Date(now - 1000).toISOString(),
+        },
+      ],
+      "fallback",
+      now,
+    );
+    expect(edgeMessage.split("\n")).toEqual([
+      "Ready 5h      ██████████  100%  resets in 2h 30m",
+      "Empty 5h      ░░░░░░░░░░    0%  resets in 2h 30m  ·  empty",
+      "Resetting 5h  ████████░░   80%  resetting",
+    ]);
   });
 
   test("nextBlockAlertState preserves tos_disabled latches, clears cooldowns, and reports unblock transitions", () => {
@@ -1623,14 +1660,13 @@ propTest(
     if (validCount === 0) {
       expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available.");
     } else {
-      const [tablePart, legendPart] = dialog.split("\n\n");
-      const lines = tablePart.split("\n");
+      const lines = dialog.split("\n");
       expect(lines).toHaveLength(validCount);
       for (const line of lines) {
         expect(line).toMatch(/[█░]{10}/);
         expect(line).toMatch(/\d{1,3}%/);
       }
-      expect(legendPart).toBe(QUOTA_COLOR_LEGEND);
+      expect(dialog).not.toContain(QUOTA_COLOR_LEGEND);
     }
   })
     .example([
