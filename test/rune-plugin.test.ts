@@ -50,14 +50,18 @@ describe("Rune plugin manifest", () => {
   test("keeps plugin.toml metadata in sync with package.json", () => {
     expect(readTomlString(manifest, "id")).toBe("opencode-agy-client");
     expect(readTomlString(manifest, "version")).toBe(packageJson.version);
-    expect(readTomlString(manifest, "contract")).toBe("1.15");
+    expect(readTomlString(manifest, "contract")).toBe("1.20");
     expect(readTomlString(manifest, "entry")).toBe("init.js");
     expect(readTomlString(manifest, "name")).toBe("Antigravity");
   });
 
-  test("declares the schema hint and server-write capability", () => {
-    expect(manifest.split(/\r?\n/, 1)[0]).toBe("#:schema ../plugin.schema.json");
+  test("declares the schema hint, server-write capability, license, and homepage", () => {
+    expect(manifest.split(/\r?\n/, 1)[0]).toBe(
+      "#:schema https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/desktop/plugins/plugin.schema.json",
+    );
     expect(readTomlArray(manifest, "capabilities")).toEqual(["server-write"]);
+    expect(readTomlString(manifest, "license")).toBe("MIT");
+    expect(readTomlString(manifest, "homepage")).toBe("https://github.com/bukanpeneliti/opencode-agy-client");
   });
 
   test("declares unique settings search entries for the settings page", () => {
@@ -630,7 +634,8 @@ function createRuneHarness(
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
   const hostDisconnects: Array<() => void> = [];
-  const requestCalls: { method: string; path: string; body: any }[] = [];
+  const requestCalls: { method: string; path: string; body: any; options: any }[] = [];
+  const memoCalls: { key: string; version: string }[] = [];
   const sessions: { routed: any; byId: Map<string, any> } = { routed: undefined, byId: new Map() };
   let disposingHandler: (() => void) | undefined;
   let connectedHandler: ((connected: boolean) => void) | undefined;
@@ -651,15 +656,17 @@ function createRuneHarness(
 
   function createEditor(initial: string) {
     let text = initial;
+    let version = 0;
     return {
       SetText(next: string) {
         text = next;
+        version += 1;
       },
       Text() {
         return text;
       },
       Version() {
-        return 0;
+        return version;
       },
       Focused() {
         return false;
@@ -728,8 +735,8 @@ function createRuneHarness(
         const handler = rpcHandlers.get(method);
         return handler ? await handler(input, opts) : rpcOutput({});
       },
-      async RequestAsync(method: string, path: string, body: any) {
-        requestCalls.push({ method, path, body });
+      async RequestAsync(method: string, path: string, body: any, opts: any) {
+        requestCalls.push({ method, path, body, options: opts });
         const location = { directory: "C:\\ws" };
         if (method === "POST" && path.startsWith("/api/plugin/check")) {
           return { ok: true, json: { location, data: options.checkedPluginList ?? [] } };
@@ -843,7 +850,6 @@ function createRuneHarness(
         popoverCloses.push("closed");
       },
     },
-    Layout: {},
     System: {
       Now() {
         return NOW;
@@ -879,7 +885,10 @@ function createRuneHarness(
 
   const view = {
     Handler: (fn: any) => fn,
-    Memo: (_key: string, _version: string, fn: () => any) => fn(),
+    Memo: (key: string, version: string, fn: () => any) => {
+      memoCalls.push({ key, version });
+      return fn();
+    },
   };
 
   const ctx = {
@@ -933,6 +942,7 @@ function createRuneHarness(
     toasts,
     toastShows,
     requestCalls,
+    memoCalls,
     dialogOpens,
     confirmCalls,
     copied,
@@ -956,9 +966,9 @@ function createRuneHarness(
     setConnected(value: boolean) {
       if (connectedHandler) connectedHandler(value);
     },
-    dispose() {
+    dispose(includeHostCleanup = true) {
       if (disposingHandler) disposingHandler();
-      for (const disconnect of hostDisconnects.splice(0)) disconnect();
+      if (includeHostCleanup) for (const disconnect of hostDisconnects.splice(0)) disconnect();
     },
     signalFires() {
       return signals.reduce((total, signal) => total + signal.fireCount, 0);
@@ -1002,7 +1012,12 @@ describe("Rune host runtime", () => {
   test("registers the Antigravity SettingsPage with all seven sections", async () => {
     const harness = await bootWithSettings();
 
-    expect(harness.rpcCalls[0]).toEqual({ rpcId: "agy-client", method: "getSettings", input: {}, options: undefined });
+    expect(harness.rpcCalls[0]).toEqual({
+      rpcId: "agy-client",
+      method: "getSettings",
+      input: {},
+      options: { timeout: 30 },
+    });
     expect(harness.settingsPages).toHaveLength(1);
     const page = harness.settingsPages[0];
     expect(page.id).toBe("antigravity");
@@ -1327,8 +1342,8 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     expect(harness.requestCalls).toEqual([
-      { method: "GET", path: "/api/plugin", body: undefined },
-      { method: "POST", path: "/api/plugin/check", body: { target: "opencode-agy-client" } },
+      { method: "GET", path: "/api/plugin", body: undefined, options: { timeout: 30 } },
+      { method: "POST", path: "/api/plugin/check", body: { target: "opencode-agy-client" }, options: { timeout: 30 } },
     ]);
     expect(harness.toastShows).toHaveLength(1);
     expect(harness.toastShows[0].spec).toMatchObject({
@@ -1679,6 +1694,7 @@ describe("Rune host runtime", () => {
       "/api/plugin/update",
     ]);
     expect(harness.requestCalls[2].body).toEqual({ targets: ["opencode-agy-client"] });
+    expect(harness.requestCalls[2].options).toEqual({ timeout: 120 });
     expect(harness.toastShows[1].dismissed).toBe(true);
     expect(harness.toasts.at(-1)).toEqual({
       level: "success",
@@ -1740,8 +1756,12 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     expect(harness.requestCalls.map((call) => call.path)).toEqual([
-      "/api/plugin?location%5Bdirectory%5D=C%3A%5Cws",
-      "/api/plugin/check?location%5Bdirectory%5D=C%3A%5Cws",
+      "/api/plugin",
+      "/api/plugin/check",
+    ]);
+    expect(harness.requestCalls.map((call) => call.options)).toEqual([
+      { directory: "C:\\ws", timeout: 30 },
+      { directory: "C:\\ws", timeout: 30 },
     ]);
   });
 
@@ -2078,6 +2098,11 @@ describe("Rune host runtime", () => {
       "update.auto",
     ]);
     expect(harness.commands.every((command) => command.enabled() === true)).toBe(true);
+    expect(harness.commands.every((command) => command.hidden() === false)).toBe(true);
+    for (const command of harness.commands) {
+      if (command.id === "refresh") expect(command.requiresSession).toBe(true);
+      else expect(command.requiresSession).toBeUndefined();
+    }
 
     harness.commands.find((command) => command.id === "status").run();
     await flushMicrotasks();
@@ -2086,7 +2111,10 @@ describe("Rune host runtime", () => {
       data: { title: "Antigravity Status", markdown: "# Antigravity\nAll good" },
     });
     expect(lastInput(harness, "status")).toEqual({ sessionID: "s3" });
-    expect(harness.rpcCalls.filter((call) => call.method === "status").at(-1)?.options).toEqual({ directory: "C:\\ws" });
+    expect(harness.rpcCalls.filter((call) => call.method === "status").at(-1)?.options).toEqual({
+      directory: "C:\\ws",
+      timeout: 30,
+    });
 
     harness.commands.find((command) => command.id === "status.verbose").run();
     await flushMicrotasks();
@@ -2111,6 +2139,29 @@ describe("Rune host runtime", () => {
 
     harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { commands: false } } }));
     expect(harness.commands.every((command) => command.enabled() === false)).toBe(true);
+    expect(harness.commands.every((command) => command.hidden() === true)).toBe(true);
+  });
+
+  test("settings action memo key ignores quota bridge editor edits and tracks changed", async () => {
+    const harness = await bootWithSettings();
+    const page = harness.settingsPages[0];
+    page.renderActions(harness.view);
+    findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("8081");
+    findByKey(page.render(harness.view), "agy-quota-bridge-token-field").props.editor.SetText("edited-token");
+    page.renderActions(harness.view);
+    const versions = harness.memoCalls
+      .filter((call) => call.key === "agy-settings-actions")
+      .map((call) => call.version);
+    expect(versions).toHaveLength(2);
+    expect(versions[1]).toBe(versions[0]);
+
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    page.renderActions(harness.view);
+    const updated = harness.memoCalls
+      .filter((call) => call.key === "agy-settings-actions")
+      .map((call) => call.version);
+    expect(updated).toHaveLength(3);
+    expect(updated[2]).not.toBe(updated[1]);
   });
 
   test("status and quota dialogs copy through System.CopyText", async () => {
@@ -2220,6 +2271,13 @@ describe("Rune host runtime", () => {
     harness.emitRoutedChanged();
     await flushMicrotasks();
     expect(harness.signalFires()).toBe(fires);
+  });
+
+  test("ctx.Disposing disconnects Server.Connected and Sessions.RoutedChanged listeners", async () => {
+    const harness = await bootWithSettings();
+    harness.dispose(false);
+    expect(harness.disconnected).toContain("connected");
+    expect(harness.disconnected).toContain("routed-changed");
   });
 });
 

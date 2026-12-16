@@ -11,6 +11,9 @@ const PROVIDER_ID = "agy-client";
 const QUOTA_REFRESH_SECONDS = helpers.QUOTA_REFRESH_INTERVAL_MS / 1000;
 const RPC_RETRY_DELAY_SECONDS = 1.5;
 const RPC_RETRY_MAX_ATTEMPTS = 2;
+const RPC_TIMEOUT_SECONDS = 30;
+const PLUGIN_REQUEST_TIMEOUT_SECONDS = 30;
+const PLUGIN_UPDATE_TIMEOUT_SECONDS = 120;
 const CODE_MODE_FOOTER =
     "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).";
 const FORWARD_FOOTER =
@@ -85,7 +88,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const isQuotaPillEnabled = () => !state.snapshot || state.snapshot.effective.gui.quotaPill !== false;
 
     async function callAgyRpc(method, input, directory) {
-        const response = await Server.RpcAsync(RPC_ID, method, input || {}, directory ? { directory } : undefined);
+        const response = await Server.RpcAsync(RPC_ID, method, input || {}, { ...(directory ? { directory } : {}), timeout: RPC_TIMEOUT_SECONDS });
         return disposed ? undefined : helpers.unwrapRpcPayload(method, response);
     }
 
@@ -306,10 +309,8 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    const pluginLoc = (dir) => (dir ? "?location%5Bdirectory%5D=" + Server.EncodeUri(dir) : "");
-
-    async function requestPlugin(path, body, fallback) {
-        const res = await Server.RequestAsync(body === undefined ? "GET" : "POST", path, body);
+    async function requestPlugin(path, body, fallback, opts) {
+        const res = await Server.RequestAsync(body === undefined ? "GET" : "POST", path, body, opts);
         if (!res || !res.ok) {
             let msg = "";
             if (helpers.isRecord(res)) {
@@ -325,15 +326,16 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function updateFlowAdapter() {
-        const q = pluginLoc(sessionDirectory(routedSession()));
+        const dir = sessionDirectory(routedSession());
+        const reqOpts = (timeout) => (dir ? { directory: dir, timeout } : { timeout });
         return {
             isAborted: () => disposed,
             getStatus: () => state.updateStatus,
             setStatus: (s) => { state.updateStatus = s; fire(); },
             setUpdateAvailable: (a) => { state.updateAvailable = a === true; fire(); },
-            listPlugins: () => requestPlugin("/api/plugin" + q, undefined, "The server's plugin list could not be loaded."),
-            checkPlugin: (target) => requestPlugin("/api/plugin/check" + q, { target }, "The server could not check for plugin updates."),
-            updatePlugin: (target) => requestPlugin("/api/plugin/update" + q, { targets: [target] }, "The update did not install. Check the server's plugin list and try again."),
+            listPlugins: () => requestPlugin("/api/plugin", undefined, "The server's plugin list could not be loaded.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "The server could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            updatePlugin: (target) => requestPlugin("/api/plugin/update", { targets: [target] }, "The update did not install. Check the server's plugin list and try again.", reqOpts(PLUGIN_UPDATE_TIMEOUT_SECONDS)),
             recordLastCheckedAt: () => updateUpdatePrefs(undefined, System.Now()),
             showInfo: (m) => Toast.Info("Antigravity Updates", m),
             showAutoUpdateAvailable: (version, install) =>
@@ -539,7 +541,7 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "antigravity", title: "Antigravity", description: "Antigravity bridges, MCP access, and local quota bridge", icon: "antigravity",
         render: renderSettingsPage,
         renderActions: (view) =>
-            view.Memo("agy-settings-actions", [changed.Version(), String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () =>
+            view.Memo("agy-settings-actions", String(changed.Version()), () =>
                 ui.row({ key: "agy-settings-actions-row", gap: 8, align: "center" }, [
                     ui.button({ key: "agy-settings-refresh", text: "Refresh", icon: "refresh", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void loadSettings(); } }),
                 ]),
@@ -596,7 +598,7 @@ module.exports = plugin.defineWindow((ctx) => {
         refresh: () => runRefresh(), "update.check": () => runCheckForUpdates(true), "update.auto": () => toggleAutoUpdateCheck(),
     };
     for (const d of helpers.AGY_COMMAND_DESCRIPTORS) {
-        ctx.AddCommand({ id: d.id, title: d.title, description: d.description, keywords: d.keywords, group: d.group, enabled: isCommandsEnabled, run: COMMAND_RUNNERS[d.id] });
+        ctx.AddCommand({ id: d.id, title: d.title, description: d.description, keywords: d.keywords, group: d.group, enabled: isCommandsEnabled, hidden: () => !isCommandsEnabled(), ...(d.id === "refresh" ? { requiresSession: true } : {}), run: COMMAND_RUNNERS[d.id] });
     }
 
     function renderTextDialog(opts) {
@@ -714,6 +716,8 @@ module.exports = plugin.defineWindow((ctx) => {
         cancelRetry("quota");
         cancelAutoUpdateCheck();
         stopRpcEvents();
+        if (stopServerConnected && typeof stopServerConnected.Disconnect === "function") stopServerConnected.Disconnect();
+        if (stopRoutedChanged && typeof stopRoutedChanged.Disconnect === "function") stopRoutedChanged.Disconnect();
         for (const t of tasks) t.cancel();
         tasks.length = 0;
     });

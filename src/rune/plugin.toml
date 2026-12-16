@@ -1,11 +1,13 @@
-#:schema ../plugin.schema.json
+#:schema https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/desktop/plugins/plugin.schema.json
 id = "opencode-agy-client"
 name = "Antigravity"
 version = "0.8.0"
-contract = "1.15"
+contract = "1.20"
 description = "Antigravity provider settings, quota pill, and commands for OpenCode Rune"
 entry = "init.js"
 capabilities = ["server-write"]
+license = "MIT"
+homepage = "https://github.com/bukanpeneliti/opencode-agy-client"
 
 [[stores]]
 name = "update-prefs"
