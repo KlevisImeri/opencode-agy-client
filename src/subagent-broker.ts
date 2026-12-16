@@ -174,8 +174,9 @@ function errorText(error: unknown): string {
   try { return JSON.stringify(error); } catch { return String(error); }
 }
 
+const normVariant = (v?: string) => (!v || v.toLowerCase() === "default" ? undefined : v);
 const isModelSame = (expected: SubagentModel, actual?: { readonly providerID: string; readonly id: string; readonly variant?: string }) =>
-  Boolean(actual && actual.providerID === expected.providerID && actual.id === expected.id && (expected.variant === undefined || actual.variant === expected.variant));
+  Boolean(actual && actual.providerID === expected.providerID && actual.id === expected.id && normVariant(actual.variant) === normVariant(expected.variant));
 
 function parseSubagentModel(raw: string): SubagentModel {
   const t = raw.trim();
@@ -313,11 +314,9 @@ export class SubagentBroker {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
       try {
-        this.registrations.push(
-          await this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e)),
-          await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)),
-          await this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e)),
-        );
+        this.registrations.push(await this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e)));
+        this.registrations.push(await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)));
+        this.registrations.push(await this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e)));
         await this.mcpServer.ensureStarted();
         if (this.disposed) throw new Error("Subagent broker has been shut down during startup");
         this.started = true;
@@ -373,7 +372,8 @@ export class SubagentBroker {
     const { subagents } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
     if (subagents.size === 0) { await this.revokeSession(parentSessionID).catch(() => {}); return undefined; }
     await this.start();
-    return this.withDisposedGuard(() => this.mcpServer.issueSessionServer({ ...this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent), serverName: SUBAGENT_SERVER_NAME }));
+    if (!this.isEnabled) return undefined;
+    return this.mcpServer.issueSessionServer({ ...this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent), serverName: SUBAGENT_SERVER_NAME, returnUndefinedOnDisposed: true });
   }
 
   consumeSettledChildIds(childSessionIDs: readonly string[]): Set<string> {
@@ -612,7 +612,7 @@ export class SubagentBroker {
         try {
           if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
           else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
-        } catch { this.finishRun(run); await dropItem(item); continue; }
+        } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await dropItem(item); continue; }
         await dropItem(item);
         run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "");
       }
@@ -797,8 +797,8 @@ export class SubagentBroker {
       status = "completed";
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run, { removeIfUnsettled: run.abortCode !== "DISPOSED" }).catch(() => {});
-      const code = error instanceof SubagentFailure ? error.code : run.abortCode ?? "SUBAGENT_FAILED";
-      if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED"].includes(code)) status = "cancelled";
+      const code = run.abortCode ?? (error instanceof SubagentFailure ? error.code : "SUBAGENT_FAILED");
+      if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED", "CHILD_DELETED", "CHILD_FORKED", "CHILD_MOVED", "CHILD_REVERTED"].includes(code)) status = "cancelled";
     } finally {
       if (run.childSessionID) {
         this.pruneMapByAge(this.completedRuns, COMPLETED_RUN_TTL_MS, (rec) => rec.finishedAt);
@@ -973,7 +973,7 @@ export class SubagentBroker {
       if (isSensitiveResource(val)) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
       if (k !== "url") {
         const res = resolveResourcePath(run.parentCwd, val);
-        if (res && isSensitiveRelativePath(path.relative(run.parentCwd, res))) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
+        if (res && isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true })) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
       }
     }
   }

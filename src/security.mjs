@@ -120,9 +120,13 @@ export function isSensitiveResource(resource) {
           return true;
         }
       }
-      value = url.pathname;
+      try {
+        value = decodeURIComponent(url.pathname);
+      } catch {
+        value = url.pathname;
+      }
     } catch {
-      return false;
+      return true;
     }
   } else if (/^file:\/\//i.test(value)) {
     try {

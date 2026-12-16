@@ -89,6 +89,41 @@ propTest(
   }),
 );
 
+describe("createNdjsonLineParser byte limits", () => {
+  test("drains complete lines before enforcing maxBytes and measures UTF-8 bytes", () => {
+    const received: string[] = [];
+    let overflows = 0;
+    const parser = createNdjsonLineParser((line) => received.push(line), {
+      maxBytes: 10,
+      onOverflow: () => {
+        overflows += 1;
+      },
+    });
+
+    parser.push(Buffer.from("aaaa\nbbbb\ncccc\n", "utf8"));
+    expect(received).toEqual(["aaaa", "bbbb", "cccc"]);
+    expect(overflows).toBe(0);
+
+    received.length = 0;
+    parser.push(Buffer.from("ééééé\n", "utf8"));
+    expect(received).toEqual(["ééééé"]);
+    expect(overflows).toBe(0);
+
+    parser.push(Buffer.from("éééééé\n", "utf8"));
+    expect(received).toEqual(["ééééé"]);
+    expect(overflows).toBe(1);
+
+    received.length = 0;
+    parser.push(Buffer.from("12345678901", "utf8"));
+    expect(received).toEqual([]);
+    expect(overflows).toBe(2);
+
+    parser.push(Buffer.from("\nok\n", "utf8"));
+    expect(received).toEqual(["ok"]);
+    expect(overflows).toBe(2);
+  });
+});
+
 const handoffWord = gen.constantFrom(
   "alpha",
   "beta",

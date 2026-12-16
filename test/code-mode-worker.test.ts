@@ -16,7 +16,9 @@ import {
   isPrivateIpv4,
   isPrivateIpv6,
   normalizeGlobPattern,
+  readLimitedResponseBody,
   resolvePinnedTarget,
+  scrubJsonValue,
 } from "../src/code-mode-mcp.mjs";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
@@ -382,6 +384,35 @@ propTest(
 );
 
 describe("code-mode-mcp pure helpers", () => {
+  test("scrubJsonValue preserves sensitive JSON keys and scrubs secret string values", () => {
+    expect(scrubJsonValue('{"password":"p@ssw0rd","token":"118","nested":{"secret":"value"},"ok":true}')).toEqual({
+      password: "p@ssw0rd",
+      token: "118",
+      nested: { secret: "value" },
+      ok: true,
+    });
+    expect(scrubJsonValue('{"password":"keep","note":"Bearer abcdefghijklmnop"}')).toEqual({
+      password: "keep",
+      note: "Bearer [REDACTED]",
+    });
+  });
+
+  test("readLimitedResponseBody reports truncation for oversized fetch responses", async () => {
+    const response = {
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from("hello ");
+        yield Buffer.from("world");
+      },
+    };
+    expect(await readLimitedResponseBody(response as any, 8)).toEqual({ body: "hello wo", truncated: true });
+    const small = {
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from("hi");
+      },
+    };
+    expect(await readLimitedResponseBody(small as any, 8)).toEqual({ body: "hi", truncated: false });
+  });
+
   test("explicit challenge cases", () => {
     expect(normalizeGlobPattern(" ./src\\*.ts ")).toBe("src/*.ts");
     expect(normalizeGlobPattern("*.ts")).toBe("**/*.ts");
@@ -701,6 +732,33 @@ describe("code-mode-mcp worker subprocess", () => {
         const emittedCalls = worker.messages.filter((message) => message.type === "mcp_call");
         expect(emittedCalls.length).toBe(2);
         expect(emittedCalls.every((call) => call.server === "mcp" && call.tool === "echo")).toBe(true);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "tool namespace uses own-property lookups and keeps Object prototype names as MCP servers",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["toString"],
+          code: 'let ctor; try { await tools.constructor({}); ctor = "resolved"; } catch (e) { ctor = String(e && e.message || e); } return { echo: await tools.toString.echo({ value: 3 }), ctor };',
+        });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: call.args.value } });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result.echo).toEqual({ echoed: 3 });
+        expect(typeof done.output.result.ctor).toBe("string");
+        expect(done.output.result.ctor).toContain("tools.constructor");
+        expect(call.server).toBe("toString");
+        expect(call.tool).toBe("echo");
+        expect(call.args.value).toBe(3);
       });
     },
     WORKER_TEST_TIMEOUT_MS,

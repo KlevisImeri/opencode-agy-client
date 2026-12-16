@@ -300,6 +300,7 @@ export class WorktreeBridgeHost {
     }
 
     const target = canonicalizePath(expandDir(dirArg.value, cap.cwd));
+    if (isSensitiveResource(target)) return fail(`Refused sensitive path "directory": "${scrubSecrets(target)}".`);
     const findMatch = (raw: unknown) =>
       normalizeRecordedWorktrees(raw).find((e) => normalizePathKey(canonicalizePath(e.directory)) === normalizePathKey(target));
     let match = findMatch(await wt.list.call(wt, { projectID }));
@@ -323,7 +324,8 @@ export class WorktreeBridgeHost {
     this.activeRemovals.add(removalKey);
     try {
       try {
-        await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, agent: this.getSessionAgent(cap.sessionID), action: "edit", resources: [matchedDir], metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDir, force } });
+        const agent = this.getSessionAgent(cap.sessionID);
+        await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "edit", resources: [matchedDir], metadata: { tool: WORKTREE_TOOL_REMOVE, directory: matchedDir, force } });
       } catch (error) {
         return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
       }

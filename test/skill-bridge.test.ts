@@ -1181,3 +1181,73 @@ propTest(
     },
   ).example([{ char: "中", targetBytes: 262145 }]),
 );
+
+describe("SkillBridgeHost regression hardening", () => {
+  test("backs off UTF-8 continuation bytes when truncating mixed ASCII and multibyte content", async () => {
+    await withTempDir("agy-skill-utf8-mixed-", async (root) => {
+      const source = `a${"é".repeat(140_000)}TAIL_MARKER`;
+      const host = new SkillBridgeHost(() => [{ id: "mixed-skill", description: "Mixed", content: source }]);
+      try {
+        const server = await host.buildMcpServer("ses_mixed", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "mixed-skill" } });
+        expect(res.status).toBe(200);
+        const text: string = res.body.result.content[0].text;
+        const prefix = '<skill_content id="mixed-skill">\n\n';
+        const suffix = "\n</skill_content>";
+        expect(text.startsWith(prefix)).toBe(true);
+        expect(text.endsWith(suffix)).toBe(true);
+        const body = text.slice(prefix.length, text.length - suffix.length);
+        expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(262144);
+        expect(body).not.toContain("\uFFFD");
+        expect(body.endsWith("\n... [truncated]")).toBe(true);
+        expect(body).not.toContain("TAIL_MARKER");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("escapes XML framing values and rejects control characters in the file argument", async () => {
+    await withTempDir("agy-skill-xml-", async (root) => {
+      const skillDir = path.join(root, "skills", "framed");
+      const refs = path.join(skillDir, "refs");
+      fs.mkdirSync(refs, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "Body & <raw> \"kept\"\n", "utf8");
+      fs.writeFileSync(path.join(refs, "notes&more.md"), "Companion body\n", "utf8");
+      const skillId = 'x&y"<z>';
+      const host = new SkillBridgeHost(() => [
+        { id: skillId, description: "Framed", path: skillMd, content: "Body & <raw> \"kept\"\n" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_xml", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const loaded = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: skillId } });
+        const text: string = loaded.body.result.content[0].text;
+        expect(text).toContain('<skill_content id="x&amp;y&quot;&lt;z&gt;">');
+        expect(text).toContain("<file>refs/notes&amp;more.md</file>");
+        expect(text).toContain("Body & <raw> \"kept\"");
+
+        const companion = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: skillId, file: "refs/notes&more.md" },
+        });
+        expect(companion.body.result.isError).toBeUndefined();
+        expect(companion.body.result.content[0].text).toContain(
+          '<skill_file skill="x&amp;y&quot;&lt;z&gt;" path="refs/notes&amp;more.md">',
+        );
+        expect(companion.body.result.content[0].text).toContain("Companion body");
+
+        const control = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: skillId, file: "refs/bad\u0001path.md" },
+        });
+        expect(control.body.result.isError).toBe(true);
+        expect(control.body.result.content[0].text).toContain("control characters");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});

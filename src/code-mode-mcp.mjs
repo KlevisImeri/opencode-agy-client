@@ -81,6 +81,12 @@ const requiredString = (input, key) => (typeof input[key] !== "string" || !input
 const optionalString = (input, key) => (input[key] !== undefined && typeof input[key] !== "string" ? failInput(`${key} must be a string`) : input[key]);
 const assertBoolean = (input, key, def) => { const v = input[key] ?? def; return typeof v !== "boolean" ? failInput(`${key} must be a boolean`) : v; };
 
+export function scrubJsonValue(rawText) {
+  const scrub = (value) => typeof value === "string" ? scrubSecrets(value) : Array.isArray(value) ? value.map(scrub)
+    : isPlainRecord(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key), scrub(item)])) : value;
+  return scrub(JSON.parse(rawText));
+}
+
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
   if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
@@ -508,7 +514,7 @@ async function webfetchTool(input, limits) {
   let content = scrubSecrets(body), truncated = initialTruncated;
   if (format === "json") {
     if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-    return { url: target.url.href, status, contentType, json: JSON.parse(content), truncated: false };
+    return { url: target.url.href, status, contentType, json: scrubJsonValue(body), truncated: false };
   }
   if (format === "markdown" || format === "text") {
     if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
@@ -534,6 +540,24 @@ function sanitizeFetchHeaders(raw) {
   return headers;
 }
 
+export async function readLimitedResponseBody(response, maxFileBytes) {
+  const chunks = [], decoder = new TextDecoder();
+  let received = 0, truncated = false;
+  for await (const chunk of response) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (received + buffer.byteLength > maxFileBytes) {
+      const remaining = maxFileBytes - received;
+      if (remaining > 0) { chunks.push(decoder.decode(buffer.subarray(0, remaining), { stream: true })); received += remaining; }
+      truncated = true;
+      break;
+    }
+    received += buffer.byteLength;
+    chunks.push(decoder.decode(buffer, { stream: true }));
+  }
+  if (!truncated) chunks.push(decoder.decode());
+  return { body: chunks.join(""), truncated };
+}
+
 export async function fetchTool(rawUrl, init, limits) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
@@ -547,25 +571,9 @@ export async function fetchTool(rawUrl, init, limits) {
   const redirect = options.redirect === undefined ? "follow" : options.redirect;
   if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
   const headers = sanitizeFetchHeaders(options.headers);
-  const { target, status, statusText, redirectCount, responseHeaders, body } = await fetchPinnedResponse({
+  const { target, status, statusText, redirectCount, responseHeaders, body, truncated } = await fetchPinnedResponse({
     url: rawUrl.trim(), method, headers, timeoutMs, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
-    readBody: method === "HEAD" ? undefined : async (response, maxFileBytes) => {
-      const chunks = [], decoder = new TextDecoder();
-      let received = 0, truncated = false;
-      for await (const chunk of response) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (received + buffer.byteLength > maxFileBytes) {
-          const remaining = maxFileBytes - received;
-          if (remaining > 0) { chunks.push(decoder.decode(buffer.subarray(0, remaining), { stream: true })); received += remaining; }
-          truncated = true;
-          break;
-        }
-        received += buffer.byteLength;
-        chunks.push(decoder.decode(buffer, { stream: true }));
-      }
-      if (!truncated) chunks.push(decoder.decode());
-      return { body: chunks.join("") };
-    },
+    readBody: method === "HEAD" ? undefined : readLimitedResponseBody,
   });
   const scrubbedHeaders = {};
   for (const [name, value] of Object.entries(responseHeaders)) {
@@ -580,8 +588,9 @@ export async function fetchTool(rawUrl, init, limits) {
     url: target.url.href,
     redirected: redirectCount > 0,
     headers: scrubbedHeaders,
+    truncated: truncated === true,
     text: Host.fn(async () => bodyText, { type: "async" }),
-    json: Host.fn(async () => JSON.parse(bodyText), { type: "async" }),
+    json: Host.fn(async () => scrubJsonValue(body ?? ""), { type: "async" }),
   };
 }
 
@@ -633,7 +642,6 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     glob: [["pattern", summaryString], ["path", summaryString], ["sortBy", summaryString]],
     grep: [["pattern", summaryString], ["path", summaryString], ["include", summaryString], ["multiline", summaryBoolean]],
     webfetch: [["url", summaryString], ["format", summaryString]],
-    fetch: [["url", summaryString], ["method", summaryString]],
   };
   const summarizeCallInput = (name, input) => {
     if (name === "__mcp_call") return summarizeMcpArgs(input.args);
@@ -723,12 +731,12 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   });
 
   const builtinTools = { read: makeTool("read"), glob: makeTool("glob"), grep: makeTool("grep"), webfetch: makeTool("webfetch"), search: searchTool };
-  const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && !(s in builtinTools)));
+  const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && !Object.hasOwn(builtinTools, s)));
   const topCandidates = [...Object.keys(builtinTools), ...mcpServerSet].map((k) => "tools." + k);
   const toolsNs = Host.namespace({
     keys: (p) => (p.length === 0 ? [...Object.keys(builtinTools), ...mcpServerSet] : []),
     resolve: (p) => {
-      if (p.length === 1 && p[0] in builtinTools) return builtinTools[p[0]];
+      if (p.length === 1 && Object.hasOwn(builtinTools, p[0])) return builtinTools[p[0]];
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
       if (p.length === 2 && mcpServerSet.has(p[0])) return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: p[1], args: args ?? {} }), { type: "async" });
       const full = "tools." + p.join(".");
@@ -746,7 +754,6 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const payload = { result: outcome.value === undefined ? null : outcome.value, ...(logs.length > 0 ? { logs } : {}), ...(logsTruncated ? { logsTruncated: true } : {}) };
   let json;
   try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: "Code Mode return value is not JSON-serializable: " + formatError(error) }), logs, logsTruncated, snapshotRecordedCalls()); }
-  if (json === undefined) return { output: { result: null }, toolCalls: snapshotRecordedCalls() };
   const bytes = Buffer.byteLength(json, "utf8");
   if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls());
   return { output: JSON.parse(json), toolCalls: snapshotRecordedCalls() };

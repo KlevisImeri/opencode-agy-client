@@ -414,16 +414,20 @@ export function createNdjsonLineParser(
   return {
     push(chunk: Buffer) {
       buffer += decoder.write(chunk);
-      if (maxBytes !== undefined && buffer.length > maxBytes) {
-        buffer = "";
-        options?.onOverflow?.();
-        return;
-      }
       let nl: number;
       while ((nl = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, nl).trim();
         buffer = buffer.slice(nl + 1);
+        if (maxBytes !== undefined && Buffer.byteLength(line, "utf8") > maxBytes) {
+          buffer = "";
+          options?.onOverflow?.();
+          return;
+        }
         if (line.length > 0) onLine(line);
+      }
+      if (maxBytes !== undefined && Buffer.byteLength(buffer, "utf8") > maxBytes) {
+        buffer = "";
+        options?.onOverflow?.();
       }
     },
   };

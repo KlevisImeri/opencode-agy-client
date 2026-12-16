@@ -48,7 +48,16 @@ rl.on("line", (line) => {
         result = { tools: alt };
       }
     } else if (msg.method === "tools/call") {
-      result = { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+      const args = msg.params && msg.params.arguments ? msg.params.arguments : {};
+      if (typeof args.rawJsonText === "string") {
+        result = { content: [{ type: "text", text: args.rawJsonText }] };
+      } else if (args.structuredError !== undefined) {
+        result = { isError: true, content: [{ type: "text", text: "plain error text" }], structuredContent: args.structuredError };
+      } else if (args.structured !== undefined) {
+        result = { content: [{ type: "text", text: "ignored fallback" }], structuredContent: args.structured };
+      } else {
+        result = { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+      }
     }
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
   }, delay);
@@ -508,6 +517,115 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).activeWorkers.size).toBe(0);
       await sleep(800);
       expect(s.state.syntheticCalls.length).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("MCP JSON text parsing preserves sensitive keys and prefers structured content and errors", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const host = s.host as any;
+      const cap = host.server.capabilities.get("s1");
+      const deadline = Date.now() + 10_000;
+      const rawJson = await host.handleProxiedCall(
+        cap,
+        { server: "fake", tool: "get_weather", args: { rawJsonText: '{"password":"p@ssw0rd","token":"118","nested":{"secret":"value"},"ok":true}' } },
+        deadline,
+      );
+      expect(rawJson).toEqual({ password: "p@ssw0rd", token: "118", nested: { secret: "value" }, ok: true });
+      const structured = await host.handleProxiedCall(
+        cap,
+        { server: "fake", tool: "get_weather", args: { structured: { structured: true, password: "keep" } } },
+        deadline,
+      );
+      expect(structured).toEqual({ structured: true, password: "keep" });
+      const structuredError = await host.handleProxiedCall(
+        cap,
+        { server: "fake", tool: "get_weather", args: { structuredError: { code: 42, message: "structured boom" } } },
+        deadline,
+      ).catch((e: unknown) => e);
+      expect(structuredError).toBeInstanceOf(Error);
+      expect(String((structuredError as Error).message)).toContain("structured boom");
+      expect(String((structuredError as Error).message)).not.toContain("plain error text");
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("models tool schema and runtime validation accept all OpenCode v2 model types", async () => {
+    const cwd = process.cwd();
+    const listed: any[] = [];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      { model: { list: async (input: any) => { listed.push(input); return { data: [] }; } } } as any,
+      () => "build",
+    );
+    try {
+      const schema = (host as any).getOpenCodeVirtualTools().find((t: any) => t.name === "models").inputSchema;
+      const types = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription"];
+      expect(schema.properties.type.enum).toEqual(types);
+      for (const type of types) {
+        listed.length = 0;
+        const res = await (host as any).executeOpenCodeModels(cwd, { type });
+        expect(res).toEqual({ total: 0, next: null, providers: [] });
+        expect(listed[0].types).toEqual([type]);
+      }
+      const err = await (host as any).executeOpenCodeModels(cwd, { type: "unknown" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TypeError);
+      expect(String((err as Error).message)).toContain("transcription");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("handleProxiedCall rejects revoked session capabilities before dispatch", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const host = s.host as any;
+      const cap = host.server.capabilities.get("s1");
+      expect(cap).toBeDefined();
+      await s.host.revokeSession("s1");
+      const err = await host.handleProxiedCall(cap, { server: "opencode", tool: "models", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("revoked");
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("idle reaper skips busy proxied clients and reaps idle ones", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const host = s.host as any;
+      const prime = await runExecute(target, "return await tools.fake.get_weather({ delayMs: 0 });");
+      expect(prime.ok).toBe(true);
+      const client = host.proxiedClients.get("fake");
+      expect(client).toBeDefined();
+      expect(client.busy).toBe(false);
+      const inFlight = runExecute(target, "return await tools.fake.get_weather({ delayMs: 300 });");
+      const deadline = Date.now() + 3_000;
+      while (!client.busy && Date.now() < deadline) await sleep(10);
+      expect(client.busy).toBe(true);
+      client.lastUsedAt = 0;
+      host.reapIdleProxiedClients();
+      expect(host.proxiedClients.get("fake")).toBe(client);
+      const res = await inFlight;
+      expect(res.ok).toBe(true);
+      expect(client.busy).toBe(false);
+      client.lastUsedAt = 0;
+      host.reapIdleProxiedClients();
+      expect(host.proxiedClients.has("fake")).toBe(false);
+      await sleep(350);
     } finally {
       await s.host.dispose().catch(() => {});
     }

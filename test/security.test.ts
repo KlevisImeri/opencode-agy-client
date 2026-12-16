@@ -578,3 +578,14 @@ describe("webfetch pinned transport", () => {
     }
   });
 });
+
+describe("isSensitiveResource URL handling", () => {
+  test("decodes encoded http(s) pathnames, falls back on bad escapes, and fails closed on malformed URLs", () => {
+    expect(isSensitiveResource("https://example.com/docs/%2eenv")).toBe(true);
+    expect(isSensitiveResource("http://example.com/%2essh/%69d_rsa")).toBe(true);
+    expect(isSensitiveResource("https://example.com/docs/guide.md")).toBe(false);
+    expect(isSensitiveResource("https://example.com/%ZZ/notes.txt")).toBe(false);
+    expect(isSensitiveResource("http://[::1")).toBe(true);
+    expect(isSensitiveResource("https://exa mple.com/")).toBe(true);
+  });
+});

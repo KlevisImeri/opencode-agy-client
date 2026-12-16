@@ -1418,3 +1418,83 @@ propTest(
     },
   ).example([{ form: "relative", name: "nested/dir", field: "directory" }]),
 );
+
+describe("worktree_remove hardening regressions", () => {
+  test("rejects sensitive target paths before inventory or permission calls", async () => {
+    await withTempDir("agy-worktree-sensitive-remove-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const sensitiveWt = path.join(root, "keys", ".env.d");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(sensitiveWt, { recursive: true });
+      let listCalls = 0;
+      const permissionCalls: any[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_sensitive",
+          worktree: {
+            list: async () => {
+              listCalls += 1;
+              return [{ directory: sensitiveWt }];
+            },
+            remove: async () => {},
+          },
+          permission: {
+            assert: async (request) => {
+              permissionCalls.push(request);
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_sens_remove", cwd);
+        const res = await callTool(server!, "worktree_remove", { directory: sensitiveWt });
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toContain('Refused sensitive path "directory"');
+        expect(listCalls).toBe(0);
+        expect(permissionCalls).toHaveLength(0);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("omits undefined agent in worktree_remove permission requests", async () => {
+    await withTempDir("agy-worktree-no-agent-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const removable = path.join(root, "recorded-wt");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(removable);
+      const requests: any[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_no_agent",
+          worktree: {
+            list: async () => [{ directory: removable }],
+            remove: async () => {},
+          },
+          permission: {
+            assert: async (request) => {
+              requests.push(request);
+            },
+          },
+        },
+        () => undefined,
+      );
+      try {
+        const server = await host.buildMcpServer("ses_no_agent", cwd);
+        const res = await callTool(server!, "worktree_remove", { directory: removable });
+        expect(res.isError).toBeUndefined();
+        expect(requests).toHaveLength(1);
+        expect("agent" in requests[0]).toBe(false);
+        expect(requests[0]).toMatchObject({
+          sessionID: "ses_no_agent",
+          action: "edit",
+          resources: [fs.realpathSync(removable)],
+        });
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});

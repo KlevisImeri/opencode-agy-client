@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
@@ -81,12 +84,12 @@ async function callTool(harness: BrokerHarness, name: "run" | "cancel", args: Re
   }
 }
 
-function makeBrokerContext(harness: BrokerHarness): BrokerContext {
+function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): BrokerContext {
   harness.sessions.set("p1", {
     id: "p1",
     agent: "build",
     model: { providerID: "agy-client", id: "gemini-4-neon" },
-    location: { directory: process.cwd() },
+    location: { directory: root },
     permissions: [],
   });
 
@@ -149,7 +152,7 @@ function makeBrokerContext(harness: BrokerHarness): BrokerContext {
           parentID: input.parentID,
           agent: input.agent,
           model: input.model,
-          location: { directory: process.cwd() },
+          location: { directory: root },
           metadata: input.metadata ?? {},
           permissions: Array.isArray(input.permissions) ? input.permissions : [],
           inFlightPrompts: 0,
@@ -249,7 +252,7 @@ function makeBrokerContext(harness: BrokerHarness): BrokerContext {
   } as unknown as BrokerContext;
 }
 
-function createHarness(): BrokerHarness {
+function createHarness(root = process.cwd()): BrokerHarness {
   const harness: BrokerHarness = {
     broker: undefined as unknown as SubagentBroker,
     cap: undefined as unknown as SubagentCapability,
@@ -264,7 +267,7 @@ function createHarness(): BrokerHarness {
     hookRefs: {},
     activeHooks: 0,
   };
-  harness.broker = new SubagentBroker(makeBrokerContext(harness), process.cwd());
+  harness.broker = new SubagentBroker(makeBrokerContext(harness, root), root);
   return harness;
 }
 
@@ -504,6 +507,195 @@ describe("SubagentBroker node tests", () => {
     } finally {
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("model variant change from an unvaried expected model triggers MODEL_DRIFT", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "variant drift task", prompt: "do work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const eventP = harness.broker.handleEvent({
+        type: "session.model.selected",
+        data: { sessionID: childID, model: { providerID: "openai", id: "gpt-5.4", variant: "high" } },
+      });
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const [outcome] = await Promise.all([activeRun, eventP]);
+      expect(outcome.errorCode).toBe("MODEL_DRIFT");
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("child delete, fork, move, and revert events classify finished runs as cancelled", async () => {
+    for (const kind of ["deleted", "forked", "moved", "reverted"] as const) {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callTool(harness, "run", { description: `child ${kind} task`, prompt: "do work", agent: "explore" });
+        const childID = await activeChildID(harness);
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const outcome = await activeRun;
+        activeRun = undefined;
+        expect(outcome.ok).toBe(true);
+        const event =
+          kind === "deleted"
+            ? { type: "session.deleted", data: { sessionID: childID } }
+            : kind === "forked"
+              ? { type: "session.forked", data: { sessionID: `forked-${childID}`, parentID: childID } }
+              : kind === "moved"
+                ? { type: "session.moved", data: { sessionID: childID } }
+                : { type: "session.revert.committed", data: { sessionID: childID } };
+        await harness.broker.handleEvent(event);
+        const deadline = Date.now() + 2000;
+        while (!(harness.broker as any).completedRuns.get(childID) && Date.now() < deadline) await yieldTick();
+        expect((harness.broker as any).completedRuns.get(childID)?.status).toBe("cancelled");
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("startup hook registration failure disposes earlier registered hooks", async () => {
+    for (const failing of ["context", "beforeTool"] as const) {
+      const harness = createHarness();
+      const ctx = makeBrokerContext(harness) as any;
+      if (failing === "context") ctx.session.hook = async () => { throw new Error("hook registration failed"); };
+      else ctx.tool.hook = async () => { throw new Error("hook registration failed"); };
+      const broker = new SubagentBroker(ctx, process.cwd());
+      try {
+        await expect(broker.start()).rejects.toThrow("hook registration failed");
+        expect(harness.activeHooks).toBe(0);
+      } finally {
+        await broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("restoreInterruptedRuns clears reload cancellation suppression when resume delivery fails", async () => {
+    const harness = createHarness();
+    const ctx = makeBrokerContext(harness) as any;
+    ctx.session.synthetic = async () => {
+      throw new Error("resume delivery failed");
+    };
+    const broker = new SubagentBroker(ctx, process.cwd());
+    try {
+      const childSessionID = "resume-error";
+      harness.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-error-run" },
+        },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      const storageKey = (broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "resume-error-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      await broker.restoreInterruptedRuns();
+      expect((broker as any).reloadCancelledChildren.has(childSessionID)).toBe(false);
+      expect(broker.shouldSuppressCancelledNotice(childSessionID)).toBe(false);
+      expect(broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("buildMcpServer returns undefined when the broker disposes before capability issuance", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      const originalStart = harness.broker.start.bind(harness.broker);
+      (harness.broker as any).start = async () => {
+        await originalStart();
+        await harness.broker.dispose();
+      };
+      const server = await harness.broker.buildMcpServer("p1", process.cwd(), "build");
+      expect(server).toBeUndefined();
+      expect(harness.broker.isEnabled).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("beforeTool blocks workspace symlinks resolving into .git", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-subagent-gitdir-"));
+    const harness = createHarness(root);
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      const gitDir = path.join(root, ".git");
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.writeFileSync(path.join(gitDir, "config"), "[core]\n", "utf8");
+      fs.symlinkSync(gitDir, path.join(root, "gitlink"), "junction");
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", root, "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "git link task", prompt: "do work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const beforeTool = harness.hookRefs.beforeTool;
+      expect(typeof beforeTool).toBe("function");
+      expect(() => beforeTool!({ sessionID: childID, tool: "read", args: { path: "gitlink/config" } })).toThrow(
+        /credential or secret files/,
+      );
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });
