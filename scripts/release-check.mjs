@@ -145,6 +145,14 @@ if (pkg.exports && pkg.exports["."] === "./src/index.ts") {
   fail('package.json exports["."] === "./src/index.ts"');
 }
 
+if (pkg.exports && pkg.exports["./gui-experimental"] === "./src/rune/plugin.toml") {
+  pass('package.json exports["./gui-experimental"] === "./src/rune/plugin.toml"');
+} else {
+  fail(
+    `package.json exports["./gui-experimental"] === "./src/rune/plugin.toml" (got ${JSON.stringify(pkg.exports?.["./gui-experimental"])})`,
+  );
+}
+
 const exportEntries =
   pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.entries(pkg.exports) : [];
 const exportProblems = [];

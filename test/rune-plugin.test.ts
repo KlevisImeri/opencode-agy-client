@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,12 +8,14 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, "..");
 const runeDir = path.join(repoRoot, "src", "rune");
 const runeInitPath = path.join(runeDir, "init.js");
-const installerPath = path.join(repoRoot, "scripts", "install-rune-plugin.mjs");
 
 const runeRequire = createRequire(import.meta.url);
 const helpers = runeRequire("../src/rune/helpers.js") as Record<string, any>;
 
-const packageJson = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as { version: string };
+const packageJson = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as {
+  version: string;
+  exports: Record<string, string>;
+};
 
 const NOW = 1_700_000_000_000;
 const PROVIDER_ID = "agy-client";
@@ -53,6 +53,11 @@ describe("Rune plugin manifest", () => {
     expect(readTomlString(manifest, "contract")).toBe("1.20");
     expect(readTomlString(manifest, "entry")).toBe("init.js");
     expect(readTomlString(manifest, "name")).toBe("Antigravity");
+  });
+
+  test("exports ./gui-experimental as ./src/rune/plugin.toml", () => {
+    expect(packageJson.exports["./gui-experimental"]).toBe("./src/rune/plugin.toml");
+    expect(existsSync(path.join(runeDir, "plugin.toml"))).toBe(true);
   });
 
   test("declares the schema hint, server-write capability, license, and homepage", () => {
@@ -2728,71 +2733,5 @@ describe("Rune host runtime", () => {
   test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
     expect("describeQuotaPace" in helpers).toBe(false);
     expect(helpers.describeQuotaPace).toBeUndefined();
-  });
-});
-
-describe("install-rune-plugin.mjs", () => {
-  function runInstaller(args: string[], env: Record<string, string> = {}) {
-    return spawnSync(process.execPath, [installerPath, ...args], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      shell: false,
-      windowsHide: true,
-      env: { ...process.env, ...env },
-    });
-  }
-
-  test("installs, verifies, and removes a copy in a temp directory", () => {
-    const tempParent = mkdtempSync(path.join(os.tmpdir(), "agy-rune-install-"));
-    const target = path.join(tempParent, "plugins", "opencode-agy-client");
-    try {
-      const dryRun = runInstaller(["--target", target, "--dry-run"]);
-      expect(dryRun.status).toBe(0);
-      expect(dryRun.stdout).toContain("Dry run: would install");
-      expect(dryRun.stdout).toContain(target);
-      expect(existsSync(target)).toBe(false);
-
-      const install = runInstaller(["--target", target]);
-      expect(install.status).toBe(0);
-      expect(install.stdout.trim().split(/\r?\n/)).toHaveLength(1);
-      expect(install.stdout).toContain(`Installed Rune plugin: ${target} (copy`);
-      for (const relative of ["plugin.toml", "init.js", "helpers.js", "icons/antigravity.svg"]) {
-        expect(existsSync(path.join(target, ...relative.split("/")))).toBe(true);
-      }
-      for (const relative of ["plugin.toml", "init.js", "helpers.js", "icons/antigravity.svg"]) {
-        expect(readFileSync(path.join(target, ...relative.split("/")), "utf8")).toBe(
-          readFileSync(path.join(runeDir, ...relative.split("/")), "utf8"),
-        );
-      }
-
-      const uninstall = runInstaller(["--target", target, "--uninstall"]);
-      expect(uninstall.status).toBe(0);
-      expect(uninstall.stdout).toContain(`Removed Rune plugin: ${target}`);
-      expect(existsSync(target)).toBe(false);
-
-      const secondUninstall = runInstaller(["--target", target, "--uninstall"]);
-      expect(secondUninstall.status).toBe(0);
-      expect(secondUninstall.stdout).toContain(`Rune plugin not installed: ${target}`);
-    } finally {
-      rmSync(tempParent, { recursive: true, force: true });
-    }
-  });
-
-  test("resolves RUNE_DIRS_ROOT before the platform default", () => {
-    const tempRoot = mkdtempSync(path.join(os.tmpdir(), "agy-rune-root-"));
-    try {
-      const result = runInstaller(["--dry-run"], { RUNE_DIRS_ROOT: tempRoot });
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain(path.join(tempRoot, "plugins", "opencode-agy-client"));
-      expect(existsSync(path.join(tempRoot, "plugins"))).toBe(false);
-    } finally {
-      rmSync(tempRoot, { recursive: true, force: true });
-    }
-  });
-
-  test("rejects unknown arguments", () => {
-    const result = runInstaller(["--bogus"]);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('unknown argument "--bogus"');
   });
 });

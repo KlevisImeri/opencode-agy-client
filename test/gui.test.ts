@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Schema } from "effect";
-import { Host } from "@opencode/plugin/host";
 import type { IconName } from "@opencode/plugin/gui";
 import { Rpc } from "@opencode/plugin/rpc";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
@@ -841,11 +840,12 @@ describe("GUI entrypoint bundle and runtime contract", () => {
     expect(source).not.toContain('icon: "sliders"');
   });
 
-  test("Host.resolve discovers ./gui-experimental as a CommonJS bundle with only allowed externals including solid-js", async () => {
-    const resolved = Host.resolve({ directory: repoRoot });
-    expect(resolved.gui).toBeDefined();
-    const resolvedPath = resolved.gui!.startsWith("file:") ? fileURLToPath(resolved.gui!) : path.resolve(resolved.gui!);
-    expect(path.resolve(resolvedPath)).toBe(path.resolve(bundlePath));
+  test("package.json exports ./gui-experimental as ./src/rune/plugin.toml and legacy CJS bundle uses only allowed externals", async () => {
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as {
+      exports: Record<string, string>;
+    };
+    expect(pkg.exports["./gui-experimental"]).toBe("./src/rune/plugin.toml");
+    expect(existsSync(path.join(repoRoot, "src", "rune", "plugin.toml"))).toBe(true);
 
     const { pluginSharedModules, pluginWindowModules } = await import(pathToFileURL(modulesPath).href);
     const allowed = new Set([...pluginSharedModules, ...pluginWindowModules]);

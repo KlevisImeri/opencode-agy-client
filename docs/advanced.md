@@ -43,48 +43,23 @@ Sidebar quota and alert panel behavior:
 - Clicking the panel opens the quota dialog.
 - Remains active when `tui.quotaIndicator` hides automatically because `opencode-quota` is active; disable it with the **TUI sidebar panel** toggle in Antigravity Settings.
 
-## Experimental GUI entrypoint (`./gui-experimental`)
+## Rune Desktop GUI entrypoint (`./gui-experimental`, `src/rune/`)
 
-The `./gui-experimental` export (`src/gui-experimental.cjs`, inheriting plugin ID `opencode-agy-client` from the server plugin with no `id` declared in `Plugin.define`) targets OpenCode Desktop (Electron) over `AgyRpc` (OpenCode's standalone Web browser UI lists installed plugins by name without loading third-party `./gui-experimental` bundles):
+The `./gui-experimental` export in `package.json` points directly to `./src/rune/plugin.toml`. OpenCode Desktop (Rune) discovers and loads it automatically from its local sidecar server for plugins configured in global `opencode.json(c)` (including npm packages and local paths) or under `~/.config/opencode/plugins/`, prompting for trust on first run with no separate install step:
 
-- Registers the `Antigravity` `SettingsPage` unconditionally with live `AgyRpc` settings sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, an editable/read-only `quotaBridge.port` field, a legacy `opencode.json(c)` options notice, reset confirmation, and `/agy-refresh` notices.
-- Registers six command-palette actions (reactive to `gui.commands`): `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, `Antigravity: Refresh ACP session`, `Antigravity: Check for updates`, and `Antigravity: Automatic update checks (On/Off)`, displaying status and quota output in scrollable `ctx.ui.Dialog` modals with `Markdown` / `Code` views and a `Copy` button.
-- Schedules automatic 24-hour background update checks for npm installs (controlled by `updates.autoCheck`) via `client.plugin.*`.
-- Registers a `ComposerPill` showing the active model's lowest remaining quota bucket and reset countdown (or an active cooldown/ToS alert overriding stale cached quota), with read-only alert and per-bucket rows plus quick actions for status, verbose status, quota, session refresh, and update checks.
-- Subscribes to pushed `rpc.agy-client.quota_updated`, `rpc.agy-client.state_changed`, and `rpc.agy-client.settings_changed` events over reconnect-aware `createKeyed` listeners and pauses 5-minute refresh timers and reactive fetches while a cooldown or account-disabled block is active.
-- Commands and the composer pill are controlled by the saved `gui.commands` and `gui.quotaPill` settings (both default to `true`); the entrypoint is always active.
-- Maintained in `src/gui.ts`, `src/gui-helpers.ts`, and `src/solid-js.d.ts`, typechecked with `npm run typecheck:gui`, and bundled to `src/gui-experimental.cjs` with `npm run build:gui` (keeping `@opencode/plugin/gui`, `@opencode/plugin/rpc`, `effect`, and `solid-js` external).
-
-## Rune Desktop GUI plugin (`src/rune/`)
-
-The `src/rune/` directory packages the OpenCode Rune Desktop GUI half alongside the Electron Desktop entrypoint:
-
-- `src/rune/plugin.toml` is the Rune Desktop plugin manifest (`contract = "1.15"`, `id = "opencode-agy-client"`, `name = "Antigravity"`, a global `update-prefs` store, and 18 `[[settings_search]]` entries); `src/rune/icons/antigravity.svg` supplies the icon shown beside the `Antigravity` SettingsPage.
+- `src/rune/plugin.toml` is the Rune Desktop plugin manifest (`contract = "1.20"`, `id = "opencode-agy-client"`, `name = "Antigravity"`, `entry = "init.js"`, a global `update-prefs` store, and 18 `[[settings_search]]` entries); `src/rune/icons/antigravity.svg` supplies the icon shown beside the `Antigravity` SettingsPage.
 - `src/rune/init.js` (`defineWindow`) registers the always-on `Antigravity` `SettingsPage`, the `quota` `ComposerPill`, six commands (status, verbose status, quota, refresh, update check, and automatic update toggle), and Status and Quota dialogs. It calls `AgyRpc` and subscribes to `rpc.agy-client.*` events, pauses timers and fetches during active cooldown or ToS block state, and runs 24-hour update checks over `/api/plugin`, `/api/plugin/check`, and `/api/plugin/update`.
 - `src/rune/helpers.js` is a generated CommonJS bundle built from `src/rune-helpers-entry.ts` with `npm run build:rune`; do not edit it by hand.
-### Local checkout and Rune Desktop installation
 
-To load the server plugin from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` to `"plugins"` in `opencode.jsonc`.
+### Local checkout and Rune Desktop testing
 
-Rune discovers plugins from its own plugins folder. Install, link, or remove this checkout with the Rune installer:
+To load the plugin from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` (or an absolute path) to `"plugins"` in global `opencode.jsonc`. Rune discovers `./src/rune/plugin.toml` through `./gui-experimental` automatically when connected to its local sidecar server.
 
-```sh
-# copy src/rune/ into <rune-data>/plugins/opencode-agy-client
-npm run install:rune
+To try a working tree in Rune directly, pass `--plugin-dir <path>/src/rune`.
 
-# link the working tree so edits apply on reload
-npm run install:rune -- --link
+### Legacy Electron Desktop GUI (`src/gui.ts`, `src/gui-experimental.cjs`)
 
-# other channels or a custom folder
-node scripts/install-rune-plugin.mjs --channel stable
-npm run install:rune -- --target <dir>
-
-# preview or remove
-npm run install:rune -- --dry-run
-npm run install:rune -- --uninstall
-```
-
-The installer resolves the destination in order: `--target`, then `RUNE_DIRS_ROOT`, then the platform Rune data directory for `--channel dev` (default), `stable`, `beta`, or `debug`. To try the plugin without installing it, pass `--plugin-dir <path>/src/rune` to Rune. Electron Desktop (`./gui-experimental`) keeps working in parallel.
+The legacy Electron Desktop GUI source (`src/gui.ts`, `src/gui-helpers.ts`, `src/solid-js.d.ts`) and its CommonJS bundle (`src/gui-experimental.cjs`, built with `npm run build:gui` and typechecked with `npm run typecheck:gui`) remain in the repository for reference while transitioning off Electron Desktop, while `./gui-experimental` now targets Rune (`./src/rune/plugin.toml`).
 
 ## Settings keys and runtime reconciliation
 

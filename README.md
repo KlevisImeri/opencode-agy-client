@@ -16,7 +16,7 @@ Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`
 ## Requirements
 
 - **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output.
-- **OpenCode**: `v2.5.1+` (tested on `v2.5.1`).
+- **OpenCode**: `v2.5.1+` (tested on `v2.5.1`) for server and TUI, and OpenCode Desktop (Rune) for the desktop GUI. Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
 - **Node.js `24+` or Bun `1.4+`**: Required on `PATH` for Code Mode. To skip this requirement, turn off **Code Mode bridge** in Antigravity Settings.
 - **Platform**: Windows is tested. macOS and Linux code paths exist and remain untested.
 
@@ -94,7 +94,7 @@ How changes take effect:
 
 If an older install still has a plugin `options` block in `opencode.jsonc`, the plugin imports those values once on startup and ignores the block afterward. Remove the old block after your first startup.
 
-For local checkout setup, Rune Desktop source installation, raw setting keys, and environment-variable overrides, see [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md).
+For local checkout setup, raw setting keys, and environment-variable overrides, see [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md).
 
 ### Code Mode and MCP servers
 
@@ -247,7 +247,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 
 ## Advanced documentation
 
-See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for local checkout and Rune Desktop source installation, settings keys and reconciliation, permissions mapping, Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI/Desktop/Rune internals, session and bridge internals, and quota bridge security notes.
+See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for local checkout setup, Rune Desktop packaging, settings keys and reconciliation, permissions mapping, Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI/Desktop/Rune internals, session and bridge internals, and quota bridge security notes.
 
 ## Terms notice
 
