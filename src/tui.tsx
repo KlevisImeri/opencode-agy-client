@@ -66,6 +66,7 @@ export default Plugin.define({
     const cleanups: Array<() => void> = [];
     let disposed = false;
     const quotaSeq = createQuotaSequenceGuard();
+    const quotaDialogSeq = createQuotaSequenceGuard();
     const runCleanups = () => {
       if (disposed) return;
       disposed = true;
@@ -170,6 +171,13 @@ export default Plugin.define({
       return tr;
     };
 
+    function applyQuotaRpcError(err: unknown): void {
+      const block = extractBlockStateFromRpcError(err);
+      if (isBlockedKind(block)) { setQuotaAlert(block, block.message); return; }
+      if (isQuotaPollingPaused()) return;
+      setQuotaAlert(undefined, block.message);
+    }
+
     const currentSessionID = () => { const r = context.ui.router.current(); return r?.type === "session" ? r.sessionID : undefined; };
     const currentLocation = (sessionID?: string) => {
       const resolved = sessionID ?? currentSessionID();
@@ -189,8 +197,7 @@ export default Plugin.define({
       } catch (err) {
         if (!quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
-        const block = extractBlockStateFromRpcError(err);
-        setQuotaAlert(isBlockedKind(block) ? block : undefined, block.message);
+        applyQuotaRpcError(err);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
       }
@@ -311,20 +318,25 @@ export default Plugin.define({
 
     async function runQuota(sessionID?: string): Promise<void> {
       const seq = quotaSeq.next();
+      const dialogSeq = quotaDialogSeq.next();
+      refreshingCount += 1;
       try {
         const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID())));
         if (disposed) return;
-        if (!quotaSeq.isLatest(seq)) return;
-        lastRefreshedAt = Date.now();
-        applyBlockTransition({ kind: "quota_updated" }, res.entries);
-        showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
+        if (quotaSeq.isLatest(seq)) {
+          lastRefreshedAt = Date.now();
+          applyBlockTransition({ kind: "quota_updated" }, res.entries);
+        }
+        if (quotaDialogSeq.isLatest(dialogSeq)) showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
       } catch (err) {
         if (disposed) return;
-        if (!quotaSeq.isLatest(seq)) return;
-        lastRefreshedAt = Date.now();
-        const b = extractBlockStateFromRpcError(err);
-        setQuotaAlert(isBlockedKind(b) ? b : undefined, b.message);
-        toast("Antigravity Quota", formatRpcError(err), "error");
+        if (quotaSeq.isLatest(seq)) {
+          lastRefreshedAt = Date.now();
+          applyQuotaRpcError(err);
+        }
+        if (quotaDialogSeq.isLatest(dialogSeq)) toast("Antigravity Quota", formatRpcError(err), "error");
+      } finally {
+        refreshingCount = Math.max(0, refreshingCount - 1);
       }
     }
 
@@ -429,7 +441,7 @@ export default Plugin.define({
       if (snap.quotaBridgeToken.readOnly) { toast("Quota Bridge Token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
       const raw = await context.ui.dialog.prompt({ title: "Quota Bridge Access Token", description: "Enter at least 32 characters (no surrounding whitespace), or submit empty to clear.", placeholder: "Leave empty to clear saved token" });
       if (raw === undefined || disposed) return;
-      if (raw.trim() === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); return; }
+      if (raw === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); return; }
       const parsed = validateQuotaBridgeTokenInput(raw);
       if (parsed.ok === false) { toast("Quota Bridge Token", parsed.message, "error"); return; }
       await commitSettingsPatch({ quotaBridge: { token: parsed.token } }, "Saved quota bridge token.");
@@ -466,19 +478,21 @@ export default Plugin.define({
         let triggerResetAll = false;
         const selected = await context.ui.dialog.select<DialogChoice>({
           title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options,
-          actions: [{ bind: "r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
+          actions: [{ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
         });
         if (disposed) return;
         if (triggerResetAll) { await confirmAndResetAll(); continue; }
         if (!selected) return;
         currentRow = selected;
+        const latestSnap = settingsSnapshot();
+        if (!latestSnap) return;
 
         if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
         if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
         if (selected === "reset.all") { await confirmAndResetAll(); continue; }
         if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); continue; }
         if (selected === "quotaBridge.port" || selected === "quotaBridge.token") {
-          await editQuotaBridgePrompt(snap, selected === "quotaBridge.port" ? "port" : "token");
+          await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token");
           continue;
         }
         const submenuKind = SUBMENU_KINDS[selected];
@@ -487,11 +501,11 @@ export default Plugin.define({
         const ctrl = AGY_CONTROL_BY_ROW_ID.get(selected);
         if (!ctrl) continue;
         if (ctrl.kind === "switch") {
-          const next = !ctrl.read(snap.effective);
+          const next = !ctrl.read(latestSnap.effective);
           await commitSettingsPatch(ctrl.patch(next), ctrl.toastMessage?.(next));
         } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
           const picked = await context.ui.dialog.select<string>({
-            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(snap.effective),
+            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective),
             options: ctrl.options.map((o) => ({ value: o.value, title: o.label })),
           });
           if (picked !== undefined && !disposed) await commitSettingsPatch(ctrl.patchSelect(picked));
