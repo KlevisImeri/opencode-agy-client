@@ -201,10 +201,10 @@ function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string
   return filtered.length > 0 ? filtered : entries;
 }
 
-function resolveQuotaWindowMs(entry?: QuotaEntryLike): number | undefined {
+function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number; readonly windowLabel: "5h" | "7d" } | undefined {
   const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
-  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return 5 * 60 * 60 * 1000;
-  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return 7 * 24 * 60 * 60 * 1000;
+  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return { windowMs: 5 * 60 * 60 * 1000, windowLabel: "5h" };
+  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return { windowMs: 7 * 24 * 60 * 60 * 1000, windowLabel: "7d" };
   return undefined;
 }
 
@@ -220,43 +220,79 @@ export interface QuotaPaceAssessment {
 export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaPaceAssessment {
   const label = (entry?.label || entry?.name || "Quota").trim() || "Quota";
   if (entry) {
-    const windowMs = resolveQuotaWindowMs(entry);
+    const win = resolveQuotaWindow(entry);
     const iso = optStr(entry.resetTimeIso);
-    if (windowMs !== undefined && iso) {
+    if (win && iso) {
       const resetMs = Date.parse(iso);
       if (Number.isFinite(resetMs)) {
         const remainingMs = resetMs - nowMs;
         if (remainingMs <= 0) {
           return { level: "ok", mode: "pace", expectedPct: 0, delta: pct, summary: "resetting", tooltip: `${label}: ${pct}% left (window resetting).` };
         }
-        const expectedPct = Math.max(0, Math.min(1, remainingMs / windowMs)) * 100;
+        const clampedRemainingMs = Math.max(0, Math.min(win.windowMs, remainingMs));
+        const elapsedMs = win.windowMs - clampedRemainingMs;
+        const expectedPct = (clampedRemainingMs / win.windowMs) * 100;
         const delta = pct - expectedPct;
         const level: QuotaBadgeLevel = (delta <= -25 && pct < 75) || (pct <= 10 && delta < 0) ? "low" : (delta <= -10 && pct < 85) || (pct <= 15 && delta < 0) ? "warn" : "ok";
-        const expRound = Math.round(expectedPct);
-        const deltaRound = Math.round(delta);
-        const signed = deltaRound > 0 ? `+${deltaRound}%` : `${deltaRound}%`;
-        const tag = level === "low" ? "critical" : level === "warn" ? "behind" : deltaRound > 0 ? "ahead" : "on pace";
-        return { level, mode: "pace", expectedPct, delta, summary: `${tag} (${signed} vs ${expRound}% exp)`, tooltip: `${label}: ${pct}% left vs ${expRound}% expected (${signed}, ${tag}).` };
+        const usedPct = Math.max(0, Math.min(100, 100 - pct));
+        const elapsedPct = Math.round((elapsedMs / win.windowMs) * 100);
+        const resetText = formatDurationMinutes(Math.max(1, Math.floor(remainingMs / 60_000)), " ");
+        if (pct >= 100) {
+          return { level, mode: "pace", expectedPct, delta, summary: "unused", tooltip: `${label}: 100% left (unused).` };
+        }
+        if (pct <= 0) {
+          return { level, mode: "pace", expectedPct, delta, summary: "exhausted", tooltip: `${label}: 0% left (exhausted, resets in ${resetText}).` };
+        }
+        if (level === "ok") {
+          return {
+            level,
+            mode: "pace",
+            expectedPct,
+            delta,
+            summary: `on track (${usedPct}% used, ${elapsedPct}% of ${win.windowLabel} elapsed)`,
+            tooltip: `${label}: ${pct}% left with ${resetText} until reset (on track: ${usedPct}% used, ${elapsedPct}% of ${win.windowLabel} elapsed).`,
+          };
+        }
+        const paceTag = level === "low" ? "very fast pace" : "fast pace";
+        if (usedPct > 0 && elapsedMs >= win.windowMs * 0.05) {
+          const runwayMin = Math.max(1, Math.round((elapsedMs * (pct / usedPct)) / 60_000));
+          const runwayText = formatDurationMinutes(runwayMin, " ");
+          return {
+            level,
+            mode: "pace",
+            expectedPct,
+            delta,
+            summary: `${paceTag} (~${runwayText} left at current pace)`,
+            tooltip: `${label}: ${pct}% left with ${resetText} until reset (${paceTag}, ~${runwayText} left at current pace).`,
+          };
+        }
+        return {
+          level,
+          mode: "pace",
+          expectedPct,
+          delta,
+          summary: `${paceTag} (${usedPct}% used early in ${win.windowLabel} window)`,
+          tooltip: `${label}: ${pct}% left with ${resetText} until reset (${paceTag}, ${usedPct}% used early in ${win.windowLabel} window).`,
+        };
       }
     }
   }
   const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
-  const tag = level === "low" ? "critical (<=15%)" : level === "warn" ? "low (<=35%)" : "ok";
-  return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (static threshold: ${tag}).` };
+  if (pct >= 100) {
+    return { level, mode: "static", summary: "unused", tooltip: `${label}: 100% left (unused).` };
+  }
+  if (pct <= 0) {
+    return { level, mode: "static", summary: "exhausted", tooltip: `${label}: 0% left (exhausted).` };
+  }
+  const tag = level === "low" ? "critically low" : level === "warn" ? "running low" : "healthy";
+  return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (${tag}).` };
 }
 
 export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
   return describeQuotaPace(pct, entry, nowMs).level;
 }
 
-export const QUOTA_COLOR_LEGEND = [
-  "Pace colors (compared against linear remaining time in each 5h / 7d window):",
-  "  On pace / ahead : near or ahead of linear pace (or >=85% left) -> quote tone",
-  "  Behind          : >=10% behind linear pace (<85% left), or <=15% while behind -> code tone",
-  "  Critical        : >=25% behind linear pace (<75% left), or <=10% while behind -> heading tone",
-  "  Alerts          : active cooldown uses warning; ToS disabled uses danger",
-  "  Fallback        : buckets without a known 5h/7d reset window use static <=35% / <=15% thresholds",
-].join("\n");
+export const QUOTA_COLOR_LEGEND = "Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.";
 const buildBarCells = (pct: number, cells: number) => {
   const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };

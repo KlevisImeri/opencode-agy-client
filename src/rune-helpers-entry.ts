@@ -69,7 +69,7 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
   throw err;
 }
 
-const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", "quota-colors": "showQuotaColors", refresh: "refreshSession", update: "checkForUpdates" };
+const PILL_ACTION_IDS: Record<string, string> = { status: "status", "status-verbose": "statusVerbose", quota: "quota", refresh: "refreshSession", update: "checkForUpdates" };
 const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"] }) {

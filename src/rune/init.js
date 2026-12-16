@@ -555,7 +555,7 @@ module.exports = plugin.defineWindow((ctx) => {
             providerID: s.providerId, modelID: s.modelId, entries: state.quotaSessionId === s.id ? state.quotaEntries : [],
             loading: state.quotaLoading && state.quotaSessionId === s.id, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(),
-            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void runQuota(); }, showQuotaColors: () => { Dialog.Open("quota", { title: "Antigravity Quota Colors", description: "How Antigravity pace colors work", text: helpers.QUOTA_COLOR_LEGEND }); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
+            actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void runQuota(); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
 
@@ -628,14 +628,8 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddDialog({
         id: "quota", title: "Antigravity Quota", size: "large",
         render: (_view, props) => {
-            const data = helpers.isRecord(props.data) ? props.data : {};
-            const text = typeof data.text === "string" ? data.text : "";
-            return renderTextDialog({
-                keyPrefix: "agy-quota",
-                heading: typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Quota",
-                description: typeof data.description === "string" && data.description !== "" ? data.description : "Remaining Antigravity model quota",
-                body: ui.code({ content: text, language: "text", wrap: true }), copyText: text, copyTitle: "Copied Antigravity quota",
-            });
+            const text = helpers.isRecord(props.data) && typeof props.data.text === "string" ? props.data.text : "";
+            return renderTextDialog({ keyPrefix: "agy-quota", heading: "Antigravity Quota", description: "Remaining Antigravity model quota", body: ui.code({ content: text, language: "text", wrap: true }), copyText: text, copyTitle: "Copied Antigravity quota" });
         },
     });
 

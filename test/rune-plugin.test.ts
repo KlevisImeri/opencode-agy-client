@@ -349,7 +349,7 @@ describe("Rune helper units", () => {
     expect(healthy.icon).toBe("antigravity");
     expect(healthy.tone).toBeUndefined();
     expect(healthy.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "82%", color: "markdown-quote", percent: 82, kind: "info", tooltip: "Gemini 2.5 Pro: 82% left (static threshold: ok)." },
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "82%", color: "markdown-quote", percent: 82, kind: "info", tooltip: "Gemini 2.5 Pro: 82% left (healthy)." },
       { id: "status", label: "Show status", icon: "info", kind: "action", actionId: "status", run: actions.showStatus },
       {
         id: "status-verbose",
@@ -398,7 +398,7 @@ describe("Rune helper units", () => {
     expect(low.tone).toBe("accent");
     expect(low.icon).toBe("antigravity");
     expect(low.rows).toEqual([
-      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "5%", color: "markdown-heading", percent: 5, kind: "info", tooltip: "Gemini 2.5 Pro: 5% left (static threshold: critical (<=15%))." },
+      { id: "bucket-0", label: "Gemini 2.5 Pro", icon: "status", detail: "5%", color: "markdown-heading", percent: 5, kind: "info", tooltip: "Gemini 2.5 Pro: 5% left (critically low)." },
     ]);
 
     const otherProvider = helpers.buildComposerPillView({ providerID: "opencode", entries: [], nowMs: NOW });
@@ -500,10 +500,10 @@ describe("Rune helper units", () => {
     expect(lines).toHaveLength(2);
     expect(lines[0].startsWith("Gemini 2.5 Pro  ████░░░░░░")).toBe(true);
     expect(lines[0]).toContain(" 42%");
-    expect(lines[0].endsWith("resets in 2h 0m  ·  ok")).toBe(true);
+    expect(lines[0].endsWith("resets in 2h 0m  ·  healthy")).toBe(true);
     expect(lines[1].startsWith("Claude" + " ".repeat(10) + "██████████")).toBe(true);
     expect(lines[1]).toContain("100%");
-    expect(lines[1].endsWith("full  ·  ok")).toBe(true);
+    expect(lines[1].endsWith("full  ·  unused")).toBe(true);
     expect(legendPart).toBe(helpers.QUOTA_COLOR_LEGEND);
 
     expect(helpers.formatQuotaDialogMessage([], "fallback text", NOW)).toBe("fallback text");
@@ -1823,7 +1823,6 @@ describe("Rune host runtime", () => {
       "status",
       "status-verbose",
       "quota",
-      "quota-colors",
       "refresh",
       "update",
     ]);
@@ -1898,7 +1897,7 @@ describe("Rune host runtime", () => {
       justify: "between",
       px: 8,
       py: 4,
-      tooltip: "Gemini 2.5 Pro: 82% left (static threshold: ok).",
+      tooltip: "Gemini 2.5 Pro: 82% left (healthy).",
     });
     const circle = collectNodes(bucketRow).find((node) => node.type === "progressCircle");
     expect(circle?.props).toEqual({ percentage: 82, size: 14, track: "border-weak", progress: "markdown-quote" });
@@ -1915,7 +1914,6 @@ describe("Rune host runtime", () => {
     expect(menuTexts).toContain("Show status");
     expect(menuTexts).toContain("Show verbose status");
     expect(menuTexts).toContain("Show quota");
-    expect(menuTexts).toContain("How colors work");
     expect(menuTexts).toContain("Refresh ACP session");
     expect(menuTexts).toContain("Check for updates");
 
@@ -1933,7 +1931,6 @@ describe("Rune host runtime", () => {
     });
     expect(typeof statusAction.props.onPress).toBe("function");
     expect(findByKey(menu, "agy-pill-action-quota")).not.toBeUndefined();
-    expect(findByKey(menu, "agy-pill-action-quota-colors")).not.toBeUndefined();
 
     harness.emit("rpc.agy-client.state_changed", {
       kind: "cooldown",
@@ -1979,20 +1976,20 @@ describe("Rune host runtime", () => {
       id: "bucket-0",
       color: "markdown-code",
       percent: 50,
-      tooltip: "Weekly A: 50% left vs 71% expected (-21%, behind).",
+      tooltip: "Weekly A: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).",
     });
     expect(pillView.rows[1]).toMatchObject({
       id: "bucket-1",
       color: "markdown-heading",
       percent: 40,
-      tooltip: "Weekly B: 40% left vs 86% expected (-46%, critical).",
+      tooltip: "Weekly B: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).",
     });
 
     const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
     const rowA = findByKey(menu, "agy-pill-row-bucket-0");
     const rowB = findByKey(menu, "agy-pill-row-bucket-1");
-    expect(rowA.props.tooltip).toBe("Weekly A: 50% left vs 71% expected (-21%, behind).");
-    expect(rowB.props.tooltip).toBe("Weekly B: 40% left vs 86% expected (-46%, critical).");
+    expect(rowA.props.tooltip).toBe("Weekly A: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).");
+    expect(rowB.props.tooltip).toBe("Weekly B: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).");
     const circleA = collectNodes(rowA).find((node) => node.type === "progressCircle");
     const circleB = collectNodes(rowB).find((node) => node.type === "progressCircle");
     expect(circleA?.props.progress).toBe("markdown-code");
@@ -2040,16 +2037,6 @@ describe("Rune host runtime", () => {
       ],
     });
 
-    findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota-colors").props.onPress();
-    expect(harness.popoverCloses).toEqual(["closed", "closed", "closed", "closed"]);
-    expect(harness.dialogOpens.at(-1)).toEqual({
-      id: "quota",
-      data: {
-        title: "Antigravity Quota Colors",
-        description: "How Antigravity pace colors work",
-        text: helpers.QUOTA_COLOR_LEGEND,
-      },
-    });
   });
 
   test("commands respect gui.commands and open status and quota dialogs", async () => {
@@ -2161,19 +2148,6 @@ describe("Rune host runtime", () => {
     findByKey(quotaTree, "agy-quota-dialog-copy").props.onPress();
     expect(harness.copied.at(-1)).toBe("Gemini  ████░░░░░░   40%");
     expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Copied Antigravity quota"] });
-
-    const colorsTree = quotaDialog.render(harness.view, {
-      data: {
-        title: "Antigravity Quota Colors",
-        description: "How Antigravity pace colors work",
-        text: helpers.QUOTA_COLOR_LEGEND,
-      },
-    });
-    expect(collectNodes(colorsTree).find((node) => node.type === "dialogHeader")?.props).toMatchObject({
-      title: "Antigravity Quota Colors",
-      description: "How Antigravity pace colors work",
-    });
-    expect(collectNodes(colorsTree).find((node) => node.type === "code")?.props.content).toBe(helpers.QUOTA_COLOR_LEGEND);
   });
 
   test("Store.Memory preserves quota state across a simulated Rune reload", async () => {

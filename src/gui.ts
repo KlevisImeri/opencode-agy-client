@@ -12,7 +12,7 @@ import {
   type AgySettingsControlSpec, type GuiQuotaRequest, type GuiQuotaSnapshot, type GuiServerConnection, type McpServerAccessMode,
 } from "./gui-helpers.js";
 import {
-  QUOTA_COLOR_LEGEND, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE, countSettingsOverrides, createQuotaSequenceGuard,
+  QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE, countSettingsOverrides, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, formatQuotaDialogMessage, formatRpcError, formatSettingsError, formatUpdateAvailableMessage,
   isBlockActive, nextBlockAlertState, parseSettingsChangedEvent, parseSettingsSnapshot, runAgyUpdateFlow, scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck, subscribeAgyRpcEvents, subscribeServerReconnect, validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
@@ -513,9 +513,7 @@ export default Plugin.define({
           updateAvailable: Boolean(guiState.updateAvailable), nowMs: now,
           actions: {
             showStatus: () => void runStatus(false, session), showVerboseStatus: () => void runStatus(true, session),
-            showQuota: () => void runQuota(session),
-            showQuotaColors: () => openModal({ title: "Antigravity Quota Colors", size: "large", copyText: QUOTA_COLOR_LEGEND, renderBody: () => h(ctx.ui.Code, { content: QUOTA_COLOR_LEGEND, language: "text" }) }),
-            refreshSession: () => void runRefresh(session),
+            showQuota: () => void runQuota(session), refreshSession: () => void runRefresh(session),
             checkForUpdates: () => void runCheckForUpdates({ manual: true, session }),
           },
         });

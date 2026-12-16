@@ -435,19 +435,42 @@ describe("structured RPC events and block state helpers", () => {
       mode: "pace",
       expectedPct: 50,
       delta: 40,
-      summary: "ahead (+40% vs 50% exp)",
-      tooltip: "Gemini 5h: 90% left vs 50% expected (+40%, ahead).",
+      summary: "on track (10% used, 50% of 5h elapsed)",
+      tooltip: "Gemini 5h: 90% left with 2h 30m until reset (on track: 10% used, 50% of 5h elapsed).",
     });
     const behind = describeQuotaPace(50, entry("Weekly", 50, now + 5 * D), now);
     expect(behind.level).toBe("warn");
     expect(behind.mode).toBe("pace");
-    expect(behind.summary).toBe("behind (-21% vs 71% exp)");
-    expect(behind.tooltip).toBe("Weekly: 50% left vs 71% expected (-21%, behind).");
+    expect(behind.summary).toBe("fast pace (~2d 0h left at current pace)");
+    expect(behind.tooltip).toBe("Weekly: 50% left with 5d 0h until reset (fast pace, ~2d 0h left at current pace).");
     const critical = describeQuotaPace(40, entry("Weekly", 40, now + 6 * D), now);
     expect(critical.level).toBe("low");
     expect(critical.mode).toBe("pace");
-    expect(critical.summary).toBe("critical (-46% vs 86% exp)");
-    expect(critical.tooltip).toBe("Weekly: 40% left vs 86% expected (-46%, critical).");
+    expect(critical.summary).toBe("very fast pace (~16h 0m left at current pace)");
+    expect(critical.tooltip).toBe("Weekly: 40% left with 6d 0h until reset (very fast pace, ~16h 0m left at current pace).");
+    const early = describeQuotaPace(80, entry("Gemini 5h", 80, now + 5 * H), now);
+    expect(early.level).toBe("warn");
+    expect(early.mode).toBe("pace");
+    expect(early.expectedPct).toBe(100);
+    expect(early.delta).toBe(-20);
+    expect(early.summary).toBe("fast pace (20% used early in 5h window)");
+    expect(early.tooltip).toBe("Gemini 5h: 80% left with 5h 0m until reset (fast pace, 20% used early in 5h window).");
+    expect(describeQuotaPace(100, entry("Gemini 5h", 100, now + 2.5 * H), now)).toEqual({
+      level: "ok",
+      mode: "pace",
+      expectedPct: 50,
+      delta: 50,
+      summary: "unused",
+      tooltip: "Gemini 5h: 100% left (unused).",
+    });
+    expect(describeQuotaPace(0, entry("Gemini 5h", 0, now + 2.5 * H), now)).toEqual({
+      level: "low",
+      mode: "pace",
+      expectedPct: 50,
+      delta: -50,
+      summary: "exhausted",
+      tooltip: "Gemini 5h: 0% left (exhausted, resets in 2h 30m).",
+    });
     expect(describeQuotaPace(80, entry("Gemini 5h", 80, now - 1000), now)).toEqual({
       level: "ok",
       mode: "pace",
@@ -459,20 +482,32 @@ describe("structured RPC events and block state helpers", () => {
     expect(describeQuotaPace(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
       level: "warn",
       mode: "static",
-      summary: "low (<=35%)",
-      tooltip: "Gemini 2.5 Pro: 25% left (static threshold: low (<=35%)).",
+      summary: "running low",
+      tooltip: "Gemini 2.5 Pro: 25% left (running low).",
     });
     expect(describeQuotaPace(15, entry("Gemini 2.5 Pro", 15), now)).toEqual({
       level: "low",
       mode: "static",
-      summary: "critical (<=15%)",
-      tooltip: "Gemini 2.5 Pro: 15% left (static threshold: critical (<=15%)).",
+      summary: "critically low",
+      tooltip: "Gemini 2.5 Pro: 15% left (critically low).",
     });
     expect(describeQuotaPace(50, undefined, now)).toEqual({
       level: "ok",
       mode: "static",
-      summary: "ok",
-      tooltip: "Quota: 50% left (static threshold: ok).",
+      summary: "healthy",
+      tooltip: "Quota: 50% left (healthy).",
+    });
+    expect(describeQuotaPace(100, entry("Gemini 2.5 Pro", 100), now)).toEqual({
+      level: "ok",
+      mode: "static",
+      summary: "unused",
+      tooltip: "Gemini 2.5 Pro: 100% left (unused).",
+    });
+    expect(describeQuotaPace(0, entry("Gemini 2.5 Pro", 0), now)).toEqual({
+      level: "low",
+      mode: "static",
+      summary: "exhausted",
+      tooltip: "Gemini 2.5 Pro: 0% left (exhausted).",
     });
   });
 
@@ -494,10 +529,12 @@ describe("structured RPC events and block state helpers", () => {
     );
     const [tablePart, legendPart] = message.split("\n\n");
     expect(tablePart.split("\n")).toEqual([
-      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  ahead (+40% vs 50% exp)",
-      "Claude     ███░░░░░░░   30%  ·  low (<=35%)",
+      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  on track (10% used, 50% of 5h elapsed)",
+      "Claude     ███░░░░░░░   30%  ·  running low",
     ]);
     expect(legendPart).toBe(QUOTA_COLOR_LEGEND);
+    expect(QUOTA_COLOR_LEGEND).toBe("Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.");
+    expect(QUOTA_COLOR_LEGEND).not.toContain("\n");
   });
 
   test("nextBlockAlertState keeps an active latch across session_reset and clears it on quota pushes", () => {
