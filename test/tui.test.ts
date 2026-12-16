@@ -41,6 +41,17 @@ function findAll(node: any, type: string): any[] {
   return [...(node.type === type ? [node] : []), ...(Array.isArray(children) ? children : [children]).flatMap((child: any) => findAll(child, type))];
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function globalCommand(h: ReturnType<typeof createHarness>, id: string) {
+  return h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === id);
+}
+
 function createHarness(router: any = { type: "home" }) {
   const slots: any[] = [], layers: any[] = [], toasts: any[] = [], dialogShows: Array<() => any> = [], dialogSets: any[] = [];
   const handlers = new Map<string, Array<(event: any) => void>>();
@@ -63,7 +74,10 @@ function createHarness(router: any = { type: "home" }) {
     },
     ui: {
       slot: (claim: any) => { slots.push(claim); return () => {}; },
-      dialog: { show: (render: () => any) => { dialogShows.push(render); }, set: (opts: any) => { dialogSets.push(opts); }, clear: () => {} },
+      dialog: {
+        show: (render: () => any) => { dialogShows.push(render); }, set: (opts: any) => { dialogSets.push(opts); }, clear: () => {},
+        select: async (_opts: any) => undefined, prompt: async (_opts: any) => undefined, confirm: async (_opts: any) => false,
+      },
       toast: { show: (opts: any) => { toasts.push(opts); } }, model: { current: () => undefined }, router: { current: () => router },
     },
     keymap: { layer: (factory: () => any) => { layers.push(factory()); } },
@@ -143,5 +157,268 @@ describe("src/tui.tsx", () => {
     await Promise.resolve(); await Promise.resolve();
     expect(coreState.calls).toHaveLength(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
+  });
+
+  test("quota bridge port 0 and empty submit null with Auto toast", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const patches: any[] = [];
+      h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+      const selections: Array<string | undefined> = ["quotaBridge.port", "quotaBridge.port", undefined];
+      h.context.ui.dialog.select = async (_opts: any) => selections.shift();
+      const rawInputs = ["0", ""];
+      h.context.ui.dialog.prompt = async (_opts: any) => rawInputs.shift();
+      await globalCommand(h, "agy-client.settings").run();
+      expect(patches).toEqual([{ quotaBridge: { port: null } }, { quotaBridge: { port: null } }]);
+      const messages = h.toasts.map((t: any) => t.message);
+      expect(messages.filter((message: string) => message === "Quota bridge port set to Auto.")).toHaveLength(2);
+      expect(messages).not.toContain("Quota bridge port set to null.");
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("settings dialog keeps env-locked rows visible and shows read-only token toast without prompt", async () => {
+    const h = createHarness();
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      quotaBridgePort: { port: 47922, source: "env", readOnly: true },
+      quotaBridgeToken: { configured: true, source: "env", readOnly: true, masked: "1234" },
+    });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      let seenOptions: any[] = [];
+      const picks: Array<string | undefined> = ["quotaBridge.token", undefined];
+      h.context.ui.dialog.select = async (opts: any) => { if (seenOptions.length === 0) seenOptions = opts.options; return picks.shift(); };
+      let promptCalls = 0;
+      h.context.ui.dialog.prompt = async () => { promptCalls += 1; return undefined; };
+      await globalCommand(h, "agy-client.settings").run();
+      const option = (value: string) => seenOptions.find((entry) => entry.value === value);
+      expect(option("quotaBridge.port")).toBeDefined();
+      expect(option("quotaBridge.token")).toBeDefined();
+      expect(option("quotaBridge.port")).not.toHaveProperty("disabled");
+      expect(option("quotaBridge.token")).not.toHaveProperty("disabled");
+      expect(option("tui.sidebar")).not.toHaveProperty("disabled");
+      expect(promptCalls).toBe(0);
+      expect(h.toasts).toContainEqual(expect.objectContaining({
+        title: "Quota Bridge Token",
+        message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.",
+        variant: "info",
+      }));
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("settings dialog resets currentRow after running refresh.now", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true },
+      });
+      const currents: Array<string | undefined> = [];
+      const picks: Array<string | undefined> = ["refresh.now", undefined];
+      h.context.ui.dialog.select = async (opts: any) => { currents.push(opts.current); return picks.shift(); };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(currents).toEqual([undefined, undefined]);
+      expect(h.toasts.some((t: any) => t.variant === "success" && t.sessionID === "sess-1")).toBe(true);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("MCP picker re-reads the latest settings snapshot after settings_changed", async () => {
+    const h = createHarness();
+    const available = [
+      { name: "alpha", type: "local", status: "connected", codeModeEligible: true },
+      { name: "docs", type: "local", status: "connected", codeModeEligible: true },
+    ];
+    const initialSettings = {
+      ...baseSettings,
+      effective: { ...baseSettings.effective, codeMode: { enabled: true, mcpAllow: ["alpha"], mcpDeny: [] } },
+      availableMcpServers: available,
+    };
+    const updatedSettings = {
+      effective: { ...baseSettings.effective, codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] } },
+      overrides: {},
+      availableMcpServers: available,
+    };
+    h.rpc.getSettings = async () => initialSettings;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const patches: any[] = [];
+      h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return { ...initialSettings }; };
+      const selections: Array<string | undefined> = ["codeMode.mcpAllow", "docs", undefined, undefined];
+      let firedSettingsChanged = false;
+      h.context.ui.dialog.select = async (opts: any) => {
+        const value = selections.shift();
+        if (opts.title === "Code Mode: Allowed MCP servers" && !firedSettingsChanged) {
+          firedSettingsChanged = true;
+          for (const handler of h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged) ?? []) {
+            handler({ type: AGY_RPC_EVENT_TYPES.settingsChanged, data: updatedSettings });
+          }
+        }
+        return value;
+      };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(patches).toEqual([{ codeMode: { mcpAllow: [] } }]);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("superseded runQuota responses do not open dialogs or error toasts", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const pending: Array<ReturnType<typeof deferred<any>>> = [];
+      h.rpc.quota = () => { const d = deferred<any>(); pending.push(d); return d.promise; };
+      const command = globalCommand(h, "agy-client.quota");
+      const runs = [command.run(), command.run(), command.run()];
+      expect(pending).toHaveLength(3);
+      pending[2]!.resolve({ text: "latest", entries: [] });
+      await runs[2];
+      expect(h.dialogShows).toHaveLength(1);
+      pending[0]!.resolve({ text: "stale success", entries: [] });
+      await runs[0];
+      pending[1]!.reject(new Error("stale failure"));
+      await runs[1];
+      expect(h.dialogShows).toHaveLength(1);
+      expect(h.toasts).toHaveLength(0);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("setup clears stale memory block and alert when status reports kind none", async () => {
+    const h = createHarness();
+    const sharedMemory: any = { entries: [], block: { kind: "tos_disabled", message: "stale" }, alert: "stale" };
+    h.context.storage.memory = () => [sharedMemory, (mutate: (d: any) => void) => { mutate(sharedMemory); }];
+    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(sharedMemory.block).toEqual({ kind: "none" });
+      expect(sharedMemory.alert).toBeUndefined();
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("setup failure on second slot cleanup runs first slot cleanup and style destroy", async () => {
+    coreState.calls = []; coreState.styles = [];
+    const h = createHarness();
+    const slotCleanups: number[] = [];
+    let slotCount = 0;
+    h.context.ui.slot = () => {
+      slotCount += 1;
+      if (slotCount === 1) return () => slotCleanups.push(1);
+      throw new Error("slot2 boom");
+    };
+    await expect(plugin.setup(h.context)).rejects.toThrow("slot2 boom");
+    await Promise.resolve(); await Promise.resolve();
+    expect(slotCleanups).toEqual([1]);
+    expect(coreState.calls).toHaveLength(1);
+    expect(coreState.styles[0]?.destroyCount).toBe(1);
+  });
+
+  test("style cleanup tolerates throwing destroy and idle", async () => {
+    coreState.calls = []; coreState.styles = [];
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    const style = coreState.styles[0]!;
+    let destroys = 0;
+    style.destroy = () => { destroys += 1; throw new Error("destroy boom"); };
+    h.context.renderer.idle = () => { throw new Error("idle boom"); };
+    expect(() => cleanup()).not.toThrow();
+    expect(destroys).toBe(1);
+
+    coreState.calls = []; coreState.styles = [];
+    const h2 = createHarness();
+    const cleanup2 = await plugin.setup(h2.context);
+    const style2 = coreState.styles[0]!;
+    let destroys2 = 0;
+    style2.destroy = () => { destroys2 += 1; throw new Error("destroy boom"); };
+    h2.context.renderer.idle = () => Promise.reject(new Error("idle reject"));
+    cleanup2();
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    expect(destroys2).toBe(1);
+  });
+
+  test("reconnect sync debounces, serializes in-flight runs, and skips quota refresh when offline", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    try {
+      h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+      let statusCalls = 0;
+      const status = deferred<any>();
+      h.rpc.status = () => { statusCalls += 1; return status.promise; };
+      let quotaCalls = 0;
+      h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+      const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+      globalThis.setTimeout = ((fn: any, delay?: number) => {
+        const timer = { fn: () => { timer.cleared = true; fn(); }, delay: delay ?? 0, cleared: false };
+        timers.push(timer);
+        return timer as any;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+      const reconnect = h.handlers.get("server.connected")?.[0];
+      expect(reconnect).toBeDefined();
+      reconnect!(); reconnect!(); reconnect!();
+      const active = timers.filter((timer) => !timer.cleared);
+      expect(active).toHaveLength(1);
+      expect(active[0]!.delay).toBe(2_000);
+      active[0]!.fn();
+      await Promise.resolve();
+      expect(statusCalls).toBe(1);
+      reconnect!();
+      const second = timers.filter((timer) => !timer.cleared);
+      expect(second).toHaveLength(1);
+      second[0]!.fn();
+      await Promise.resolve();
+      expect(statusCalls).toBe(1);
+      status.reject(new Error("offline"));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(quotaCalls).toBe(0);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      cleanup();
+      await Promise.resolve();
+    }
+  });
+
+  test("quota plugin check retries after transient plugin.list failure on reconnect", async () => {
+    const h = createHarness();
+    const quotaSettings = {
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } },
+    };
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+    h.rpc.getSettings = async () => quotaSettings;
+    let listCalls = 0;
+    let failList = true;
+    h.context.client.plugin.list = async () => {
+      listCalls += 1;
+      if (failList) throw new Error("transient list failure");
+      return { data: [{ id: "opencode-quota", source: { type: "package", target: "opencode-quota@1.0.0" }, state: { status: "active" } }] };
+    };
+    const cleanup = await plugin.setup(h.context);
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    try {
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      const callsAfterSetup = listCalls;
+      expect(callsAfterSetup).toBe(2);
+      failList = false;
+      h.rpc.getSettings = async () => { throw new Error("settings offline"); };
+      let debounce: (() => void) | undefined;
+      globalThis.setTimeout = ((fn: any, delay?: number) => {
+        if (delay === 2_000) debounce = () => fn();
+        return { unref: () => {} } as any;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
+      h.handlers.get("server.connected")?.[0]?.();
+      expect(debounce).toBeDefined();
+      debounce!();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(listCalls).toBe(callsAfterSetup + 1);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      cleanup();
+      await Promise.resolve();
+    }
   });
 });
