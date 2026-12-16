@@ -10262,3 +10262,205 @@ describe("quota bridge standalone scenarios", () => {
     });
   });
 });
+
+
+describe("ACP core bugfix regressions", () => {
+  test("title hook sets empty result after stripping a local-status-only report", async () => {
+    await withTempDir("agy-title-local-report-", async (root) => {
+      const storage = createReloadTestStorage();
+      storage.data.set(SETTINGS_STORAGE_KEY, {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false },
+      });
+      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+      const titleHooks: Array<(input: any) => any> = [];
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_title_local_report" } },
+        options: {},
+        storage,
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            fn({ get: () => undefined, remove: () => {}, add: () => {} });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => ({ dispose: async () => {} }) },
+        session: {
+          get: async () => ({}),
+          hook: async (name: string, fn: (input: any) => any) => {
+            if (name === "title") titleHooks.push(fn);
+            return { dispose: async () => {} };
+          },
+        },
+      };
+      const cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
+      try {
+        expect(titleHooks.length).toBe(2);
+        const input: any = {
+          sessionID: "ses_title_local_only",
+          result: undefined,
+          messages: [
+            {
+              role: "user",
+              metadata: { "agy-client": { localStatus: true } },
+              content: [{ type: "text", text: "Antigravity status: quota 75% remaining" }],
+            },
+          ],
+        };
+        for (const hook of titleHooks) await hook(input);
+        expect(input.messages).toEqual([]);
+        expect(input.result).toBe("");
+      } finally {
+        await cleanup?.();
+      }
+    });
+  });
+
+  test("credential change clears cached quota for agy-client and leaves it intact for other integrations", async () => {
+    await withTempDir("agy-credential-quota-cache-", async (root) => {
+      const prevAgyBin = process.env.AGY_BIN;
+      process.env.AGY_BIN = process.execPath;
+      clearAgyQuotaCache();
+      const queue: any[] = [];
+      let wake: (() => void) | undefined;
+      let closed = false;
+      const pushEvent = (evt: any) => {
+        queue.push(evt);
+        wake?.();
+        wake = undefined;
+      };
+      const stopEvents = () => {
+        closed = true;
+        wake?.();
+        wake = undefined;
+      };
+      const quotaQuery = { authMethod: "oauth-personal", apiKey: "cache-invalidation-key" };
+      const lastSeen = () => getLastSeenAgyQuota({ ...quotaQuery, maxAgeMs: 60_000 });
+      const storage = createReloadTestStorage();
+      storage.data.set(SETTINGS_STORAGE_KEY, {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false },
+      });
+      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+      let cleanup: (() => Promise<void>) | undefined;
+      try {
+        await fetchAgyQuotaStructured({
+          ...quotaQuery,
+          agyVersion: "1.6.0",
+          usageRunner: async () => jsonUsage("Gemini"),
+        });
+        expect(lastSeen()).toBeDefined();
+
+        const ctx: any = {
+          location: { directory: root, project: { id: "proj_credential_quota_cache" } },
+          options: {},
+          storage,
+          provider: {
+            transform: async (fn: (editor: any) => void) => {
+              fn({ get: () => undefined, remove: () => {}, add: () => {} });
+            },
+            reload: async () => {},
+          },
+          aisdk: { hook: async () => ({ dispose: async () => {} }) },
+          session: {
+            get: async () => ({}),
+            hook: async () => ({ dispose: async () => {} }),
+          },
+          event: {
+            subscribe: ({ signal }: { signal?: AbortSignal } = {}) => {
+              signal?.addEventListener("abort", stopEvents, { once: true });
+              return {
+                async *[Symbol.asyncIterator]() {
+                  while (!closed && !signal?.aborted) {
+                    if (queue.length > 0) {
+                      yield queue.shift();
+                      continue;
+                    }
+                    await new Promise<void>((resolve) => {
+                      wake = resolve;
+                    });
+                  }
+                },
+              };
+            },
+          },
+        };
+        cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
+
+        pushEvent({ type: "credential.switched", data: { integrationID: "anthropic" } });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(lastSeen()).toBeDefined();
+
+        pushEvent({ type: "credential.switched", data: { integrationID: "agy-client" } });
+        const deadline = Date.now() + 1_000;
+        while (Date.now() < deadline && lastSeen() !== undefined) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(lastSeen()).toBeUndefined();
+      } finally {
+        stopEvents();
+        if (cleanup) await cleanup();
+        clearAgyQuotaCache();
+        if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+        else process.env.AGY_BIN = prevAgyBin;
+      }
+    });
+  });
+
+  test("late permission assertion rejection after settlement does not overwrite lastPermissionDenial", async () => {
+    const directory = process.cwd();
+    let rejectAssert!: (err: unknown) => void;
+    const assertPromise = new Promise<void>((_resolve, reject) => {
+      rejectAssert = reject;
+    });
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_late_permission" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: () => assertPromise,
+          list: async () => [],
+          reply: async () => {},
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_late_permission" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      markInterruptedTurn(bridge, "ses_late_permission");
+      const s = (bridge as any).getOrCreateSession("ses_late_permission");
+      s.cwd = directory;
+      s.agent = "build";
+      const pending = (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp_late_permission",
+        options: [
+          { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+          { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+        ],
+        toolCall: {
+          toolCallId: "call_late_permission",
+          kind: "edit",
+          name: "edit",
+          title: "Edit src/app.ts",
+          rawInput: {},
+        },
+      });
+      expect((bridge as any).pendingPermissions.size).toBe(1);
+      (bridge as any).cancelPendingPermissions(s.sessionID);
+      expect(await pending).toEqual({ outcome: "cancelled" });
+      expect(s.activeTurn.lastPermissionDenial).toBeUndefined();
+
+      rejectAssert(new Error("Permission denied for edit"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(s.activeTurn.lastPermissionDenial).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+});

@@ -3,7 +3,7 @@ import { Plugin, type Integration, type Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { abortError, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, scrubSecrets } from "./binary.js";
+import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, scrubSecrets } from "./binary.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -224,6 +224,7 @@ export default Plugin.define({
     await bridge.resolveAuth().catch(() => {});
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
+      if (opts?.refreshCredentials) clearAgyQuotaCache();
       const nextFallback = await bridge.resolveProviderFallbackActivation().catch(() => false);
       const activationChanged = providerFallbackEnabled !== nextFallback;
       if (activationChanged) providerFallbackEnabled = nextFallback;
@@ -280,8 +281,9 @@ export default Plugin.define({
 
     for (const h of ["compaction", "generate"] as const) trackRegistration(await ctx.session.hook(h, (input) => { stripLocalReports(input); }));
     trackRegistration(await ctx.session.hook("title", (input) => {
+      if (!stripLocalReports(input) || input.result !== undefined) return;
       const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
-      if (stripLocalReports(input) && !hasText && input.result === undefined) input.result = "";
+      if (!hasText) input.result = "";
     }));
     trackRegistration(await ctx.session.hook("title", (input) => {
       if (input.result !== undefined) return;
