@@ -5,6 +5,7 @@ import {
   applyMcpServerMode,
   buildComposerPillView,
   buildMcpServerRows,
+  buildModelQuotaBadges,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
@@ -641,5 +642,60 @@ describe("GUI pure helpers", () => {
     stop();
     stop();
     expect(disposed).toBe(1);
+  });
+
+  test("buildModelQuotaBadges maps agy-client models through the quota-badge heuristic", () => {
+    const models = [
+      { providerId: "agy-client", modelId: "gemini-3-pro" },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5" },
+      { providerId: "opencode", modelId: "gpt-5" },
+      { providerId: "agy-client", modelId: "" },
+    ];
+
+    expect(buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "85% · 2h15m", critical: false },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "28% · 30m", critical: false },
+    ]);
+
+    expect(
+      buildModelQuotaBadges(
+        [{ providerId: "agy-client", modelId: "gemini-3-pro" }],
+        [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
+        undefined,
+        NOW_MS,
+      ),
+    ).toEqual([{ providerId: "agy-client", modelId: "gemini-3-pro", label: "10%", critical: true }]);
+
+    expect(
+      buildModelQuotaBadges(models, SAMPLE_ENTRIES, { kind: "tos_disabled", message: "Disabled." }, NOW_MS),
+    ).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "disabled", critical: true },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "disabled", critical: true },
+    ]);
+
+    expect(
+      buildModelQuotaBadges(models, SAMPLE_ENTRIES, { kind: "cooldown", untilMs: NOW_MS + 5 * 60_000 }, NOW_MS),
+    ).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "paused · 5m", critical: true },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused · 5m", critical: true },
+    ]);
+
+    // Expired cooldown falls back to quota labels.
+    expect(buildModelQuotaBadges(models.slice(0, 1), SAMPLE_ENTRIES, { kind: "cooldown", untilMs: NOW_MS - 1_000 }, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "85% · 2h15m", critical: false },
+    ]);
+
+    // Block info alone still produces badges with no quota entries.
+    expect(buildModelQuotaBadges(models.slice(0, 1), [], { kind: "tos_disabled" }, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "disabled", critical: true },
+    ]);
+
+    expect(buildModelQuotaBadges(models, [], undefined, NOW_MS)).toEqual([]);
+    expect(buildModelQuotaBadges([], SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([]);
+    expect(buildModelQuotaBadges(undefined, SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([]);
+    expect(buildModelQuotaBadges(null, null, undefined, NOW_MS)).toEqual([]);
+    for (const badge of buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)) {
+      expect("left" in badge).toBe(false);
+    }
   });
 });

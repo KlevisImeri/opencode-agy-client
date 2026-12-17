@@ -104,6 +104,57 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
   return { label: capsule.label, icon: capsule.icon, ...(capsule.tone ? { tone: capsule.tone } : {}), title: "Antigravity", rows };
 }
 
+export interface ModelCatalogEntryLike {
+  readonly providerId?: string;
+  readonly modelId?: string;
+}
+
+export interface ModelQuotaBadge {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly label: string;
+  readonly critical: boolean;
+}
+
+export function buildModelQuotaBadges(
+  models: readonly ModelCatalogEntryLike[] | undefined | null,
+  entries: readonly QuotaEntryLike[] | undefined | null,
+  blockState?: AgyBlockState | { readonly block?: AgyBlockState; readonly alert?: string } | string,
+  nowMs?: number,
+  alert?: string,
+): ModelQuotaBadge[] {
+  if (!Array.isArray(models)) return [];
+  let block: AgyBlockState | undefined;
+  let alertText: string | undefined = alert;
+  if (typeof blockState === "string") {
+    alertText = blockState;
+  } else if (blockState && typeof blockState === "object") {
+    if ("kind" in blockState) {
+      block = blockState as AgyBlockState;
+    } else {
+      block = blockState.block;
+      if (typeof blockState.alert === "string") alertText = blockState.alert;
+    }
+  }
+  const safeEntries: readonly QuotaEntryLike[] = Array.isArray(entries) ? entries : [];
+  const effectiveNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const badges: ModelQuotaBadge[] = [];
+  for (const model of models) {
+    if (!model || model.providerId !== GUI_PROVIDER_ID || typeof model.modelId !== "string" || model.modelId === "") continue;
+    const badge = formatQuotaBadge(safeEntries, model.modelId, effectiveNowMs, { block, alert: alertText });
+    if (!badge) continue;
+    const label = `${badge.pctText.trim()}${badge.resetText}`.trim();
+    if (!label) continue;
+    badges.push({
+      providerId: model.providerId,
+      modelId: model.modelId,
+      label,
+      critical: badge.isAlert === true || badge.level === "low",
+    });
+  }
+  return badges;
+}
+
 export type McpServerAccessMode = "default" | "allow" | "deny";
 
 export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessMode>[] = [

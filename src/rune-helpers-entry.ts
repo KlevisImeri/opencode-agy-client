@@ -35,6 +35,7 @@ export {
   MCP_ACCESS_SELECT_OPTIONS,
   applyMcpServerMode,
   buildMcpServerRows,
+  buildModelQuotaBadges,
   formatQuotaBridgePortDescription as describeQuotaBridgePort,
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
@@ -129,7 +130,37 @@ function formatBriefLocalDateTime(resetMs: number, nowMs: number, resetOffsetSec
   return target.year !== now.year ? datePart + " " + target.year + " " + time : datePart + " " + time;
 }
 
-export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number }) {
+function callFormatDate(formatDate: ((ms: number, style: string) => string | undefined) | undefined, ms: number, style: string): string | undefined {
+  if (typeof formatDate !== "function") return undefined;
+  try {
+    const value = formatDate(ms, style);
+    return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function callFormatPercent(formatPercent: ((pct: number) => string | undefined) | undefined, pct: number): string | undefined {
+  if (typeof formatPercent !== "function") return undefined;
+  try {
+    const value = formatPercent(pct);
+    return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatResetBriefWithFormatter(resetMs: number, nowMs: number, resetOffsetSeconds: number, nowOffsetSeconds: number, formatDate: ((ms: number, style: string) => string | undefined) | undefined): string | undefined {
+  if (!Number.isFinite(resetMs) || typeof formatDate !== "function") return undefined;
+  const target = toLocalParts(resetMs, resetOffsetSeconds);
+  const now = toLocalParts(nowMs, nowOffsetSeconds);
+  const targetDayIndex = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000);
+  const nowDayIndex = Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
+  const style = targetDayIndex === nowDayIndex ? "time" : target.year !== now.year ? "monthDayYearTime" : "monthDayTime";
+  return callFormatDate(formatDate, resetMs, style);
+}
+
+export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number; readonly formatDate?: (ms: number, style: string) => string | undefined; readonly formatPercent?: (pct: number) => string | undefined }) {
   const view = buildGuiComposerPillView({
     ...input,
     actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
@@ -148,14 +179,21 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const resetTimeIso = entry && percent !== undefined && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
       const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetTimeIso, nowMs) : undefined;
       const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN;
-      const resetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs)
+      const manualResetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs)
         ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs))
         : undefined;
-      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      const resetBrief = (resetTimeIso !== undefined && Number.isFinite(resetMs)
+        ? formatResetBriefWithFormatter(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs), input.formatDate)
+        : undefined) ?? manualResetBrief;
+      const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
+      const detail = percentText !== undefined && typeof row.detail === "string" ? row.detail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : row.detail;
+      return { ...row, detail, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }
     if (row.id === "quota") {
       const { detail: _detail, tone: _tone, ...rest } = row;
-      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
+      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
+        ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)))
+        : "";
       const feedback = input.loading
         ? { detail: "refreshing…" }
         : input.quotaRefreshed

@@ -51,6 +51,7 @@ __export(exports_rune_helpers_entry, {
   applyMcpServerMode: () => applyMcpServerMode,
   buildComposerPillView: () => buildComposerPillView2,
   buildMcpServerRows: () => buildMcpServerRows,
+  buildModelQuotaBadges: () => buildModelQuotaBadges,
   countSettingsOverrides: () => countSettingsOverrides,
   createQuotaSequenceGuard: () => createQuotaSequenceGuard,
   describeQuotaBridgePort: () => formatQuotaBridgePortDescription,
@@ -851,6 +852,43 @@ function buildComposerPillView(input) {
   ];
   return { label: capsule.label, icon: capsule.icon, ...capsule.tone ? { tone: capsule.tone } : {}, title: "Antigravity", rows };
 }
+function buildModelQuotaBadges(models, entries, blockState, nowMs, alert) {
+  if (!Array.isArray(models))
+    return [];
+  let block;
+  let alertText = alert;
+  if (typeof blockState === "string") {
+    alertText = blockState;
+  } else if (blockState && typeof blockState === "object") {
+    if ("kind" in blockState) {
+      block = blockState;
+    } else {
+      block = blockState.block;
+      if (typeof blockState.alert === "string")
+        alertText = blockState.alert;
+    }
+  }
+  const safeEntries = Array.isArray(entries) ? entries : [];
+  const effectiveNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const badges = [];
+  for (const model of models) {
+    if (!model || model.providerId !== GUI_PROVIDER_ID || typeof model.modelId !== "string" || model.modelId === "")
+      continue;
+    const badge = formatQuotaBadge(safeEntries, model.modelId, effectiveNowMs, { block, alert: alertText });
+    if (!badge)
+      continue;
+    const label = `${badge.pctText.trim()}${badge.resetText}`.trim();
+    if (!label)
+      continue;
+    badges.push({
+      providerId: model.providerId,
+      modelId: model.modelId,
+      label,
+      critical: badge.isAlert === true || badge.level === "low"
+    });
+  }
+  return badges;
+}
 var MCP_ACCESS_SELECT_OPTIONS = [
   { value: "default", label: "Default" },
   { value: "allow", label: "Allow" },
@@ -996,6 +1034,36 @@ function formatBriefLocalDateTime(resetMs, nowMs, resetOffsetSeconds, nowOffsetS
   const datePart = pad2(target.day) + " " + SHORT_MONTHS[target.month];
   return target.year !== now.year ? datePart + " " + target.year + " " + time : datePart + " " + time;
 }
+function callFormatDate(formatDate, ms, style) {
+  if (typeof formatDate !== "function")
+    return;
+  try {
+    const value = formatDate(ms, style);
+    return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  } catch {
+    return;
+  }
+}
+function callFormatPercent(formatPercent, pct) {
+  if (typeof formatPercent !== "function")
+    return;
+  try {
+    const value = formatPercent(pct);
+    return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  } catch {
+    return;
+  }
+}
+function formatResetBriefWithFormatter(resetMs, nowMs, resetOffsetSeconds, nowOffsetSeconds, formatDate) {
+  if (!Number.isFinite(resetMs) || typeof formatDate !== "function")
+    return;
+  const target = toLocalParts(resetMs, resetOffsetSeconds);
+  const now = toLocalParts(nowMs, nowOffsetSeconds);
+  const targetDayIndex = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000);
+  const nowDayIndex = Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
+  const style = targetDayIndex === nowDayIndex ? "time" : target.year !== now.year ? "monthDayYearTime" : "monthDayTime";
+  return callFormatDate(formatDate, resetMs, style);
+}
 function buildComposerPillView2(input) {
   const view = buildComposerPillView({
     ...input,
@@ -1017,12 +1085,15 @@ function buildComposerPillView2(input) {
       const resetTimeIso = entry && percent !== undefined && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
       const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetTimeIso, nowMs) : undefined;
       const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN;
-      const resetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs) ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs)) : undefined;
-      return { ...row, ...percent !== undefined ? { percent } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {}, ...paceText && pace ? { paceText, paceLevel: pace.level } : {}, ...remaining ? { remaining } : {}, ...resetBrief ? { resetBrief } : {} };
+      const manualResetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs) ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs)) : undefined;
+      const resetBrief = (resetTimeIso !== undefined && Number.isFinite(resetMs) ? formatResetBriefWithFormatter(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs), input.formatDate) : undefined) ?? manualResetBrief;
+      const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
+      const detail = percentText !== undefined && typeof row.detail === "string" ? row.detail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : row.detail;
+      return { ...row, detail, ...percent !== undefined ? { percent } : {}, ...percentText !== undefined ? { percentText } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {}, ...paceText && pace ? { paceText, paceLevel: pace.level } : {}, ...remaining ? { remaining } : {}, ...resetBrief ? { resetBrief } : {} };
     }
     if (row.id === "quota") {
       const { detail: _detail, tone: _tone, ...rest } = row;
-      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
+      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
       const feedback = input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" } : {};
       return {
         ...rest,

@@ -66,6 +66,12 @@ function readTomlString(text, key) {
   return match === null ? null : match[1];
 }
 
+function readTomlArray(text, key) {
+  const match = new RegExp(`^${key}[ \\t]*=[ \\t]*\\[([^\\]]*)\\]`, "m").exec(text);
+  if (match === null) return null;
+  return [...match[1].matchAll(/"([^"]*)"/g)].map((entry) => entry[1]);
+}
+
 // Rune plugins load as Psychoscript CommonJS; static ESM statements are rejected there.
 const ESM_STATEMENT_RE = /^\s*(?:import|export)\b/;
 
@@ -279,6 +285,30 @@ if (!existsSync(runeManifestPath)) {
     pass('Rune manifest entry is "init.js"');
   } else {
     fail(`Rune manifest entry is "init.js" (got ${JSON.stringify(manifestEntry)})`);
+  }
+
+  const manifestSchemaLine = manifest.split(/\r?\n/, 1)[0] ?? "";
+  if (manifestSchemaLine.startsWith("#:schema") && manifestSchemaLine.includes("gui-experimental/plugin.schema.json")) {
+    pass('Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json');
+  } else {
+    fail(`Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json (got ${JSON.stringify(manifestSchemaLine)})`);
+  }
+
+  const manifestCapabilities = readTomlArray(manifest, "capabilities");
+  if (manifestCapabilities !== null && manifestCapabilities.includes("server-write")) {
+    pass('Rune manifest capabilities includes "server-write"');
+  } else {
+    fail(`Rune manifest capabilities includes "server-write" (got ${JSON.stringify(manifestCapabilities)})`);
+  }
+
+  if (manifestCapabilities !== null) {
+    const contractMatch = typeof manifestContract === "string" ? /^(\d+)\.(\d+)$/.exec(manifestContract) : null;
+    const contractAtLeast120 = contractMatch !== null && (Number(contractMatch[1]) > 1 || (Number(contractMatch[1]) === 1 && Number(contractMatch[2]) >= 20));
+    if (contractAtLeast120) {
+      pass(`Rune manifest contract >= 1.20 when capabilities present (${manifestContract})`);
+    } else {
+      fail(`Rune manifest contract >= 1.20 when capabilities present (got ${JSON.stringify(manifestContract)})`);
+    }
   }
 
   const runeSources = walkSrc(runeDir).filter((file) => file.endsWith(".js"));

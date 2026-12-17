@@ -780,6 +780,74 @@ describe("Rune helper units", () => {
     expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 25 * hour }, NOW)).toBe(true);
     expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 60000 }, NOW, 30000)).toBe(true);
   });
+
+  test("buildModelQuotaBadges is exported on the Rune helper bundle and filters by provider", () => {
+    expect(typeof helpers.buildModelQuotaBadges).toBe("function");
+    expect(
+      helpers.buildModelQuotaBadges(
+        [
+          { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" },
+          { providerId: "opencode", modelId: "gpt-5" },
+        ],
+        [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        { kind: "none" },
+        NOW,
+      ),
+    ).toEqual([{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }]);
+    expect(helpers.buildModelQuotaBadges([{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" }], [], { kind: "none" }, NOW)).toEqual([]);
+  });
+
+  test("buildComposerPillView uses formatDate and formatPercent when provided and falls back otherwise", () => {
+    const day = 24 * 60 * 60 * 1000;
+    const resetMs = NOW + 2 * day;
+    const entries = [{ name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 82, resetTimeIso: new Date(resetMs).toISOString() }];
+    const base = {
+      providerID: PROVIDER_ID,
+      modelID: "gemini-2.5-pro",
+      entries,
+      nowMs: NOW,
+      utcOffset: () => 0,
+      quotaUpdatedAt: NOW,
+      idleIcon: "antigravity",
+      actions: { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
+    };
+
+    const dateCalls: Array<[number, string]> = [];
+    const formatted = helpers.buildComposerPillView({
+      ...base,
+      formatDate: (ms: number, style: string) => {
+        dateCalls.push([ms, style]);
+        return `DATE:${style}:${ms}`;
+      },
+      formatPercent: (pct: number) => `pct-${pct}`,
+    });
+    const formattedBucket = formatted.rows.find((row: any) => row.id === "bucket-0");
+    expect(formattedBucket.percentText).toBe("pct-82");
+    expect(formattedBucket.detail).toBe("pct-82 · 2d0h");
+    expect(formattedBucket.resetBrief).toBe(`DATE:monthDayTime:${resetMs}`);
+    expect(formatted.rows.find((row: any) => row.id === "quota").detail).toBe(`Updated DATE:time:${NOW}`);
+    expect(dateCalls).toContainEqual([NOW, "time"]);
+    expect(dateCalls).toContainEqual([resetMs, "monthDayTime"]);
+
+    const fallback = helpers.buildComposerPillView(base);
+    const fallbackBucket = fallback.rows.find((row: any) => row.id === "bucket-0");
+    expect("percentText" in fallbackBucket).toBe(false);
+    expect(fallbackBucket.detail).toBe("82% · 2d0h");
+    expect(fallbackBucket.resetBrief).toBe("16 Nov 22:13");
+    expect(fallback.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
+
+    const throwing = helpers.buildComposerPillView({
+      ...base,
+      formatDate: () => {
+        throw new Error("no i18n");
+      },
+      formatPercent: () => {
+        throw new Error("no i18n");
+      },
+    });
+    expect(throwing.rows.find((row: any) => row.id === "bucket-0").resetBrief).toBe("16 Nov 22:13");
+    expect(throwing.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
+  });
 });
 
 function makeNode(type: string, props: Record<string, any>, children: any[] = []) {
@@ -815,6 +883,11 @@ function createRuneHarness(
     copyThrows?: boolean;
     updateResult?: boolean;
     serverKey?: string;
+    hostServices?: boolean;
+    models?: any[];
+    isLive?: boolean;
+    i18nDate?: (ms: number, style: string) => string;
+    i18nNumber?: (value: number, format?: any) => string;
   } = {},
 ) {
   const confirmResult = options.confirmResult !== false;
@@ -848,6 +921,18 @@ function createRuneHarness(
   let disposingHandler: (() => void) | undefined;
   let connectedHandler: ((connected: boolean) => void) | undefined;
   let sessionChangedHandler: ((updated: any) => void) | undefined;
+  const modelBadgesCalls: any[][] = [];
+  const notifications: any[] = [];
+  const i18nDateCalls: { ms: number; style: string }[] = [];
+  const i18nNumberCalls: { value: number; format: any }[] = [];
+  const waitResolvers: Array<() => void> = [];
+  let serverLive = options.isLive !== false;
+  let modelList: any[] = options.models ?? [
+    { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro", free: false, paid: false },
+    { providerId: "opencode", modelId: "gpt-5", name: "GPT-5", free: false, paid: false },
+  ];
+  let modelsChangedHandler: (() => void) | undefined;
+  let visibilityHandler: ((visible: boolean) => void) | undefined;
 
   function createSignal() {
     const signal = {
@@ -901,7 +986,9 @@ function createRuneHarness(
     },
     wait(seconds: number) {
       taskWaits.push(seconds);
-      return new Promise(() => {});
+      return new Promise<void>((resolve) => {
+        waitResolvers.push(resolve);
+      });
     },
     delay(seconds: number, callback: () => void) {
       const handle = {
@@ -955,6 +1042,9 @@ function createRuneHarness(
       },
     },
     Server: {
+      IsLive() {
+        return serverLive;
+      },
       async RpcAsync(rpcId: string, method: string, input: any, opts: any) {
         rpcCalls.push({ rpcId, method, input, options: opts });
         const handler = rpcHandlers.get(method);
@@ -1107,6 +1197,62 @@ function createRuneHarness(
     };
   }
 
+  if (options.hostServices === true) {
+    services.Models = {
+      List() {
+        return modelList;
+      },
+      SetBadges(badges: any[]) {
+        modelBadgesCalls.push(badges.map((badge) => ({ ...badge })));
+      },
+      Changed: {
+        Connect(handler: () => void) {
+          modelsChangedHandler = handler;
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (modelsChangedHandler === handler) modelsChangedHandler = undefined;
+            disconnected.push("models-changed");
+          };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
+        },
+      },
+    };
+    services.App = {
+      VisibilityChanged: {
+        Connect(handler: (visible: boolean) => void) {
+          visibilityHandler = handler;
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (visibilityHandler === handler) visibilityHandler = undefined;
+            disconnected.push("app-visibility");
+          };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
+        },
+      },
+    };
+    services.Notifications = {
+      Notify(spec: any) {
+        notifications.push(spec);
+      },
+    };
+    services.I18n = {
+      Date(ms: number, style: string) {
+        i18nDateCalls.push({ ms, style });
+        return options.i18nDate ? options.i18nDate(ms, style) : `DATE[${style}]${ms}`;
+      },
+      Number(value: number, format?: any) {
+        i18nNumberCalls.push({ value, format });
+        return options.i18nNumber ? options.i18nNumber(value, format) : format?.style === "percent" ? `${Math.round(value * 100)}%` : String(value);
+      },
+    };
+  }
+
   const ui: Record<string, any> = {
     switch: (props: any) => makeNode("switch", props),
     button: (props: any) => makeNode("button", props),
@@ -1200,6 +1346,10 @@ function createRuneHarness(
     taskHandles,
     taskWaits,
     sessions,
+    modelBadgesCalls,
+    notifications,
+    i18nDateCalls,
+    i18nNumberCalls,
     emit(name: string, data: any, serverId?: string) {
       const handler = eventHandlers.get(name);
       if (handler) handler(serverId === undefined ? { data } : { data, serverId });
@@ -1220,6 +1370,23 @@ function createRuneHarness(
     },
     setConnected(value: boolean) {
       if (connectedHandler) connectedHandler(value);
+    },
+    setServerLive(value: boolean) {
+      serverLive = value;
+    },
+    setModels(next: any[]) {
+      modelList = next;
+    },
+    emitModelsChanged() {
+      if (modelsChangedHandler) modelsChangedHandler();
+    },
+    emitVisibility(visible: boolean) {
+      if (visibilityHandler) visibilityHandler(visible);
+    },
+    async advancePoll() {
+      const resolve = waitResolvers.shift();
+      if (resolve) resolve();
+      await flushMicrotasks();
     },
     dispose(includeHostCleanup = true) {
       if (disposingHandler) disposingHandler();
@@ -3483,5 +3650,268 @@ describe("Rune host runtime", () => {
   test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
     expect("describeQuotaPace" in helpers).toBe(false);
     expect(helpers.describeQuotaPace).toBeUndefined();
+  });
+
+  test("Models.SetBadges publishes once per signature and clears on reset, server switch, and quotaPill disable", async () => {
+    let quotaEntries: any[] = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }];
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: quotaEntries, text: "" }));
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    expect(harness.modelBadgesCalls).toEqual([
+      [{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }],
+    ]);
+
+    harness.emitModelsChanged();
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+      updatedAt: NOW + 1000,
+    });
+    expect(harness.modelBadgesCalls).toHaveLength(1);
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 40 }],
+      updatedAt: NOW + 2000,
+    });
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "40%", critical: false },
+    ]);
+    expect(harness.modelBadgesCalls).toHaveLength(2);
+    quotaEntries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 40 }];
+
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([]);
+    expect(harness.modelBadgesCalls).toHaveLength(3);
+    await flushMicrotasks();
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "40%", critical: false },
+    ]);
+
+    quotaEntries = [];
+    const callsBeforeSwitch = harness.modelBadgesCalls.length;
+    harness.switchServer("server-b");
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([]);
+    expect(harness.modelBadgesCalls).toHaveLength(callsBeforeSwitch + 1);
+    await flushMicrotasks();
+    expect(harness.modelBadgesCalls).toHaveLength(callsBeforeSwitch + 1);
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 55 }],
+      updatedAt: NOW + 3000,
+    });
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "55%", critical: false },
+    ]);
+
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([]);
+    expect(harness.composerPills[0].show({ sessionId: "s2" })).toBeNull();
+
+    harness.dispose();
+    expect(harness.disconnected).toContain("models-changed");
+    expect(harness.disconnected).toContain("app-visibility");
+  });
+
+  test("App.VisibilityChanged pauses poll ticks while hidden and refreshes once on show, gated by Server.IsLive", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    const baseline = quotaCalls();
+    expect(baseline).toBe(1);
+
+    harness.emitVisibility(false);
+    await harness.advancePoll();
+    expect(quotaCalls()).toBe(baseline);
+
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(baseline + 1);
+
+    await harness.advancePoll();
+    expect(quotaCalls()).toBe(baseline + 2);
+
+    harness.setServerLive(false);
+    await harness.advancePoll();
+    expect(quotaCalls()).toBe(baseline + 2);
+
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(baseline + 2);
+
+    findByKey(harness.composerPills[0].renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(baseline + 3);
+
+    harness.setServerLive(true);
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(baseline + 4);
+
+    harness.dispose();
+    expect(harness.disconnected).toContain("app-visibility");
+  });
+
+  test("Notifications.Notify fires on block transitions and auto-update availability with dedupe ids", async () => {
+    const harness = createRuneHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        {
+          id: "opencode-agy-client",
+          source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true },
+        },
+      ],
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(harness.notifications).toEqual([]);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.notifications).toEqual([
+      {
+        id: "agy-client.block.server-a.cooldown",
+        title: "Antigravity paused",
+        body: "Antigravity quota is paused for a cooldown.",
+        sessionId: "s2",
+        server: "server-a",
+      },
+    ]);
+    expect("variant" in harness.notifications[0]).toBe(false);
+    expect("sound" in harness.notifications[0]).toBe(false);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 30000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(harness.notifications).toHaveLength(1);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    await flushMicrotasks();
+    expect(harness.notifications.at(-1)).toEqual({
+      id: "agy-client.block.server-a.none",
+      title: "Antigravity resumed",
+      body: "Antigravity quota requests are running again.",
+      sessionId: "s2",
+      server: "server-a",
+    });
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "tos_disabled",
+      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+    });
+    expect(harness.notifications.at(-1)).toEqual({
+      id: "agy-client.block.server-a.tos_disabled",
+      title: "Antigravity paused",
+      body: "Antigravity access is disabled on this account for a Terms of Service violation.",
+      sessionId: "s2",
+      server: "server-a",
+      variant: "error",
+    });
+    expect("sound" in harness.notifications.at(-1)).toBe(false);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    await flushMicrotasks();
+    const autoCheck = (harness.taskHandles as any[]).find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
+    expect(autoCheck).toBeDefined();
+    autoCheck.run();
+    await flushMicrotasks();
+    expect(harness.notifications.at(-1)).toEqual({
+      id: "agy-client.update.9.9.9",
+      title: "Antigravity Update Available",
+      body: "An update is available for opencode-agy-client (current: 9.9.9).",
+      sessionId: "s2",
+      server: "server-a",
+    });
+    expect("sound" in harness.notifications.at(-1)).toBe(false);
+  });
+
+  test("commands carry CommandSpec.section and dialogs use layer standard", async () => {
+    const harness = await bootWithSettings();
+    expect(harness.commands.map((command) => [command.id, command.section])).toEqual([
+      ["status", "session"],
+      ["status.verbose", "session"],
+      ["quota", "model"],
+      ["refresh", "session"],
+      ["update.check", "general"],
+      ["update.auto", "general"],
+    ]);
+    expect(harness.dialogs.map((dialog) => [dialog.id, dialog.layer])).toEqual([
+      ["status", "standard"],
+      ["status.verbose", "standard"],
+      ["quota", "standard"],
+    ]);
+  });
+
+  test("Rune pill uses I18n Date and Number formatters when present and manual formatting otherwise", async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const resetMs = NOW + 2 * day;
+    const entries = [{ name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 82, resetTimeIso: new Date(resetMs).toISOString() }];
+
+    const harness = createRuneHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      i18nDate: (ms: number, style: string) => `DATE:${style}:${ms}`,
+      i18nNumber: (value: number, format?: any) => (format?.style === "percent" ? `PCT:${value}` : String(value)),
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pillView = harness.composerPills[0].show({ sessionId: "s2" });
+    const bucket = pillView.rows.find((row: any) => row.id === "bucket-0");
+    expect(bucket.percentText).toBe("PCT:0.82");
+    expect(bucket.detail).toBe("PCT:0.82 · 2d0h");
+    expect(bucket.resetBrief).toBe(`DATE:monthDayTime:${resetMs}`);
+    expect(pillView.rows.find((row: any) => row.id === "quota").detail).toBe(`Updated DATE:time:${NOW}`);
+    expect(harness.i18nDateCalls).toContainEqual({ ms: NOW, style: "time" });
+    expect(harness.i18nDateCalls).toContainEqual({ ms: resetMs, style: "monthDayTime" });
+    expect(harness.i18nNumberCalls).toContainEqual({ value: 0.82, format: { style: "percent", maxFraction: 0 } });
+
+    const menu = harness.composerPills[0].renderMenu(harness.view, { sessionId: "s2" });
+    const topTexts = collectNodes(findByKey(menu, "agy-pill-row-top-bucket-0")).filter((node) => node.type === "text");
+    expect(topTexts.map((node) => node.props.text)).toEqual(["Gemini Weekly", "PCT:0.82"]);
+
+    const fallbackHarness = createRuneHarness();
+    fallbackHarness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    fallbackHarness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
+    fallbackHarness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    fallbackHarness.sessions.byId.set("s2", fallbackHarness.sessions.routed);
+    fallbackHarness.boot();
+    await flushMicrotasks();
+
+    const fallbackView = fallbackHarness.composerPills[0].show({ sessionId: "s2" });
+    const fallbackBucket = fallbackView.rows.find((row: any) => row.id === "bucket-0");
+    expect("percentText" in fallbackBucket).toBe(false);
+    expect(fallbackBucket.detail).toBe("82% · 2d0h");
+    expect(fallbackBucket.resetBrief).toBe("16 Nov 22:13");
+    expect(fallbackView.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
   });
 });
