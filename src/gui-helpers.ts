@@ -1,14 +1,10 @@
 /**
- * Pure helpers behind the `./gui-experimental` OpenCode v2 GUI plugin entry.
+ * Pure GUI helpers shared with the Rune Desktop plugin (`src/rune/`).
  */
 
-import type { OpenCodeClient, RpcCallOptions } from "@opencode/client/promise";
-import type { ComposerPillRow, ComposerPillTone, ComposerPillView, IconName, SettingEntry, UiSelectOption } from "@opencode/plugin/gui";
+import type { ComposerPillRow, ComposerPillTone, ComposerPillView, IconName, UiSelectOption } from "@opencode/plugin/gui";
 import { type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
-  AGY_COMMAND_DESCRIPTORS,
-  AGY_SETTINGS_CONTROL_ROWS,
-  AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   buildMcpServerRowEntries,
   formatBadgeReset,
@@ -16,32 +12,15 @@ import {
   formatQuotaBadge,
   formatSidebarAlert,
   normalizeQuotaEntries,
-  parseQuotaResponse,
-  parseStatusResponse,
-  quotaIndicatorToSelectValue,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
-  selectValueToQuotaIndicator,
   type AgyBlockState,
-  type QuotaBadgeLevel,
   type QuotaBadgeView,
   type QuotaEntryLike,
-  type RpcEventStreamSource,
-  type ServerConnectedSource,
 } from "./tui-helpers.js";
 
-export { AGY_COMMAND_DESCRIPTORS, AGY_SETTINGS_CONTROL_ROWS, AUTO_UPDATE_COMMAND_TITLES, parseQuotaResponse, parseStatusResponse, quotaIndicatorToSelectValue, selectValueToQuotaIndicator };
-export type { AgySettingsControlSpec } from "./tui-helpers.js";
-
 export const GUI_PROVIDER_ID = "agy-client";
-type GuiServerDataLike = RpcEventStreamSource & ServerConnectedSource;
-interface GuiServerRefLike { readonly id?: string; readonly connected?: boolean; readonly client?: OpenCodeClient; readonly data?: GuiServerDataLike }
-interface GuiServersRegistryLike { get(id: string): GuiServerRefLike | undefined; list?(): readonly string[] }
-interface GuiSessionLike { readonly id?: string; readonly directory?: string; readonly location?: { readonly directory?: string }; readonly server?: GuiServerRefLike }
-
-export interface GuiServerConnection { readonly serverId: string; readonly connected: true; readonly client: OpenCodeClient; readonly data?: GuiServerDataLike }
-export interface GuiQuotaSnapshot { readonly serverId: string; readonly entries: readonly QuotaEntryLike[]; readonly updatedAt: number }
 
 export interface GuiComposerPillInput {
   readonly providerID?: string;
@@ -63,68 +42,6 @@ export interface GuiComposerPillInput {
   };
 }
 
-const nonEmpty = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-
-export const resolveGuiSessionDirectory = (session: GuiSessionLike | undefined): string | undefined =>
-  nonEmpty(session?.location?.directory) ?? nonEmpty(session?.directory);
-
-function toGuiServerConnection(serverId: string, ref: GuiServerRefLike | undefined, fallbackClient: OpenCodeClient): GuiServerConnection | undefined {
-  return !ref || ref.connected !== true ? undefined : { serverId, connected: true, client: ref.client ?? fallbackClient, ...(ref.data ? { data: ref.data } : {}) };
-}
-
-export function resolveGuiServerConnection(session: GuiSessionLike | undefined, servers: GuiServersRegistryLike | undefined, fallbackClient: OpenCodeClient): GuiServerConnection | undefined {
-  if (!session) return undefined;
-  const ss = session.server;
-  const rawId = nonEmpty(ss?.id) ?? "";
-  const live = (rawId ? servers?.get(rawId) : undefined) ?? ss;
-  if (!live) return undefined;
-  return toGuiServerConnection(nonEmpty(live.id) ?? (rawId || "default"), { ...live, client: live.client ?? ss?.client, data: live.data ?? ss?.data }, fallbackClient);
-}
-
-export const isSameGuiServerConnection = (a: GuiServerConnection, b: GuiServerConnection): boolean =>
-  a.serverId === b.serverId && a.connected === b.connected && a.client === b.client && a.data === b.data;
-
-export function combineAbortSignals(...signals: ReadonlyArray<AbortSignal | undefined>): AbortSignal | undefined {
-  const active = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (active.length <= 1) return active[0];
-  return active.find((s) => s.aborted) ?? (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function" ? AbortSignal.any(active) : active[0]);
-}
-
-export function buildGuiRpcOptions(directory: string | undefined, signal: AbortSignal | undefined): RpcCallOptions | undefined {
-  return !directory && !signal ? undefined : { ...(directory ? { location: { directory } } : {}), ...(signal ? { signal } : {}) };
-}
-
-export function resolveGuiRpcTarget(session: GuiSessionLike | undefined, fallbackClient: OpenCodeClient, signal?: AbortSignal) {
-  const directory = resolveGuiSessionDirectory(session);
-  const sessionID = nonEmpty(session?.id);
-  const options = buildGuiRpcOptions(directory, signal);
-  return { client: session?.server?.client ?? fallbackClient, serverId: nonEmpty(session?.server?.id) ?? "default", ...(sessionID ? { sessionID } : {}), ...(directory ? { directory } : {}), ...(options ? { options } : {}) };
-}
-
-export interface GuiQuotaRequest { readonly serverId: string; readonly directory?: string; readonly refreshTick: number }
-
-export function resolveGuiQuotaRequest(serverId: string | undefined, directory: string | undefined, refreshTick: number): GuiQuotaRequest {
-  const dir = nonEmpty(directory);
-  return { serverId: nonEmpty(serverId) ?? "default", ...(dir ? { directory: dir } : {}), refreshTick };
-}
-
-export const isSameGuiQuotaRequest = (a: GuiQuotaRequest, b: GuiQuotaRequest): boolean =>
-  a.serverId === b.serverId && a.directory === b.directory && a.refreshTick === b.refreshTick;
-
-export function selectServerQuotaEntries(
-  serverId: string,
-  fetched: GuiQuotaSnapshot | undefined,
-  manual: GuiQuotaSnapshot | undefined,
-  ...extra: ReadonlyArray<GuiQuotaSnapshot | undefined>
-): readonly QuotaEntryLike[] {
-  return (
-    [fetched, manual, ...extra]
-      .filter((s): s is GuiQuotaSnapshot => s !== undefined && s.serverId === serverId)
-      .sort((a, b) => b.updatedAt - a.updatedAt)[0]?.entries ?? []
-  );
-}
-
-export const quotaLevelToPillTone = (_level: QuotaBadgeLevel): ComposerPillTone | undefined => undefined;
 export const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
 export const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
 
@@ -166,7 +83,6 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
   return { label: capsule.label, icon: capsule.icon, ...(capsule.tone ? { tone: capsule.tone } : {}), title: "Antigravity", rows };
 }
 
-export const AGY_SETTINGS_PAGE_ID = "antigravity" as const;
 export type McpServerAccessMode = "default" | "allow" | "deny";
 
 export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessMode>[] = [
@@ -174,27 +90,6 @@ export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessM
   { value: "allow", label: "Allow" },
   { value: "deny", label: "Deny" },
 ];
-
-export const AGY_SETTINGS_SEARCH_ENTRIES: readonly SettingEntry[] = [
-  { id: AGY_SETTINGS_PAGE_ID, title: "Antigravity", description: "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings", keywords: "antigravity agy acp plugin settings" },
-  ...AGY_SETTINGS_CONTROL_ROWS.map((c) => ({ id: c.id, title: c.title, description: c.searchDesc ?? c.description.replace(/\.$/, ""), keywords: c.keywords })),
-  { id: "agy-updates-check-now", title: "Check for updates", description: "Check npm for a newer opencode-agy-client release and install if available", keywords: "antigravity agy update upgrade version check now" },
-  { id: "agy-codemode-mcp", title: "Code Mode MCP access", description: "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode", keywords: "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers" },
-  { id: "agy-quota-bridge-token", title: "Quota bridge access token", description: "Manage the optional fixed access token for the local quota bridge", keywords: "antigravity agy quotaBridge token secret bearer auth" },
-  { id: "agy-quota-bridge-port", title: "Quota bridge port", description: "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port", keywords: "antigravity agy quotaBridge port localhost http fixed auto" },
-  { id: "agy-settings-reset", title: "Reset Antigravity settings", description: "Clear saved settings and revert to defaults", keywords: "antigravity agy reset defaults saved clear" },
-];
-
-export function resolveGuiSettingsServerConnection(session: GuiSessionLike | undefined, servers: GuiServersRegistryLike | undefined, fallbackClient: OpenCodeClient): GuiServerConnection | undefined {
-  const fromSession = resolveGuiServerConnection(session, servers, fallbackClient);
-  if (fromSession) return fromSession;
-  for (const id of ["sidecar", ...(typeof servers?.list === "function" ? servers.list() : [])]) {
-    const candidate = servers?.get(id);
-    const conn = candidate && toGuiServerConnection(nonEmpty(candidate.id) ?? id, candidate, fallbackClient);
-    if (conn) return conn;
-  }
-  return undefined;
-}
 
 function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
   const parts: string[] = [server.type, server.status];

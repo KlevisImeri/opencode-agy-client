@@ -231,9 +231,6 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
         }
         throw new Error("unexpected RequestAsync " + method + " " + reqPath);
       },
-      EncodeUri(value: string) {
-        return encodeURIComponent(value);
-      },
       OnEvent(eventName: string) {
         return {
           Connect(handler: (event: any) => void) {
@@ -309,7 +306,6 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
           Dismiss() {
             handle.dismissed = true;
           },
-          Update(_next: any) {},
         };
         toastShows.push(handle);
         return handle;
@@ -330,7 +326,6 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
         popoverCloses.push("closed");
       },
     },
-    Layout: {},
     System: {
       Now() {
         return NOW;
@@ -364,7 +359,6 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   };
 
   const view = {
-    Handler: (fn: any) => fn,
     Memo: (_key: string, _version: string, fn: () => any) => fn(),
   };
 

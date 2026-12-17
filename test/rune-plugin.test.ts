@@ -873,9 +873,6 @@ function createRuneHarness(
         }
         throw new Error(`unexpected RequestAsync ${method} ${path}`);
       },
-      EncodeUri(value: string) {
-        return encodeURIComponent(value);
-      },
       OnEvent(eventName: string) {
         return {
           Connect(handler: (event: any) => void) {
@@ -951,7 +948,6 @@ function createRuneHarness(
           Dismiss() {
             handle.dismissed = true;
           },
-          Update(_next: any) {},
         };
         toastShows.push(handle);
         return handle;
@@ -1006,7 +1002,6 @@ function createRuneHarness(
   };
 
   const view = {
-    Handler: (fn: any) => fn,
     Memo: (key: string, version: string, fn: () => any) => {
       memoCalls.push({ key, version });
       return fn();

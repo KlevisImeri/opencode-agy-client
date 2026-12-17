@@ -595,7 +595,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ),
     });
 
-    const pillDetailColor = (t) => (t === "danger" ? "status-danger" : t === "warning" ? "status-warning" : t === "accent" ? "accent" : t === "info" ? "status-info" : t === "success" ? "status-success" : "text-weak");
+    const pillDetailColor = (t) => (t === "danger" ? "status-danger" : t === "warning" ? "status-warning" : t === "success" ? "status-success" : "text-weak");
 
     function buildPillViewForSession(sessionId) {
         const s = providerModel(sessionId);

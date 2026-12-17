@@ -2,37 +2,25 @@ import { describe, expect, test } from "bun:test";
 import type { IconName } from "@opencode/plugin/gui";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
-  AGY_SETTINGS_PAGE_ID,
-  AGY_SETTINGS_SEARCH_ENTRIES,
   GUI_PROVIDER_ID,
   applyMcpServerMode,
   buildComposerPillView,
   buildMcpServerRows,
-  combineAbortSignals,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
-  isSameGuiQuotaRequest,
-  isSameGuiServerConnection,
-  parseQuotaResponse,
-  parseStatusResponse,
-  quotaIndicatorToSelectValue,
-  quotaLevelToPillTone,
-  resolveGuiQuotaRequest,
-  resolveGuiRpcTarget,
-  resolveGuiServerConnection,
-  resolveGuiSessionDirectory,
-  resolveGuiSettingsServerConnection,
-  selectServerQuotaEntries,
-  selectValueToQuotaIndicator,
 } from "../src/gui-helpers.js";
 import {
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   countSettingsOverrides,
   formatSettingsError,
+  parseQuotaResponse,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  parseStatusResponse,
+  quotaIndicatorToSelectValue,
+  selectValueToQuotaIndicator,
   subscribeAgyRpcEvents,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
@@ -58,115 +46,6 @@ const NOW_MS = Date.parse("2026-12-12T04:15:00.000Z");
 const BRAND_ICON = "opencode-agy-client:antigravity" as IconName;
 
 describe("GUI pure helpers", () => {
-  test("resolveGuiSessionDirectory prefers location.directory over session.directory", () => {
-    expect(
-      resolveGuiSessionDirectory({
-        directory: "D:\\fallback",
-        location: { directory: "D:\\worktree\\branch" },
-      }),
-    ).toBe("D:\\worktree\\branch");
-    expect(resolveGuiSessionDirectory({ directory: "  D:\\repo  " })).toBe("D:\\repo");
-    expect(resolveGuiSessionDirectory({ directory: "   " })).toBeUndefined();
-    expect(resolveGuiSessionDirectory(undefined)).toBeUndefined();
-  });
-
-  test("resolveGuiServerConnection gates on server.connected === true and tracks client/data identity", () => {
-    const fallbackClient = { tag: "fallback" } as any;
-    const clientA = { tag: "clientA" } as any;
-    const clientB = { tag: "clientB" } as any;
-    const dataA = { on: () => () => {} };
-    const dataB = { on: () => () => {} };
-
-    const disconnectedServers = {
-      get: (id: string) => (id === "sidecar" ? { id: "sidecar", connected: false, client: clientA, data: dataA } : undefined),
-    };
-    const session = {
-      id: "ses_1",
-      server: { id: "sidecar", connected: true, client: clientA, data: dataA },
-    };
-
-    // Live registry disconnected overrides stale session.server
-    expect(resolveGuiServerConnection(session, disconnectedServers, fallbackClient)).toBeUndefined();
-
-    const connectedServersA = {
-      get: (id: string) => (id === "sidecar" ? { id: "sidecar", connected: true, client: clientA, data: dataA } : undefined),
-    };
-    const connectedServersB = {
-      get: (id: string) => (id === "sidecar" ? { id: "sidecar", connected: true, client: clientB, data: dataB } : undefined),
-    };
-
-    const connA1 = resolveGuiServerConnection(session, connectedServersA, fallbackClient)!;
-    const connA2 = resolveGuiServerConnection(session, connectedServersA, fallbackClient)!;
-    const connB = resolveGuiServerConnection(session, connectedServersB, fallbackClient)!;
-
-    expect(connA1.connected).toBe(true);
-    expect(connA1.client).toBe(clientA);
-    expect(isSameGuiServerConnection(connA1, connA2)).toBe(true);
-    expect(isSameGuiServerConnection(connA1, connB)).toBe(false);
-  });
-
-  test("resolveGuiRpcTarget scopes client, sessionID, location, and signal", () => {
-    const fallbackClient = { tag: "fallback" } as any;
-    const remoteClient = { tag: "remote" } as any;
-    const ac = new AbortController();
-
-    const scoped = resolveGuiRpcTarget(
-      {
-        id: "ses_123",
-        directory: "D:\\repo",
-        location: { directory: "D:\\repo-wt" },
-        server: { id: "ssh:dev", client: remoteClient },
-      },
-      fallbackClient,
-      ac.signal,
-    );
-    expect(scoped.client).toBe(remoteClient);
-    expect(scoped.serverId).toBe("ssh:dev");
-    expect(scoped.sessionID).toBe("ses_123");
-    expect(scoped.directory).toBe("D:\\repo-wt");
-    expect(scoped.options).toEqual({
-      location: { directory: "D:\\repo-wt" },
-      signal: ac.signal,
-    });
-
-    const home = resolveGuiRpcTarget(undefined, fallbackClient);
-    expect(home.client).toBe(fallbackClient);
-    expect(home.serverId).toBe("default");
-    expect(home.sessionID).toBeUndefined();
-    expect(home.options).toBeUndefined();
-  });
-
-  test("resolveGuiQuotaRequest trims Windows paths and compares field by field", () => {
-    const request = resolveGuiQuotaRequest("  sidecar  ", "C:\\Users\\dev\\proj  ", 3);
-    expect(request).toEqual({
-      serverId: "sidecar",
-      directory: "C:\\Users\\dev\\proj",
-      refreshTick: 3,
-    });
-    const defaulted = resolveGuiQuotaRequest(undefined, "   ", 0);
-    expect(defaulted).toEqual({ serverId: "default", refreshTick: 0 });
-
-    expect(isSameGuiQuotaRequest(request!, { ...request! })).toBe(true);
-    expect(isSameGuiQuotaRequest(request!, { ...request!, refreshTick: 4 })).toBe(false);
-    expect(isSameGuiQuotaRequest(request!, { ...request!, directory: "D:\\other" })).toBe(false);
-    expect(isSameGuiQuotaRequest(request!, { serverId: "remote", directory: request!.directory, refreshTick: 3 })).toBe(
-      false,
-    );
-    expect(isSameGuiQuotaRequest(defaulted!, { serverId: "default", refreshTick: 0 })).toBe(true);
-  });
-
-  test("selectServerQuotaEntries isolates servers and prefers newer timestamps across fetched, manual, and pushed", () => {
-    const fetched = { serverId: "sidecar", entries: [SAMPLE_ENTRIES[0]], updatedAt: 100 };
-    const manual = { serverId: "sidecar", entries: [SAMPLE_ENTRIES[1]], updatedAt: 200 };
-    const pushed = { serverId: "sidecar", entries: SAMPLE_ENTRIES, updatedAt: 300 };
-    const other = { serverId: "remote", entries: [SAMPLE_ENTRIES[1]], updatedAt: 999 };
-
-    expect(selectServerQuotaEntries("sidecar", fetched, manual)).toEqual([SAMPLE_ENTRIES[1]]);
-    expect(selectServerQuotaEntries("sidecar", fetched, manual, pushed)).toEqual(SAMPLE_ENTRIES);
-    expect(selectServerQuotaEntries("sidecar", fetched, other)).toEqual([SAMPLE_ENTRIES[0]]);
-    expect(selectServerQuotaEntries("unknown", fetched, manual, pushed)).toEqual([]);
-  });
-
   test("parseStatusResponse and parseQuotaResponse handle summary, markdown, block, and malformed payloads", () => {
     expect(
       parseStatusResponse({
@@ -195,16 +74,6 @@ describe("GUI pure helpers", () => {
       SAMPLE_ENTRIES[0],
       { name: "bad", label: "Bad", percentRemaining: Number.NaN },
     ]);
-  });
-
-  test("combineAbortSignals propagates abort from any source signal", () => {
-    const a = new AbortController();
-    const b = new AbortController();
-    const combined = combineAbortSignals(a.signal, b.signal);
-    expect(combined).toBeDefined();
-    expect(combined!.aborted).toBe(false);
-    b.abort();
-    expect(combined!.aborted).toBe(true);
   });
 
   test("buildComposerPillView formats per-bucket rows, actions, and escalates cooldown/ToS alerts over stale quota", () => {
@@ -368,9 +237,6 @@ describe("GUI pure helpers", () => {
     });
     expect(lowView!.tone).toBeUndefined();
     expect(lowView!.icon).toBe("status");
-    expect(quotaLevelToPillTone("ok")).toBeUndefined();
-    expect(quotaLevelToPillTone("warn")).toBeUndefined();
-    expect(quotaLevelToPillTone("low")).toBeUndefined();
     expect(
       formatGuiPillLabel({
         prefix: "AGY ",
@@ -537,30 +403,7 @@ describe("GUI pure helpers", () => {
     expect(errorView!.tone).toBe("warning");
   });
 
-  test("settings search entries, quota indicator conversion, and override counting cover all settings", () => {
-    const ids = AGY_SETTINGS_SEARCH_ENTRIES.map((entry) => entry.id);
-    expect(ids[0]).toBe(AGY_SETTINGS_PAGE_ID);
-    expect(ids).toEqual(
-      expect.arrayContaining([
-        "agy-gui-quota-pill",
-        "agy-gui-commands",
-        "agy-tui-quota-indicator",
-        "agy-tui-sidebar",
-        "agy-tui-commands",
-        "agy-updates-auto-check",
-        "agy-updates-check-now",
-        "agy-bridge-code-mode",
-        "agy-bridge-skills",
-        "agy-bridge-worktrees",
-        "agy-bridge-auth-method",
-        "agy-codemode-mcp",
-        "agy-mcp-forward-enabled",
-        "agy-quota-bridge-enabled",
-        "agy-quota-bridge-token",
-        "agy-settings-reset",
-      ]),
-    );
-
+  test("quota indicator conversion and override counting cover all settings", () => {
     expect(quotaIndicatorToSelectValue("auto")).toBe("auto");
     expect(quotaIndicatorToSelectValue(true)).toBe("true");
     expect(quotaIndicatorToSelectValue(false)).toBe("false");
@@ -736,7 +579,7 @@ describe("GUI pure helpers", () => {
     );
   });
 
-  test("parseSettingsSnapshot, parseSettingsChangedEvent, subscribeAgyRpcEvents (settings_changed), and resolveGuiSettingsServerConnection", () => {
+  test("parseSettingsSnapshot, parseSettingsChangedEvent, and subscribeAgyRpcEvents (settings_changed)", () => {
     const rawSnapshot = {
       effective: {
         tui: { quotaIndicator: "auto", sidebar: true, commands: true },
@@ -798,16 +641,5 @@ describe("GUI pure helpers", () => {
     stop();
     stop();
     expect(disposed).toBe(1);
-
-    const fallbackClient = { tag: "fallback" } as any;
-    const sidecarClient = { tag: "sidecar" } as any;
-    const servers = {
-      list: () => ["sidecar"],
-      get: (id: string) =>
-        id === "sidecar" ? { id: "sidecar", connected: true, client: sidecarClient } : undefined,
-    };
-    const conn = resolveGuiSettingsServerConnection(undefined, servers, fallbackClient);
-    expect(conn?.serverId).toBe("sidecar");
-    expect(conn?.client).toBe(sidecarClient);
   });
 });
