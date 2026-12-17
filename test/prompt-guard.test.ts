@@ -18,6 +18,7 @@ import {
   flagAcpToolErrors,
   formatCooldownDuration,
   hasNonAcpAssistantHistory,
+  isAuthFailureText,
   isGlobalBreakerError,
   isQuotaFailureError,
   isTosDisabledError,
@@ -752,6 +753,30 @@ describe("usage failure classification", () => {
       "",
     ]) {
       expect(isQuotaFailureError(text)).toBe(false);
+    }
+  });
+
+  test("isAuthFailureText identifies 401 and expired-login failures while excluding quota errors", () => {
+    for (const text of [
+      "401 UNAUTHENTICATED: invalid api key",
+      "UNAUTHENTICATED: token expired",
+      "Authentication failed: credentials expired",
+      "login required: please sign in again",
+      "GEMINI_API_KEY is missing",
+      "api_key_invalid",
+    ]) {
+      expect(isAuthFailureText(text)).toBe(true);
+    }
+    for (const text of [
+      "RESOURCE_EXHAUSTED (code 429): quota exceeded",
+      "429 too many requests",
+      "401 quota exceeded for metric requests_per_minute",
+      "disabled in this account for violation of Terms of Service (code 403)",
+      "Antigravity CLI (\"agy\") was not found",
+      "unknown model key",
+      "",
+    ]) {
+      expect(isAuthFailureText(text)).toBe(false);
     }
   });
 });

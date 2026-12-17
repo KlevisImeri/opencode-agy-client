@@ -303,9 +303,9 @@ export default Plugin.define({
     }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("compaction", async (input) => {
       if (input.result) return;
-      const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "" }));
+      const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
       input.result = res.compacted
-        ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } } }
+        ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
         : { summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
     }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }));

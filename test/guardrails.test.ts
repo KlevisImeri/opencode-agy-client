@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -10907,5 +10908,169 @@ describe("ACP core bugfix regressions", () => {
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
+  });
+});
+
+describe("orphan storage sweep", () => {
+  const catalogKeyFor = (conn: Record<string, unknown>) => {
+    const parts = ["type", "id", "name", "label", "method"].map((k) => (typeof conn[k] === "string" ? (conn[k] as string) : "")).join("|");
+    return `opencode-agy-client:catalog-connection:v1:${createHash("sha256").update(parts).digest("hex").slice(0, 16)}`;
+  };
+  const goodConn = { type: "credential", id: "conn_good", label: "Good", method: "external" };
+  const activeOnlyConn = { type: "credential", id: "conn_active_only", label: "Active Only", method: "external" };
+
+  const makeSweepBridge = (directory: string, options?: {
+    readonly withScan?: boolean;
+    readonly liveSessionIDs?: ReadonlySet<string>;
+    readonly ambiguousSessionIDs?: ReadonlySet<string>;
+    readonly notFoundSessionIDs?: ReadonlySet<string>;
+    readonly integrationGet?: "ok" | "fail" | "absent";
+    readonly seed?: (storage: ReturnType<typeof createReloadTestStorage>) => void;
+  }) => {
+    const base = createReloadTestStorage();
+    const storage: any = { ...base, data: base.data };
+    if (options?.withScan !== false) {
+      storage.scan = async ({ prefix, after, limit }: { readonly prefix: string; readonly after?: string; readonly limit?: number }) => {
+        const keys = [...base.data.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = after ? keys.findIndex((k) => k > after) : 0;
+        const from = start === -1 ? keys.length : start;
+        const pageSize = Math.min(limit ?? 100, 2);
+        const page = keys.slice(from, from + pageSize);
+        const next = from + pageSize < keys.length ? page.at(-1) : undefined;
+        return { entries: page.map((key) => ({ key, value: base.data.get(key) })), ...(next ? { next } : {}) };
+      };
+    }
+    options?.seed?.(base);
+    const ctx: any = {
+      location: { directory, project: { id: "proj_sweep" } },
+      storage,
+      provider: { reload: async () => {} },
+      session: {
+        get: async ({ sessionID }: { readonly sessionID: string }) => {
+          if (options?.ambiguousSessionIDs?.has(sessionID)) throw new Error("session store temporarily unavailable");
+          if (options?.notFoundSessionIDs?.has(sessionID)) throw new Error("session not found");
+          return options?.liveSessionIDs?.has(sessionID) ? { id: sessionID } : undefined;
+        },
+      },
+      ...(options?.integrationGet === "absent"
+        ? {}
+        : {
+            integration: {
+              get: async () => {
+                if (options?.integrationGet === "fail") throw new Error("integration store unavailable");
+                return { data: { connections: [goodConn] } };
+              },
+              connection: {
+                active: async () => goodConn,
+                resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+                status: async () => {},
+              },
+            },
+          }),
+    };
+    const bridge = new AgySessionBridge(ctx, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+    } as any);
+    return { bridge, storage: base };
+  };
+
+  const seedSessionKeys = (storage: ReturnType<typeof createReloadTestStorage>, sessionID: string) => {
+    storage.data.set(`opencode-agy-client:session:${sessionID}`, `acp_${sessionID}`);
+    storage.data.set(`opencode-agy-client:history:${sessionID}`, { checkpoints: [] });
+    storage.data.set(`opencode-agy-client:title:${sessionID}`, { title: "old" });
+  };
+
+  test("deletes verified-missing session keys and stale catalog keys while preserving live, in-memory, ambiguous, and valid catalog keys", async () => {
+    await withTempDir("agy-orphan-sweep-", async (directory) => {
+      const { bridge, storage } = makeSweepBridge(directory, {
+        liveSessionIDs: new Set(["ses_live"]),
+        ambiguousSessionIDs: new Set(["ses_ambiguous"]),
+        notFoundSessionIDs: new Set(["ses_gone"]),
+        seed: (s) => {
+          seedSessionKeys(s, "ses_orphan");
+          seedSessionKeys(s, "ses_live");
+          seedSessionKeys(s, "ses_memory_only");
+          seedSessionKeys(s, "ses_ambiguous");
+          seedSessionKeys(s, "ses_gone");
+          s.data.set(catalogKeyFor(goodConn), { version: 1, models: [] });
+          s.data.set(catalogKeyFor(activeOnlyConn), { version: 1, models: [] });
+          s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
+        },
+      });
+      try {
+        (bridge as any).getOrCreateSession("ses_memory_only");
+        (bridge as any).activeSourceConnection = activeOnlyConn;
+        await bridge.sweepOrphanStorageKeys();
+        expect(storage.data.has("opencode-agy-client:session:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:history:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:title:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:session:ses_gone")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:session:ses_live")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:history:ses_live")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:session:ses_memory_only")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:session:ses_ambiguous")).toBe(true);
+        expect(storage.data.has(catalogKeyFor(goodConn))).toBe(true);
+        expect(storage.data.has(catalogKeyFor(activeOnlyConn))).toBe(true);
+        expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("hydrateCatalog triggers the sweep once after catalog hydration", async () => {
+    await withTempDir("agy-orphan-sweep-hydrate-", async (directory) => {
+      const { bridge, storage } = makeSweepBridge(directory, {
+        seed: (s) => seedSessionKeys(s, "ses_orphan_hydrate"),
+      });
+      try {
+        await bridge.hydrateCatalog();
+        await bridge.sweepOrphanStorageKeys();
+        expect(storage.data.has("opencode-agy-client:session:ses_orphan_hydrate")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("keeps catalog keys when integration.get fails or is unavailable", async () => {
+    for (const mode of ["fail", "absent"] as const) {
+      await withTempDir("agy-orphan-sweep-catalog-failopen-", async (directory) => {
+        const { bridge, storage } = makeSweepBridge(directory, {
+          integrationGet: mode,
+          seed: (s) => {
+            seedSessionKeys(s, "ses_orphan_catalog");
+            s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
+          },
+        });
+        try {
+          await bridge.sweepOrphanStorageKeys();
+          expect(storage.data.has("opencode-agy-client:session:ses_orphan_catalog")).toBe(false);
+          expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(true);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+        }
+      });
+    }
+  });
+
+  test("no-ops cleanly when storage.scan is absent", async () => {
+    await withTempDir("agy-orphan-sweep-noscan-", async (directory) => {
+      const { bridge, storage } = makeSweepBridge(directory, {
+        withScan: false,
+        seed: (s) => seedSessionKeys(s, "ses_orphan_noscan"),
+      });
+      try {
+        await bridge.hydrateCatalog();
+        await bridge.sweepOrphanStorageKeys();
+        expect(storage.data.has("opencode-agy-client:session:ses_orphan_noscan")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:history:ses_orphan_noscan")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
   });
 });

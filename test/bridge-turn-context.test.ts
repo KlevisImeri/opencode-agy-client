@@ -7,6 +7,7 @@ import { FALLBACK_MODELS, resolveAcpModelTarget } from "../src/acp-client.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
+  buildTokenUsage,
   buildUsage,
   isPromptTextAlreadyContained,
   readAcpTurnContext,
@@ -69,6 +70,8 @@ function listSkillCatalog(directory: string) {
 interface HarnessOptions {
   readonly agent?: AgentSystemApi;
   readonly beforeNewSession?: () => Promise<void>;
+  readonly promptUsage?: Record<string, unknown>;
+  readonly withAuthStatus?: boolean;
 }
 
 interface PromptCall {
@@ -79,6 +82,8 @@ interface PromptCall {
 const createBridgeHarness = (directory: string, options: HarnessOptions = {}) => {
   const storage = createStorage();
   const promptCalls: PromptCall[] = [];
+  const publishedStatuses: Array<any> = [];
+  const promptControl: { nextError?: Error } = {};
   let nextSessionNum = 0;
 
   const createProc = (procOptions: any): any => {
@@ -108,11 +113,16 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       setModel: async () => ({}),
       prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         promptCalls.push({ sessionId, blocks });
+        if (promptControl.nextError) {
+          const err = promptControl.nextError;
+          promptControl.nextError = undefined;
+          throw err;
+        }
         handlers.onUpdate?.(sessionId, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Completed" },
         });
-        return { stopReason: "end_turn" };
+        return { stopReason: "end_turn", ...(options.promptUsage ? { usage: options.promptUsage } : {}) };
       },
       notifyCancel: () => cancelCallback?.(),
       closeSession: async () => {},
@@ -140,6 +150,19 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       skill: {
         list: async () => ({ location: { directory }, data: listSkillCatalog(directory) }),
       },
+      ...(options.withAuthStatus
+        ? {
+            integration: {
+              connection: {
+                active: async () => ({ id: "conn_auth_test", type: "credential", label: "oauth-personal" }),
+                resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+                status: async (input: any) => {
+                  publishedStatuses.push(input.status);
+                },
+              },
+            },
+          }
+        : {}),
       ...(options.agent ? { agent: options.agent } : {}),
     } as any,
     directory,
@@ -161,7 +184,7 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     dispose: async () => {},
   };
 
-  return { bridge, storage, promptCalls };
+  return { bridge, storage, promptCalls, publishedStatuses, promptControl };
 };
 
 const drainStream = async (stream: ReadableStream<any>): Promise<any[]> => {
@@ -596,6 +619,35 @@ describe("buildUsage context accounting", () => {
       inputTokens: { total: 450, noCache: 100, cacheRead: 300, cacheWrite: 50 },
       outputTokens: { total: 20, text: 20, reasoning: undefined },
     });
+  });
+
+  test("buildTokenUsage maps the raw decomposition without active-context rescaling", () => {
+    expect(
+      buildTokenUsage({
+        inputTokens: 1000,
+        cachedReadTokens: 200,
+        cachedWriteTokens: 100,
+        outputTokens: 200,
+        thoughtTokens: 50,
+      }),
+    ).toEqual({ input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } });
+    expect(buildTokenUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 })).toEqual({
+      input: 100,
+      output: 20,
+      reasoning: 0,
+      cache: { read: 300, write: 50 },
+    });
+    expect(buildTokenUsage({ outputTokens: 10, thoughtTokens: 50 })).toEqual({
+      input: 0,
+      output: 10,
+      reasoning: 50,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
+  test("buildTokenUsage returns undefined when ACP omits all usage fields", () => {
+    expect(buildTokenUsage(undefined)).toBeUndefined();
+    expect(buildTokenUsage({})).toBeUndefined();
   });
 });
 
@@ -1446,6 +1498,145 @@ describe("isolated bridge lifecycle scenarios", () => {
         expect((bridge as any).sessions.has(moveOutsideSid)).toBe(true);
         await bridge.handleSessionMoved(moveOutsideSid, outsideDir);
         expect((bridge as any).sessions.has(moveOutsideSid)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
+
+describe("compactSession token usage", () => {
+  test("returns tokens when the ACP /compact prompt returns usage", async () => {
+    await withTempDir("agy-compact-tokens-", async (directory) => {
+      const harness = createBridgeHarness(directory, {
+        promptUsage: { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 },
+      });
+      const sessionID = "ses_compact_tokens";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
+        await drainStream(stream);
+        const res = await harness.bridge.compactSession(sessionID);
+        expect(res.compacted).toBe(true);
+        expect(res.tokens).toEqual({ input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } });
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("omits tokens when the ACP /compact prompt returns no usage", async () => {
+    await withTempDir("agy-compact-no-tokens-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const sessionID = "ses_compact_no_tokens";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
+        await drainStream(stream);
+        const res = await harness.bridge.compactSession(sessionID);
+        expect(res.compacted).toBe(true);
+        expect(res.tokens).toBeUndefined();
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("needs_auth connection status on auth failures", () => {
+  const settleStatuses = async () => {
+    for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  };
+
+  const authPromptHistories = new Map<string, any[]>();
+  const runAuthTurn = async (bridge: AgySessionBridge, sessionID: string, text: string) => {
+    const prompt = [...(authPromptHistories.get(sessionID) ?? []), { role: "user", content: [{ type: "text", text }] }];
+    const model = bridge.createLanguageModel("gemini-4-neon");
+    const { stream } = await model.doStream({
+      prompt,
+      headers: primaryHeaders(sessionID, "build"),
+    } as any);
+    const chunks = await drainStream(stream);
+    authPromptHistories.set(sessionID, [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }]);
+    return chunks;
+  };
+
+  test("401 mid-turn publishes needs_auth, quota 429 does not, and the next successful turn clears it once", async () => {
+    await withTempDir("agy-auth-status-", async (directory) => {
+      const harness = createBridgeHarness(directory, { withAuthStatus: true });
+      const { bridge, publishedStatuses, promptControl } = harness;
+      const sessionID = "ses_auth_status";
+      try {
+        await runAuthTurn(bridge, sessionID, "warm up");
+        await settleStatuses();
+        const afterWarm = publishedStatuses.length;
+
+        bridge.recordUsageFailure("RESOURCE_EXHAUSTED (code 429): quota exceeded");
+        await settleStatuses();
+        expect(publishedStatuses.length).toBe(afterWarm);
+        expect((bridge as any).authStatusReported).toBe(false);
+        (bridge as any).clearGlobalBreaker();
+
+        promptControl.nextError = new Error("401 UNAUTHENTICATED: invalid api key");
+        const failed = await runAuthTurn(bridge, sessionID, "will fail with 401");
+        await settleStatuses();
+        expect(failed.some((chunk: any) => chunk?.type === "error")).toBe(true);
+        expect((bridge as any).authStatusReported).toBe(true);
+        expect(publishedStatuses.at(-1)?.status).toBe("needs_auth");
+        const afterAuthFailure = publishedStatuses.length;
+
+        await runAuthTurn(bridge, sessionID, "succeeds again");
+        await settleStatuses();
+        expect(publishedStatuses.length).toBe(afterAuthFailure + 1);
+        expect(publishedStatuses.at(-1)).toBeUndefined();
+        expect((bridge as any).authStatusReported).toBe(false);
+
+        await runAuthTurn(bridge, sessionID, "another successful turn");
+        await settleStatuses();
+        expect(publishedStatuses.length).toBe(afterAuthFailure + 1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("auth-failure text recorded as an upstream failure publishes needs_auth", async () => {
+    await withTempDir("agy-auth-record-", async (directory) => {
+      const harness = createBridgeHarness(directory, { withAuthStatus: true });
+      const { bridge, publishedStatuses } = harness;
+      try {
+        await runAuthTurn(bridge, "ses_auth_record", "warm up");
+        await settleStatuses();
+        const baseline = publishedStatuses.length;
+        bridge.recordUsageFailure("Authentication failed: token expired, please sign in again");
+        await settleStatuses();
+        expect(publishedStatuses.length).toBe(baseline + 1);
+        expect(publishedStatuses.at(-1)?.status).toBe("needs_auth");
+        expect((bridge as any).authStatusReported).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("successful compaction clears a reported needs_auth status once", async () => {
+    await withTempDir("agy-auth-compact-clear-", async (directory) => {
+      const harness = createBridgeHarness(directory, { withAuthStatus: true });
+      const { bridge, publishedStatuses } = harness;
+      const sessionID = "ses_auth_compact_clear";
+      try {
+        await runAuthTurn(bridge, sessionID, "warm up");
+        await settleStatuses();
+        bridge.recordUsageFailure("401 UNAUTHENTICATED: login required");
+        await settleStatuses();
+        expect(publishedStatuses.at(-1)?.status).toBe("needs_auth");
+        const afterAuthFailure = publishedStatuses.length;
+        const res = await bridge.compactSession(sessionID);
+        await settleStatuses();
+        expect(res.compacted).toBe(true);
+        expect(publishedStatuses.length).toBe(afterAuthFailure + 1);
+        expect(publishedStatuses.at(-1)).toBeUndefined();
+        expect((bridge as any).authStatusReported).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
       }

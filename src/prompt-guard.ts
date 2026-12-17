@@ -31,6 +31,10 @@ export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PAT
 export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 export const isQuotaFailureError = (message: string): boolean =>
   typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
+/** Identifies 401 authentication and expired-login failures while excluding quota and rate-limit errors. */
+export const isAuthFailureText = (message: string): boolean =>
+  typeof message === "string" && !isQuotaFailureError(message) &&
+  /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in/i.test(message);
 export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();

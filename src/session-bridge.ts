@@ -25,7 +25,7 @@ import {
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extractPriorPromptMessages, extractTrailingUserMessages, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
+  hasNonAcpAssistantHistory, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
@@ -53,7 +53,10 @@ export {
 };
 
 export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
-  readonly storage: { get(key: string): Promise<any>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void> };
+  readonly storage: {
+    get(key: string): Promise<any>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void>;
+    scan?(options: { readonly prefix: string; readonly after?: string; readonly limit?: number }): Promise<{ readonly entries: readonly { readonly key: string; readonly value: unknown }[]; readonly next?: string }>;
+  };
 };
 interface ResolvedBridgeAuth {
   readonly method?: string; readonly source: "connection" | "option" | "environment" | "cached-login";
@@ -128,6 +131,8 @@ const KEY_PREFIX = {
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
+const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
+const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 100;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000, BATCH_COALESCE_MAX_WAIT_MS = 120_000, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
@@ -485,6 +490,13 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   return { inputTokens: { total: inputTotal, noCache, cacheRead, cacheWrite }, outputTokens: { total: outputTotal, text, reasoning } };
 }
 
+/** Converts raw ACP prompt usage into `TokenUsage.Info` counts, or `undefined` when ACP omitted all usage fields. */
+export function buildTokenUsage(raw?: AcpPromptResult["usage"]): { readonly input: number; readonly output: number; readonly reasoning: number; readonly cache: { readonly read: number; readonly write: number } } | undefined {
+  const usage = buildUsage(raw), { noCache, cacheRead, cacheWrite } = usage.inputTokens, { text, reasoning } = usage.outputTokens;
+  if (noCache === undefined && cacheRead === undefined && cacheWrite === undefined && text === undefined && reasoning === undefined) return undefined;
+  return { input: noCache ?? 0, output: text ?? 0, reasoning: reasoning ?? 0, cache: { read: cacheRead ?? 0, write: cacheWrite ?? 0 } };
+}
+
 const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background-result>/g;
 const BG_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const isDefaultSessionTitle = (t: string) => /^(?:\(?untitled\)?|(?:new|child)\s+session(?:\s*-\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)$/i.test(t.trim());
@@ -722,6 +734,8 @@ export class AgySessionBridge {
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
   private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
+  private authStatusReported = false;
+  private orphanSweepPromise?: Promise<void>;
   private lastEmittedBlockKey = "none||";
   private lastAuthIdentity?: string;
   private cooldownLoadPromise?: Promise<void>;
@@ -1001,6 +1015,17 @@ export class AgySessionBridge {
     return warning;
   }
 
+  private reportAuthConnectionStatus(message: string, secrets?: readonly string[]): void {
+    this.authStatusReported = true;
+    void this.publishConnectionStatus({ message, url: statusUrlForMessage(message) }, secrets);
+  }
+
+  private clearAuthConnectionStatus(): void {
+    if (!this.authStatusReported) return;
+    this.authStatusReported = false;
+    void this.publishConnectionStatus(undefined);
+  }
+
   async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[]): Promise<void> {
     if (!this.ctx.integration?.connection?.status || !this.ctx.integration?.connection?.active) return;
     let connection: any;
@@ -1024,6 +1049,7 @@ export class AgySessionBridge {
       return;
     }
     const tos = this.getTosDisabledState(auth.identity);
+    if (!tos) this.authStatusReported = false;
     await this.publishConnectionStatus(tos ? { message: tos.reason, url: ANTIGRAVITY_TERMS_URL } : undefined);
   }
 
@@ -1223,6 +1249,94 @@ export class AgySessionBridge {
     for (const [id, l] of parsed.contextLimits) this.contextLimitsByModel.set(id, l);
     for (const [id, lv] of parsed.probed) this.probedThoughtLevels.set(id, lv);
     if (parsed.models.length > 0) { this.catalog = parsed.models; this.catalogHydratedFromSource = true; }
+    void this.sweepOrphanStorageKeys();
+  }
+
+  /** Runs the one-time bounded orphan storage sweep. Fail-open: any ambiguity keeps stored keys. */
+  sweepOrphanStorageKeys = (): Promise<void> => (this.orphanSweepPromise ??= this.runOrphanStorageSweep().catch(() => {}));
+
+  private async scanStorageKeys(prefix: string, signal: AbortSignal): Promise<string[]> {
+    const scan = (this.ctx.storage as { readonly scan?: unknown }).scan;
+    if (typeof scan !== "function") return [];
+    const keys: string[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < ORPHAN_SWEEP_MAX_PAGES && !signal.aborted; page++) {
+      let res: any;
+      try { res = await (scan as (options: { readonly prefix: string; readonly after?: string; readonly limit?: number }) => Promise<any>).call(this.ctx.storage, { prefix, ...(after ? { after } : {}), limit: ORPHAN_SWEEP_PAGE_SIZE }); }
+      catch { break; }
+      const entries = Array.isArray(res?.entries) ? res.entries : [];
+      for (const entry of entries) {
+        const key = typeof entry?.key === "string" ? entry.key : typeof entry === "string" ? entry : "";
+        if (key.startsWith(prefix) && key.length > prefix.length) keys.push(key);
+      }
+      after = typeof res?.next === "string" && res.next ? res.next : undefined;
+      if (!after || entries.length === 0) break;
+    }
+    return keys;
+  }
+
+  private async sessionConfirmedMissing(sessionID: string): Promise<boolean> {
+    if (this.disposeAbort.signal.aborted) return false;
+    try {
+      const info = await this.ctx.session.get({ sessionID }, { signal: this.disposeAbort.signal });
+      return info === undefined || info === null;
+    } catch (err) {
+      if (this.disposeAbort.signal.aborted) return false;
+      const code = (err as { readonly acpCode?: unknown; readonly code?: unknown; readonly statusCode?: unknown; readonly status?: unknown } | null)?.acpCode
+        ?? (err as { readonly code?: unknown } | null)?.code ?? (err as { readonly statusCode?: unknown } | null)?.statusCode ?? (err as { readonly status?: unknown } | null)?.status;
+      if (code === 404 || code === "404") return true;
+      const message = err instanceof Error ? err.message : String(err ?? "");
+      return /not\s*found|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i.test(message);
+    }
+  }
+
+  private async validCatalogStorageKeys(signal: AbortSignal): Promise<Set<string> | undefined> {
+    if (typeof this.ctx.integration?.get !== "function") return undefined;
+    let res: any;
+    try { res = await this.ctx.integration.get({ integrationID: ACP_PROVIDER_ID }); } catch { return undefined; }
+    if (signal.aborted) return undefined;
+    const info = res?.data ?? res;
+    if (!info || typeof info !== "object" || !Array.isArray(info.connections)) return undefined;
+    const valid = new Set<string>();
+    const addConnection = (conn: unknown) => { const key = connectionKey(conn); if (key) valid.add(catalogConnStorageKey(key)); };
+    for (const conn of info.connections) addConnection(conn);
+    addConnection(this.activeSourceConnection);
+    for (const key of this.connectionCatalogCache.keys()) if (key) valid.add(catalogConnStorageKey(key));
+    try { addConnection(await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID)); } catch {}
+    return signal.aborted ? undefined : valid;
+  }
+
+  private async runOrphanStorageSweep(): Promise<void> {
+    const signal = this.disposeAbort.signal;
+    if (typeof (this.ctx.storage as { readonly scan?: unknown }).scan !== "function" || signal.aborted) return;
+    try {
+      const keysBySession = new Map<string, string[]>();
+      for (const prefix of SESSION_KEY_PREFIXES) {
+        if (signal.aborted) return;
+        for (const key of await this.scanStorageKeys(prefix, signal)) {
+          const sessionID = key.slice(prefix.length);
+          const grouped = keysBySession.get(sessionID);
+          if (grouped) grouped.push(key);
+          else keysBySession.set(sessionID, [key]);
+        }
+      }
+      for (const [sessionID, keys] of keysBySession) {
+        if (signal.aborted) return;
+        if (this.sessions.has(sessionID)) continue;
+        if (!(await this.sessionConfirmedMissing(sessionID))) continue;
+        for (const key of keys) {
+          if (signal.aborted) return;
+          await this.storeDel(key);
+        }
+      }
+      if (signal.aborted) return;
+      const valid = await this.validCatalogStorageKeys(signal);
+      if (!valid) return;
+      for (const key of await this.scanStorageKeys(KEY_PREFIX.catalogConn, signal)) {
+        if (signal.aborted) return;
+        if (!valid.has(key)) await this.storeDel(key);
+      }
+    } catch {}
   }
 
   private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean } | undefined): void {
@@ -1541,6 +1655,7 @@ export class AgySessionBridge {
     if (isTosDisabledError(text)) { this.latchTosDisabled(this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
     else if (isGlobalBreakerError(text)) this.tripCircuitBreaker(text, "global");
     else if (isQuotaFailureError(text)) this.tripCircuitBreaker(text, options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? ""), classifyQuotaError(text));
+    else if (isAuthFailureText(text)) { this.reportAuthConnectionStatus(text, options?.secrets); return this.getGlobalBlockState(); }
     else return this.getGlobalBlockState();
     this.notifyBlockStateChanged();
     return this.getGlobalBlockState();
@@ -1655,7 +1770,7 @@ export class AgySessionBridge {
           const tier = extractAccountTier(res);
           if (tier) this.lastKnownAccountTier = tier;
           assertActive();
-          s.proc = proc; s.authIdentity = auth.identity; void this.publishConnectionStatus(undefined);
+          s.proc = proc; s.authIdentity = auth.identity; this.authStatusReported = false; void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
           s.hasConfigModelOption = Array.isArray(res?.configOptions) && res.configOptions.some((c: any) => c?.id === "model");
           if (sessionState === "resumed") {
@@ -1894,7 +2009,7 @@ export class AgySessionBridge {
     try { await waitPromise; } finally { if (s.cancelWaitLock === waitPromise) s.cancelWaitLock = undefined; }
   }
 
-  async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string; reason?: string }> {
+  async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string; reason?: string; tokens?: ReturnType<typeof buildTokenUsage> }> {
     if (this.disposed || !sessionID) return { compacted: false, summary: "" };
     await this.loadPersistedCooldown();
     if (this.getGlobalBlockReason()) return { compacted: false, summary: "" };
@@ -1910,6 +2025,7 @@ export class AgySessionBridge {
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
       s.lastContextUsed = undefined;
       const capture: string[] = []; s.compactCapture = capture;
+      let promptResult: AcpPromptResult | undefined;
       try {
         const signal = this.disposeAbort.signal;
         const promptPromise = proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }], { timeoutMs: COMPACT_TIMEOUT_MS });
@@ -1921,7 +2037,7 @@ export class AgySessionBridge {
           timer = setTimeout(() => finish({ status: "timeout" }), COMPACT_TIMEOUT_MS); timer.unref?.();
           signal.addEventListener("abort", onAbort, { once: true });
           if (signal.aborted) finish({ status: "aborted" });
-          promptPromise.then(() => finish({ status: "fulfilled" }), (error: unknown) => finish({ status: "rejected", error }));
+          promptPromise.then((res) => { promptResult = res; finish({ status: "fulfilled" }); }, (error: unknown) => finish({ status: "rejected", error }));
         });
         const timedOut = outcome.status === "timeout" || (outcome.status === "rejected" && (outcome.error as any)?.acpTimeout === true);
         if (timedOut || outcome.status === "aborted") {
@@ -1943,7 +2059,9 @@ export class AgySessionBridge {
         s.injectedOpenCodeInstructionsHash = undefined;
         await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent, KEY_PREFIX.instructions]);
       }
-      return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session." };
+      const tokens = buildTokenUsage(promptResult?.usage);
+      this.clearAuthConnectionStatus();
+      return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
       this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: modelId ?? s.lastModelId });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
@@ -2437,6 +2555,7 @@ export class AgySessionBridge {
 
   private finishControllerWithError(t: ActiveTurn, error: Error, opts?: { readonly rawFinish?: string; readonly local?: boolean; readonly contextUsed?: number }): void {
     const apiError = toUpstreamApiCallError(error);
+    if (apiError.statusCode === 401) this.reportAuthConnectionStatus(apiError.message);
     this.closePendingToolsOnAbort(t, () => ({ status: "error", message: apiError.message }));
     const ctrl = this.detachController(t);
     if (!ctrl) return;
@@ -2947,6 +3066,7 @@ export class AgySessionBridge {
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
                   await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
                   turn.promptResult = res; s.lastError = null;
+                  if (!cancelled) bridge.clearAuthConnectionStatus();
                   const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn"), mapped = mapAcpStopReason(rawFinish), denial = turn.lastPermissionDenial;
                   if (denial && (denial.kind === "blocked" || denial.kind === "corrected") && !turn.hasTextAfterLastPermissionDenial && !turn.cancelled && !turn.abortedOnApiError && !bridge.disposed && (mapped.unified === "stop" || rawFinish === "end_turn")) {
                     if (!bridge.getGlobalBlockReason() && !bridge.cooldownForModel(modelID) && (s.permissionAutoContinuesInUserTurn ?? 0) < 1) {
