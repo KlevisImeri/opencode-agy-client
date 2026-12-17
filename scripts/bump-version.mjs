@@ -32,6 +32,10 @@ function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
 const positional = args.filter((a) => a !== "--dry-run");
@@ -70,18 +74,14 @@ if (newVersion === oldVersion) {
 console.log(`Current version: ${oldVersion}`);
 console.log(`New version:     ${newVersion}${dryRun ? "  (dry run, nothing will be written)" : ""}`);
 
-// Collect target files: src/**/*.{ts,mjs} and README.md.
+// Collect target files: src/**/*.{ts,mjs} (literal version) and README.md (package specifiers only).
 const srcDir = join(repoRoot, "src");
 const targets = [];
 if (existsSync(srcDir)) {
   targets.push(...walkSrc(srcDir));
 }
-const readmePath = join(repoRoot, "README.md");
-if (existsSync(readmePath)) {
-  targets.push(readmePath);
-}
 
-const planned = []; // { path, rel, count, text }
+const planned = []; // { path, rel, count, nextText }
 for (const file of targets) {
   let text;
   try {
@@ -90,7 +90,21 @@ for (const file of targets) {
     fail(`cannot read ${relative(repoRoot, file)}: ${err.message}`);
   }
   const count = countOccurrences(text, oldVersion);
-  planned.push({ path: file, rel: relative(repoRoot, file).split("\\").join("/"), count, text });
+  planned.push({ path: file, rel: relative(repoRoot, file).split("\\").join("/"), count, nextText: text.split(oldVersion).join(newVersion) });
+}
+
+const readmePath = join(repoRoot, "README.md");
+if (existsSync(readmePath)) {
+  let text;
+  try {
+    text = readFileSync(readmePath, "utf8");
+  } catch (err) {
+    fail(`cannot read README.md: ${err.message}`);
+  }
+  const readmeSpecRe = new RegExp(`(opencode-agy-client[@#])${escapeRegExp(oldVersion)}(?![0-9A-Za-z.+-])`, "g");
+  const count = [...text.matchAll(readmeSpecRe)].length;
+  const nextText = text.replace(readmeSpecRe, `$1${newVersion}`);
+  planned.push({ path: readmePath, rel: "README.md", count, nextText });
 }
 
 // Rune manifest: only the top-level version assignment is a version literal.
@@ -167,7 +181,7 @@ try {
 for (const p of planned) {
   if (p.count === 0) continue;
   try {
-    writeFileSync(p.path, p.text.split(oldVersion).join(newVersion), "utf8");
+    writeFileSync(p.path, p.nextText, "utf8");
   } catch (err) {
     fail(`cannot write ${p.rel}: ${err.message}`);
   }

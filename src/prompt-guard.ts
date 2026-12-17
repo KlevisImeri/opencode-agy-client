@@ -253,7 +253,7 @@ const hasAcpMeta = (obj: any): boolean =>
     obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
   ));
 const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
-export const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (
+const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (
   h[ACP_PROVIDER_ID]?.localStatus === true ||
   h.native?.[ACP_PROVIDER_ID]?.localStatus === true ||
   h.metadata?.[ACP_PROVIDER_ID]?.localStatus === true ||
