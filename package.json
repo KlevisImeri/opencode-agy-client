@@ -21,7 +21,8 @@
     "check:tui": "bun build src/tui.tsx --no-bundle --target=bun",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "test:tear": "tear test --runs 200"
+    "test:tear": "tear test --runs 200",
+    "verify:live": "node scripts/live-verify.mjs"
   },
   "dependencies": {
     "@ai-sdk/provider": "^3.0.19",
