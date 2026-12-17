@@ -562,6 +562,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
           agent: "plan",
           action: "skill",
           resources: ["deploy-prod"],
+          save: ["deploy-prod"],
         });
 
         // Companion file read works with scrubbing and enforces traversal / sensitive-path checks
@@ -623,6 +624,89 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         expect(blocked.body.result.content[0].text).not.toContain("Run carefully");
       } finally {
         await noPermHost.dispose();
+      }
+    });
+  });
+
+  test("versioned manual skills pass versioned save approval and thread catalog originServer to the banner", async () => {
+    await withTempDir("agy-skill-versioned-", async (root) => {
+      const catalog = [
+        {
+          id: "versioned-skill",
+          name: "Versioned Skill",
+          description: "Manual versioned skill",
+          autoinvoke: false,
+          version: "1.2.3",
+          originServer: "versioned-server",
+          content: "Versioned body",
+        },
+      ];
+      const permissionRequests: any[] = [];
+      const host = new SkillBridgeHost(() => [], {
+        skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
+        permission: {
+          assert: async (req: any) => {
+            permissionRequests.push(req);
+          },
+        },
+      });
+      try {
+        const server = await host.buildMcpServer("ses_versioned", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const loaded = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "versioned-skill" },
+        });
+        expect(loaded.body.result.isError).toBeUndefined();
+        expect(loaded.body.result.content[0].text).toContain(
+          'This skill comes from MCP server "versioned-server", not from this machine.\n\nVersioned body',
+        );
+        expect(permissionRequests).toHaveLength(1);
+        expect(permissionRequests[0]).toMatchObject({
+          sessionID: "ses_versioned",
+          action: "skill",
+          resources: ["versioned-skill", "versioned-skill@1.2.3"],
+          save: ["versioned-skill@1.2.3"],
+        });
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("inline virtual skills show a non-local origin banner and local inline skills do not", async () => {
+    await withTempDir("agy-skill-banner-", async (root) => {
+      const host = new SkillBridgeHost(() => [
+        {
+          id: "inline-server-skill",
+          description: "Virtual inline with server",
+          path: "skill://my-mcp-server:inline-server-skill/SKILL.md",
+          content: "Server inline body",
+        },
+        { id: "inline-origin-skill", description: "Inline with originServer", content: "Origin inline body", originServer: "catalog-server" },
+        { id: "inline-generic-skill", description: "Virtual inline without server", path: "skill://inline-generic-skill/SKILL.md", content: "Generic inline body" },
+        { id: "normal-inline-skill", description: "Normal inline", content: "Normal body" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_banner", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const load = async (id: string) =>
+          (await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id } })).body.result.content[0].text as string;
+
+        expect(await load("inline-server-skill")).toContain(
+          'This skill comes from MCP server "my-mcp-server", not from this machine.\n\nServer inline body',
+        );
+        expect(await load("inline-origin-skill")).toContain(
+          'This skill comes from MCP server "catalog-server", not from this machine.\n\nOrigin inline body',
+        );
+        expect(await load("inline-generic-skill")).toContain(
+          "This skill comes from an external source, not from this machine.\n\nGeneric inline body",
+        );
+        const normalText = await load("normal-inline-skill");
+        expect(normalText).toContain("Normal body");
+        expect(normalText).not.toContain("not from this machine");
+      } finally {
+        await host.dispose();
       }
     });
   });
@@ -708,6 +792,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
           agent: "plan",
           action: "skill",
           resources: ["manual-only"],
+          save: ["manual-only"],
         });
       } finally {
         await bridge.disposeAll({ allowHandover: false });

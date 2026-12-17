@@ -47,7 +47,8 @@ type CodeModeOpenCodeContext = Partial<Pick<Plugin.Context, "model" | "provider"
 type VcsAction = "get" | "base" | "status" | "branches" | "diff";
 type RegisteredOpenCodeTool = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number];
 interface SessionCapability extends McpSessionCapability { cwd: string; }
-interface McpToolRecord { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown>; }
+interface McpToolAnnotations { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean; readonly idempotentHint?: boolean; readonly openWorldHint?: boolean; }
+interface McpToolRecord { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown>; readonly title?: string; readonly annotations?: McpToolAnnotations; }
 interface OpenCodeMcpToolMatch {
   readonly hasRegisteredTools: boolean;
   readonly tools: readonly McpToolRecord[];
@@ -121,11 +122,62 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
   return Object.fromEntries(Object.entries(props).map(([k, d]) => [k, req.has(k) ? `${describe(d)} (required)` : describe(d)]));
 }
 
-function isReadOnlyMcpTool(tool: { readonly name?: unknown; readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown } }): boolean {
+function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: { -readonly [key in keyof McpToolAnnotations]?: boolean } = {};
+  if (typeof raw.readOnlyHint === "boolean") out.readOnlyHint = raw.readOnlyHint;
+  if (typeof raw.destructiveHint === "boolean") out.destructiveHint = raw.destructiveHint;
+  if (typeof raw.idempotentHint === "boolean") out.idempotentHint = raw.idempotentHint;
+  if (typeof raw.openWorldHint === "boolean") out.openWorldHint = raw.openWorldHint;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function splitToolWords(text: string): string[] {
+  return text.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function stemToolWord(word: string): string {
+  let stem = word.toLowerCase();
+  if (stem.length > 4 && stem.endsWith("ies")) return `${stem.slice(0, -3)}y`;
+  if (stem.length > 5 && stem.endsWith("ing")) {
+    const base = stem.slice(0, -3);
+    return base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
+  }
+  if (stem.length > 4 && stem.endsWith("ed")) {
+    const base = stem.slice(0, -2);
+    return base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
+  }
+  if (stem.length > 3 && /(?:ch|sh|ss|x|z)es$/.test(stem)) return stem.slice(0, -2);
+  if (stem.length > 3 && stem.endsWith("s") && !/(?:ss|us|is)$/.test(stem)) return stem.slice(0, -1);
+  return stem;
+}
+
+function editDistanceText(left: string, right: string): number {
+  if (left === right) return 0;
+  if (!left.length || !right.length) return left.length || right.length;
+  let prev = Array.from({ length: right.length + 1 }, (_, i) => i);
+  for (let i = 1, cur: number[] = []; i <= left.length; i += 1, prev = cur) {
+    cur = [i];
+    for (let j = 1; j <= right.length; j += 1) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1)));
+  }
+  return prev[right.length];
+}
+
+function closestToolNames(target: string, candidates: readonly string[], max = 3): string[] {
+  const lowered = target.toLowerCase();
+  const scored = [...new Set(candidates.filter((candidate) => typeof candidate === "string" && candidate.length > 0))].map((candidate) => {
+    const candidateLc = candidate.toLowerCase();
+    return { candidate, rank: lowered && candidateLc.startsWith(lowered) ? 0 : lowered && candidateLc.includes(lowered) ? 1 : 2, distance: editDistanceText(target, candidate) };
+  });
+  scored.sort((a, b) => a.rank - b.rank || a.distance - b.distance || a.candidate.localeCompare(b.candidate));
+  return scored.slice(0, Math.max(0, max)).map((entry) => entry.candidate);
+}
+
+function isReadOnlyMcpTool(tool: { readonly name?: unknown; readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown; readonly idempotentHint?: unknown; readonly openWorldHint?: unknown } }): boolean {
   const name = nonEmptyStr(tool?.name) ?? "";
   if (!name || tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false) return false;
   if (tool.annotations?.readOnlyHint === true) return true;
-  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const words = splitToolWords(name);
   return !words.some((w) => MUTATING_TOOL_WORDS.has(w)) && words.some((w) => SAFE_READ_ONLY_TOOL_WORDS.has(w));
 }
 
@@ -233,13 +285,19 @@ class StdioMcpProxyClient {
   private applyTools(listed: { readonly tools?: unknown } | undefined, startGen: number): void {
     const tools: McpToolRecord[] = [], allowedNames = new Set<string>();
     for (const item of Array.isArray(listed?.tools) ? listed.tools : []) {
-      if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any)) continue;
-      const name = String((item as any).name).trim();
-      if (allowedNames.has(name)) continue;
-      allowedNames.add(name);
-      const inputSchema: Record<string, unknown> = isPlainObject((item as any).inputSchema) ? { ...(item as any).inputSchema } : { type: "object", properties: {} };
-      delete inputSchema.$schema;
-      tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 1_500) : "", inputSchema });
+      try {
+        if (!item || typeof item !== "object" || Array.isArray(item) || !isReadOnlyMcpTool(item as any)) continue;
+        const rawName = (item as any).name;
+        if (typeof rawName !== "string") continue;
+        const name = rawName.trim();
+        if (!name || allowedNames.has(name)) continue;
+        allowedNames.add(name);
+        const inputSchema: Record<string, unknown> = isPlainObject((item as any).inputSchema) ? { ...(item as any).inputSchema } : { type: "object", properties: {} };
+        delete inputSchema.$schema;
+        const title = typeof (item as any).title === "string" && (item as any).title.trim() ? scrubSecrets((item as any).title, this.envSecrets).slice(0, 1_500) : undefined;
+        const annotations = sanitizeMcpAnnotations((item as any).annotations);
+        tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
+      } catch { continue; }
     }
     this.tools = tools; this.allowedNames = allowedNames; this.lastUsedAt = Date.now();
     if (this.toolsGeneration === startGen) this.toolsStale = false;
@@ -247,11 +305,42 @@ class StdioMcpProxyClient {
 
   invalidateTools(): void { this.toolsStale = true; this.toolsGeneration += 1; }
 
+  private async delayWithSignal(ms: number, method: string, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return;
+    if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => { if (timer) clearTimeout(timer); reject(new Error(`MCP request ${this.target.name}.${method} was aborted`)); };
+      timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async requestReadOnlyWithRetry(method: "initialize" | "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    const startedAt = Date.now();
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`);
+      try {
+        return await this.request(method, params, remaining, signal);
+      } catch (error) {
+        lastError = error;
+        if (signal?.aborted || attempt >= 2) throw error;
+        const elapsed = Date.now() - startedAt;
+        const backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
+        await this.delayWithSignal(backoff, method, signal);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} failed`);
+  }
+
   async ensureToolsFresh(maxTimeoutMs?: number): Promise<void> {
     while (this.toolsStale) {
       if (this.toolsRefreshPromise) { await this.toolsRefreshPromise; continue; }
       const startGen = this.toolsGeneration, base = this.getCatalogTimeoutMs(), timeout = maxTimeoutMs !== undefined ? Math.min(base, parseClampedTimeoutMs(maxTimeoutMs) ?? base) : base;
-      const refresh = (async () => this.applyTools((await this.request("tools/list", {}, timeout)) as { readonly tools?: unknown }, startGen))()
+      const refresh = (async () => this.applyTools((await this.requestReadOnlyWithRetry("tools/list", {}, timeout)) as { readonly tools?: unknown }, startGen))()
         .finally(() => { if (this.toolsRefreshPromise === refresh) this.toolsRefreshPromise = undefined; });
       this.toolsRefreshPromise = refresh; await refresh;
     }
@@ -297,10 +386,10 @@ class StdioMcpProxyClient {
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {
-      await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs(), signal);
+      await client.requestReadOnlyWithRetry("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs(), signal);
       if (proc.stdin.writable && !client.closed) proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       const initialGen = client.toolsGeneration;
-      client.applyTools((await client.request("tools/list", {}, client.getCatalogTimeoutMs(), signal)) as { readonly tools?: unknown }, initialGen);
+      client.applyTools((await client.requestReadOnlyWithRetry("tools/list", {}, client.getCatalogTimeoutMs(), signal)) as { readonly tools?: unknown }, initialGen);
       if (client.toolsGeneration !== initialGen) client.toolsStale = true;
       return client;
     } catch (error) { await terminateProcessTree(proc, 0).catch(() => {}); throw error; }
@@ -343,21 +432,22 @@ export class CodeModeHost {
   private static readonly BUILTIN_TOOL_RECORDS: readonly McpToolRecord[] = [
     {
       name: "read",
-      description: "Read a UTF-8 workspace file with optional line offset, limit, and 1-based lineNumbers.",
+      description: "Read a UTF-8 workspace file with optional line offset, limit, and 1-based lineNumbers. Directory paths return paged entries; truncated results include a next offset.",
       inputSchema: mcpObjectSchema({
-        path: strProp("Path to a workspace file."),
-        offset: intProp(1, 1_000_000, "1-based starting line. Defaults to 1."),
-        limit: intProp(1, 20_000, "Maximum number of lines to return. Defaults to 2000."),
+        path: strProp("Path to a workspace file or directory."),
+        offset: intProp(1, 1_000_000, "1-based starting line or entry. Defaults to 1."),
+        limit: intProp(1, 20_000, "Maximum number of lines or entries to return. Defaults to 2000."),
         lineNumbers: boolProp("Prefix each selected line with its 1-based line number. Defaults to false."),
       }, ["path"]),
     },
     {
       name: "glob",
-      description: "Find workspace files matching a glob pattern with optional includeStats and path or modification-time (mtime) sorting.",
+      description: "Find workspace files matching a glob pattern with optional includeStats, limit, and path or modification-time (mtime) sorting.",
       inputSchema: mcpObjectSchema({
         pattern: strProp("Workspace-relative glob pattern."),
         path: strProp("Workspace directory or file to start from. Defaults to the workspace root."),
         includeStats: boolProp("Return { path, size, mtimeMs } objects. Defaults to false."),
+        limit: intProp(1, 1000, "Maximum number of files to return. Defaults to 1000."),
         sortBy: strProp("Sort files by path or modification time. Defaults to \"path\".", { enum: ["path", "mtime"] }),
       }, ["pattern"]),
     },
@@ -414,6 +504,7 @@ export class CodeModeHost {
   private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
+  private readonly proxiedCatalogCache = new Map<string, readonly McpToolRecord[]>();
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
@@ -559,7 +650,7 @@ export class CodeModeHost {
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
     const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
-    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
+    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -573,8 +664,8 @@ export class CodeModeHost {
   private buildToolDefinition = (proxiedNames: readonly string[]) => ({
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. Erasable TypeScript syntax is accepted. `sessionID` is available as a read-only global. " +
-      "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated } (lineNumbers: true prefixes each selected line with its 1-based line number); " +
-      "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
+      "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files and { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
+      "await tools.glob({ pattern, path?, includeStats?, sortBy?, limit? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles } (multiline: true matches across lines); " +
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown"); ` +
       "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
@@ -614,11 +705,12 @@ export class CodeModeHost {
     const desired = new Map<string, string>();
     for (const t of this.resolveMcpTargets()) if (t.type === "stdio") desired.set(t.name, proxiedTargetSignature(t));
     const closing: Promise<void>[] = [];
+    for (const name of [...this.proxiedCatalogCache.keys()]) if (!desired.has(name)) this.proxiedCatalogCache.delete(name);
     for (const [name, client] of this.proxiedClients) {
       const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
-      if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); closing.push(this.trackTermination(client.close())); }
+      if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); this.proxiedCatalogCache.delete(name); closing.push(this.trackTermination(client.close())); }
     }
-    for (const [name, lock] of this.proxiedConnectLocks) if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; lock.controller.abort(); this.proxiedConnectLocks.delete(name); }
+    for (const [name, lock] of this.proxiedConnectLocks) if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; lock.controller.abort(); this.proxiedConnectLocks.delete(name); this.proxiedCatalogCache.delete(name); }
     if (closing.length > 0) await Promise.allSettled(closing);
   }
 
@@ -646,16 +738,20 @@ export class CodeModeHost {
     const namespace = normalizeMcpNamespace(target.name), secrets = this.collectProxiedEnvSecrets(), rawMatched = registeredTools.filter((tool) => tool?.options?.namespace === namespace);
     const seen = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
     for (const tool of rawMatched) {
-      if (tool.options?.codemode === false || !isReadOnlyMcpTool({ name: tool.name })) continue;
+      const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
+      const cmRecord = cmOpts as Record<string, unknown> | undefined;
+      const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
+      const annotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
+      if (tool.options?.codemode === false || !isReadOnlyMcpTool({ name: tool.name, annotations })) continue;
       const name = typeof tool.name === "string" ? tool.name.trim() : "";
       if (!name || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
-      const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
       const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
       const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
       delete inputSchema.$schema;
       const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
-      tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, secrets).slice(0, 1_500) : "", inputSchema });
+      const title = typeof titleRaw === "string" && titleRaw.trim() ? scrubSecrets(titleRaw, secrets).slice(0, 1_500) : undefined;
+      tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, secrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
     }
     return { hasRegisteredTools: rawMatched.length > 0, tools, handlers };
   }
@@ -682,7 +778,7 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
-      this.proxiedClients.set(target.name, client); return client;
+      this.proxiedClients.set(target.name, client); this.proxiedCatalogCache.set(target.name, client.tools); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -921,7 +1017,8 @@ export class CodeModeHost {
 
   private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number) {
     const targets = this.resolveMcpTargets(), openCodeTools = this.getOpenCodeVirtualTools(), serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
-    const queryFilter = typeof input.query === "string" ? input.query.trim().toLowerCase() : "", queryTokens = queryFilter ? queryFilter.split(/\s+/).filter(Boolean) : [];
+    const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
+    const queryFilter = rawQuery.toLowerCase(), queryTokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
     const toolFilter = typeof input.tool === "string" ? input.tool.trim().toLowerCase() : "", wantFullSchema = input.includeSchema === true || toolFilter.length > 0;
     const maxResults = isFiniteNum(input.limit) ? Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.trunc(input.limit))) : MAX_SEARCH_RESULTS;
     if (input.offset !== undefined && (typeof input.offset !== "number" || !Number.isInteger(input.offset) || input.offset < 0)) throw new TypeError("search offset must be a non-negative integer");
@@ -936,35 +1033,75 @@ export class CodeModeHost {
       const match = await this.getRegisteredMcpToolsForTarget(t);
       if (match?.hasRegisteredTools) return { server: t.name, tools: match.tools };
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
-      const c = await this.getOrConnectProxiedClient(t);
-      await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-      return { server: t.name, tools: c.tools };
+      try {
+        const c = await this.getOrConnectProxiedClient(t);
+        await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
+        this.proxiedCatalogCache.set(t.name, c.tools);
+        return { server: t.name, tools: c.tools };
+      } catch (error) {
+        const cached = this.proxiedCatalogCache.get(t.name);
+        const clientTools = this.proxiedClients.get(t.name)?.tools;
+        const fallback = cached && cached.length > 0 ? cached : clientTools && clientTools.length > 0 ? clientTools : undefined;
+        if (fallback) return { server: t.name, tools: fallback };
+        throw error;
+      }
     }));
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
     settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, this.collectProxiedEnvSecrets()) }));
     if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
+    const buildSearchItem = (server: string, tool: McpToolRecord): Record<string, unknown> => wantFullSchema ? { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema } : { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) };
+    if (rawQuery && !/\s/.test(rawQuery)) {
+      const rawSegments = rawQuery.split(".").filter(Boolean).map((segment) => segment.toLowerCase());
+      const hasToolsPrefix = rawSegments[0] === "tools";
+      const pathSegments = hasToolsPrefix ? rawSegments.slice(1) : rawSegments;
+      if (hasToolsPrefix && pathSegments.length === 1) {
+        for (const { server, tools } of resolved) {
+          const exactTool = tools.find((tool) => tool.name.toLowerCase() === pathSegments[0]);
+          if (exactTool && (!toolFilter || exactTool.name.toLowerCase().includes(toolFilter))) return [buildSearchItem(server, exactTool)];
+        }
+      } else if (pathSegments.length === 2) {
+        for (const { server, tools } of resolved) {
+          if (server.toLowerCase() !== pathSegments[0]) continue;
+          const exactTool = tools.find((tool) => tool.name.toLowerCase() === pathSegments[1]);
+          if (exactTool && (!toolFilter || exactTool.name.toLowerCase().includes(toolFilter))) return [buildSearchItem(server, exactTool)];
+        }
+      }
+    }
     const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly item: Record<string, unknown> }> = [];
     for (const { server, tools } of resolved) {
-      const serverLc = server.toLowerCase();
+      const serverLc = server.toLowerCase(), serverSegments = new Set(splitToolWords(server)), serverStems = new Set([...serverSegments].map((segment) => stemToolWord(segment)));
       for (const tool of tools) {
         const nameLc = tool.name.toLowerCase();
         if (toolFilter && !nameLc.includes(toolFilter)) continue;
         let score = 0;
         if (queryFilter) {
-          const descLc = tool.description.toLowerCase(), nameSegments = new Set(tool.name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+          const descLc = tool.description.toLowerCase();
+          const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
+          const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
           if (nameLc === queryFilter) score += 100;
           if (nameLc.startsWith(queryFilter)) score += 40;
-          for (const token of queryTokens) {
-            if (nameSegments.has(token)) score += 25;
-            if (nameLc.includes(token)) score += 15;
-            if (serverLc === token) score += 12;
-            if (serverLc.includes(token)) score += 8;
-            if (descLc.includes(token)) score += 3;
+          for (const rawToken of queryTokens) {
+            const tokenLc = rawToken.toLowerCase();
+            const subwords = splitToolWords(rawToken);
+            for (const subword of subwords.length > 0 ? subwords : [tokenLc]) {
+              const stem = stemToolWord(subword);
+              if (nameSegmentSet.has(subword)) score += 25;
+              else if (nameStems.has(stem)) score += 20;
+              else if (subword.length >= 4 && nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
+              else if (nameLc.includes(subword)) score += 8;
+              if (serverSegments.has(subword)) score += 12;
+              else if (serverStems.has(stem)) score += 9;
+              else if (serverLc === subword) score += 12;
+              else if (serverLc.includes(subword)) score += 8;
+              if (descSegmentSet.has(subword)) score += 3;
+              else if (descStems.has(stem)) score += 2;
+              else if (descLc.includes(subword)) score += 1;
+            }
           }
           if (descLc.includes(queryFilter)) score += 10;
           if (score <= 0) continue;
         }
-        scored.push({ score, server, tool: tool.name, item: wantFullSchema ? { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema } : { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) } });
+        scored.push({ score, server, tool: tool.name, item: buildSearchItem(server, tool) });
       }
     }
     if (queryFilter) scored.sort((a, b) => b.score - a.score || a.server.localeCompare(b.server) || a.tool.localeCompare(b.tool));
@@ -1019,8 +1156,12 @@ export class CodeModeHost {
     this.assertSessionCapabilityActive(cap);
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
-    const unavailableErr = (kind: string, label: string, avail: readonly string[]) =>
-      new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on ${kind} "${label}"${avail.length ? `. Available read-only tools: ${avail.join(", ")}` : ""}`);
+    const unavailableErr = (kind: string, label: string, avail: readonly string[]) => {
+      const ranked = closestToolNames(toolName, avail, 3);
+      const shown = ranked.length > 0 ? ranked : [...avail].slice(0, 3);
+      const remaining = Math.max(0, avail.length - shown.length);
+      return new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on ${kind} "${label}"${ranked.length > 0 ? `. Did you mean ${ranked.join(", ")}?` : ""}${avail.length ? `. Available read-only tools: ${shown.join(", ")}${remaining > 0 ? ` ... and ${remaining} more` : ""}` : ""}`);
+    };
     if (serverName === OPENCODE_NAMESPACE) {
       if (toolName === "models") return this.executeOpenCodeModels(cap.cwd, input.args);
       if (toolName === "model_default") return this.executeOpenCodeModelDefault(cap.cwd, input.args);
@@ -1038,12 +1179,13 @@ export class CodeModeHost {
     if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
     if (target.type === "remote" || match?.hasRegisteredTools) {
       const handler = match?.handlers.get(toolName);
-      if (!handler) throw unavailableErr("server", serverName, (match?.tools ?? []).map((t) => t.name).slice(0, 5));
+      if (!handler) throw unavailableErr("server", serverName, (match?.tools ?? []).map((t) => t.name));
       return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal);
     }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-    if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames].slice(0, 5));
+    this.proxiedCatalogCache.set(target.name, client.tools);
+    if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames]);
     if (isBlockedFirecrawlCall(toolName, input.args)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     const rem = Math.max(1_000, deadlineMs - Date.now());
     return client.callTool(toolName, input.args ?? {}, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs, CODE_MODE_BACKGROUND_TIMEOUT_MS) ?? rem) : rem, abortSignal);

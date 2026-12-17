@@ -723,22 +723,25 @@ export class SubagentBroker {
     const action = raw.action ?? "run";
     if (action !== "run" && action !== "cancel") throw new TypeError("action must be run or cancel");
     const reqStr = (k: string) => { const v = raw[k]; if (typeof v !== "string" || !v.trim()) throw new TypeError(`${k} must be a non-empty string`); return v; };
-    const sessionID = raw.sessionID === undefined ? undefined : (typeof raw.sessionID === "string" && SESSION_ID_PATTERN.test(raw.sessionID.trim()) ? raw.sessionID.trim() : (() => { throw new TypeError("sessionID must be a valid OpenCode session ID"); })());
+    const isBlankOptional = (v: unknown) => typeof v === "string" && !v.trim();
+    const parseSessionID = (v: unknown): string | undefined => (v === undefined ? undefined : (typeof v === "string" && SESSION_ID_PATTERN.test(v.trim()) ? v.trim() : (() => { throw new TypeError("sessionID must be a valid OpenCode session ID"); })()));
     if (action === "cancel") {
+      const sessionID = parseSessionID(raw.sessionID);
       if (!sessionID) throw new TypeError("sessionID is required to cancel a subagent");
       return { action, sessionID };
     }
+    const sessionID = isBlankOptional(raw.sessionID) ? undefined : parseSessionID(raw.sessionID);
     const description = reqStr("description").trim();
     if (Array.from(description).length > 200) throw new RangeError("description must be at most 200 characters");
     const prompt = reqStr("prompt");
     if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) throw new RangeError(`prompt must be at most ${MAX_PROMPT_BYTES} UTF-8 bytes`);
     let agent: string | undefined;
-    if (raw.agent !== undefined) {
+    if (raw.agent !== undefined && !isBlankOptional(raw.agent)) {
       if (typeof raw.agent !== "string") throw new TypeError("agent must be a non-empty string");
       agent = raw.agent.trim().replace(/^@/, "");
       if (!agent || agent.length > 64 || !AGENT_ID_PATTERN.test(agent)) throw new TypeError("agent must be a valid OpenCode subagent name");
     }
-    return { action: "run", description, prompt, agent, model: raw.model === undefined ? undefined : parseSubagentModel(reqStr("model")), sessionID };
+    return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
 
   private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean }): SubagentRun {

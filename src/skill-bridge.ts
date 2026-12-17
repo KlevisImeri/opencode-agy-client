@@ -49,6 +49,8 @@ export interface ResolvedOpenCodeSkill {
   readonly autoinvoke?: boolean;
   readonly path?: string;
   readonly content?: string;
+  readonly version?: string;
+  readonly originServer?: string;
 }
 
 type OpenCodeSkillApi = Pick<Plugin.Context["skill"], "list">;
@@ -170,6 +172,48 @@ function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: stri
   return nativeText !== undefined && openCodeText !== undefined && stripFrontmatter(openCodeText) === stripFrontmatter(nativeText);
 }
 
+function cleanCatalogToken(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = scrubSecrets(value).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 120) : undefined;
+}
+
+function originServerFromVirtualPath(skillPath: string | undefined): string | undefined {
+  if (!skillPath) return undefined;
+  const match = /^skill:\/\/([^\/:\s]+):/i.exec(skillPath.trim());
+  return match?.[1] ? cleanCatalogToken(match[1]) : undefined;
+}
+
+function readCatalogVersion(info: Record<string, unknown>): string | undefined {
+  const value = info.version;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed && !/\s/.test(trimmed) && !/[\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : undefined;
+}
+
+function readCatalogOriginServer(info: Record<string, unknown>, skillPath: string | undefined): string | undefined {
+  for (const key of ["originServer", "serverName", "mcpServer", "originServerName", "server"] as const) {
+    const cleaned = cleanCatalogToken(info[key]);
+    if (cleaned) return cleaned;
+  }
+  const origin = info.origin;
+  if (typeof origin === "string") {
+    const cleaned = cleanCatalogToken(origin);
+    if (cleaned) return cleaned;
+  } else if (origin && typeof origin === "object" && !Array.isArray(origin)) {
+    const record = origin as Record<string, unknown>;
+    for (const key of ["server", "serverName", "name", "mcpServer", "originServer"] as const) {
+      const cleaned = cleanCatalogToken(record[key]);
+      if (cleaned) return cleaned;
+    }
+  }
+  return originServerFromVirtualPath(skillPath);
+}
+
+function resolveSkillOriginServer(skill: ResolvedOpenCodeSkill): string | undefined {
+  return cleanCatalogToken(skill.originServer) ?? originServerFromVirtualPath(skill.path);
+}
+
 async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promise<ResolvedOpenCodeSkill[]> {
   const listed = await Promise.resolve(skillApi.list({ location: { directory: cwd } }));
   const entries = Array.isArray(listed?.data) ? (listed.data as ReadonlyArray<Record<string, unknown>>) : [];
@@ -179,6 +223,8 @@ async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promi
     if (!isValidSkillId(id)) continue;
     const skillPath = typeof info.path === "string" && info.path.trim() ? info.path.trim() : undefined;
     const name = typeof info.name === "string" && info.name.trim() ? info.name.trim() : undefined;
+    const version = readCatalogVersion(info);
+    const originServer = readCatalogOriginServer(info, skillPath);
     out.push({
       id,
       ...(name ? { name } : {}),
@@ -186,6 +232,8 @@ async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promi
       ...(typeof info.autoinvoke === "boolean" ? { autoinvoke: info.autoinvoke } : {}),
       ...(skillPath ? { path: skillPath } : {}),
       ...(typeof info.content === "string" ? { content: info.content } : {}),
+      ...(version ? { version } : {}),
+      ...(originServer ? { originServer } : {}),
     });
   }
   return out;
@@ -218,7 +266,7 @@ export async function resolveOpenCodeSkills(entries: readonly OpenCodeSkillEntry
   return entries.flatMap((entry) => {
     const info = lookup.get(normalizeSkillId(entry.id));
     if (!info || info.autoinvoke === false) return [];
-    return [{ id: entry.id, ...(info.name ? { name: info.name } : {}), description: entry.description || info.description, ...(info.path ? { path: info.path } : {}), ...(info.content !== undefined ? { content: info.content } : {}) }];
+    return [{ id: entry.id, ...(info.name ? { name: info.name } : {}), description: entry.description || info.description, ...(info.path ? { path: info.path } : {}), ...(info.content !== undefined ? { content: info.content } : {}), ...(info.version ? { version: info.version } : {}), ...(info.originServer ? { originServer: info.originServer } : {}) }];
   });
 }
 
@@ -379,6 +427,7 @@ function readCompanionFile(
 function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string; readonly baseDir?: string } | { readonly error: string } {
   if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.` };
   const baseDir = resolveSkillDirectory(skill);
+  const fromInlineContent = skill.content !== undefined;
   let rawContent = skill.content;
   if (rawContent === undefined && skill.path) {
     const read = readValidatedUtf8File(skill.path);
@@ -386,7 +435,15 @@ function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string
     rawContent = read.content;
   }
   if (rawContent === undefined) return { error: `Skill "${skill.id}" has no readable content.` };
-  return { content: capUtf8Output(scrubSecrets(rawContent)), ...(baseDir ? { baseDir } : {}) };
+  const originServer = resolveSkillOriginServer(skill);
+  const isVirtualPath = skill.path !== undefined && isAnyVirtualSkillPath(skill.path);
+  const banner = fromInlineContent && !baseDir && (originServer || isVirtualPath)
+    ? originServer
+      ? `This skill comes from MCP server "${originServer}", not from this machine.\n\n`
+      : `This skill comes from an external source, not from this machine.\n\n`
+    : undefined;
+  const scrubbed = scrubSecrets(rawContent);
+  return { content: capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed), ...(baseDir ? { baseDir } : {}) };
 }
 
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
@@ -461,8 +518,11 @@ export class SkillBridgeHost {
       if (!candidate) return { error: notAvailable };
       if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
       const agent = this.getSessionAgent?.(cap.sessionID);
+      const approval = candidate.version
+        ? (() => { const versioned = `${candidate.id}@${candidate.version}`; return { resources: [candidate.id, versioned], save: [versioned] }; })()
+        : { resources: [candidate.id], save: [candidate.id] };
       try {
-        await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: [candidate.id], metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
+        await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: approval.resources, save: approval.save, metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
       } catch (error) {
         return { error: `OpenCode skill "${candidate.id}" was not approved (${error instanceof Error ? error.message : String(error)}).` };
       }

@@ -1168,3 +1168,172 @@ describe("code-mode-mcp worker subprocess", () => {
     WORKER_TEST_TIMEOUT_MS,
   );
 });
+
+describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings", () => {
+  test(
+    "search(string) shorthand and tools.search alias forward a query object to the host",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: 'return await search("weather tools");' });
+        const searchMessage = await worker.next((message) => message.type === "mcp_search");
+        expect(searchMessage.query).toBe("weather tools");
+        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: [{ server: "builtin", tool: "read" }] });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual([{ server: "builtin", tool: "read" }]);
+      });
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: 'return await tools.search("weather tools");' });
+        const searchMessage = await worker.next((message) => message.type === "mcp_search");
+        expect(searchMessage.query).toBe("weather tools");
+        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: [{ server: "fake", tool: "get_weather" }] });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual([{ server: "fake", tool: "get_weather" }]);
+      });
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", mcpServerNames: ["search"], code: 'return await tools.search.echo({ value: 9 });' });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        expect(call.server).toBe("search");
+        expect(call.tool).toBe("echo");
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 9 } });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual({ echoed: 9 });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "unknown tools namespace misses rank closest matches and list a bounded available set",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        const code = [
+          "const out = {};",
+          'try { await tools.reed({}); out.reed = "resolved"; } catch (e) { out.reed = String(e && e.message || e); }',
+          'try { await tools.nope.some_tool({}); out.missedMember = "resolved"; } catch (e) { out.missedMember = String(e && e.message || e); }',
+          'try { await tools.read.extra({}); out.builtinMember = "resolved"; } catch (e) { out.builtinMember = String(e && e.message || e); }',
+          "return out;",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.reed).toContain("Unknown tool: tools.reed");
+        expect(result.reed).toContain("Did you mean tools.read");
+        expect(result.reed).toContain("Available:");
+        expect(result.reed).toContain("more");
+        expect(result.missedMember).toContain("Unknown tool: tools.nope.some_tool");
+        expect(result.missedMember).toContain("Did you mean");
+        expect(result.missedMember).toContain("Available:");
+        expect(result.builtinMember).toContain("Unknown tool: tools.read.extra");
+        expect(Array.isArray(done.diagnostic?.suggestions) || result.reed.includes("tools.read")).toBe(true);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "tools.read lists directories without sensitive entries, pages with next, and adds next for truncated files",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.mkdirSync(path.join(root, "sub", "nested"), { recursive: true });
+        fs.writeFileSync(path.join(root, "sub", "a.txt"), "a", "utf8");
+        fs.writeFileSync(path.join(root, "sub", "b.txt"), "b", "utf8");
+        fs.writeFileSync(path.join(root, "sub", ".env"), "SECRET=1", "utf8");
+        const code = [
+          'const first = await tools.read({ path: "sub", limit: 2 });',
+          'const second = await tools.read({ path: "sub", offset: first.next, limit: 2 });',
+          'const file = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
+          "return { first, second, file };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const { first, second, file } = done.output.result;
+        expect(first.path).toBe("sub");
+        expect(first.entries).toEqual(["a.txt", "b.txt"]);
+        expect(first.totalEntries).toBe(3);
+        expect(first.truncated).toBe(true);
+        expect(first.next).toBe(3);
+        expect(JSON.stringify(first.entries)).not.toContain(".env");
+        expect(second.entries).toEqual(["nested"]);
+        expect(second.totalEntries).toBe(3);
+        expect(second.truncated).toBe(false);
+        expect(second.next).toBeUndefined();
+        expect(file.content).toBe("alpha\nneedle one");
+        expect(file.truncated).toBe(true);
+        expect(file.next).toBe(3);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "tools.read missing paths offer tiered did-you-mean suggestions and the nearest existing parent",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        const code = [
+          "const out = {};",
+          'try { out.case = (await tools.read({ path: "NOTES.TXT" })).path; } catch (e) { out.case = String(e && e.message || e); }',
+          'for (const [key, p] of [["stem", "notes.md"], ["substring", "otes.txt"], ["edit", "notez.txt"]]) { try { await tools.read({ path: p }); out[key] = "resolved"; } catch (e) { out[key] = String(e && e.message || e); } }',
+          'try { await tools.read({ path: "missingDir/notes.txt" }); out.parent = "resolved"; } catch (e) { out.parent = String(e && e.message || e); }',
+          "return out;",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.case).toContain("notes.txt");
+        expect(result.case === "notes.txt" || result.case.includes("Did you mean")).toBe(true);
+        for (const key of ["stem", "substring", "edit"]) {
+          expect(result[key]).toContain("Path not found:");
+          expect(result[key]).toContain("Did you mean");
+          expect(result[key]).toContain("notes.txt");
+        }
+        expect(result.parent).toContain("Path not found: missingDir/notes.txt");
+        expect(result.parent).toContain("Nearest existing parent:");
+        expect(result.parent).toContain("contains:");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "tools.glob honours limit, tools.grep windows long lines, and psychoscript warnings are forwarded",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        const code = [
+          'const limited = await tools.glob({ pattern: "*.txt", limit: 2 });',
+          'const clamped = await tools.glob({ pattern: "*.txt", limit: 0 });',
+          'const longGrep = await tools.grep({ pattern: "needle", path: "large.txt" });',
+          'const shortGrep = await tools.grep({ pattern: "needle", path: "notes.txt", maxMatchesPerFile: 1 });',
+          "Promise.reject(new Error(\"warn-boom-secret\"));",
+          'const longMatch = longGrep.matches[0] || {};',
+          'const shortMatch = shortGrep.matches[0] || {};',
+          "return { limited, clamped, longCount: longGrep.matches.length, longTruncatedLine: longMatch.truncatedLine || null, longMatchesInLine: longMatch.matchesInLine || 0, longTextLength: longMatch.text ? longMatch.text.length : -1, longHasNeedle: longMatch.text ? longMatch.text.includes(\"needle\") : false, shortText: shortMatch.text || null, shortTruncatedLine: shortMatch.truncatedLine || null };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.limited.files).toEqual(["large.txt", "multi.txt"]);
+        expect(result.limited.truncated).toBe(true);
+        expect(result.clamped.files).toHaveLength(1);
+        expect(result.clamped.truncated).toBe(true);
+        expect(result.longCount).toBe(1);
+        expect(result.longTruncatedLine).toBe(true);
+        expect(result.longMatchesInLine).toBe(1);
+        expect(result.longHasNeedle).toBe(true);
+        expect(result.longTextLength).toBeLessThanOrEqual(1006);
+        expect(result.shortText).toBe("needle one");
+        expect(result.shortTruncatedLine).toBeNull();
+        expect(Array.isArray(done.output.warnings)).toBe(true);
+        expect(done.output.warnings.length).toBeGreaterThan(0);
+        expect(JSON.stringify(done.output.warnings)).toContain("warn-boom-secret");
+      }, { OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096" });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

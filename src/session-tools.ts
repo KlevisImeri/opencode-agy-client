@@ -228,6 +228,27 @@ function parseJsonRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
+function formatCodeModeWarnings(rawWarnings: unknown): string {
+  if (!Array.isArray(rawWarnings)) return "";
+  const lines = rawWarnings.slice(0, 20).flatMap((entry) => {
+    if (typeof entry === "string") {
+      const text = entry.trim();
+      return text ? [`- ${text.slice(0, 1_000)}`] : [];
+    }
+    const record = parseJsonRecord(entry);
+    if (!record) return [];
+    const kind = typeof record.kind === "string" && record.kind.trim() ? record.kind.trim() : "";
+    const message = typeof record.message === "string" ? record.message.trim() : "";
+    if (!kind && !message) return [];
+    const loc = parseJsonRecord(record.location);
+    const location = loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column) ? ` (line ${loc.line}, col ${loc.column})` : "";
+    const suggestions = Array.isArray(record.suggestions) ? record.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
+    const suggestionText = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}` : "";
+    return [`- ${kind ? `[${kind}] ` : ""}${message.slice(0, 1_000)}${location}${suggestionText}`.trim()];
+  });
+  return lines.length > 0 ? `Warnings:\n${lines.join("\n")}` : "";
+}
+
 export function formatCodeModeToolOutput(raw: unknown, isError = false): string {
   const obj = parseJsonRecord(raw);
   if (obj) {
@@ -249,21 +270,24 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
         return [`- ${tool} (${status}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`];
       }) : [];
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
+      const warningsText = formatCodeModeWarnings(obj.warnings);
+      if (warningsText) text += `\n\n${warningsText}`;
       const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
       if (logs.length > 0) text += `\n\nLogs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}`;
       return truncateToolOutput(scrubSecrets(text));
     }
-    if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated")) {
+    if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
       const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
       const logsText = logs.length > 0 ? `Logs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}` : "";
+      const warningsText = formatCodeModeWarnings(obj.warnings);
       let body: string;
       if (typeof obj.result === "string") body = obj.result;
-      else if (obj.result === null || obj.result === undefined) body = logsText ? "" : "null";
+      else if (obj.result === null || obj.result === undefined) body = logsText || warningsText ? "" : "null";
       else {
         const pretty = JSON.stringify(obj.result, null, 2) ?? "null";
         body = pretty.length > TOOL_OUTPUT_MAX_CHARS ? (JSON.stringify(obj.result) ?? "") : pretty;
       }
-      const text = !logsText ? body : body.trim() ? `${body}\n\n${logsText}` : logsText;
+      const text = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
       return truncateToolOutput(scrubSecrets(text));
     }
   }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
+import { formatCodeModeToolOutput } from "../src/session-tools.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -8,6 +9,9 @@ const FAKE_MCP_INLINE = `
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let catalogVersion = 0;
+let listAttempts = 0;
+let initAttempts = 0;
+let callAttempts = 0;
 rl.on("line", (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
@@ -19,6 +23,18 @@ rl.on("line", (line) => {
     if (msg.params.arguments.notify === true) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }) + String.fromCharCode(10));
   }
   setTimeout(() => {
+    if (msg.method === "initialize" && process.env.FAKE_MCP_MODE === "flaky-init") {
+      initAttempts += 1;
+      if (initAttempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient initialize failure" } }) + "\\n"); return; }
+    }
+    if (msg.method === "tools/list" && process.env.FAKE_MCP_MODE === "flaky-list") {
+      listAttempts += 1;
+      if (listAttempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient list failure" } }) + "\\n"); return; }
+    }
+    if (msg.method === "tools/call" && process.env.FAKE_MCP_MODE === "flaky-call") {
+      callAttempts += 1;
+      if (callAttempts <= 1) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient call failure" } }) + "\\n"); return; }
+    }
     let result = {};
     if (msg.method === "initialize") {
       result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } };
@@ -47,6 +63,23 @@ rl.on("line", (line) => {
         if (catalogVersion >= 2) alt.push(tool("fresh_read_v2", { readOnlyHint: true, destructiveHint: false }));
         if (catalogVersion >= 3) alt.push(tool("fresh_read_v3", { readOnlyHint: true, destructiveHint: false }));
         result = { tools: alt };
+      }
+      if (process.env.FAKE_MCP_MODE === "malformed") {
+        result = {
+          tools: [
+            null,
+            "bad",
+            42,
+            {},
+            { name: 42, description: "numeric name", inputSchema: { type: "object", properties: {} } },
+            { name: "   ", description: "blank name", inputSchema: { type: "object", properties: {} } },
+            { name: "get_ok", title: "Get OK", description: "ok tool", inputSchema: "bad", annotations: "bad" },
+            { name: "create_report", title: "Create Report", description: "report tool", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, idempotentHint: true } },
+            { name: "get_secret_things", description: "secret tool", inputSchema: { type: "object", properties: {} }, annotations: { destructiveHint: true } },
+            { name: "list_dangerous", description: "dangerous tool", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
+            { name: "terminal_search", description: "terminal tool", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }
+          ]
+        };
       }
     } else if (msg.method === "tools/call") {
       const args = msg.params && msg.params.arguments ? msg.params.arguments : {};
@@ -1266,6 +1299,238 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(host.getOpenCodeToolNames().includes("websearch")).toBe(true);
     } finally {
       releaseAll();
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("handleProxiedSearch exact paths short-circuit and camelCase, prefix, and stem queries rank matches", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["fake"] },
+      () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
+      {
+        model: {
+          list: async () => ({ data: [] }),
+          default: async () => ({ data: null }),
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 30_000;
+      const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, deadline) as Promise<Array<Record<string, any>>>;
+      expect(Array.isArray(await search({ query: "opencode.models" }))).toBe(true);
+      expect(await search({ query: "opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
+      expect(await search({ query: "tools.opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
+      expect(await search({ query: "tools.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
+      expect(await search({ query: "builtin.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
+      expect((await search({ query: "fetch", namespace: "builtin" })).map((item) => item.tool)).toEqual(["fetch", "webfetch"]);
+      expect(await search({ query: "tools.read" })).toEqual([expect.objectContaining({ server: "builtin", tool: "read" })]);
+      expect(await search({ query: "fake.get_weather" })).toEqual([expect.objectContaining({ server: "fake", tool: "get_weather" })]);
+      expect(await search({ query: "tools.fake.get_weather" })).toEqual([expect.objectContaining({ server: "fake", tool: "get_weather" })]);
+      const camel = await search({ query: "getWeather" });
+      expect(camel[0]).toMatchObject({ server: "fake", tool: "get_weather" });
+      const prefix = await search({ query: "weat" });
+      expect(prefix[0]).toMatchObject({ server: "fake", tool: "get_weather" });
+      const stemmed = await search({ query: "reading" });
+      expect(stemmed.map((item) => item.tool)).toContain("ping_read");
+      const plural = await search({ query: "lists items" });
+      expect(plural[0]).toMatchObject({ server: "fake", tool: "list_items" });
+      const builtinRecords = (CodeModeHost as any).BUILTIN_TOOL_RECORDS as any[];
+      const readRecord = builtinRecords.find((record) => record.name === "read");
+      expect(readRecord.description).toContain("Directory paths return paged entries");
+      const globRecord = builtinRecords.find((record) => record.name === "glob");
+      expect(globRecord.inputSchema.properties.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 1000 });
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("stdio malformed catalog entries are skipped, valid siblings survive, and annotations preserve read-only exposure", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["badmcp"] },
+      () => [["badmcp", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "malformed" } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const found = await runExecute(target, 'const items = await search({ server: "badmcp" }); return items.map((item) => item.tool);');
+      expect(found.ok).toBe(true);
+      expect(found.result).toContain("get_ok");
+      expect(found.result).toContain("create_report");
+      expect(found.result).toContain("terminal_search");
+      expect(found.result).not.toContain("get_secret_things");
+      expect(found.result).not.toContain("list_dangerous");
+      const called = await runExecute(target, "return await tools.badmcp.create_report({});");
+      expect(called.ok).toBe(true);
+      expect(called.result?.ok).toBe(true);
+      const prefix = await runExecute(target, 'const items = await search({ query: "term" }); return items.filter((item) => item.server === "badmcp").map((item) => item.tool);');
+      expect(prefix.ok).toBe(true);
+      expect(prefix.result[0]).toBe("terminal_search");
+      const client = (host as any).proxiedClients.get("badmcp");
+      expect(client).toBeDefined();
+      const createRecord = client.tools.find((tool: any) => tool.name === "create_report");
+      expect(createRecord.title).toBe("Create Report");
+      expect(createRecord.annotations).toMatchObject({ readOnlyHint: true, idempotentHint: true });
+      const okRecord = client.tools.find((tool: any) => tool.name === "get_ok");
+      expect(okRecord.title).toBe("Get OK");
+      expect(okRecord.annotations).toBeUndefined();
+      expect(okRecord.inputSchema).toEqual({ type: "object", properties: {} });
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("registered MCP annotations override mutating names and block destructive or non-read-only tools", async () => {
+    const cwd = process.cwd();
+    const makeHandler = (name: string, extra: Record<string, unknown> = {}) => ({
+      name,
+      description: name,
+      options: { namespace: "reg" },
+      input: { type: "object", properties: {} },
+      execute: async () => ({ output: { ok: true } }),
+      ...extra,
+    });
+    const handlers: any[] = [
+      makeHandler("create_thing", { title: "Create Thing", annotations: { readOnlyHint: true, openWorldHint: false } }),
+      makeHandler("get_secret", { annotations: { destructiveHint: true } }),
+      makeHandler("list_bad", { annotations: { readOnlyHint: false } }),
+      makeHandler("get_ok"),
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const found = (host as any).findOpenCodeMcpTools({ type: "remote", name: "reg", url: "https://mcp.example.com", oauth: false }, handlers);
+      expect(found.tools.map((tool: any) => tool.name)).toEqual(["create_thing", "get_ok"]);
+      const createRecord = found.tools.find((tool: any) => tool.name === "create_thing");
+      expect(createRecord.title).toBe("Create Thing");
+      expect(createRecord.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("transient initialize and tools/list failures retry on read-only ops, while tools/call is never retried", async () => {
+    const cwd = process.cwd();
+    const makeModeHost = (name: string, mode: string) => new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: [name] },
+      () => [[name, { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: mode } }]],
+      undefined,
+      () => "build",
+    );
+    const initHost = makeModeHost("flakyinit", "flaky-init");
+    try {
+      const server = await initHost.buildMcpServer("s1", cwd);
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const res = await runExecute(target, "return await tools.flakyinit.get_weather({});");
+      expect(res.ok).toBe(true);
+      expect(res.result?.ok).toBe(true);
+    } finally {
+      await initHost.dispose().catch(() => {});
+    }
+    const listHost = makeModeHost("flakylist", "flaky-list");
+    try {
+      const server = await listHost.buildMcpServer("s1", cwd);
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const res = await runExecute(target, "return await tools.flakylist.get_weather({});");
+      expect(res.ok).toBe(true);
+      expect(res.result?.ok).toBe(true);
+    } finally {
+      await listHost.dispose().catch(() => {});
+    }
+    const callHost = makeModeHost("flakycall", "flaky-call");
+    try {
+      const server = await callHost.buildMcpServer("s1", cwd);
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const first = await runExecute(target, 'try { return await tools.flakycall.get_weather({}); } catch (e) { return { caught: String(e && e.message || e) }; }');
+      expect(first.ok).toBe(true);
+      expect(String(first.result?.caught ?? "")).toContain("transient call failure");
+      const second = await runExecute(target, "return await tools.flakycall.get_weather({});");
+      expect(second.ok).toBe(true);
+      expect(second.result?.ok).toBe(true);
+    } finally {
+      await callHost.dispose().catch(() => {});
+    }
+  });
+
+  test("stdio catalog is retained for search across a transient exit while calls fail honestly", async () => {
+    const cwd = process.cwd();
+    const entry: any = { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["ret"] },
+      () => [["ret", entry]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const prime = await runExecute(target, "return await tools.ret.get_weather({});");
+      expect(prime.ok).toBe(true);
+      const hostAny = host as any;
+      const client = hostAny.proxiedClients.get("ret");
+      expect(client).toBeDefined();
+      expect(client.tools.map((tool: any) => tool.name)).toContain("get_weather");
+      await client.close().catch(() => {});
+      expect(hostAny.proxiedClients.has("ret")).toBe(false);
+      expect(client.tools.map((tool: any) => tool.name)).toContain("get_weather");
+      entry.command = [process.execPath, "-e", "process.exit(3)"];
+      const found = await runExecute(target, 'const items = await search({ server: "ret" }); return items.map((item) => item.tool);');
+      expect(found.ok).toBe(true);
+      expect(found.result).toContain("get_weather");
+      expect(found.result).toContain("ping_read");
+      const failedCall = await runExecute(target, 'try { return await tools.ret.get_weather({}); } catch (e) { return { caught: String(e && e.message || e) }; }');
+      expect(failedCall.ok).toBe(true);
+      expect(String(failedCall.result?.caught ?? "")).toMatch(/exited|closed|failed/i);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("psychoscript warnings are forwarded through execute and rendered by formatCodeModeToolOutput", async () => {
+    const formatted = formatCodeModeToolOutput(JSON.stringify({
+      result: { answer: 42 },
+      warnings: [{ kind: "ExecutionFailure", message: "Unhandled rejection warn-boom", location: { line: 1, column: 16 } }],
+      logs: ["hello log"],
+    }));
+    expect(formatted).toContain('"answer": 42');
+    expect(formatted).toContain("Warnings:");
+    expect(formatted).toContain("[ExecutionFailure] Unhandled rejection warn-boom (line 1, col 16)");
+    expect(formatted).toContain("Logs:");
+    expect(formatCodeModeToolOutput(JSON.stringify({ result: 1, warnings: ["plain warn"] }))).toContain("Warnings:\n- plain warn");
+    const secretFormatted = formatCodeModeToolOutput(JSON.stringify({ result: 1, warnings: [{ kind: "ExecutionFailure", message: "boom sk-ant-api03-abcdefghijklmnop" }] }));
+    expect(secretFormatted).not.toContain("sk-ant-api03-abcdefghijklmnop");
+    expect(secretFormatted).toContain("[REDACTED]");
+
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const body = await callExecute(target, 'Promise.reject(new Error("warn-host-1")); return { answer: 42 };');
+      const rpc = JSON.parse(body);
+      const payload = JSON.parse(rpc.result.content[0].text);
+      expect(payload.result).toEqual({ answer: 42 });
+      expect(Array.isArray(payload.warnings)).toBe(true);
+      expect(payload.warnings[0].message).toContain("warn-host-1");
+      expect(formatCodeModeToolOutput(JSON.stringify(payload))).toContain("Warnings:");
+    } finally {
       await host.dispose().catch(() => {});
     }
   });

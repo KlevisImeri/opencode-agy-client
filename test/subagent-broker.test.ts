@@ -1182,5 +1182,41 @@ describe("SubagentBroker node tests", () => {
       }
     }
   });
+
+  test("run treats empty optional model, sessionID, and agent as omitted while cancel stays strict", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const validated = (harness.broker as any).validateInput({
+        action: "run",
+        description: "blank optionals task",
+        prompt: "do work",
+        model: "",
+        sessionID: "",
+        agent: "   ",
+      });
+      expect(validated).toMatchObject({ action: "run", agent: undefined, model: undefined, sessionID: undefined });
+      expect(() => (harness.broker as any).validateInput({ action: "cancel", sessionID: "" })).toThrow(
+        "sessionID must be a valid OpenCode session ID",
+      );
+      const outcome = await callTool(harness, "run", {
+        description: "blank optionals task",
+        prompt: "do work",
+        model: "",
+        sessionID: "",
+        agent: "   ",
+      });
+      expect(outcome.ok).toBe(true);
+      expect(outcome.errorCode).toBeNull();
+      expect(typeof outcome.childSessionID).toBe("string");
+      expect(outcome.childSessionID!.length).toBeGreaterThan(0);
+      const cancelOutcome = await callTool(harness, "cancel", { sessionID: "" });
+      expect(cancelOutcome.ok).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });
 
