@@ -1350,6 +1350,39 @@ describe("TUI settings helpers", () => {
     disposeOn();
   });
 
+  test("parseSettingsSnapshot and parseSettingsChangedEvent trim and preserve duplicateConnectionsNotice", () => {
+    const baseSnap = makeSettingsSnapshot();
+    const trimmed = parseSettingsSnapshot({
+      ...baseSnap,
+      duplicateConnectionsNotice: "  Duplicate Antigravity accounts detected; using the first.  ",
+    });
+    expect(trimmed?.duplicateConnectionsNotice).toBe("Duplicate Antigravity accounts detected; using the first.");
+
+    const blank = parseSettingsSnapshot({
+      ...baseSnap,
+      duplicateConnectionsNotice: "   \t\n ",
+    });
+    expect(blank?.duplicateConnectionsNotice).toBeUndefined();
+    expect("duplicateConnectionsNotice" in (blank ?? {})).toBe(false);
+
+    const absent = parseSettingsSnapshot(baseSnap);
+    expect(absent?.duplicateConnectionsNotice).toBeUndefined();
+    expect("duplicateConnectionsNotice" in (absent ?? {})).toBe(false);
+
+    const changed = parseSettingsChangedEvent({
+      type: AGY_RPC_EVENT_TYPES.settingsChanged,
+      data: {
+        ...baseSnap,
+        requiresRefresh: true,
+        changedKeys: ["gui.quotaPill", "tui.sidebar"],
+        duplicateConnectionsNotice: "  Duplicate accounts detected.  ",
+      },
+    });
+    expect(changed?.duplicateConnectionsNotice).toBe("Duplicate accounts detected.");
+    expect(changed?.requiresRefresh).toBe(true);
+    expect(changed?.changedKeys).toEqual(["gui.quotaPill", "tui.sidebar"]);
+  });
+
   test("buildSettingsMenuRows exposes all settings and marks overrides and read-only rows", () => {
     const snapWithoutOverride = makeSettingsSnapshot();
     expect(hasAnySettingsOverride(snapWithoutOverride.overrides)).toBe(false);

@@ -454,6 +454,7 @@ export default Plugin.define({
         if (disposed || !fresh) return;
         applySettingsSnapshot(fresh);
         if (fresh.legacyOptionsNotice) toast("Antigravity Settings", fresh.legacyOptionsNotice, "info", 8000);
+        if (fresh.duplicateConnectionsNotice) toast("Antigravity Settings", fresh.duplicateConnectionsNotice, "warning", 8000);
       } catch (err) {
         if (!disposed) toast("Antigravity Settings", formatSettingsError(err), "error");
         return;

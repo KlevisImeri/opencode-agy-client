@@ -169,7 +169,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const prefs = updatePrefs.Get();
             if (!prefs || prefs.autoCheck !== nextAuto) updateUpdatePrefs(nextAuto, undefined);
         }
-        if (result.requiresRefresh !== undefined) state.needsRefresh = result.requiresRefresh === true;
+        if (result.requiresRefresh === true) state.needsRefresh = true; else if (result.requiresRefresh === false && (!Array.isArray(result.changedKeys) || result.changedKeys.length > 0)) state.needsRefresh = false;
         const portInfo = result.quotaBridgePort;
         if (portInfo && !portInfo.readOnly && portInfo.port !== lastLoadedPort && !portEditor.Focused()) {
             lastLoadedPort = portInfo.port;
@@ -523,6 +523,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const sections = [];
             const noticeRows = [];
             if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Old opencode.json(c) options", description: snap.legacyOptionsNotice }));
+            if (snap.duplicateConnectionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-duplicate-connections", key: "agy-notice-duplicate-connections", title: "Duplicate Antigravity accounts", description: snap.duplicateConnectionsNotice }));
             if (state.settingsError) noticeRows.push(ui.settingsRow({ id: "agy-notice-error", key: "agy-notice-error", title: "Settings error", description: state.settingsError }));
             if (state.needsRefresh) {
                 noticeRows.push(ui.settingsRow(

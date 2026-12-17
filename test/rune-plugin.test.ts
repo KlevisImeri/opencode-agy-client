@@ -119,6 +119,7 @@ function settingsPayload(options: Record<string, any> = {}) {
     updatedAt: options.updatedAt ?? NOW,
   };
   if (options.legacyOptionsNotice !== undefined) payload.legacyOptionsNotice = options.legacyOptionsNotice;
+  if (options.duplicateConnectionsNotice !== undefined) payload.duplicateConnectionsNotice = options.duplicateConnectionsNotice;
   if (options.requiresRefresh !== undefined) payload.requiresRefresh = options.requiresRefresh;
   if (options.changedKeys !== undefined) payload.changedKeys = options.changedKeys;
   return payload;
@@ -164,6 +165,7 @@ describe("Rune helper units", () => {
       ],
       updatedAt: 1234,
       legacyOptionsNotice: "legacy options ignored",
+      duplicateConnectionsNotice: "duplicate connections detected",
     });
 
     const snapshot = helpers.parseSettingsSnapshot(payload);
@@ -195,6 +197,7 @@ describe("Rune helper units", () => {
     ]);
     expect(snapshot.updatedAt).toBe(1234);
     expect(snapshot.legacyOptionsNotice).toBe("legacy options ignored");
+    expect(snapshot.duplicateConnectionsNotice).toBe("duplicate connections detected");
 
     expect(helpers.parseSettingsSnapshot({ data: payload })).toEqual(snapshot);
     expect(helpers.parseSettingsSnapshot({})).toBeUndefined();
@@ -3018,6 +3021,38 @@ describe("Rune host runtime", () => {
       expect(typeof row.props.id).toBe("string");
       expect(row.props.id.length).toBeGreaterThan(0);
     }
+  });
+
+  test("settings page renders duplicate connections notice and clears it while keeping refresh notice", async () => {
+    const notice = "  Duplicate Antigravity accounts detected; using the first.  ";
+    const harness = await bootWithSettings({ duplicateConnectionsNotice: notice });
+    const page = harness.settingsPages[0];
+    const rowsWithKey = (key: string) =>
+      collectNodes(page.render(harness.view)).filter(
+        (node) => node.type === "settingsRow" && node.props.key === key,
+      );
+
+    const duplicateRow = findByKey(page.render(harness.view), "agy-notice-duplicate-connections");
+    expect(duplicateRow.props).toMatchObject({
+      id: "agy-notice-duplicate-connections",
+      title: "Duplicate Antigravity accounts",
+      description: "Duplicate Antigravity accounts detected; using the first.",
+    });
+
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({ requiresRefresh: true, duplicateConnectionsNotice: notice }),
+    );
+    await flushMicrotasks();
+    expect(rowsWithKey("agy-notice-refresh")).toHaveLength(1);
+
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({ requiresRefresh: false, changedKeys: [], duplicateConnectionsNotice: undefined }),
+    );
+    await flushMicrotasks();
+    expect(rowsWithKey("agy-notice-duplicate-connections")).toHaveLength(0);
+    expect(rowsWithKey("agy-notice-refresh")).toHaveLength(1);
   });
 
   test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {

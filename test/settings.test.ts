@@ -15,7 +15,7 @@ import {
   startAgyQuotaBridge,
 } from "../src/quota-bridge.js";
 import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, AgyRpc, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "../src/rpc.js";
-import { AgySessionBridge } from "../src/session-bridge.js";
+import { AgySessionBridge, formatDuplicateConnectionsWarning } from "../src/session-bridge.js";
 import {
   DEFAULT_EFFECTIVE_SETTINGS,
   REFRESH_REQUIRED_SETTING_KEYS,
@@ -53,6 +53,17 @@ function createTempWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "agy-settings-test-"));
 }
 
+async function withMissingAgyBinary<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.AGY_BIN;
+  process.env.AGY_BIN = "__nonexistent_agy_binary_for_duplicate_connection_test__";
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = previous;
+  }
+}
+
 async function getFreeLoopbackPort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const probe = net.createServer();
@@ -76,6 +87,7 @@ async function setupMockPlugin(params?: {
   readonly directory?: string;
   readonly integrationConnection?: any;
   readonly integrationCredential?: any;
+  readonly integrationGet?: (input: any) => any;
   readonly connectExternal?: (input: any) => Promise<any>;
 }) {
   const dir = params?.directory ?? createTempWorkspace();
@@ -101,6 +113,45 @@ async function setupMockPlugin(params?: {
     });
     const entry = entries.get("agy-client");
     if (entry) latestProviderEntry = entry;
+  };
+
+  const eventQueue: any[] = [];
+  const pendingEventWaiters: Array<(result: IteratorResult<any>) => void> = [];
+  const pushEvent = (event: any) => {
+    const waiter = pendingEventWaiters.shift();
+    if (waiter) waiter({ done: false, value: event });
+    else eventQueue.push(event);
+  };
+  const subscribeEvents = (opts: any): AsyncIterable<any> => {
+    const signal: AbortSignal | undefined = opts?.signal;
+    const iterator = {
+      async next(): Promise<IteratorResult<any>> {
+        if (eventQueue.length > 0) return { done: false, value: eventQueue.shift() };
+        if (signal?.aborted) return { done: true, value: undefined };
+        return await new Promise<IteratorResult<any>>((resolve) => {
+          let onAbort: () => void = () => {};
+          const waiter = (result: IteratorResult<any>) => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(result);
+          };
+          onAbort = () => {
+            const index = pendingEventWaiters.indexOf(waiter);
+            if (index !== -1) pendingEventWaiters.splice(index, 1);
+            resolve({ done: true, value: undefined });
+          };
+          pendingEventWaiters.push(waiter);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+      async return(): Promise<IteratorResult<any>> {
+        return { done: true, value: undefined };
+      },
+    };
+    return {
+      [Symbol.asyncIterator]() {
+        return iterator;
+      },
+    };
   };
 
   const mockCtx: any = {
@@ -135,6 +186,7 @@ async function setupMockPlugin(params?: {
     },
     integration: {
       transform: async () => ({ dispose: async () => {} }),
+      ...(params?.integrationGet ? { get: async (input: any) => await params.integrationGet!(input) } : {}),
       connection: {
         active: async () => params?.integrationConnection,
         resolve: async () => params?.integrationCredential,
@@ -171,6 +223,9 @@ async function setupMockPlugin(params?: {
     },
     permission: {
       assert: async () => {},
+    },
+    event: {
+      subscribe: subscribeEvents,
     },
     command: {
       transform: async () => {},
@@ -211,6 +266,7 @@ async function setupMockPlugin(params?: {
     storageMap,
     emittedEvents,
     callRpc,
+    pushEvent,
     get providerReloadCount() {
       return providerReloadCount;
     },
@@ -1103,6 +1159,366 @@ describe("live provider activation on authMethod settings changes", () => {
       if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGeminiKey;
     }
+  });
+});
+
+describe("formatDuplicateConnectionsWarning", () => {
+  test("returns undefined for empty groups or groups with fewer than 2 entries", () => {
+    expect(formatDuplicateConnectionsWarning([])).toBeUndefined();
+    expect(
+      formatDuplicateConnectionsWarning([
+        { methodID: "oauth-personal", entries: [] },
+        { methodID: "oauth-business", entries: [{ label: "Work", active: true }] },
+      ]),
+    ).toBeUndefined();
+  });
+
+  test("formats a single duplicated method with one active and one unused account", () => {
+    expect(
+      formatDuplicateConnectionsWarning([
+        {
+          methodID: "oauth-personal",
+          entries: [
+            { label: "Antigravity Client (ACP)", active: true },
+            { label: "Antigravity Client (ACP) 2", active: false },
+          ],
+        },
+      ]),
+    ).toBe(
+      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.',
+    );
+  });
+
+  test("formats a single duplicated method with one active and two unused accounts", () => {
+    expect(
+      formatDuplicateConnectionsWarning([
+        {
+          methodID: "oauth-personal",
+          entries: [
+            { label: "Antigravity Client (ACP)", active: true },
+            { label: "Antigravity Client (ACP) 2", active: false },
+            { label: "Antigravity Client (ACP) 3", active: false },
+          ],
+        },
+      ]),
+    ).toBe(
+      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused duplicates in OpenCode Providers settings.',
+    );
+  });
+
+  test("formats a single duplicated method with no active entries", () => {
+    expect(
+      formatDuplicateConnectionsWarning([
+        {
+          methodID: "oauth-personal",
+          entries: [
+            { label: "Antigravity Client (ACP)", active: false },
+            { label: "Antigravity Client (ACP) 2", active: false },
+          ],
+        },
+      ]),
+    ).toBe(
+      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extras in OpenCode Providers settings.',
+    );
+  });
+
+  test("formats multiple duplicated methods into one warning", () => {
+    expect(
+      formatDuplicateConnectionsWarning([
+        {
+          methodID: "oauth-personal",
+          entries: [
+            { label: "Personal", active: true },
+            { label: "Personal 2", active: false },
+          ],
+        },
+        {
+          methodID: "oauth-business",
+          entries: [
+            { label: "Work", active: false },
+            { label: "Work 2", active: false },
+          ],
+        },
+      ]),
+    ).toBe(
+      'Duplicate accounts detected: oauth-personal ("Personal" active, "Personal 2" unused); oauth-business ("Work", "Work 2"). Remove extras in OpenCode Providers settings.',
+    );
+  });
+});
+
+describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshots", () => {
+  const duplicateWarning =
+    'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.';
+
+  function createDuplicateBridge(params: {
+    readonly connections: any[];
+    readonly active: () => any;
+    readonly resolve: (conn: any) => any;
+  }) {
+    const dir = createTempWorkspace();
+    const resolveCalls: string[] = [];
+    const ctx: any = {
+      location: { directory: dir, project: { id: "proj-dup" } },
+      storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+      session: { get: async () => undefined },
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      integration: {
+        get: async () => ({ data: { connections: params.connections } }),
+        connection: {
+          active: async () => params.active(),
+          resolve: async (conn: any) => {
+            resolveCalls.push(String(conn?.id));
+            return await params.resolve(conn);
+          },
+          status: async () => {},
+        },
+      },
+    };
+    const bridge = new AgySessionBridge(ctx, dir, {
+      authMethod: "oauth-personal",
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      disableHandover: true,
+    });
+    return { bridge, ctx, dir, resolveCalls };
+  }
+
+  async function withDuplicateBridge<T>(
+    params: {
+      readonly connections: any[];
+      readonly active: () => any;
+      readonly resolve: (conn: any) => any;
+    },
+    run: (env: ReturnType<typeof createDuplicateBridge>) => Promise<T>,
+  ): Promise<T> {
+    const env = createDuplicateBridge(params);
+    try {
+      return await run(env);
+    } finally {
+      await env.bridge.disposeAll({ allowHandover: false });
+      fs.rmSync(env.dir, { recursive: true, force: true });
+    }
+  }
+
+  test("returns undefined and skips connection.resolve when fewer than 2 external credential connections exist", async () => {
+    const connections = [
+      { id: "ext-1", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "key-1", type: "credential", method: "key", label: "Gemini API Key" },
+      { id: "key-2", type: "credential", method: "key", label: "Gemini API Key 2" },
+    ];
+    await withDuplicateBridge(
+      {
+        connections,
+        active: () => connections[0],
+        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
+      },
+      async ({ bridge, resolveCalls }) => {
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+        expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
+        expect(resolveCalls).toEqual([]);
+
+        connections.splice(0, connections.length);
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+        expect(resolveCalls).toEqual([]);
+      },
+    );
+  });
+
+  test("returns undefined when two external connections have distinct methodIDs", async () => {
+    const connections = [
+      { id: "personal-1", type: "credential", method: "external", label: "Personal" },
+      { id: "business-1", type: "credential", method: "external", label: "Work" },
+    ];
+    await withDuplicateBridge(
+      {
+        connections,
+        active: () => connections[0],
+        resolve: (conn) => ({
+          type: "external",
+          methodID: conn.id === "personal-1" ? "oauth-personal" : "oauth-business",
+        }),
+      },
+      async ({ bridge, resolveCalls }) => {
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+        expect(resolveCalls).toEqual(["personal-1", "business-1"]);
+        expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+        expect(bridge.getStatusMarkdown()).not.toContain("Duplicate oauth");
+        expect(bridge.getStatusSummary()).not.toContain("Duplicate oauth");
+      },
+    );
+  });
+
+  test("detects duplicate external connections, prefers the live active connection, and renders the warning in status output", async () => {
+    const connections = [
+      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+    ];
+    let activeConn: any = connections[1];
+    await withDuplicateBridge(
+      {
+        connections,
+        active: () => activeConn,
+        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
+      },
+      async ({ bridge }) => {
+        await bridge.resolveAuth();
+        activeConn = connections[0];
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+        expect(bridge.getDuplicateConnectionWarning()).toBe(duplicateWarning);
+        const snapshot = bridge.getStatusSnapshot();
+        expect(snapshot.warnings).toContainEqual({ category: "auth", message: duplicateWarning });
+        expect(bridge.getStatusMarkdown()).toContain(duplicateWarning);
+        expect(bridge.getStatusSummary()).toContain(duplicateWarning);
+      },
+    );
+  });
+
+  test("falls back to activeSourceConnection when connection.active throws or returns no credential", async () => {
+    const connections = [
+      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+    ];
+    let activeConn: any = connections[0];
+    let throwActive = false;
+    await withDuplicateBridge(
+      {
+        connections,
+        active: () => {
+          if (throwActive) throw new Error("active unavailable");
+          return activeConn;
+        },
+        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
+      },
+      async ({ bridge }) => {
+        await bridge.resolveAuth();
+        throwActive = true;
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+
+        throwActive = false;
+        activeConn = undefined;
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+      },
+    );
+  });
+
+  test("clears the warning once the duplicate is removed and warning refresh or handleCredentialChanged runs", async () => {
+    const connections = [
+      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+    ];
+    await withMissingAgyBinary(async () => {
+      await withDuplicateBridge(
+        {
+          connections,
+          active: () => connections[0],
+          resolve: () => ({ type: "external", methodID: "oauth-personal" }),
+        },
+        async ({ bridge }) => {
+          expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+          connections.splice(1, 1);
+          expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+          expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate oauth-personal");
+          expect(bridge.getStatusSummary()).not.toContain("Duplicate oauth-personal");
+
+          connections.push({
+            id: "conn-dup-2",
+            type: "credential",
+            method: "external",
+            label: "Antigravity Client (ACP) 2",
+          });
+          expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+          connections.splice(1, 1);
+          await bridge.handleCredentialChanged("agy-client");
+          expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
+          expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+        },
+      );
+    });
+  });
+});
+
+describe("duplicate external connections plugin wiring", () => {
+  const duplicateWarning =
+    'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.';
+
+  test("getSettings and status surface duplicateConnectionsNotice only while duplicates exist", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    const connections = [
+      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+    ];
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      integrationConnection: connections[0],
+      integrationCredential: { type: "external", methodID: "oauth-personal" },
+      integrationGet: async () => ({ data: { connections: [...connections] } }),
+    });
+    try {
+      const snap = await harness.callRpc("getSettings");
+      expect(snap.duplicateConnectionsNotice).toBe(duplicateWarning);
+
+      const status = await harness.callRpc("status", { verbose: true });
+      expect(status.markdown).toContain(duplicateWarning);
+      expect(status.summary).toContain(duplicateWarning);
+
+      connections.splice(1, 1);
+      const after = await harness.callRpc("getSettings");
+      expect(after.duplicateConnectionsNotice).toBeUndefined();
+      expect("duplicateConnectionsNotice" in after).toBe(false);
+
+      const afterStatus = await harness.callRpc("status", { verbose: true });
+      expect(afterStatus.markdown).not.toContain("Duplicate oauth-personal");
+      expect(afterStatus.summary).not.toContain("Duplicate oauth-personal");
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  test("credential.updated clears duplicateConnectionsNotice and emits settings_changed", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    const connections = [
+      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+    ];
+    await withMissingAgyBinary(async () => {
+      const harness = await setupMockPlugin({
+        initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+        integrationConnection: connections[0],
+        integrationCredential: { type: "external", methodID: "oauth-personal" },
+        integrationGet: async () => ({ data: { connections: [...connections] } }),
+      });
+      try {
+        const before = await harness.callRpc("getSettings");
+        expect(before.duplicateConnectionsNotice).toBe(duplicateWarning);
+
+        const beforeCount = harness.emittedEvents.filter((event) => event.type === "settings_changed").length;
+        connections.splice(1, 1);
+        harness.pushEvent({ type: "credential.updated", data: { integrationID: "agy-client" } });
+
+        const deadline = Date.now() + 5000;
+        while (harness.emittedEvents.filter((event) => event.type === "settings_changed").length === beforeCount) {
+          if (Date.now() > deadline) throw new Error("Timed out waiting for settings_changed after credential.updated");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        const emitted = harness.emittedEvents.filter((event) => event.type === "settings_changed");
+        const payload = emitted.at(-1)!.payload;
+        expect(payload.requiresRefresh).toBe(false);
+        expect(payload.changedKeys).toEqual([]);
+        expect(payload.duplicateConnectionsNotice).toBeUndefined();
+
+        const after = await harness.callRpc("getSettings");
+        expect(after.duplicateConnectionsNotice).toBeUndefined();
+        expect("duplicateConnectionsNotice" in after).toBe(false);
+      } finally {
+        await harness.cleanup();
+      }
+    });
   });
 });
 

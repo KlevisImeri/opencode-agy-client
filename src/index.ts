@@ -222,16 +222,22 @@ export default Plugin.define({
     }));
     let providerFallbackEnabled = (await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }))).fallbackEnabled;
     await bridge.resolveAuth().catch(() => {});
-    const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string }) => {
+    await bridge.refreshDuplicateConnectionWarning().catch(() => {});
+    const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string; readonly emitNoticeChange?: boolean }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
       if (opts?.refreshCredentials) clearAgyQuotaCache();
       const nextFallback = await bridge.resolveProviderFallbackActivation().catch(() => false);
       const activationChanged = providerFallbackEnabled !== nextFallback;
       if (activationChanged) providerFallbackEnabled = nextFallback;
+      const prevDup = bridge.getDuplicateConnectionWarning();
       const reloaded = opts?.refreshCredentials
         ? await bridge.handleCredentialChanged(opts.integrationID).catch(() => false)
         : false;
       if (!stopped && activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
+      if (!stopped && opts?.emitNoticeChange && bridge.getDuplicateConnectionWarning() !== prevDup) {
+        const snap = await buildCurrentSettingsSnapshot().catch(() => undefined);
+        if (snap && !stopped) await rpcRegistration?.events.emit("settings_changed", { ...snap, requiresRefresh: false, changedKeys: [] }).catch(() => {});
+      }
     };
 
     trackRegistration(await ctx.provider.transform((ed) => {
@@ -355,6 +361,7 @@ export default Plugin.define({
       const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
       addCmd("agy-status", "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).", async (input) => {
         await bridge.resolveAuth().catch(() => {});
+        await bridge.refreshDuplicateConnectionWarning().catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
       addCmd("agy-quota", "Show Antigravity model quota from agy usage.", async (input) => {
@@ -385,12 +392,15 @@ export default Plugin.define({
       if (signal?.aborted) throw abortError(signal);
       const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
       const liveList = await ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined);
+      const duplicateConnectionsNotice = await bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning());
+      if (signal?.aborted) throw abortError(signal);
       return {
         effective: mergeEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
         quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
         quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
         ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
+        ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
         availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList),
         updatedAt: settingsUpdatedAt,
       };
@@ -441,6 +451,7 @@ export default Plugin.define({
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
           const auth = await bridge.resolveAuth().catch(() => undefined);
+          await bridge.refreshDuplicateConnectionWarning().catch(() => {});
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
           const result = {
@@ -529,7 +540,7 @@ export default Plugin.define({
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
-              await reconcileProviderAuthActivation({ refreshCredentials: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
+              await reconcileProviderAuthActivation({ refreshCredentials: true, emitNoticeChange: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;

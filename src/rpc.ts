@@ -87,6 +87,7 @@ export interface AgySettingsSnapshot {
   readonly quotaBridgeToken: AgyQuotaBridgeTokenInfo;
   readonly quotaBridgePort: AgyQuotaBridgePortInfo;
   readonly legacyOptionsNotice?: string;
+  readonly duplicateConnectionsNotice?: string;
   readonly availableMcpServers: readonly AgyAvailableMcpServer[];
   readonly updatedAt: number;
 }
@@ -191,6 +192,7 @@ const SETTINGS_SNAPSHOT_PROPERTIES = {
   quotaBridgeToken: obj({ configured: bool, source: enu(TOKEN_SOURCES), readOnly: bool, masked: str }, ["configured", "source", "readOnly"]),
   quotaBridgePort: obj({ port: QUOTA_BRIDGE_PORT_SCHEMA, source: enu(PORT_SOURCES), readOnly: bool }, ["port", "source", "readOnly"]),
   legacyOptionsNotice: str,
+  duplicateConnectionsNotice: str,
   availableMcpServers: {
     type: "array",
     items: obj(

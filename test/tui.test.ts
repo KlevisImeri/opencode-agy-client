@@ -612,4 +612,23 @@ describe("src/tui.tsx", () => {
       expect(actions[0]).toMatchObject({ bind: "ctrl+r", title: "Reset all" });
     } finally { cleanup(); await Promise.resolve(); }
   });
+
+  test("opening Antigravity Settings warns about duplicate Antigravity connections", async () => {
+    const h = createHarness();
+    const notice = "Duplicate Antigravity accounts detected; using the first.";
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      duplicateConnectionsNotice: notice,
+    });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      h.context.ui.dialog.select = async () => undefined;
+      await globalCommand(h, "agy-client.settings").run();
+      expect(h.toasts).toContainEqual(expect.objectContaining({
+        title: "Antigravity Settings",
+        message: notice,
+        variant: "warning",
+      }));
+    } finally { cleanup(); await Promise.resolve(); }
+  });
 });

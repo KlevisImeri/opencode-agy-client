@@ -688,6 +688,35 @@ const connectionKey = (conn: unknown) => {
 };
 const catalogConnStorageKey = (key: string) => `${KEY_PREFIX.catalogConn}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 
+export function formatDuplicateConnectionsWarning(
+  groups: readonly { readonly methodID: string; readonly entries: readonly { readonly label: string; readonly active: boolean }[] }[],
+): string | undefined {
+  const dupGroups = groups.filter((g) => g.entries.length >= 2);
+  if (dupGroups.length === 0) return undefined;
+  const q = (label: string) => JSON.stringify(scrubSecrets(label).replace(/\s+/g, " ").trim());
+  if (dupGroups.length === 1) {
+    const g = dupGroups[0];
+    const active = g.entries.find((e) => e.active);
+    const unused = g.entries.filter((e) => !e.active);
+    let message: string;
+    if (active && unused.length === 1) {
+      message = `Duplicate ${g.methodID} accounts detected (${q(active.label)} active, ${q(unused[0].label)} unused). Remove ${q(unused[0].label)} in OpenCode Providers settings.`;
+    } else if (active && unused.length > 1) {
+      message = `Duplicate ${g.methodID} accounts detected (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")}). Remove unused duplicates in OpenCode Providers settings.`;
+    } else {
+      message = `Duplicate ${g.methodID} accounts detected (${g.entries.map((e) => q(e.label)).join(", ")}). Remove extras in OpenCode Providers settings.`;
+    }
+    return scrubSecrets(message);
+  }
+  const parts = dupGroups.map((g) => {
+    const active = g.entries.find((e) => e.active);
+    const unused = g.entries.filter((e) => !e.active);
+    if (active && unused.length === 1) return `${g.methodID} (${q(active.label)} active, ${q(unused[0].label)} unused)`;
+    if (active && unused.length > 1) return `${g.methodID} (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")})`;
+    return `${g.methodID} (${g.entries.map((e) => q(e.label)).join(", ")})`;
+  });
+  return scrubSecrets(`Duplicate accounts detected: ${parts.join("; ")}. Remove extras in OpenCode Providers settings.`);
+}
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
@@ -710,6 +739,7 @@ export class AgySessionBridge {
   private subagentWarning?: string;
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
+  private duplicateConnectionWarning?: string;
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string };
@@ -918,6 +948,59 @@ export class AgySessionBridge {
     return { ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) };
   }
 
+  getDuplicateConnectionWarning = (): string | undefined => this.duplicateConnectionWarning;
+
+  async refreshDuplicateConnectionWarning(): Promise<string | undefined> {
+    if (typeof this.ctx.integration?.get !== "function" || typeof this.ctx.integration?.connection?.resolve !== "function") {
+      this.duplicateConnectionWarning = undefined;
+      return undefined;
+    }
+    let res: any;
+    try {
+      res = await this.ctx.integration.get({ integrationID: ACP_PROVIDER_ID });
+    } catch {
+      return this.duplicateConnectionWarning;
+    }
+    const info = res?.data ?? res;
+    const connections: any[] = Array.isArray(info?.connections) ? info.connections : [];
+    const externalConns = connections.filter((c) => c && c.type === "credential" && c.method === "external");
+    if (externalConns.length < 2) {
+      this.duplicateConnectionWarning = undefined;
+      return undefined;
+    }
+    const src = this.activeSourceConnection as any;
+    let activeConn: any;
+    try { activeConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); } catch {}
+    const activeId: string | undefined =
+      activeConn?.type === "credential" && typeof activeConn.id === "string"
+        ? activeConn.id
+        : src?.type === "credential" && typeof src.id === "string"
+          ? src.id
+          : undefined;
+    const byMethod = new Map<string, Array<{ readonly label: string; readonly active: boolean }>>();
+    for (const conn of externalConns) {
+      try {
+        const r: any = await this.ctx.integration.connection.resolve(conn);
+        const cred = r?.credential ?? r;
+        if (cred?.type === "external" && typeof cred.methodID === "string" && cred.methodID.trim()) {
+          const methodID = cred.methodID.trim();
+          const label = typeof conn.label === "string" && conn.label.trim()
+            ? conn.label.trim()
+            : typeof conn.id === "string" && conn.id.trim() ? conn.id.trim() : methodID;
+          const entry = { label, active: activeId !== undefined && conn.id === activeId };
+          const existing = byMethod.get(methodID);
+          if (existing) existing.push(entry);
+          else byMethod.set(methodID, [entry]);
+        }
+      } catch {}
+    }
+    const warning = formatDuplicateConnectionsWarning(
+      [...byMethod.entries()].map(([methodID, entries]) => ({ methodID, entries })),
+    );
+    this.duplicateConnectionWarning = warning;
+    return warning;
+  }
+
   async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[]): Promise<void> {
     if (!this.ctx.integration?.connection?.status || !this.ctx.integration?.connection?.active) return;
     let connection: any;
@@ -948,6 +1031,7 @@ export class AgySessionBridge {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
     const prevId = this.lastAuthIdentity, prevKey = this.activeConnectionKey(), hadBlock = this.getGlobalBlockState(prevId).kind !== "none";
     const auth = await this.resolveAuth();
+    await this.refreshDuplicateConnectionWarning().catch(() => {});
     this.tosDisabledState = undefined;
     if (prevId !== undefined && auth.identity !== prevId) this.clearAllBreakers(); else this.clearGlobalBreaker();
     this.notifyBlockStateChanged({ force: hadBlock, identity: auth.identity });
@@ -1374,7 +1458,7 @@ export class AgySessionBridge {
       ...(cachedQuota ? { cachedQuota } : {}),
       bridges: { codeMode, skills, worktrees, subagents, forwardedMcp, quotaBridge: { enabled: qInfo.enabled, active: qInfo.active, ...(qInfo.url ? { url: qInfo.url } : {}), fallback: Boolean(qInfo.fallback || (qInfo.requestedPort !== undefined && qInfo.port !== undefined && qInfo.requestedPort !== qInfo.port)) } },
       ...(session ? { session } : {}), ...(tosDisabled ? { tosDisabled: { reason: tosDisabled.reason } } : {}),
-      warnings: this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message) })), cooldowns,
+      warnings: [...this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message) })), ...(this.duplicateConnectionWarning ? [{ category: "auth", message: scrubSecrets(this.duplicateConnectionWarning) }] : [])], cooldowns,
     };
   }
 

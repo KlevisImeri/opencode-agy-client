@@ -625,11 +625,13 @@ export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undef
   if (!payload || !effective) return undefined;
   const tRaw = isRecord(payload.quotaBridgeToken) ? payload.quotaBridgeToken : {}, pRaw = isRecord(payload.quotaBridgePort) ? payload.quotaBridgePort : {};
   const masked = optStr(tRaw.masked), legacy = optStr(payload.legacyOptionsNotice);
+  const dup = optStr(payload.duplicateConnectionsNotice);
   return {
     effective, overrides: isRecord(payload.overrides) ? (payload.overrides as unknown as AgySettingsOverrides) : {},
     quotaBridgeToken: { configured: tRaw.configured === true, source: isTokenSource(tRaw.source) ? tRaw.source : "none", readOnly: tRaw.readOnly === true, ...(masked ? { masked } : {}) },
     quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: isPortSource(pRaw.source) ? pRaw.source : "default", readOnly: pRaw.readOnly === true },
     ...(legacy ? { legacyOptionsNotice: legacy } : {}),
+    ...(dup ? { duplicateConnectionsNotice: dup } : {}),
     availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt: typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now(),
   };
