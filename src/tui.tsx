@@ -1,5 +1,4 @@
 /** @jsxImportSource @opentui/solid */
-import { useTerminalDimensions } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
@@ -100,6 +99,20 @@ export default Plugin.define({
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
     const [requiresRefresh, setRequiresRefresh] = createSignal(false);
+    const [terminalDims, setTerminalDims] = createSignal({ width: context.renderer?.width || 80, height: context.renderer?.height || 32 });
+    const onResize = (width?: unknown, height?: unknown) => {
+      const nextWidth = typeof width === "number" && width > 0 ? width : typeof (width as { width?: unknown } | undefined)?.width === "number" ? (width as { width: number }).width : context.renderer?.width || 80;
+      const nextHeight = typeof height === "number" && height > 0 ? height : typeof (width as { height?: unknown } | undefined)?.height === "number" ? (width as { height: number }).height : context.renderer?.height || 32;
+      setTerminalDims({ width: nextWidth, height: nextHeight });
+    };
+    if (typeof context.renderer?.on === "function") {
+      context.renderer.on("resize", onResize);
+      cleanups.push(() => {
+        const renderer = context.renderer as { off?: (event: string, handler: typeof onResize) => void; removeListener?: (event: string, handler: typeof onResize) => void } | undefined;
+        if (typeof renderer?.off === "function") renderer.off("resize", onResize);
+        else if (typeof renderer?.removeListener === "function") renderer.removeListener("resize", onResize);
+      });
+    }
 
     let checkedQuotaPlugin = false;
     let checkingQuotaPlugin = false;
@@ -268,7 +281,6 @@ export default Plugin.define({
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
       const close = () => context.ui.dialog.clear();
       context.ui.dialog.show(() => {
-        const dims = useTerminalDimensions();
         const scrollRef: { current: ScrollBoxLike | undefined } = { current: undefined };
         const scrollBy = (d: number) => scrollRef.current?.scrollBy?.(d);
         const scrollBinds: ReadonlyArray<readonly [string, string, () => void]> = [
@@ -287,7 +299,7 @@ export default Plugin.define({
               <text fg={baseText()}>{title}</text>
               <text flexShrink={0} fg={mutedColor()} onMouseUp={close}>esc</text>
             </box>
-            <scrollbox ref={(el: ScrollBoxLike | undefined) => (scrollRef.current = el)} maxHeight={Math.max(8, (dims().height || context.renderer?.height || 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
+            <scrollbox ref={(el: ScrollBoxLike | undefined) => (scrollRef.current = el)} maxHeight={Math.max(8, (terminalDims().height || context.renderer?.height || 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
               {options?.markdown && markdownSyntaxStyle ? <markdown content={message} syntaxStyle={markdownSyntaxStyle as any} conceal fg={mutedColor()} /> : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
             </scrollbox>
             <box flexDirection="row" justifyContent="space-between" alignItems="center">

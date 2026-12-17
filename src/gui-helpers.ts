@@ -2,7 +2,6 @@
  * Pure GUI helpers shared with the Rune Desktop plugin (`src/rune/`).
  */
 
-import type { ComposerPillRow, ComposerPillTone, ComposerPillView, IconName, UiSelectOption } from "@opencode/plugin/gui";
 import { type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
@@ -19,6 +18,28 @@ import {
   type QuotaBadgeView,
   type QuotaEntryLike,
 } from "./tui-helpers.js";
+
+export type ComposerPillTone = "success" | "warning" | "danger" | "accent";
+export type IconName = string;
+export interface UiSelectOption<Value extends string = string> {
+  readonly value: Value;
+  readonly label: string;
+}
+export interface ComposerPillRow {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: IconName;
+  readonly tone?: ComposerPillTone;
+  readonly detail?: string;
+  readonly run?: () => void;
+}
+export interface ComposerPillView {
+  readonly label: string;
+  readonly icon?: IconName;
+  readonly tone?: ComposerPillTone;
+  readonly title?: string;
+  readonly rows?: ComposerPillRow[];
+}
 
 export const GUI_PROVIDER_ID = "agy-client";
 

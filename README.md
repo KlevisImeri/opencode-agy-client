@@ -242,6 +242,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 - **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off **Code Mode bridge** in Antigravity Settings.
 - **Quota port collision (`(auto port fallback)` in `/agy-status verbose`)**: Change **Quota Bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
 - **Subagent model access errors**: Configure a non-`agy-client` model included in your OpenCode provider plan.
+- **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens (auto-compacting near `367k`) to reduce long-context quota burn. Opt out by adding `"-opencode.provider.claude-context-caps"` to `plugins` or setting `limit.context` per model in `opencode.json`.
 
 </details>
 

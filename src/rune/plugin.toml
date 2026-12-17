@@ -1,4 +1,4 @@
-#:schema https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/desktop/plugins/plugin.schema.json
+#:schema ../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "opencode-agy-client"
 name = "Antigravity"
 version = "0.8.0"

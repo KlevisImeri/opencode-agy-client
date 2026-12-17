@@ -594,6 +594,7 @@ export async function fetchTool(rawUrl, init, limits) {
     truncated: truncated === true,
     text: Host.fn(async () => bodyText, { type: "async" }),
     json: Host.fn(async () => scrubJsonValue(body ?? ""), { type: "async" }),
+    arrayBuffer: Host.fn(async () => { const buf = Buffer.from(bodyText, "utf8"); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }, { type: "async" }),
   };
 }
 
@@ -749,8 +750,9 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
 
   const runtime = Runtime.make({
     limits: { timeoutMs: limits.timeoutMs, maxOutputBytes: limits.maxOutputBytes },
-    translate: { functions: "drop", promises: "await" },
-    globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool } }),
+    typescript: true,
+    translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+    globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool }, ...(typeof options.sessionID === "string" && options.sessionID ? { sessionID: options.sessionID } : {}) }),
   });
   const outcome = await runtime.execute(options.code);
   if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls());
@@ -817,7 +819,7 @@ function startCodeModeWorker() {
       let toolEventCount = 0;
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
-      void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge, onToolEvent).then(
+      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined }, hostBridge, onToolEvent).then(
         ({ output, toolCalls }) => writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0)),
         (error) => {
           const diagError = error instanceof DiagnosticError ? error : undefined;

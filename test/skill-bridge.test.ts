@@ -168,6 +168,29 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
+  test("buildOpenCodeSkillsInstructionBlock excludes virtual skill:// skills with empty content and keeps inline content", async () => {
+    await withTempDir("agy-skill-virtual-instr-", (root) => {
+      const block = buildOpenCodeSkillsInstructionBlock(
+        [
+          { id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
+          { id: "inline-skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
+        ],
+        root,
+        { useMcp: true, homeDir: root },
+      );
+      expect(block).toBeDefined();
+      expect(block!).not.toContain("mcp-skill");
+      expect(block!).toContain("- inline-skill: Virtual inline");
+      expect(
+        buildOpenCodeSkillsInstructionBlock(
+          [{ id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "  " }],
+          root,
+          { useMcp: true, homeDir: root },
+        ),
+      ).toBeUndefined();
+    });
+  });
+
   test("resolveOpenCodeSkills drops catalog skills marked autoinvoke: false even when advertised", async () => {
     const resolved = await resolveOpenCodeSkills(
       [
@@ -317,6 +340,52 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         await host.revokeSession("ses_test");
         const afterRevoke = await callMcpRpc(server!.url, token, "tools/list");
         expect(afterRevoke.status).toBe(401);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("excludes virtual skill:// skills with empty content from list, errors on load, and loads inline virtual content", async () => {
+    await withTempDir("agy-skill-virtual-host-", async (root) => {
+      const host = new SkillBridgeHost(() => [
+        { id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
+        { id: "inline-skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
+        { id: "normal", description: "Normal", content: "Normal body" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_virtual", root);
+        expect(server).toBeDefined();
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+
+        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+        expect(listRes.status).toBe(200);
+        const listPayload = JSON.parse(listRes.body.result.content[0].text);
+        expect(listPayload.skills.map((s: any) => s.id)).toEqual(["inline-skill", "normal"]);
+
+        const loadEmpty = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "mcp-skill" },
+        });
+        expect(loadEmpty.body.result.isError).toBe(true);
+        expect(loadEmpty.body.result.content[0].text).toContain(
+          'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.',
+        );
+
+        const loadInline = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "inline-skill" },
+        });
+        expect(loadInline.body.result.isError).toBeUndefined();
+        expect(loadInline.body.result.content[0].text).toContain("Inline body");
+        expect(loadInline.body.result.content[0].text).not.toContain("<skill_files>");
+
+        const loadInlineCompanion = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "inline-skill", file: "references/guide.md" },
+        });
+        expect(loadInlineCompanion.body.result.isError).toBe(true);
+        expect(loadInlineCompanion.body.result.content[0].text).toContain("no on-disk directory");
       } finally {
         await host.dispose();
       }

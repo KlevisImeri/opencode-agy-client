@@ -59,6 +59,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], gen: string, o
     const context = typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0 ? Math.trunc(m.contextLimit) : defaultContextLimitForModel(m.id);
     const pricingRef = lookupCatalogModel(opts?.pricingModels, m.id, vertex);
     const refRef = !vertex && opts?.referenceModels === opts?.pricingModels ? pricingRef : lookupCatalogModel(opts?.referenceModels, m.id);
+    const defaultVariant = m.defaultAcpModelId !== m.id ? m.variants.find((v) => v.acpModelId === m.defaultAcpModelId)?.id : undefined;
     return {
       id: m.id, modelID: m.id, providerID: ACP_PROVIDER_ID, type: "chat", name: m.name, package: "aisdk:agy-client",
       family: inferFamily(m, pricingRef?.family?.trim() || refRef?.family),
@@ -70,6 +71,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], gen: string, o
       status: m.deprecated ? "deprecated" : "active",
       enabled: true,
       limit: { context, output: 0 },
+      ...(defaultVariant !== undefined ? { experimental: { defaultVariant } } : {}),
     };
   });
 }

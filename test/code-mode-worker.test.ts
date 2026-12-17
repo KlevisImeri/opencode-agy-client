@@ -8,6 +8,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
+import { Host, Runtime } from "psychoscript";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import {
@@ -493,6 +494,24 @@ describe("code-mode-mcp pure helpers", () => {
     expect(md).not.toContain("data:");
     expect(md).toContain("bad data & A");
     expect(md).toContain("| K |\n| --- |\n| a\\|b |");
+  });
+
+  test("fetch().arrayBuffer() returns a real ArrayBuffer copy of the buffered bytes through psychoscript", async () => {
+    await withWebfetchFixture("hello", "text/plain", async (url, limits) => {
+      const runtime = Runtime.make({
+        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+        typescript: true,
+        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+        globals: () => ({
+          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+        }),
+      });
+      const code = `const r = await fetch(${JSON.stringify(url)}); const b = await r.arrayBuffer(); const t = await r.text(); return { isArrayBuffer: b instanceof ArrayBuffer, byteLength: b.byteLength, bytes: Array.from(new Uint8Array(b)), text: t };`;
+      const outcome = await runtime.execute(code);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+      expect(outcome.value).toEqual({ isArrayBuffer: true, byteLength: 5, bytes: [104, 101, 108, 108, 111], text: "hello" });
+    });
   });
 });
 
@@ -1069,6 +1088,81 @@ describe("code-mode-mcp worker subprocess", () => {
         expect(tail.totalLines).toBe(5);
         expect(tail.truncated).toBe(false);
         expect(tail.content).toBe("5: visible after pem");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "erasable TypeScript syntax executes",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "const n: number = 2; return n + 3;" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toBe(5);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "non-erasable TypeScript syntax is rejected",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "enum E { A } return 1;" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(false);
+        expect(done.diagnostic.kind).toBe("UnsupportedSyntax");
+        expect(String(done.error ?? "")).toContain("enum");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "ArrayBuffer and typed arrays execute inside the worker",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        const code = "const a = new ArrayBuffer(4); const v = new Uint16Array(a); v[0] = 513; const dv = new DataView(a); return { isArrayBuffer: a instanceof ArrayBuffer, byteLength: a.byteLength, v0: v[0], dv: dv.getUint16(0, true), bytes: Array.from(new Uint8Array(a)) };";
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toEqual({ isArrayBuffer: true, byteLength: 4, v0: 513, dv: 513, bytes: [1, 2, 0, 0] });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "sessionID global is visible only when supplied in the run payload",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "return sessionID;", sessionID: "ses_worker_test_1" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toBe("ses_worker_test_1");
+      });
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "return typeof sessionID;" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toBe("undefined");
       });
     },
     WORKER_TEST_TIMEOUT_MS,

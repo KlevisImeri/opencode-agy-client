@@ -128,8 +128,10 @@ describe("src/tui.tsx", () => {
   });
 
   test("status renders markdown with terminal-height maxHeight; refresh and session_reset toasts carry sessionID", async () => {
-    coreState.calls = []; coreState.styles = []; solidState.dimsCalls = 0;
+    coreState.calls = []; coreState.styles = [];
     const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.context.renderer.width = 80;
+    h.context.renderer.height = 40;
     const cleanup = await plugin.setup(h.context);
     try {
       h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
@@ -138,7 +140,6 @@ describe("src/tui.tsx", () => {
       expect(h.dialogShows).toHaveLength(1);
       expect(h.dialogSets.at(-1)).toMatchObject({ size: "large", centered: true });
       const tree = h.dialogShows[0]!();
-      expect(solidState.dimsCalls).toBe(1);
       expect(findAll(tree, "markdown")).toHaveLength(1);
       expect(findAll(tree, "markdown")[0].props.content).toBe("## Status\nBody");
       expect(findAll(tree, "scrollbox")[0]?.props.maxHeight).toBe(32);
@@ -147,6 +148,43 @@ describe("src/tui.tsx", () => {
       h.handlers.get(AGY_RPC_EVENT_TYPES.sessionReset)?.[0]?.({ data: { sessionID: "sess-1" } });
       expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity", message: SESSION_RESET_TOAST_MESSAGE, variant: "info", sessionID: "sess-1" });
     } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("terminal resize listener is shared across dialogs, updates dialog height, and detaches on dispose", async () => {
+    const h = createHarness();
+    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
+    let onCalls = 0;
+    let offCalls = 0;
+    h.context.renderer.width = 80;
+    h.context.renderer.height = 40;
+    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+      if (event === "resize") { onCalls += 1; resizeHandlers.add(handler); }
+    };
+    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+      if (event === "resize") { offCalls += 1; resizeHandlers.delete(handler); }
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(onCalls).toBe(1);
+      expect(resizeHandlers.size).toBe(1);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
+      const commands = new Map(h.layers.find((layer) => layer.mode === "global").commands.map((c: any) => [c.id, c]));
+      await commands.get("agy-client.status").run();
+      await commands.get("agy-client.quota").run();
+      await commands.get("agy-client.status").run();
+      expect(onCalls).toBe(1);
+      expect(resizeHandlers.size).toBe(1);
+      expect(h.dialogShows.length).toBeGreaterThanOrEqual(3);
+      expect(findAll(h.dialogShows[0]!(), "scrollbox")[0]?.props.maxHeight).toBe(32);
+      for (const handler of [...resizeHandlers]) handler(100, 50);
+      expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(42);
+      expect(onCalls).toBe(1);
+    } finally {
+      cleanup();
+      await Promise.resolve();
+    }
+    expect(resizeHandlers.size).toBe(0);
+    expect(offCalls).toBe(1);
   });
 
   test("setup failure after style creation destroys the style", async () => {

@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { IconName } from "@opencode/plugin/gui";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
   GUI_PROVIDER_ID,
@@ -10,6 +9,7 @@ import {
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
+  type IconName,
 } from "../src/gui-helpers.js";
 import {
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,

@@ -26,11 +26,11 @@
   },
   "dependencies": {
     "@ai-sdk/provider": "^3.0.19",
-    "psychoscript": "^0.16.0"
+    "psychoscript": "^0.20.0"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.3.0",
-    "@opencode/plugin": "^2.5.1",
+    "@opencode/plugin": "^2.6.3",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
   },

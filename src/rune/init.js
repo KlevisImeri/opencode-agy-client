@@ -1,10 +1,11 @@
+// @ts-check
 /**
  * Antigravity (opencode-agy-client) for OpenCode Rune.
  */
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
-const helpers = require("./helpers.js");
+const helpers = /** @type {any} */ (require("./helpers.js"));
 
 const RPC_ID = "agy-client";
 const PROVIDER_ID = "agy-client";
@@ -28,16 +29,28 @@ module.exports = plugin.defineWindow((ctx) => {
     const Dialog = ctx.GetService("Dialog");
     const System = ctx.GetService("System");
     const Popover = ctx.GetService("Popover");
+    const Servers = typeof ctx.GetService === "function" ? (() => { try { return ctx.GetService("Servers"); } catch { return null; } })() : null;
+    const currentServerKey = () => {
+        if (!Servers || typeof Servers.Current !== "function") return "";
+        try { return String(Servers.Current() || ""); } catch { return ""; }
+    };
+    let activeServerKey = currentServerKey();
+    const isStaleServerKey = (serverKey) => {
+        const current = currentServerKey();
+        return serverKey !== "" && current !== "" && serverKey !== current;
+    };
 
     const changed = ctx.CreateSignal();
     const portEditor = ctx.CreateEditor("");
     const tokenEditor = ctx.CreateEditor("");
     const updatePrefs = Store.Value("update-prefs", { autoCheck: true, lastCheckedAt: 0 });
     const quotaMemory = Store.Memory("agy-quota-state-v1", {
-        quotaSessionId: "", quotaEntries: [], quotaUpdatedAt: 0, block: { kind: "none" }, alert: "",
+        quotaSessionId: "", quotaServerKey: "", quotaEntries: [], quotaUpdatedAt: 0, block: { kind: "none" }, alert: "",
     });
     const storedQuotaRaw = quotaMemory.Get();
-    const storedQuota = helpers.isRecord(storedQuotaRaw) ? storedQuotaRaw : {};
+    const storedServerKey = helpers.isRecord(storedQuotaRaw) && typeof storedQuotaRaw.quotaServerKey === "string" ? storedQuotaRaw.quotaServerKey : "";
+    const storedMatchesServer = storedServerKey === "" || activeServerKey === "" || storedServerKey === activeServerKey;
+    const storedQuota = helpers.isRecord(storedQuotaRaw) && storedMatchesServer ? storedQuotaRaw : {};
     const storedBlock =
         helpers.isRecord(storedQuota.block) &&
         (storedQuota.block.kind === "none" || storedQuota.block.kind === "cooldown" || storedQuota.block.kind === "tos_disabled")
@@ -55,6 +68,7 @@ module.exports = plugin.defineWindow((ctx) => {
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
         updateAvailable: false, updateStatus: "idle",
         quotaSessionId: typeof storedQuota.quotaSessionId === "string" ? storedQuota.quotaSessionId : "",
+        quotaServerKey: storedMatchesServer ? (storedServerKey || activeServerKey) : activeServerKey,
         quotaEntries: Array.isArray(storedQuota.quotaEntries) ? storedQuota.quotaEntries : [],
         quotaUpdatedAt: typeof storedQuota.quotaUpdatedAt === "number" && Number.isFinite(storedQuota.quotaUpdatedAt) ? storedQuota.quotaUpdatedAt : 0,
         quotaLoading: false, quotaRefreshed: false, block: storedBlock,
@@ -121,6 +135,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function persistQuotaMemory() {
         quotaMemory.Set({
             quotaSessionId: state.quotaSessionId,
+            quotaServerKey: state.quotaServerKey,
             quotaEntries: state.quotaEntries,
             quotaUpdatedAt: state.quotaUpdatedAt,
             block: state.block,
@@ -132,6 +147,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const next = helpers.nextBlockAlertState({ block: state.block, alert: state.alert }, event, System.Now());
         state.block = next.block;
         state.alert = next.alert;
+        state.quotaServerKey = currentServerKey() || state.quotaServerKey;
         persistQuotaMemory();
         return next;
     }
@@ -146,6 +162,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function applyQuota(sessionId, entries, updatedAt) {
         applyBlockEvent({ kind: "quota_updated" });
+        state.quotaServerKey = currentServerKey() || state.quotaServerKey;
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
         state.quotaUpdatedAt = updatedAt;
@@ -179,16 +196,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function loadSettings(attempt) {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
+        const requestServerKey = currentServerKey();
         cancelRetry("settings");
         state.loading = true;
         fire();
         try {
             const snapshot = helpers.parseSettingsSnapshot(await callAgyRpc("getSettings", {}, undefined));
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             if (snapshot) { state.settingsError = ""; commitSnapshot(snapshot); }
             else state.settingsError = "Antigravity settings response was not recognized.";
         } catch (err) {
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             if (isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS) {
                 scheduleRetry("settings", retryAttempt, loadSettings);
                 state.loading = false;
@@ -202,17 +220,18 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function saveSettings(method, input, successMessage) {
+        const requestServerKey = currentServerKey();
         state.saving = true;
         fire();
         let saved = false;
         try {
             const result = helpers.parseSettingsChangedEvent(await callAgyRpc(method, input, undefined));
-            if (disposed) return false;
+            if (disposed || isStaleServerKey(requestServerKey)) return false;
             if (result) commitSnapshot(result);
             if (successMessage) Toast.Success("Antigravity", successMessage);
             saved = true;
         } catch (err) {
-            if (disposed) return false;
+            if (disposed || isStaleServerKey(requestServerKey)) return false;
             state.settingsError = helpers.formatSettingsError(err);
             Toast.Error("Antigravity", state.settingsError);
         }
@@ -257,33 +276,35 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function runStatus(verbose) {
         const session = routedSession();
+        const requestServerKey = currentServerKey();
         const input = {};
         if (session) input.sessionID = session.id;
         if (verbose) input.verbose = true;
         const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
         try {
             const result = helpers.parseStatusResponse(await callAgyRpc("status", input, sessionDirectory(session)));
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             if (result.block) applyBlock(result.block);
             Dialog.Open(verbose ? "status.verbose" : "status", { title, markdown: result.markdown !== undefined ? result.markdown : result.summary });
         } catch (err) {
-            if (!disposed) Toast.Error(title, helpers.formatRpcError(err));
+            if (!disposed && !isStaleServerKey(requestServerKey)) Toast.Error(title, helpers.formatRpcError(err));
         }
     }
 
     async function runQuota() {
         const session = routedSession();
+        const requestServerKey = currentServerKey();
         state.quotaLoading = true;
         fire();
         const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             const now = System.Now();
             if (quotaSeq.isLatest(seq)) applyQuota(session ? session.id : "", res.entries, now);
             Dialog.Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
         } catch (err) {
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             if (quotaSeq.isLatest(seq)) applyBlock(helpers.extractRpcError(err));
             Toast.Error("Antigravity Quota", helpers.formatRpcError(err));
         } finally {
@@ -308,13 +329,15 @@ module.exports = plugin.defineWindow((ctx) => {
         const isManual = manual === true;
         const manualSeq = isManual ? ++manualRefreshSeq : 0;
         if (isManual) clearQuotaRefreshed();
+        const requestServerKey = currentServerKey();
         state.quotaLoading = true;
         state.quotaSessionId = session.id;
+        state.quotaServerKey = requestServerKey;
         fire();
         const seq = quotaSeq.next();
         try {
             const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             if (quotaSeq.isLatest(seq)) {
                 if (isManual && manualSeq === manualRefreshSeq) markQuotaRefreshed();
                 applyQuota(session.id, res.entries, System.Now());
@@ -326,7 +349,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             return;
         } catch (err) {
-            if (disposed || !quotaSeq.isLatest(seq)) return;
+            if (disposed || !quotaSeq.isLatest(seq) || isStaleServerKey(requestServerKey)) return;
             if (!showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
                 scheduleRetry("quota", retryAttempt, (n) => {
                     if (!helpers.isBlockActive(state.block, System.Now())) return refreshQuota(false, n);
@@ -344,15 +367,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function runRefresh() {
         const session = routedSession();
+        const requestServerKey = currentServerKey();
         if (!session) { Toast.Info("Antigravity", "Open a session first to refresh its Antigravity ACP session."); return; }
         try {
             await callAgyRpc("reset", { sessionID: session.id }, sessionDirectory(session));
-            if (disposed) return;
+            if (disposed || isStaleServerKey(requestServerKey)) return;
             state.needsRefresh = false;
             fire();
             Toast.Success("Antigravity ACP session refreshed", "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
         } catch (err) {
-            if (!disposed) Toast.Error("Antigravity: Refresh ACP session", helpers.formatRpcError(err));
+            if (!disposed && !isStaleServerKey(requestServerKey)) Toast.Error("Antigravity: Refresh ACP session", helpers.formatRpcError(err));
         }
     }
 
@@ -602,12 +626,14 @@ module.exports = plugin.defineWindow((ctx) => {
     function buildPillViewForSession(sessionId) {
         const s = providerModel(sessionId);
         if (!s) return undefined;
+        const serverKey = currentServerKey();
+        const quotaMatches = state.quotaSessionId === s.id && (state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey);
         return helpers.buildComposerPillView({
-            providerID: s.providerId, modelID: s.modelId, entries: state.quotaSessionId === s.id ? state.quotaEntries : [],
-            loading: state.quotaLoading && state.quotaSessionId === s.id, hasError: state.alert !== "", idleIcon: "antigravity",
+            providerID: s.providerId, modelID: s.modelId, entries: quotaMatches ? state.quotaEntries : [],
+            loading: state.quotaLoading && quotaMatches, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(), utcOffset,
-            quotaUpdatedAt: state.quotaSessionId === s.id ? state.quotaUpdatedAt : 0,
-            quotaRefreshed: state.quotaRefreshed && state.quotaSessionId === s.id,
+            quotaUpdatedAt: quotaMatches ? state.quotaUpdatedAt : 0,
+            quotaRefreshed: state.quotaRefreshed && quotaMatches,
             actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void refreshQuota(true, 0, true); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
@@ -617,7 +643,7 @@ module.exports = plugin.defineWindow((ctx) => {
         show: (props) => (!isQuotaPillEnabled() ? null : buildPillViewForSession(props.sessionId) ?? null),
         renderMenu: (view, props) => {
             const session = providerModel(props.sessionId);
-            const version = [changed.Version(), props.sessionId, session ? session.modelId || "" : ""].join("|");
+            const version = [changed.Version(), props.sessionId, session ? session.modelId || "" : "", currentServerKey()].join("|");
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 const pillView = buildPillViewForSession(props.sessionId);
                 if (!pillView) return null;
@@ -693,7 +719,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function renderTextDialog(opts) {
-        const bodyProps = { key: opts.keyPrefix + "-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 4, ...(opts.bodyGap !== undefined ? { gap: opts.bodyGap } : {}) };
+        const bodyProps = /** @type {any} */ ({ key: opts.keyPrefix + "-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 4, ...(opts.bodyGap !== undefined ? { gap: opts.bodyGap } : {}) });
         return ui.col({ key: opts.keyPrefix + "-dialog", w: "full", h: "full", gap: 12 }, [
             ui.dialogHeader({ title: opts.heading, description: opts.description }),
             ui.col(bodyProps, [opts.body]),
@@ -727,7 +753,17 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const stopRpcEvents = helpers.subscribeAgyRpcEvents(
-        { on: (type, handler) => { const conn = Server.OnEvent(type).Connect((e) => handler(e)); return () => { if (conn && typeof conn.Disconnect === "function") conn.Disconnect(); }; } },
+        {
+            on: (type, handler) => {
+                const conn = Server.OnEvent(type).Connect((e) => {
+                    const eventServerId = e && typeof e.serverId === "string" ? e.serverId : "";
+                    const active = currentServerKey();
+                    if (eventServerId !== "" && active !== "" && eventServerId !== active) return;
+                    handler(e);
+                });
+                return () => { if (conn && typeof conn.Disconnect === "function") conn.Disconnect(); };
+            },
+        },
         {
             onSettingsChanged: (event) => { if (!disposed) { state.settingsError = ""; commitSnapshot(event); fire(); } },
             onQuotaUpdated: (p) => {
@@ -782,6 +818,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed) return;
         const s = routedSession();
         lastRoutedKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
+        const nextServerKey = currentServerKey();
+        if (nextServerKey !== activeServerKey) {
+            handleServerSwitch(nextServerKey);
+            return;
+        }
         quotaSeq.invalidate();
         fire();
         void refreshQuota(false);
@@ -799,6 +840,37 @@ module.exports = plugin.defineWindow((ctx) => {
             quotaSeq.invalidate();
             void refreshQuota(false);
         }
+    }) : null;
+    function handleServerSwitch(nextKey) {
+        activeServerKey = nextKey;
+        quotaSeq.invalidate();
+        manualRefreshSeq += 1;
+        cancelRetry("settings");
+        cancelRetry("quota");
+        clearQuotaRefreshed();
+        state.quotaServerKey = nextKey;
+        state.quotaSessionId = "";
+        state.quotaEntries = [];
+        state.quotaUpdatedAt = 0;
+        state.quotaLoading = false;
+        state.block = { kind: "none" };
+        state.alert = "";
+        state.snapshot = undefined;
+        state.settingsError = "";
+        state.needsRefresh = false;
+        state.saving = false;
+        lastLoadedPort = -1;
+        persistQuotaMemory();
+        fire();
+        void loadSettings();
+        void refreshQuota(false);
+    }
+
+    const stopServersChanged = Servers && Servers.Changed && typeof Servers.Changed.Connect === "function" ? Servers.Changed.Connect(() => {
+        if (disposed) return;
+        const nextKey = currentServerKey();
+        if (nextKey === activeServerKey) return;
+        handleServerSwitch(nextKey);
     }) : null;
     void loadSettings();
     void refreshQuota(false);
@@ -833,6 +905,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (stopServerConnected && typeof stopServerConnected.Disconnect === "function") stopServerConnected.Disconnect();
         if (stopRoutedChanged && typeof stopRoutedChanged.Disconnect === "function") stopRoutedChanged.Disconnect();
         if (stopSessionChanged && typeof stopSessionChanged.Disconnect === "function") stopSessionChanged.Disconnect();
+        if (stopServersChanged && typeof stopServersChanged.Disconnect === "function") stopServersChanged.Disconnect();
         for (const t of tasks) {
             if (t && typeof t.cancel === "function") { try { t.cancel(); } catch {} }
         }

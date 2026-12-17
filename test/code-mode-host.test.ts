@@ -568,7 +568,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     );
     try {
       const schema = (host as any).getOpenCodeVirtualTools().find((t: any) => t.name === "models").inputSchema;
-      const types = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription"];
+      const types = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"];
       expect(schema.properties.type.enum).toEqual(types);
       for (const type of types) {
         listed.length = 0;
@@ -579,6 +579,88 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const err = await (host as any).executeOpenCodeModels(cwd, { type: "unknown" }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(TypeError);
       expect(String((err as Error).message)).toContain("transcription");
+      expect(String((err as Error).message)).toContain("speech");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("sessionID is forwarded from the capability to the worker script without the capability token", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("ses_forward_1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const token = target.auth.replace(/^Bearer /, "");
+      const body = await callExecute(target, "return { sid: sessionID, tokenType: typeof token };");
+      const outcome = parseToolOutcome(body);
+      expect(outcome.ok).toBe(true);
+      expect(outcome.result).toEqual({ sid: "ses_forward_1", tokenType: "undefined" });
+      expect(body).not.toContain(token);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test('tools.opencode.models({ type: "speech" }) lists speech models', async () => {
+    const cwd = process.cwd();
+    const listed: any[] = [];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      {
+        model: {
+          list: async (input: any) => {
+            listed.push(input);
+            return { data: [{ id: "tts-1", providerID: "p", name: "Talk", type: "speech", status: "active" }] };
+          },
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const outcome = await runExecute(target, 'return await tools.opencode.models({ type: "speech" });');
+      expect(outcome.ok).toBe(true);
+      expect(listed[0].types).toEqual(["speech"]);
+      expect(outcome.result.total).toBe(1);
+      expect(outcome.result.providers[0].models[0]).toMatchObject({ id: "p/tts-1", modelID: "tts-1", name: "Talk" });
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("tools.opencode.skills filters virtual skill:// MCP skills with empty content", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      {
+        skill: {
+          list: async () => ({
+            data: [
+              { id: "normal", name: "Normal", description: "Normal skill", path: "C:/skills/normal/SKILL.md", content: "Normal body" },
+              { id: "mcp-skill", name: "Mcp Skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
+              { id: "ws-skill", name: "Ws Skill", description: "Virtual whitespace", path: "SKILL://server:ws-skill/SKILL.md", content: "  " },
+              { id: "nocontent-skill", name: "NoContent Skill", description: "Virtual missing", path: "skill://server:nocontent/SKILL.md" },
+              { id: "inline-skill", name: "Inline Skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
+            ],
+          }),
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const outcome = await runExecute(target, "return await tools.opencode.skills({});");
+      expect(outcome.ok).toBe(true);
+      expect(outcome.result.skills.map((skill: any) => skill.id)).toEqual(["normal", "inline-skill"]);
     } finally {
       await host.dispose().catch(() => {});
     }

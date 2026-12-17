@@ -18,6 +18,7 @@ import {
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
+import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
@@ -26,7 +27,7 @@ const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MA
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
-const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription"] as const;
+const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"] as const;
 const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const MUTATING_TOOL_WORDS = new Set([
   "create", "delete", "del", "remove", "rm", "destroy", "purge", "truncate", "update", "write", "edit", "patch", "save",
@@ -207,7 +208,7 @@ class StdioMcpProxyClient {
           return;
         }
         const entry = this.pending.get(Number(msg.id));
-        if (!entry) return;
+        if (!entry) return; // Late response after timeout/abort: ignore quietly, keep the proxy connection usable.
         this.pending.delete(Number(msg.id)); clearTimeout(entry.timer); entry.cleanup?.();
         if (msg.error) entry.reject(new Error(scrubSecrets(String(msg.error?.message ?? "MCP error"), this.envSecrets)));
         else entry.resolve(msg.result);
@@ -571,12 +572,12 @@ export class CodeModeHost {
 
   private buildToolDefinition = (proxiedNames: readonly string[]) => ({
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
-      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. " +
+      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. Erasable TypeScript syntax is accepted. `sessionID` is available as a read-only global. " +
       "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated } (lineNumbers: true prefixes each selected line with its 1-based line number); " +
       "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles } (multiline: true matches across lines); " +
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown"); ` +
-      "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json() }. " +
+      "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
       `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
       "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if the script is still running, it continues in the background without stopping and later notifies the session via <background-result kind=\"codemode\">. " +
@@ -851,6 +852,7 @@ export class CodeModeHost {
     const skills: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainObject(item) || item.autoinvoke === false) continue;
+      if (isVirtualSkillPath(item.path) && !(typeof item.content === "string" && item.content.trim())) continue;
       const id = nonEmptyStr(item.id), name = nonEmptyStr(item.name);
       if (!id || !name) continue;
       const description = nonEmptyStr(item.description);
@@ -1237,7 +1239,7 @@ export class CodeModeHost {
       child.on("error", (err) => finish(new Error("Code Mode worker error: " + formatError(err))));
       child.on("exit", (code, signal) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : ""))));
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
-      writeLine({ type: "run", code, mcpServerNames });
+      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID });
       if (options.background) handoffToBackground();
       else {
         foregroundTimer = setTimeout(handoffToBackground, options.foregroundTimeoutMs);

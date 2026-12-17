@@ -61,7 +61,8 @@ export const normalizeSkillId = (id: string): string => (process.platform === "w
 
 const decodeXmlEntities = (v: string) => v.replace(/&(amp|lt|gt|quot|apos);/g, (m, n: string) => XML_ENTITY_VALUES[n] ?? m);
 const isValidSkillId = (id: string) => Boolean(id && id.length <= 200 && !id.includes("..") && !id.includes("\\") && !id.startsWith("/") && !id.endsWith("/") && !/[\x00-\x1f\x7f]/.test(id));
-const isVirtualSkillPath = (skillPath: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(skillPath);
+export const isVirtualSkillPath = (filePath: unknown): boolean => typeof filePath === "string" && /^skill:\/\//i.test(filePath.trim());
+const isAnyVirtualSkillPath = (skillPath: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(skillPath);
 
 function parseSkillXmlBlocks(text: string, seen: Set<string>, out: OpenCodeSkillEntry[]): void {
   for (const block of text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
@@ -246,7 +247,7 @@ export function buildOpenCodeSkillsInstructionBlock(
   for (const raw of skills) {
     if ("autoinvoke" in raw && raw.autoinvoke === false) continue;
     const skill: ResolvedOpenCodeSkill = "path" in raw || "content" in raw ? (raw as ResolvedOpenCodeSkill) : { id: raw.id, description: raw.description };
-    if ((!useMcp && (!skill.path || isVirtualSkillPath(skill.path))) || (useMcp && !skill.path && skill.content === undefined)) continue;
+    if ((!useMcp && (!skill.path || isAnyVirtualSkillPath(skill.path))) || (useMcp && ((skill.path && isVirtualSkillPath(skill.path) && !skill.content?.trim()) || (!skill.path && skill.content === undefined)))) continue;
     const nativePath = nativePaths.get(normalizeSkillId(skill.id));
     if (nativePath && isIdenticalToNativeSkill(skill, nativePath)) {
       if (useMcp) mirrored.push(skill.id);
@@ -376,6 +377,7 @@ function readCompanionFile(
 }
 
 function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string; readonly baseDir?: string } | { readonly error: string } {
+  if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.` };
   const baseDir = resolveSkillDirectory(skill);
   let rawContent = skill.content;
   if (rawContent === undefined && skill.path) {
@@ -497,7 +499,7 @@ export class SkillBridgeHost {
 
         if (toolName === SKILL_TOOL_LIST) {
           return mcpTextResult(JSON.stringify({
-            skills: skills.map((s) => ({
+            skills: skills.filter((s) => !(isVirtualSkillPath(s.path) && !s.content?.trim())).map((s) => ({
               id: s.id,
               ...(s.name && s.name !== s.id ? { name: s.name } : {}),
               description: scrubSecrets(s.description),

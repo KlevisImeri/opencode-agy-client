@@ -3074,6 +3074,15 @@ describe("Provider model limits and pricing lookup", () => {
               variants: [],
               defaultAcpModelId: "gemini-uncataloged",
             },
+            {
+              id: "gemini-2.5-flash",
+              name: "Gemini 2.5 Flash",
+              variants: [
+                { id: "low", acpModelId: "gemini-2.5-flash-low", thoughtLevel: "low" },
+                { id: "high", acpModelId: "gemini-2.5-flash-high", thoughtLevel: "high" },
+              ],
+              defaultAcpModelId: "gemini-2.5-flash-high",
+            },
           ],
           probed: {},
           contextLimits: {},
@@ -3162,6 +3171,7 @@ describe("Provider model limits and pricing lookup", () => {
       const vertexClaude = vertexModels.find((m) => m.id === "claude-sonnet-4-5");
       const vertexFallbackDate = vertexModels.find((m) => m.id === "gemini-vertex-fallback-date");
       const vertexUncataloged = vertexModels.find((m) => m.id === "gemini-uncataloged");
+      const vertexFlash = vertexModels.find((m) => m.id === "gemini-2.5-flash");
 
       expect(vertexPro.time).toEqual({ released: 1_743_000_000_000 });
       expect(vertexPro.cost).toEqual(vertexExactCost);
@@ -3179,6 +3189,12 @@ describe("Provider model limits and pricing lookup", () => {
       expect(vertexClaude.family).toBe("claude-sonnet");
       expect(vertexClaude.time).toEqual({ released: 1_759_104_000_000 });
       expect(vertexClaude.variants).toEqual([{ id: "xhigh", settings: { effort: "xhigh" } }]);
+
+      expect(vertexFlash.experimental).toEqual({ defaultVariant: "high" });
+      expect(vertexPro.experimental).toBeUndefined();
+      expect(Object.hasOwn(vertexPro, "experimental")).toBe(false);
+      expect(vertexClaude.experimental).toBeUndefined();
+      expect(Object.hasOwn(vertexClaude, "experimental")).toBe(false);
 
       expect(vertexFallbackDate.time).toEqual({ released: 1_745_000_000_000 });
       expect(vertexFallbackDate.cost).toEqual(vertexExactCost);
@@ -3221,6 +3237,10 @@ describe("Provider model limits and pricing lookup", () => {
       );
       const googlePro = googleModels.find((m) => m.id === "gemini-2.5-pro");
       const googleClaude = googleModels.find((m) => m.id === "claude-sonnet-4-5");
+      const googleFlash = googleModels.find((m) => m.id === "gemini-2.5-flash");
+      expect(googleFlash.experimental).toEqual({ defaultVariant: "high" });
+      expect(googlePro.experimental).toBeUndefined();
+      expect(Object.hasOwn(googlePro, "experimental")).toBe(false);
       expect(googlePro.time).toEqual({ released: 1_742_860_800_000 });
       expect(googleClaude.cost).toEqual([]);
       expect(googleClaude.family).toBe("claude-sonnet-4-5");
