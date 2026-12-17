@@ -105,7 +105,7 @@ Code Mode runs batched read-only scripts in a sandboxed worker and returns compa
 Two allowlists in **Antigravity Settings** control which OpenCode MCP servers Antigravity can reach (both are empty by default):
 
 - **Code Mode MCP Access**: Exposes OpenCode MCP servers inside the read-only Code Mode sandbox. Tools that modify files or state are filtered out automatically.
-- **ACP MCP Forwarding**: Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. OAuth remote MCP servers are excluded.
+- **ACP MCP Forwarding**: Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. OAuth and identity-authenticated remote MCP servers are excluded.
 
 Use the exact MCP server names from your OpenCode config. Leave out servers already configured in `agy` (`agy mcp list`) to avoid duplicate server processes and extra prompt tokens.
 

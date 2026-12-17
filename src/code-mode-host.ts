@@ -38,7 +38,7 @@ const MUTATING_TOOL_WORDS = new Set([
 ]);
 const SAFE_READ_ONLY_TOOL_WORDS = new Set([
   "get", "list", "read", "search", "find", "fetch", "describe", "inspect", "check", "status", "resolve", "geocode", "explore",
-  "analyze", "suggest", "scrape", "map", "crawl", "extract", "lookup", "view", "show", "count", "stats", "info", "ping",
+  "analyze", "suggest", "scrape", "map", "extract", "lookup", "view", "show", "count", "stats", "info", "ping",
   "health", "help", "docs", "schema", "diff", "log", "history", "tree", "grep", "glob", "ls", "cat", "head", "tail", "reverse",
 ]);
 
@@ -339,7 +339,7 @@ function sanitizeSummaryValue(value: unknown, secrets: readonly string[], depth 
 }
 
 export class CodeModeHost {
-  static readonly BUILTIN_TOOL_RECORDS: readonly McpToolRecord[] = [
+  private static readonly BUILTIN_TOOL_RECORDS: readonly McpToolRecord[] = [
     {
       name: "read",
       description: "Read a UTF-8 workspace file with optional line offset, limit, and 1-based lineNumbers.",

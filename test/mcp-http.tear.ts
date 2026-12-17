@@ -59,7 +59,6 @@ const skillHost = host<App, Act, Reply, Snap>({
     const cwd = process.cwd();
     const h = new SkillBridgeHost(
       async () => [{ id: "demo", description: "demo skill", content: "# Demo" }],
-      { enabled: true },
     );
     return {
       host: h,

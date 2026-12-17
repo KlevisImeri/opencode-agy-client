@@ -29,10 +29,10 @@ const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
 const SKILL_DESCRIPTION_MAX_CHARS = 240;
 
 const OPEN_CODE_SKILLS_MCP_HEADER =
-  '[OpenCode skills]\nPrefer OpenCode skills over Antigravity\'s native skill catalog. When a task matches any OpenCode skill below (including skills also listed in Antigravity\'s native <skills> block), load it by calling the opencode-skill MCP "load" tool with { "id": "<skill-id>" } as the authoritative copy. Pass { "id": "<skill-id>", "file": "<relative-path>" } to read companion files inside a skill directory, or call "list" to view all available OpenCode skills.';
+  '[OpenCode skills]\nPrefer OpenCode skills over Antigravity\'s native skill catalog. When a task matches any OpenCode skill below (including skills also listed in Antigravity\'s native <skills> block), load it by calling the opencode-skill MCP "load" tool with { "id": "<skill-id>" } as the authoritative copy. Pass { "id": "<skill-id>", "file": "<relative-path>" } to read companion files inside a skill directory, or call "list" to view available auto-invokable OpenCode skills.';
 const OPEN_CODE_SKILLS_READ_HEADER =
   "[OpenCode skills]\nPrefer OpenCode skills over Antigravity's native skill catalog. When a task matches one below, load it by reading its SKILL.md path with read as the authoritative copy:";
-const OPEN_CODE_SKILLS_OMITTED = "... (additional OpenCode skills omitted; call opencode-skill list for the full catalog)";
+const OPEN_CODE_SKILLS_OMITTED = "... (additional OpenCode skills omitted; call opencode-skill list for the remaining auto-invokable catalog)";
 const OPEN_CODE_SKILLS_READ_OMITTED = "... (additional OpenCode skills omitted)";
 const XML_ENTITY_VALUES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 const NEW_SKILLS_DELTA_HEADER_RE = /^New skills are available in addition to those previously listed:\s*$/m;
@@ -390,7 +390,7 @@ function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
 
 export class SkillBridgeHost {
-  private enabled: boolean;
+  private enabled = true;
   private readonly httpServer: LoopbackMcpHttpServer<SkillSessionCapability>;
   private readonly skillApi?: OpenCodeSkillApi;
   private readonly permission?: OpenCodeSkillPermissionApi;
@@ -399,13 +399,11 @@ export class SkillBridgeHost {
   constructor(
     private readonly getSessionSkills: (sessionID: string, cwd: string) => Promise<readonly ResolvedOpenCodeSkill[]> | readonly ResolvedOpenCodeSkill[],
     options?: {
-      readonly enabled?: boolean;
       readonly skillApi?: OpenCodeSkillApi;
       readonly permission?: OpenCodeSkillPermissionApi;
       readonly getSessionAgent?: (sessionID: string) => string | undefined;
     },
   ) {
-    this.enabled = options?.enabled !== false;
     this.httpServer = new LoopbackMcpHttpServer<SkillSessionCapability>({
       label: "opencode-skill",
       maxBodyBytes: 1024 * 1024,
@@ -487,7 +485,7 @@ export class SkillBridgeHost {
         },
         {
           name: SKILL_TOOL_LIST,
-          description: "List all OpenCode skills available in this session.",
+          description: "List available auto-invokable OpenCode skills in this session (excludes autoinvoke: false skills).",
           inputSchema: mcpObjectSchema({}),
         },
       ],

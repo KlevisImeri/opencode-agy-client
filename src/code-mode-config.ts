@@ -15,7 +15,7 @@ export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
 const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
-export type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
+type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
 
 interface AcpStdioMcpServer {
   readonly type?: "stdio";
@@ -175,19 +175,19 @@ function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly includeRemote: true; readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean },
 ): CodeModeProxiedMcpTarget[];
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly includeRemote: boolean; readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean },
 ): Array<CodeModeStdioMcpTarget | EligibleHttpMcpEntry>;
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly includeRemote: boolean; readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean },
 ): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
   const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
@@ -220,7 +220,7 @@ function collectEligibleMcpEntries(
         ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
         ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
       });
-    } else if (options.includeRemote && config.type === "remote") {
+    } else if (config.type === "remote") {
       const url = parseEligibleRemoteUrl(config.url);
       if (!url) continue;
       if (options.remoteCodeMode === true) {
@@ -245,7 +245,7 @@ export function resolveCodeModeMcpTargets(entries: ReadonlyArray<readonly [strin
   const norm = normalizeCodeModeOptions(options);
   return !norm.enabled || norm.mcpAllow.length === 0
     ? []
-    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { includeRemote: true, remoteCodeMode: true, respectCodeModeFlag: true })
+    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { remoteCodeMode: true, respectCodeModeFlag: true })
       .filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
 }
 
@@ -257,7 +257,6 @@ export function buildForwardedMcpServers(
   const allowList = filterNonEmptyStrings(options.allow);
   if (allowList.length === 0) return { servers: [], names: [] };
   const targets = collectEligibleMcpEntries(entries, new Set(allowList), new Set(filterNonEmptyStrings(options?.deny)), {
-    includeRemote: true,
     remoteCodeMode: false,
     respectCodeModeFlag: false,
   });

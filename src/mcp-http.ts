@@ -126,7 +126,6 @@ export function validateMcpArgumentKeys(
 
 export async function dispatchMcpRpc(options: {
   readonly serverName: string;
-  readonly version?: string;
   readonly message: any;
   readonly getInstructions: () => Promise<string> | string;
   readonly listTools: () => Promise<ReadonlyArray<Record<string, unknown>>> | ReadonlyArray<Record<string, unknown>>;
@@ -139,7 +138,7 @@ export async function dispatchMcpRpc(options: {
     return {
       protocolVersion: params?.protocolVersion ?? "2025-06-18",
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: options.serverName, version: options.version ?? MCP_SERVER_VERSION },
+      serverInfo: { name: options.serverName, version: MCP_SERVER_VERSION },
       instructions: await options.getInstructions(),
     };
   }
