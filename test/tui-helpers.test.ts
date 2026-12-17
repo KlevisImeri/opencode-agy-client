@@ -16,6 +16,7 @@ import {
   SESSION_RESET_TOAST_MESSAGE,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
+  filterSelectOptions,
   findAgyPluginInstall,
   formatBlockTransitionNotice,
   formatDialogCloseTitle,
@@ -1809,3 +1810,34 @@ propTest(
     .example(["cooldown", BASE_NOW_MS + 1, undefined, true])
     .example(["cooldown", BASE_NOW_MS - 1, "Account disabled for Terms of Service violation", false]),
 );
+
+describe("filterSelectOptions", () => {
+  const options = [
+    { value: "quota", title: "Quota Bridge port", description: "Enter a localhost port", footer: "Auto (OS-assigned)", category: "Bridge & Auth" },
+    { value: "updates", title: "Automatic update checks", description: "Check for npm updates every 24 hours", footer: "On", category: "Updates" },
+    { value: "sidebar", title: "Sidebar quota panel", description: "Show quota groups in the sidebar", footer: "On", category: "TUI" },
+    { value: "hidden", title: "Quota Bridge token", description: "Secret token row", footer: "Auto (per-session)", category: "Bridge & Auth", disabled: true },
+  ];
+
+  test("returns all enabled options for an empty or whitespace query", () => {
+    expect(filterSelectOptions("", options)).toEqual(options.slice(0, 3));
+    expect(filterSelectOptions("   ", options)).toEqual(options.slice(0, 3));
+    expect(filterSelectOptions("", options)).not.toContain(options[3]);
+  });
+
+  test("matches case-insensitively across title, description, footer, and category", () => {
+    expect(filterSelectOptions("QUOTA BRIDGE", options).map((option) => option.value)).toEqual(["quota"]);
+    expect(filterSelectOptions("localhost", options).map((option) => option.value)).toEqual(["quota"]);
+    expect(filterSelectOptions("OS-ASSIGNED", options).map((option) => option.value)).toEqual(["quota"]);
+    expect(filterSelectOptions("bridge & auth", options).map((option) => option.value)).toEqual(["quota"]);
+    expect(filterSelectOptions("Updates", options).map((option) => option.value)).toEqual(["updates"]);
+    expect(filterSelectOptions("sidebar", options).map((option) => option.value)).toEqual(["sidebar"]);
+    expect(filterSelectOptions("no such option", options)).toEqual([]);
+  });
+
+  test("preserves option order and extra fields", () => {
+    const result = filterSelectOptions("on", options);
+    expect(result.map((option) => option.value)).toEqual(["updates", "sidebar"]);
+    expect(result[0]).toBe(options[1]);
+  });
+});

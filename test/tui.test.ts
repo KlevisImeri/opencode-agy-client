@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc-events.js";
-import { AGY_COMMAND_DESCRIPTORS, SESSION_RESET_TOAST_MESSAGE } from "../src/tui-helpers.js";
+import { AGY_COMMAND_DESCRIPTORS, SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
 
 const coreState = { calls: [] as Array<{ styles: Record<string, unknown>; scene: unknown }>, styles: [] as Array<{ destroyCount: number; destroy: () => void }> };
 mock.module("@opentui/core", () => ({
@@ -13,7 +13,7 @@ mock.module("@opentui/core", () => ({
     },
   },
 }));
-const solidState = { dimsCalls: 0, height: 40 };
+const solidState = { dimsCalls: 0, height: 40, effects: [] as Array<() => void> };
 mock.module("@opentui/solid", () => ({
   useTerminalDimensions: () => { solidState.dimsCalls += 1; return () => ({ width: 80, height: solidState.height }); },
 }));
@@ -23,7 +23,7 @@ mock.module("solid-js", () => ({
     let value = initial;
     return [() => value, (next: T | ((v: T) => T)) => { value = typeof next === "function" ? (next as (v: T) => T)(value) : next; }];
   },
-  createEffect: (fn: () => void) => { fn(); },
+  createEffect: (fn: () => void) => { solidState.effects.push(fn); fn(); },
   createRoot: (fn: (dispose: () => void) => unknown) => fn(() => {}),
 }));
 const jsx = (type: unknown, props: Record<string, unknown> | null) => ({ type, props: props ?? {} });
@@ -52,8 +52,12 @@ function globalCommand(h: ReturnType<typeof createHarness>, id: string) {
   return h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === id);
 }
 
+async function flushMicrotasks(count = 15) {
+  for (let i = 0; i < count; i += 1) await Promise.resolve();
+}
+
 function createHarness(router: any = { type: "home" }) {
-  const slots: any[] = [], layers: any[] = [], toasts: any[] = [], dialogShows: Array<() => any> = [], dialogSets: any[] = [];
+  const slots: any[] = [], layers: any[] = [], toasts: any[] = [], attentions: any[] = [], dialogShows: Array<() => any> = [], dialogSets: any[] = [];
   const handlers = new Map<string, Array<(event: any) => void>>();
   let idleCalls = 0;
   const rpc: Record<string, (...args: any[]) => Promise<any>> = {
@@ -62,9 +66,11 @@ function createHarness(router: any = { type: "home" }) {
   };
   const nativeScene = { scene: true };
   const context: any = {
+    themeMode: "dark",
+    attention: { notify: async (opts: any) => { attentions.push(opts); return { ok: true, notification: true, sound: true }; } },
     theme: {
       text: { base: "#fff", muted: "#888", feedback: { error: { base: "#f00" }, warning: { base: "#ff0" } }, action: { primary: { focused: "#fff" } } },
-      markdown: { heading: "#0ff", code: "#0f0", blockQuote: "#00f" }, background: { action: { primary: { focused: "#333" } } },
+      markdown: { heading: "#0ff", code: "#0f0", blockQuote: "#00f", emphasis: "#e11", listItem: "#111", linkText: "#17a", link: "#1ab" }, background: { action: { primary: { focused: "#333" } } },
     },
     renderer: { nativeScene, height: 12, idle: () => { idleCalls += 1; return Promise.resolve(); } },
     client: { rpc: () => rpc, plugin: { list: async () => ({ data: [] }), check: async () => ({}), update: async () => ({}) } },
@@ -86,7 +92,7 @@ function createHarness(router: any = { type: "home" }) {
       memory: (_key: string, { initial }: any) => [initial, (mutate: (d: any) => void) => { mutate(initial); }],
     },
   };
-  return { context, rpc, slots, layers, toasts, dialogShows, dialogSets, handlers, nativeScene, getIdleCalls: () => idleCalls };
+  return { context, rpc, slots, layers, toasts, attentions, dialogShows, dialogSets, handlers, nativeScene, getIdleCalls: () => idleCalls };
 }
 
 describe("src/tui.tsx", () => {
@@ -95,17 +101,28 @@ describe("src/tui.tsx", () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     try {
-      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["prompt.footer", "sidebar.content"]);
+      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "sidebar.content"]);
       const globalLayer = h.layers.find((layer) => layer.mode === "global");
       expect(globalLayer).toBeDefined();
       for (const id of ["agy-client.settings", ...AGY_COMMAND_DESCRIPTORS.map((d) => `agy-client.${d.id}`)]) {
         const command = globalLayer.commands.find((c: any) => c.id === id);
         expect(command).toBeDefined();
         expect(typeof command.run).toBe("function");
+        expect(command).not.toHaveProperty("slash");
+        expect(command.description).toBe(
+          id === "agy-client.settings"
+            ? "Configure Antigravity bridges, quota display, and update checks"
+            : AGY_COMMAND_DESCRIPTORS.find((d) => `agy-client.${d.id}` === id)?.description,
+        );
       }
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.scene).toBe(h.nativeScene);
-      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true });
+      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
+      expect(coreState.calls[0]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#0f0" });
+      expect(coreState.calls[0]?.styles["markup.italic"]).toEqual({ italic: true, fg: "#e11" });
+      expect(coreState.calls[0]?.styles["markup.list"]).toEqual({ dim: true, fg: "#111" });
+      expect(coreState.calls[0]?.styles["markup.link.label"]).toEqual({ underline: true, fg: "#17a" });
+      expect(coreState.calls[0]?.styles["markup.link"]).toEqual({ underline: true, fg: "#1ab" });
     } finally { cleanup(); await Promise.resolve(); }
   });
 
@@ -668,5 +685,236 @@ describe("src/tui.tsx", () => {
         variant: "warning",
       }));
     } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("block transitions carry sessionID on the toast and notify attention with error/done sounds, swallowing rejections", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      expect(h.toasts.at(-1)).toEqual({
+        title: "Antigravity paused",
+        message: "Antigravity quota is paused for a cooldown.",
+        variant: "warning",
+        sessionID: "sess-1",
+      });
+      expect(h.attentions.at(-1)).toEqual({
+        title: "Antigravity paused",
+        message: "Antigravity quota is paused for a cooldown.",
+        notification: { when: "blurred" },
+        sound: { name: "error", when: "always" },
+      });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
+      expect(h.toasts.at(-1)).toMatchObject({
+        title: "Antigravity resumed",
+        variant: "success",
+        sessionID: "sess-1",
+      });
+      expect(h.attentions.at(-1)).toEqual({
+        title: "Antigravity resumed",
+        message: "Antigravity quota requests are running again.",
+        notification: { when: "blurred" },
+        sound: { name: "done", when: "always" },
+      });
+      h.context.attention.notify = async (opts: any) => { h.attentions.push(opts); throw new Error("attention boom"); };
+      expect(() =>
+        h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+          data: { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." },
+        }),
+      ).not.toThrow();
+      await flushMicrotasks();
+      expect(h.attentions.at(-1)?.sound).toEqual({ name: "error", when: "always" });
+    } finally { cleanup(); await flushMicrotasks(); }
+  });
+
+  test("automatic update availability notifies attention blurred with a done sound", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    let scheduled: (() => void) | undefined;
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      if (delay === 1500) scheduled = () => fn();
+      return { unref: () => {} } as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
+    const h = createHarness();
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, updates: { autoCheck: true } },
+    });
+    const pluginEntry = (outdated: boolean, version: string) => ({
+      id: "opencode-agy-client",
+      source: { type: "package", target: "opencode-agy-client@0.8.0", version, outdated, updating: false },
+      state: { status: "active" },
+    });
+    h.context.client.plugin.list = async () => ({ data: [pluginEntry(false, "0.8.0")] });
+    h.context.client.plugin.check = async () => ({ data: [pluginEntry(true, "0.9.0")] });
+    let cleanup: (() => void) | undefined;
+    try {
+      cleanup = await plugin.setup(h.context);
+      expect(scheduled).toBeDefined();
+      scheduled!();
+      await flushMicrotasks(20);
+      const message = 'An update is available for opencode-agy-client (current: 0.9.0). Run "Antigravity: Check for updates" to install.';
+      expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Antigravity Update Available", message, variant: "info", duration: 8000 }));
+      expect(h.attentions.at(-1)).toEqual({
+        title: "Antigravity Update Available",
+        message,
+        notification: { when: "blurred" },
+        sound: { name: "done", when: "always" },
+      });
+      expect(h.attentions.at(-1)?.sound?.name).not.toBe("error");
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      cleanup?.();
+      await flushMicrotasks();
+    }
+  });
+
+  test("prompt.footer hides a non-alert badge in shell mode and when showDetails is false, but always shows alerts", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } },
+    });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }], updatedAt: 123 },
+      });
+      const claim = h.slots.find((entry) => entry.append === "prompt.footer");
+      expect(claim).toBeDefined();
+      const whenFor = (input: any) => claim.render(input)?.props?.when;
+      expect(whenFor({ mode: "normal", showDetails: true })).toMatchObject({ pctText: " 80%" });
+      expect(whenFor({ mode: "shell", showDetails: true })).toBeUndefined();
+      expect(whenFor({ mode: "normal", showDetails: false })).toBeUndefined();
+      expect(whenFor(undefined)).toMatchObject({ pctText: " 80%" });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      expect(whenFor({ mode: "shell", showDetails: false })).toMatchObject({ isAlert: true, pctText: " paused" });
+      expect(whenFor({ mode: "shell", showDetails: true })).toMatchObject({ isAlert: true });
+    } finally { cleanup(); await flushMicrotasks(); }
+  });
+
+  test("home.footer.status renders a single-line alert only while a block is active", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const claim = h.slots.find((entry) => entry.append === "home.footer.status");
+      expect(claim).toBeDefined();
+      expect(claim.render()?.props?.when).toBeUndefined();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      const alert = claim.render()?.props?.when;
+      expect(alert).toMatchObject({ level: "warn" });
+      expect(alert.text).toBe("Rate limited; retry later.");
+      expect(alert.text).not.toContain("\n");
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
+      expect(claim.render()?.props?.when).toBeUndefined();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() - 1000, message: "Expired cooldown." },
+      });
+      expect(claim.render()?.props?.when).toBeUndefined();
+    } finally { cleanup(); await flushMicrotasks(); }
+  });
+
+  test("themeMode change rebuilds the markdown style from new tokens, destroys the old style after idle, and dialogs use the new style", async () => {
+    coreState.calls = []; coreState.styles = []; solidState.effects = [];
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(coreState.calls).toHaveLength(1);
+      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
+      const markdownEffect = solidState.effects.at(-1);
+      expect(markdownEffect).toBeDefined();
+      h.context.themeMode = "light";
+      h.context.theme.markdown.heading = "#f00";
+      h.context.theme.markdown.code = "#0a0";
+      markdownEffect!();
+      await flushMicrotasks(20);
+      expect(coreState.calls).toHaveLength(2);
+      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#f00" });
+      expect(coreState.calls[1]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#0a0" });
+      expect(coreState.styles[0]?.destroyCount).toBe(1);
+      expect(coreState.styles[1]?.destroyCount).toBe(0);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
+      await globalCommand(h, "agy-client.status").run();
+      const tree = h.dialogShows.at(-1)!();
+      expect(findAll(tree, "markdown")[0]?.props.syntaxStyle).toBe(coreState.styles[1]);
+    } finally {
+      cleanup();
+      await flushMicrotasks(20);
+    }
+    expect(coreState.styles[1]?.destroyCount).toBe(1);
+    expect(coreState.styles[0]?.destroyCount).toBe(1);
+  });
+
+  test("markdown styles fall back to boolean attributes when theme markdown tokens are absent", async () => {
+    coreState.calls = []; coreState.styles = [];
+    const h = createHarness();
+    h.context.theme.markdown = {};
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(coreState.calls).toHaveLength(1);
+      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true });
+      expect(coreState.calls[0]?.styles["markup.heading"]).not.toHaveProperty("fg");
+      expect(coreState.calls[0]?.styles["markup.raw.inline"]).toEqual({ dim: true });
+    } finally { cleanup(); await flushMicrotasks(); }
+  });
+
+  test("settings and MCP selects pass filterSelectOptions as search and set large size before the select await resolves", async () => {
+    const h = createHarness();
+    const available = [
+      { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      { name: "remote-api", type: "remote", status: "connected", codeModeEligible: false, forwardEligible: true },
+    ];
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] } },
+      availableMcpServers: available,
+    });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const settingsPending = deferred<any>();
+      const mcpPending = deferred<any>();
+      let settingsCalls = 0;
+      let settingsOpts: any;
+      let mcpOpts: any;
+      h.context.ui.dialog.select = (opts: any) => {
+        if (opts.title === "Antigravity Settings") {
+          settingsCalls += 1;
+          settingsOpts = opts;
+          return settingsCalls === 1 ? settingsPending.promise : Promise.resolve(undefined);
+        }
+        if (opts.title === "Code Mode: Allowed MCP servers") {
+          mcpOpts = opts;
+          return mcpPending.promise;
+        }
+        return Promise.resolve(undefined);
+      };
+      const run = globalCommand(h, "agy-client.settings").run();
+      await flushMicrotasks(20);
+      expect(settingsOpts).toBeDefined();
+      expect(settingsOpts.search).toBe(filterSelectOptions);
+      expect(settingsOpts.search("quota bridge", settingsOpts.options).map((option: any) => option.value)).toContain("quotaBridge.port");
+      expect(settingsOpts.search("updates", settingsOpts.options).map((option: any) => option.value)).toContain("updates.autoCheck");
+      expect(h.dialogSets).toContainEqual({ size: "large" });
+      settingsPending.resolve("codeMode.mcpAllow");
+      await flushMicrotasks(25);
+      expect(mcpOpts).toBeDefined();
+      expect(mcpOpts.search).toBe(filterSelectOptions);
+      expect(mcpOpts.options.map((option: any) => option.value)).toEqual(["docs", "remote-api"]);
+      expect(mcpOpts.options.every((option: any) => !("disabled" in option))).toBe(true);
+      expect(mcpOpts.search("not available in code mode", mcpOpts.options).map((option: any) => option.value)).toEqual(["remote-api"]);
+      expect(h.dialogSets.filter((entry) => entry.size === "large")).toHaveLength(2);
+      mcpPending.resolve(undefined);
+      await run;
+    } finally { cleanup(); await flushMicrotasks(); }
   });
 });

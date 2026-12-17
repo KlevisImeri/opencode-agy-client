@@ -5,7 +5,7 @@ import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSet
 import {
   AGY_COMMAND_DESCRIPTORS, AGY_CONTROL_BY_ROW_ID, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
   applySettingsToTuiOptions, areUtilityCommandsEnabled, buildMcpServerPickerItems, buildSettingsMenuRows, createQuotaSequenceGuard,
-  extractBlockStateFromRpcError, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar,
+  extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
@@ -39,20 +39,51 @@ const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
   "codeMode.mcpAllow": "codeModeAllow", "codeMode.mcpDeny": "codeModeDeny", "mcpForward.allow": "mcpForwardAllow", "mcpForward.deny": "mcpForwardDeny",
 };
 
-const MARKDOWN_SYNTAX_STYLES: Record<string, Record<string, boolean>> = {
-  ...Object.fromEntries(["", ".1", ".2", ".3", ".4", ".5", ".6"].map((s) => [`markup.heading${s}`, { bold: true }])),
-  "markup.strong": { bold: true }, "markup.bold": { bold: true }, "markup.italic": { italic: true }, "markup.strikethrough": { strikethrough: true },
-  "markup.quote": { dim: true }, "markup.raw": { dim: true }, "markup.raw.inline": { dim: true },
-  "markup.link": { underline: true }, "markup.link.label": { underline: true }, "markup.link.url": { underline: true, dim: true },
-  "markup.list": { dim: true }, "punctuation.special": { dim: true }, "punctuation.delimiter": { dim: true },
-};
+interface MarkdownSyntaxStyleEntry {
+  readonly fg?: unknown;
+  readonly bold?: boolean;
+  readonly italic?: boolean;
+  readonly strikethrough?: boolean;
+  readonly dim?: boolean;
+  readonly underline?: boolean;
+}
+
+function markdownThemeToken(themeMarkdown: unknown, keys: readonly string[]): unknown {
+  if (!themeMarkdown || typeof themeMarkdown !== "object") return undefined;
+  const record = themeMarkdown as Record<string, unknown>;
+  for (const key of keys) {
+    const value = record[key];
+    if ((typeof value === "string" && value) || (value !== null && typeof value === "object")) return value;
+  }
+  return undefined;
+}
+
+function buildMarkdownSyntaxStyles(themeMarkdown: unknown): Record<string, MarkdownSyntaxStyleEntry> {
+  const heading = markdownThemeToken(themeMarkdown, ["heading"]);
+  const strong = markdownThemeToken(themeMarkdown, ["strong", "bold"]);
+  const emph = markdownThemeToken(themeMarkdown, ["emphasis", "emph", "italic", "em"]);
+  const blockQuote = markdownThemeToken(themeMarkdown, ["blockQuote", "quote"]);
+  const code = markdownThemeToken(themeMarkdown, ["code"]);
+  const link = markdownThemeToken(themeMarkdown, ["link"]);
+  const linkText = markdownThemeToken(themeMarkdown, ["linkText", "link"]);
+  const list = markdownThemeToken(themeMarkdown, ["listItem", "list"]);
+  const withFg = (entry: MarkdownSyntaxStyleEntry, fg: unknown): MarkdownSyntaxStyleEntry => (fg ? { ...entry, fg } : entry);
+  return {
+    ...Object.fromEntries(["", ".1", ".2", ".3", ".4", ".5", ".6"].map((s) => [`markup.heading${s}`, withFg({ bold: true }, heading)])),
+    "markup.strong": withFg({ bold: true }, strong), "markup.bold": withFg({ bold: true }, strong),
+    "markup.italic": withFg({ italic: true }, emph), "markup.strikethrough": { strikethrough: true },
+    "markup.quote": withFg({ dim: true }, blockQuote), "markup.raw": withFg({ dim: true }, code), "markup.raw.inline": withFg({ dim: true }, code),
+    "markup.link": withFg({ underline: true }, link), "markup.link.label": withFg({ underline: true }, linkText), "markup.link.url": withFg({ underline: true, dim: true }, link),
+    "markup.list": withFg({ dim: true }, list), "punctuation.special": { dim: true }, "punctuation.delimiter": { dim: true },
+  };
+}
 
 // Host supplies `@opentui/core` only at TUI runtime; dynamic import keeps plugin bundling clean.
-async function loadMarkdownSyntaxStyle(scene: unknown): Promise<unknown> {
+async function loadMarkdownSyntaxStyle(scene: unknown, themeMarkdown?: unknown): Promise<unknown> {
   if (!scene) return undefined;
   try {
     const mod: any = await import("@opentui/core");
-    return typeof mod?.SyntaxStyle?.fromStyles === "function" ? mod.SyntaxStyle.fromStyles(MARKDOWN_SYNTAX_STYLES, scene) : undefined;
+    return typeof mod?.SyntaxStyle?.fromStyles === "function" ? mod.SyntaxStyle.fromStyles(buildMarkdownSyntaxStyles(themeMarkdown), scene) : undefined;
   } catch {
     return undefined;
   }
@@ -77,24 +108,27 @@ export default Plugin.define({
     const serverStatus: any = await rpc.status({}).catch(() => undefined);
     const initialOpts = resolveTuiOptions({ tui: serverStatus?.tui });
     const initialBlock = parseStatusResponse(serverStatus).block;
-    const markdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene);
-    if (markdownSyntaxStyle && typeof (markdownSyntaxStyle as { destroy?: unknown }).destroy === "function") {
-      cleanups.push(() => {
-        const style = markdownSyntaxStyle as { destroy: () => void };
-        const destroyStyle = () => { try { style.destroy(); } catch {} };
-        let idle: unknown;
-        try {
-          idle = (context.renderer as { idle?: () => unknown } | undefined)?.idle?.();
-        } catch {
-          destroyStyle();
-          return;
-        }
-        if (idle && typeof (idle as { then?: unknown }).then === "function") void Promise.resolve(idle).then(destroyStyle, destroyStyle);
-        else destroyStyle();
-      });
-    }
+    const initialMarkdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
+    const destroyMarkdownStyle = (style: unknown) => {
+      if (!style || typeof (style as { destroy?: unknown }).destroy !== "function") return;
+      const destroyable = style as { destroy: () => void };
+      const destroyStyle = () => { try { destroyable.destroy(); } catch {} };
+      let idle: unknown;
+      try {
+        idle = (context.renderer as { idle?: () => unknown } | undefined)?.idle?.();
+      } catch {
+        destroyStyle();
+        return;
+      }
+      if (idle && typeof (idle as { then?: unknown }).then === "function") void Promise.resolve(idle).then(destroyStyle, destroyStyle);
+      else destroyStyle();
+    };
 
     try {
+    const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(initialMarkdownSyntaxStyle);
+    cleanups.push(() => destroyMarkdownStyle(markdownSyntaxStyle()));
+    let lastMarkdownThemeMode: unknown = context.themeMode;
+    let markdownStyleSeq = 0;
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(initialOpts);
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
@@ -264,6 +298,12 @@ export default Plugin.define({
     const badgeColor = (b: QuotaBadgeView) => (b.isAlert && b.level !== "ok" ? alertColor(b.level) : quotaColor(b.level));
     const toast = (title: string | undefined, message: string, variant: "info" | "success" | "warning" | "error", duration?: number, sessionID?: string) =>
       context.ui.toast.show({ ...(title !== undefined ? { title } : {}), message, variant, ...(duration !== undefined ? { duration } : {}), ...(sessionID ? { sessionID } : {}) });
+    const notifyAttention = (title: string, message: string, soundName: "error" | "done") => {
+      try {
+        const result = context.attention?.notify?.({ title, message, notification: { when: "blurred" }, sound: { name: soundName, when: "always" } });
+        if (result && typeof (result as { then?: unknown }).then === "function") void (result as Promise<unknown>).catch(() => {});
+      } catch {}
+    };
 
     function currentBadge(): QuotaBadgeView | undefined {
       const model = context.ui.model.current();
@@ -276,6 +316,16 @@ export default Plugin.define({
       return !tuiOpts().sidebar || !isAgyModelActive()
         ? undefined
         : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block });
+    }
+
+    function visibleBadge(input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined {
+      const badge = currentBadge();
+      if (!badge) return undefined;
+      return badge.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? badge : undefined;
+    }
+
+    function currentHomeAlert(): QuotaSidebarAlert | undefined {
+      return isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined;
     }
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
@@ -300,7 +350,7 @@ export default Plugin.define({
               <text flexShrink={0} fg={mutedColor()} onMouseUp={close}>esc</text>
             </box>
             <scrollbox ref={(el: ScrollBoxLike | undefined) => (scrollRef.current = el)} maxHeight={Math.max(8, (terminalDims().height || context.renderer?.height || 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
-              {options?.markdown && markdownSyntaxStyle ? <markdown content={message} syntaxStyle={markdownSyntaxStyle as any} conceal fg={mutedColor()} /> : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
+              {options?.markdown && markdownSyntaxStyle() ? <markdown content={message} syntaxStyle={markdownSyntaxStyle() as any} conceal fg={mutedColor()} /> : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
             </scrollbox>
             <box flexDirection="row" justifyContent="space-between" alignItems="center">
               <text fg={mutedColor()}>↑/↓ scroll · enter close</text>
@@ -379,7 +429,11 @@ export default Plugin.define({
           updatePlugin: (target) => context.client.plugin.update({ ...(location ? { location } : {}), targets: [target] }),
           recordLastCheckedAt: async (nowMs) => { await setUpdatePrefs((d) => { d.lastCheckedAt = nowMs; }).catch(() => undefined); },
           showInfo: (m) => toast("Antigravity Updates", m, "info"),
-          showAutoUpdateAvailable: (v) => toast("Antigravity Update Available", `${formatUpdateAvailableMessage(v)} Run "Antigravity: Check for updates" to install.`, "info", 8000),
+          showAutoUpdateAvailable: (v) => {
+            const message = `${formatUpdateAvailableMessage(v)} Run "Antigravity: Check for updates" to install.`;
+            toast("Antigravity Update Available", message, "info", 8000);
+            notifyAttention("Antigravity Update Available", message, "done");
+          },
           confirmInstall: async (v) => (await context.ui.dialog.confirm({ title: "Antigravity Update Available", message: `${formatUpdateAvailableMessage(v)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`, label: { confirm: "Install update", cancel: "Later" } })) === true,
           showUpdating: () => toast("Antigravity Update", "Updating opencode-agy-client...", "info"),
           showUpdated: () => toast("Antigravity Update", "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.", "success"),
@@ -412,10 +466,12 @@ export default Plugin.define({
         const list = meta.section === "codeMode" ? snap.effective.codeMode[meta.key] : snap.effective.mcpForward[meta.key];
         const items = buildMcpServerPickerItems(snap.availableMcpServers, list, meta.section);
         if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers discovered.", "info"); return; }
-        const picked = await context.ui.dialog.select<string>({
-          title: meta.title, placeholder: "Filter MCP servers...", current: currentName,
+        const picking = context.ui.dialog.select<string>({
+          title: meta.title, placeholder: "Filter MCP servers...", current: currentName, search: filterSelectOptions,
           options: items.map((item) => ({ value: item.name, title: `${item.selected ? "[x] " : "[ ] "}${item.name}`, footer: item.selected ? "Selected" : "Off", description: item.detail })),
         });
+        context.ui.dialog.set({ size: "large" });
+        const picked = await picking;
         if (!picked || disposed) return;
         const latestSnap = settingsSnapshot();
         if (!latestSnap) return;
@@ -489,10 +545,12 @@ export default Plugin.define({
         }
 
         let triggerResetAll = false;
-        const selected = await context.ui.dialog.select<DialogChoice>({
-          title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options,
+        const selecting = context.ui.dialog.select<DialogChoice>({
+          title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options, search: filterSelectOptions,
           actions: [{ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
         });
+        context.ui.dialog.set({ size: "large" });
+        const selected = await selecting;
         if (disposed) return;
         if (triggerResetAll) { await confirmAndResetAll(); continue; }
         if (!selected) return;
@@ -517,10 +575,12 @@ export default Plugin.define({
           const next = !ctrl.read(latestSnap.effective);
           await commitSettingsPatch(ctrl.patch(next), ctrl.toastMessage?.(next));
         } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
-          const picked = await context.ui.dialog.select<string>({
-            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective),
+          const pickingOption = context.ui.dialog.select<string>({
+            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective), search: filterSelectOptions,
             options: ctrl.options.map((o) => ({ value: o.value, title: o.label })),
           });
+          context.ui.dialog.set({ size: "large" });
+          const picked = await pickingOption;
           if (picked !== undefined && !disposed) await commitSettingsPatch(ctrl.patchSelect(picked));
         }
       }
@@ -538,10 +598,11 @@ export default Plugin.define({
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        { id: "agy-client.settings", title: "Antigravity: Settings", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
+        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity bridges, quota display, and update checks", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
         ...AGY_COMMAND_DESCRIPTORS.map((d) => ({
           id: `agy-client.${d.id}`,
           title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
+          description: d.description,
           group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
         })),
       ],
@@ -552,8 +613,8 @@ export default Plugin.define({
 
     cleanups.push(context.ui.slot({
         append: "prompt.footer",
-        render: () => (
-          <Show when={currentBadge()}>
+        render: (input) => (
+          <Show when={visibleBadge(input)}>
             {(badge: () => QuotaBadgeView) => (
               <box flexDirection="row" alignItems="center" flexShrink={quotaPluginActive() ? 0 : undefined} paddingLeft={quotaPluginActive() ? 2 : 0} flexGrow={quotaPluginActive() ? 0 : 1} justifyContent={quotaPluginActive() ? undefined : "flex-end"}>
                 <box flexDirection="row" flexShrink={0} onMouseUp={() => void runQuota()}>
@@ -608,12 +669,23 @@ export default Plugin.define({
           </Show>
         ),
       }));
+    cleanups.push(context.ui.slot({
+        append: "home.footer.status",
+        render: () => (
+          <Show when={currentHomeAlert()}>
+            {(alert: () => QuotaSidebarAlert) => <text fg={alertColor(alert().level)}>{alert().text}</text>}
+          </Show>
+        ),
+      }));
     cleanups.push(subscribeAgyRpcEvents(context.data, {
         onQuotaUpdated: (p) => { quotaSeq.next(); lastRefreshedAt = p.updatedAt; applyBlockTransition({ kind: "quota_updated" }, p.entries); },
         onStateChanged: (block) => {
           quotaSeq.invalidate();
           const tr = applyBlockTransition({ kind: "state_changed", block });
-          if (tr.notice) toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success");
+          if (tr.notice) {
+            toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success", undefined, currentSessionID());
+            notifyAttention(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "error" : "done");
+          }
           if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true }); }
         },
         onSessionReset: (payload) => {
@@ -632,6 +704,19 @@ export default Plugin.define({
     });
     cleanups.push(createRoot((dispose: () => void) => {
         createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
+        createEffect(() => {
+          const themeMode: unknown = context.themeMode;
+          if (themeMode === lastMarkdownThemeMode) return;
+          lastMarkdownThemeMode = themeMode;
+          const seq = ++markdownStyleSeq;
+          void (async () => {
+            const nextStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
+            if (disposed || seq !== markdownStyleSeq) { destroyMarkdownStyle(nextStyle); return; }
+            const previousStyle = markdownSyntaxStyle();
+            setMarkdownSyntaxStyle(nextStyle);
+            if (previousStyle && previousStyle !== nextStyle) destroyMarkdownStyle(previousStyle);
+          })();
+        });
         return dispose;
       }));
 

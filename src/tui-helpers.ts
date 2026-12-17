@@ -886,3 +886,22 @@ export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
 
 export const AUTO_UPDATE_COMMAND_TITLES = { on: "Antigravity: Automatic update checks (On)", off: "Antigravity: Automatic update checks (Off)" } as const;
 export type AgyCommandId = (typeof AGY_COMMAND_DESCRIPTORS)[number]["id"];
+
+export interface AgySelectOptionLike {
+  readonly title: string;
+  readonly description?: string;
+  readonly footer?: string;
+  readonly category?: string;
+  readonly disabled?: boolean;
+}
+
+export function filterSelectOptions<T extends AgySelectOptionLike>(query: string, options: readonly T[]): T[] {
+  const enabled = options.filter((option) => option.disabled !== true);
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return [...enabled];
+  return enabled.filter((option) =>
+    [option.title, option.description, option.footer, option.category].some(
+      (value) => typeof value === "string" && value.toLowerCase().includes(normalizedQuery),
+    ),
+  );
+}
