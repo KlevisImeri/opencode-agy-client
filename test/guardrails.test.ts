@@ -8238,6 +8238,431 @@ describe("subagent batch suppression deduplication", () => {
   });
 });
 
+describe("subagent restored context and suppressed background counts", () => {
+  test("resumed turns list active OpenCode subagents and omit the block when live or empty", async () => {
+    const sentPrompts: any[][] = [];
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const fakeBroker: any = {
+      ownsChildSession: () => false,
+      hasOtherActiveRuns: () => false,
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_active_runs" } },
+        storage: createReloadTestStorage(),
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      },
+    );
+    try {
+      const fakeProc: any = {
+        alive: true,
+        isClosed: false,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        dispose: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      let nextSessionState: "live" | "resumed" | "fresh" = "live";
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-active-runs-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-active-runs-1", sessionState: nextSessionState };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({
+        hasExternalHistory: false,
+        trailingExternalAssistantCount: 0,
+        contextList: [],
+      });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const promptText = (blocks: any[]) =>
+        blocks
+          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+          .map((b: any) => b.text)
+          .join("\n");
+
+      activeByParent.set("ses_resumed_active", [
+        { sessionID: "ses_child_active", agent: "explore", description: "Check the logs" },
+      ]);
+      nextSessionState = "resumed";
+      const r1 = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Continue the task")],
+          headers: headersFor("ses_resumed_active"),
+        } as any)).stream,
+      );
+      expect(r1.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const resumedText = promptText(sentPrompts[0]);
+      expect(resumedText).toContain("[OpenCode active subagents: 1 running]");
+      expect(resumedText).toContain("ses_child_active");
+      expect(resumedText).toContain("explore");
+      expect(resumedText).toContain("Check the logs");
+      expect(resumedText).toContain("[End OpenCode active subagents]");
+
+      sentPrompts.length = 0;
+      activeByParent.set("ses_live_active", [
+        { sessionID: "ses_child_live", agent: "explore", description: "Live task" },
+      ]);
+      nextSessionState = "live";
+      const r2 = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Continue live")],
+          headers: headersFor("ses_live_active"),
+        } as any)).stream,
+      );
+      expect(r2.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
+
+      sentPrompts.length = 0;
+      activeByParent.delete("ses_resumed_empty");
+      nextSessionState = "resumed";
+      const r3 = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Continue resumed empty")],
+          headers: headersFor("ses_resumed_empty"),
+        } as any)).stream,
+      );
+      expect(r3.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("suppressed reload-cancelled background notices stay stripped across turns and fresh handoffs without resetting", async () => {
+    const sentPrompts: any[][] = [];
+    const storage = createReloadTestStorage();
+    const suppressCancelled = new Set<string>(["ses_A"]);
+    const settledAvailable = new Map<string, number>();
+    let resetCalls = 0;
+    let bridgeRevokeCalls = 0;
+    let brokerRevokeCalls = 0;
+    const fakeBroker: any = {
+      ownsChildSession: () => false,
+      hasOtherActiveRuns: () => false,
+      consumeSettledChildIds: (ids: readonly string[]) => {
+        const out = new Set<string>();
+        for (const id of ids) {
+          const n = settledAvailable.get(id) ?? 0;
+          if (n > 0) {
+            out.add(id);
+            if (n === 1) settledAvailable.delete(id);
+            else settledAvailable.set(id, n - 1);
+          }
+        }
+        return out;
+      },
+      shouldSuppressCancelledNotice: (id: string) => suppressCancelled.has(id),
+      listActiveRuns: () => [],
+      revokeSession: async () => {
+        brokerRevokeCalls += 1;
+      },
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_suppressed_regression" } },
+        storage,
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      },
+    );
+    try {
+      const makeProc = (): any => ({
+        alive: true,
+        isClosed: false,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        dispose: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      });
+      const proc1 = makeProc();
+      const proc2 = makeProc();
+      let nextState: "live" | "resumed" | "fresh" = "live";
+      let nextAcp = "acp-regression-1";
+      let nextProc: any = proc1;
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = nextProc;
+        s.acpSessionId = nextAcp;
+        s.lastModelId = modelId;
+        return { proc: nextProc, acpSessionId: nextAcp, sessionState: nextState };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({
+        hasExternalHistory: false,
+        trailingExternalAssistantCount: 0,
+        contextList: [],
+      });
+      const originalResetSession = bridge.resetSession.bind(bridge);
+      (bridge as any).resetSession = async (...args: any[]) => {
+        resetCalls += 1;
+        return originalResetSession(...(args as [string, any?]));
+      };
+      const originalRevokeSessionCapabilities = (bridge as any).revokeSessionCapabilities.bind(bridge);
+      (bridge as any).revokeSessionCapabilities = async (...args: any[]) => {
+        bridgeRevokeCalls += 1;
+        return originalRevokeSessionCapabilities(...args);
+      };
+
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sessionID = "ses_d7e7c8c1bffe8CWvO31IN08IzY";
+      const suppressedKey = `opencode-agy-client:suppressed-bg:${sessionID}`;
+      const headersFor = (id: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": id });
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const userTextMsg = (content: string) => ({ role: "user", content });
+      const assistantMsg = (text: string) => ({
+        role: "assistant",
+        content: [{ type: "text", text }],
+        providerMetadata: { "agy-client": { acp: true } },
+      });
+      const promptText = (blocks: any[]) =>
+        blocks
+          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+          .map((b: any) => b.text)
+          .join("\n");
+      const bgCancelled1 =
+        '<background-result kind="subagent" sessionID="ses_A" state="cancelled">Subagent cancelled</background-result>';
+      const bgCompleted =
+        '<background-result kind="subagent" sessionID="ses_A" state="completed">Completing result</background-result>';
+      const bgCancelled2 =
+        '<background-result kind="subagent" sessionID="ses_A" state="cancelled">Second genuine cancellation</background-result>';
+
+      // 1. Turn 1 completes and saves history checkpoints.
+      const history: any[] = [userMsg("Start the task")];
+      let result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      history.push(assistantMsg("Turn one reply"));
+
+      // 2. Reload-cancelled notice arrives and is suppressed with a persisted count.
+      sentPrompts.length = 0;
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [...history, userTextMsg(bgCancelled1)],
+          headers: headersFor(sessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+      expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
+      expect((bridge as any).sessions.get(sessionID).suppressedBackgroundCounts?.get("ses_A:cancelled")).toBe(1);
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      history.push(userTextMsg(bgCancelled1));
+
+      // 3. User message still containing the earlier cancelled notice runs after stripping it.
+      suppressCancelled.delete("ses_A");
+      sentPrompts.length = 0;
+      history.push(userMsg("Please continue with the task."));
+      result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      let sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Please continue with the task.");
+      expect(sentText).not.toContain("Subagent cancelled");
+      expect(sentText).not.toContain("ses_A");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-1");
+      expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
+      history.push(assistantMsg("Turn two reply"));
+
+      // 4. Turn after the assistant reply keeps the cancelled notice in priorPrompt; it is stripped before history sync.
+      sentPrompts.length = 0;
+      history.push(userMsg("Next request"));
+      result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Next request");
+      expect(sentText).not.toContain("Subagent cancelled");
+      expect(sentText).not.toContain("ses_A");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-1");
+      expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
+      history.push(assistantMsg("Turn three reply"));
+
+      // 6. Fresh ACP session handoff while the cancelled notice sits in priorPrompt omits it.
+      sentPrompts.length = 0;
+      nextState = "fresh";
+      nextAcp = "acp-regression-2";
+      nextProc = proc2;
+      history.push(userMsg("Fresh handoff request"));
+      result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      nextState = "live";
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("[Conversation handoff from earlier turns in this OpenCode session (plain text only)]");
+      expect(sentText).toContain("Fresh handoff request");
+      expect(sentText).not.toContain("Subagent cancelled");
+      expect(sentText).not.toContain("ses_A");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-2");
+      history.push(assistantMsg("Turn four reply"));
+
+      // 5a. A later completed result for the same child is delivered normally.
+      sentPrompts.length = 0;
+      history.push(userMsg(bgCompleted));
+      result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Completing result");
+      expect(sentText).not.toContain("Subagent cancelled");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
+      history.push(assistantMsg("Turn five reply"));
+
+      // 5b. A later genuine cancellation for the same child is delivered while occurrence #1 stays stripped.
+      sentPrompts.length = 0;
+      history.push(userMsg(bgCancelled2));
+      result = await drainStream(
+        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Second genuine cancellation");
+      expect(sentText).not.toContain("Subagent cancelled");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+      expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-2");
+      expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
+      history.push(assistantMsg("Turn six reply"));
+
+      // 7a. Explicit consumeSettledChildIds persists its suppressed count across the next user turn.
+      const explicitSessionID = "ses_explicit_consumed";
+      const explicitKey = `opencode-agy-client:suppressed-bg:${explicitSessionID}`;
+      const bgExplicit =
+        '<background-result kind="subagent" sessionID="ses_B" state="cancelled">Explicit cancel notice</background-result>';
+      sentPrompts.length = 0;
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Explicit start")],
+          headers: headersFor(explicitSessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentPrompts.length = 0;
+      settledAvailable.set("ses_B", 1);
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Explicit start"), assistantMsg("Explicit reply"), userMsg(bgExplicit)],
+          headers: headersFor(explicitSessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+      expect(storage.data.get(explicitKey)).toEqual({ "ses_B:cancelled": 1 });
+      expect(settledAvailable.has("ses_B")).toBe(false);
+      sentPrompts.length = 0;
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [
+            userMsg("Explicit start"),
+            assistantMsg("Explicit reply"),
+            userMsg(bgExplicit),
+            userMsg("Continue after explicit cancel"),
+          ],
+          headers: headersFor(explicitSessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Continue after explicit cancel");
+      expect(sentText).not.toContain("Explicit cancel notice");
+      expect(sentText).not.toContain("ses_B");
+      expect(resetCalls).toBe(0);
+      expect(bridgeRevokeCalls).toBe(0);
+      expect(brokerRevokeCalls).toBe(0);
+
+      // 7b. Revert clears suppressed counts so a future genuine cancellation is not swallowed.
+      const revertSessionID = "ses_reverted";
+      const revertKey = `opencode-agy-client:suppressed-bg:${revertSessionID}`;
+      const bgRevert =
+        '<background-result kind="subagent" sessionID="ses_C" state="cancelled">Reverted cancel notice</background-result>';
+      suppressCancelled.add("ses_C");
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("Revert start"), assistantMsg("Revert reply"), userMsg(bgRevert)],
+          headers: headersFor(revertSessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("subagent_background_suppressed");
+      expect(storage.data.get(revertKey)).toEqual({ "ses_C:cancelled": 1 });
+      const resetsBeforeRevert = resetCalls;
+      await bridge.handleRevertCommitted(revertSessionID);
+      expect(resetCalls).toBe(resetsBeforeRevert + 1);
+      expect(storage.data.has(revertKey)).toBe(false);
+      expect((bridge as any).sessions.get(revertSessionID).suppressedBackgroundCounts).toBeUndefined();
+      suppressCancelled.delete("ses_C");
+      sentPrompts.length = 0;
+      result = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("New start after revert"), userMsg(bgRevert)],
+          headers: headersFor(revertSessionID),
+        } as any)).stream,
+      );
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Reverted cancel notice");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tear Property-Based Tests — Tool Canonicalization, Forms, Code Mode Config & Instructions
 // ---------------------------------------------------------------------------

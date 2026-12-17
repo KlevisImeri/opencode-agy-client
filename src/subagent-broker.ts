@@ -239,6 +239,7 @@ function buildSubagentInstructions(subagents: readonly SubagentTarget[], options
     'Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind="subagent"> when idle; ' +
     "pass sessionID to continue a previous subagent session. DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
     "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt. " +
+    "Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads, so wait for <background-result kind=\"subagent\"> and do not launch duplicate runs. " +
     `OpenCode subagent runs cannot access credential or secret paths, including .gemini (such as Antigravity brain/<id>/scratch); assign any temporary files to a task-specific directory under ${path.join(os.tmpdir(), "opencode")} or inside the workspace.\n\n` +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
@@ -289,6 +290,7 @@ export class SubagentBroker {
   private readonly childRuns = new Map<string, SubagentRun>();
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number }>();
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy> } }>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
@@ -427,11 +429,24 @@ export class SubagentBroker {
       const rec = await this.readStoredInterruptedRuns(key);
       if (rec.status !== "ok") return;
       this.pruneMapByAge(this.reloadCancelledChildren, RELOAD_RESUME_TTL_MS);
+      this.pruneMapByAge(this.pendingReloadRuns, RELOAD_RESUME_TTL_MS, (r) => r.savedAt);
       const now = Date.now();
       for (const item of rec.runs) {
         if (!isRecord(item) || (wsOnly && !this.runMatchesWorkspace(item))) continue;
         const childID = nonEmpty(item.childSessionID);
-        if (childID) this.reloadCancelledChildren.set(childID, now);
+        if (childID) {
+          this.reloadCancelledChildren.set(childID, now);
+          const parentID = nonEmpty(item.parentSessionID), agent = nonEmpty(item.agent);
+          if (parentID && agent) {
+            this.pendingReloadRuns.set(childID, {
+              parentSessionID: parentID,
+              sessionID: childID,
+              agent,
+              description: nonEmpty(item.description) || "Resumed subagent task",
+              savedAt: now,
+            });
+          }
+        }
       }
     });
   }
@@ -443,6 +458,24 @@ export class SubagentBroker {
     if (!ids?.size) return false;
     const completed = new Set(completedChildIds);
     return [...ids].some((id) => { const r = this.runs.get(id); return Boolean(r && !r.childSettled && (!r.childSessionID || !completed.has(r.childSessionID))); });
+  }
+
+  listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
+    this.pruneMapByAge(this.pendingReloadRuns, RELOAD_RESUME_TTL_MS, (r) => r.savedAt);
+    const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [];
+    const seen = new Set<string>();
+    for (const id of this.parentRuns.get(parentSessionID) ?? []) {
+      const r = this.runs.get(id);
+      if (!r || r.childSettled || !r.childSessionID || seen.has(r.childSessionID)) continue;
+      seen.add(r.childSessionID);
+      out.push({ sessionID: r.childSessionID, agent: r.agent, description: r.description });
+    }
+    for (const p of this.pendingReloadRuns.values()) {
+      if (p.parentSessionID !== parentSessionID || seen.has(p.sessionID)) continue;
+      seen.add(p.sessionID);
+      out.push({ sessionID: p.sessionID, agent: p.agent, description: p.description });
+    }
+    return out;
   }
 
   ownsChildSession(parentSessionID: string, childSessionID: string): boolean {
@@ -576,7 +609,7 @@ export class SubagentBroker {
       await Promise.allSettled([...this.runs.values()].map((r) => this.cancelRun(r, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false })));
       await this.mcpServer.dispose();
       await this.disposeHooks();
-      for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.agentCatalogCache]) m.clear();
+      for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.agentCatalogCache]) m.clear();
     })();
     return this.disposePromise;
   }
@@ -593,6 +626,10 @@ export class SubagentBroker {
       const dropItem = async (item: unknown) => {
         const i = remaining.indexOf(item);
         if (i >= 0) remaining.splice(i, 1);
+        if (isRecord(item)) {
+          const droppedChildID = nonEmpty(item.childSessionID);
+          if (droppedChildID) this.pendingReloadRuns.delete(droppedChildID);
+        }
         if (this.disposed || !this.ctx.storage) return;
         if (remaining.length === 0) await this.ctx.storage.remove(storageKey).catch(() => {});
         else await this.ctx.storage.set(storageKey, { savedAt: rec.savedAt, runs: remaining }).catch(() => {});

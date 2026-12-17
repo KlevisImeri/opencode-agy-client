@@ -111,6 +111,7 @@ interface BridgeSession {
   revertStaged?: boolean; pendingRevertCommitAck?: boolean;
   historyCheckpoints?: readonly HistoryCheckpoint[]; historyInterrupted?: boolean;
   historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
+  suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn; startLock?: Promise<void>; cancelWaitLock?: Promise<void>;
   deleted?: boolean; lastContextUsed?: number; lastContextSize?: number; lastSteps?: readonly NormalizedStep[];
   lastStepsSignature?: string; permissionWaits?: PermissionWaitLogEntry[]; permissionAutoContinuesInUserTurn?: number;
@@ -123,6 +124,7 @@ export const COOLDOWN_MIN_MS = 60_000, COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
 const KEY_PREFIX = {
   session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:",
   instructions: "opencode-agy-client:instructions:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
+  suppressedBg: "opencode-agy-client:suppressed-bg:",
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
@@ -217,6 +219,32 @@ export function parseHistoryCheckpoints(raw: unknown): PersistedHistoryCheckpoin
   const obj = raw as Record<string, unknown>, checkpoints = parseHistoryCheckpointEntries(obj.checkpoints);
   const prefixCount = posInt(obj.prefixCount), prefixMessages = posInt(obj.prefixMessages), prefixDigest = typeof obj.prefixDigest === "string" ? obj.prefixDigest.trim() : "";
   return { checkpoints, interrupted: checkpoints.length > 0 && obj.interrupted === true, ...(prefixCount > 0 && prefixMessages > 0 && prefixDigest ? { prefixCount, prefixDigest, prefixMessages } : {}) };
+}
+
+const SUPPRESSED_BG_MAX = 64;
+
+function parseSuppressedBackgroundCounts(raw: unknown): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.trim()) continue;
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    const count = Math.trunc(value);
+    if (count > 0) out.set(key, count);
+  }
+  while (out.size > SUPPRESSED_BG_MAX) {
+    const oldest = out.keys().next().value;
+    if (oldest === undefined) break;
+    out.delete(oldest);
+  }
+  return out;
+}
+
+function sameCountMap(a: ReadonlyMap<string, number> | undefined, b: ReadonlyMap<string, number>): boolean {
+  if (!a) return b.size === 0;
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) if (b.get(key) !== value) return false;
+  return true;
 }
 
 const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/codemode-agents", "core/mcp-guidance", "core/skill-guidance", "core/secrets"]);
@@ -508,43 +536,104 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]) {
   return { isBackgroundOnly: !hasOther && rawBlocks.length > 0 && childIds.length > 0, childIds: [...new Set(childIds)], hasNonCompleted, rawBlocks };
 }
 
-function filterSettledBackgroundPrompt(prompt: readonly any[], broker?: SubagentBroker): { readonly suppressTurn: boolean; readonly prompt: readonly any[] } {
-  const trailing = broker && Array.isArray(prompt) ? extractTrailingUserMessages(prompt) : [];
-  if (trailing.length === 0) return { suppressTurn: false, prompt };
-  const trailingSet = new Set<any>(trailing), ids: string[] = [], cancelledIds = new Set<string>();
-  for (const m of trailing) for (const p of Array.isArray(m?.content) ? m.content : []) {
-    if (p?.type !== "text" || typeof p.text !== "string" || !p.text) continue;
-    SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-    for (const match of p.text.matchAll(SUBAGENT_BG_RESULT_RE)) {
-      const a = parseBgAttrs(match[1] ?? "");
-      if (a.kind !== "subagent" || !a.sessionID) continue;
-      ids.push(a.sessionID);
-      if (a.state === "cancelled") cancelledIds.add(a.sessionID);
+function filterSettledBackgroundPrompt(
+  prompt: readonly any[],
+  broker?: SubagentBroker,
+  priorSuppressed?: ReadonlyMap<string, number>,
+): {
+  readonly suppressTurn: boolean;
+  readonly prompt: readonly any[];
+  readonly nextSuppressedCounts: ReadonlyMap<string, number>;
+} {
+  const isPromptArray = Array.isArray(prompt);
+  const trailing = isPromptArray ? extractTrailingUserMessages(prompt) : [];
+  const trailingSet = new Set<any>(trailing);
+  const ids: string[] = [];
+  const cancelledIds = new Set<string>();
+  if (broker) {
+    for (const m of trailing) {
+      const scan = (text: string) => {
+        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+        for (const match of text.matchAll(SUBAGENT_BG_RESULT_RE)) {
+          const a = parseBgAttrs(match[1] ?? "");
+          if (a.kind !== "subagent" || !a.sessionID) continue;
+          ids.push(a.sessionID);
+          if (a.state === "cancelled") cancelledIds.add(a.sessionID);
+        }
+      };
+      if (typeof m?.content === "string") scan(m.content);
+      else if (Array.isArray(m?.content)) for (const p of m.content) if (p?.type === "text" && typeof p.text === "string" && p.text) scan(p.text);
     }
   }
-  if (ids.length === 0) return { suppressTurn: false, prompt };
-  const settled = broker!.consumeSettledChildIds([...new Set(ids)]);
-  const suppressedCancelled = new Set([...cancelledIds].filter((id) => !settled.has(id) && broker!.shouldSuppressCancelledNotice(id)));
-  if (settled.size === 0 && suppressedCancelled.size === 0) return { suppressTurn: false, prompt };
+  const hasPrior = Boolean(priorSuppressed && priorSuppressed.size > 0);
+  if (ids.length === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
+  const settled = broker && ids.length > 0 ? broker.consumeSettledChildIds([...new Set(ids)]) : new Set<string>();
+  const suppressedCancelled = broker && cancelledIds.size > 0
+    ? new Set([...cancelledIds].filter((id) => !settled.has(id) && broker.shouldSuppressCancelledNotice(id)))
+    : new Set<string>();
+  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
 
-  let hasRemaining = false;
-  const filtered = prompt.map((msg) => {
-    if (!trailingSet.has(msg)) return msg;
-    if (!Array.isArray(msg?.content)) { if (typeof msg?.content === "string" && stripSystemUpdateBlocks(msg.content)) hasRemaining = true; return msg; }
-    const nextContent: any[] = [];
-    for (const part of msg.content) {
-      if (part?.type === "text" && typeof part.text === "string") {
-        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        const cleaned = part.text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
-          const a = parseBgAttrs(attrText ?? "");
-          return a.kind === "subagent" && a.sessionID && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID))) ? "" : full;
-        }).trim();
-        if (cleaned) { if (stripSystemUpdateBlocks(cleaned)) hasRemaining = true; nextContent.push({ ...part, text: cleaned }); }
-      } else if (part) { hasRemaining = true; nextContent.push(part); }
+  const remainingQuota = new Map(priorSuppressed ?? []);
+  const nextCounts = new Map<string, number>();
+  let strippedInTrailing = false;
+  let hasRemainingTrailing = false;
+  const replaceBlocks = (text: string, isTrailing: boolean): string => {
+    SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+    return text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
+      const a = parseBgAttrs(attrText ?? "");
+      if (a.kind !== "subagent" || !a.sessionID) return full;
+      const k = `${a.sessionID}:${a.state ?? ""}`;
+      const q = remainingQuota.get(k) ?? 0;
+      if (q > 0) {
+        remainingQuota.set(k, q - 1);
+        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
+        if (isTrailing) strippedInTrailing = true;
+        return "";
+      }
+      if (isTrailing && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)))) {
+        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
+        strippedInTrailing = true;
+        return "";
+      }
+      return full;
+    });
+  };
+
+  const filtered = isPromptArray ? prompt.map((msg) => {
+    if (msg?.role !== "user") return msg;
+    const isTrailing = trailingSet.has(msg);
+    if (typeof msg?.content === "string") {
+      const cleaned = replaceBlocks(msg.content, isTrailing).trim();
+      if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
+      return { ...msg, content: cleaned };
     }
-    return { ...msg, content: nextContent };
-  });
-  return hasRemaining ? { suppressTurn: false, prompt: filtered } : { suppressTurn: true, prompt };
+    if (Array.isArray(msg?.content)) {
+      const nextContent: any[] = [];
+      for (const part of msg.content) {
+        if (part?.type === "text" && typeof part.text === "string") {
+          const cleaned = replaceBlocks(part.text, isTrailing).trim();
+          if (cleaned) {
+            if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
+            nextContent.push({ ...part, text: cleaned });
+          }
+        } else if (part) {
+          if (isTrailing) hasRemainingTrailing = true;
+          nextContent.push(part);
+        }
+      }
+      return { ...msg, content: nextContent };
+    }
+    if (isTrailing) hasRemainingTrailing = true;
+    return msg;
+  }) : prompt;
+
+  while (nextCounts.size > SUPPRESSED_BG_MAX) {
+    const oldest = nextCounts.keys().next().value;
+    if (oldest === undefined) break;
+    nextCounts.delete(oldest);
+  }
+  const suppressTurn = strippedInTrailing && !hasRemainingTrailing;
+  return { suppressTurn, prompt: suppressTurn ? prompt : filtered, nextSuppressedCounts: nextCounts };
 }
 
 function mergeDiscoveredCatalog(live: readonly AcpDiscoveredModel[], saved: readonly AcpDiscoveredModel[], limits?: ReadonlyMap<string, number>): readonly AcpDiscoveredModel[] {
@@ -1786,7 +1875,7 @@ export class AgySessionBridge {
     if (!sessionID) return;
     const s = this.sessions.get(sessionID);
     if (s?.pendingRevertCommitAck) { s.pendingRevertCommitAck = false; return; }
-    await this.resetSession(sessionID, { reason: "Session reverted" });
+    await this.resetSession(sessionID, { reason: "Session reverted", clearSuppressedBg: true });
   }
 
   private async loadHistoryCheckpoints(s: BridgeSession): Promise<PersistedHistoryCheckpoints> {
@@ -1807,12 +1896,32 @@ export class AgySessionBridge {
     return this.storeSet(`${KEY_PREFIX.history}${s.sessionID}`, { checkpoints: window.checkpoints, interrupted, ...(s.historyPrefix ? { prefixCount: s.historyPrefix.count, prefixDigest: s.historyPrefix.digest, prefixMessages: s.historyPrefix.messages } : {}) });
   }
 
+  private async loadSuppressedBackgroundCounts(s: BridgeSession): Promise<ReadonlyMap<string, number>> {
+    if (s.suppressedBackgroundCounts !== undefined) return s.suppressedBackgroundCounts;
+    const parsed = parseSuppressedBackgroundCounts(await this.storeGet(`${KEY_PREFIX.suppressedBg}${s.sessionID}`));
+    s.suppressedBackgroundCounts = parsed;
+    return parsed;
+  }
+
+  private async saveSuppressedBackgroundCounts(s: BridgeSession, next: ReadonlyMap<string, number>): Promise<void> {
+    const capped = new Map(next);
+    while (capped.size > SUPPRESSED_BG_MAX) {
+      const oldest = capped.keys().next().value;
+      if (oldest === undefined) break;
+      capped.delete(oldest);
+    }
+    if (s.suppressedBackgroundCounts && sameCountMap(s.suppressedBackgroundCounts, capped)) return;
+    s.suppressedBackgroundCounts = new Map(capped);
+    if (capped.size === 0) await this.storeDel(`${KEY_PREFIX.suppressedBg}${s.sessionID}`);
+    else await this.storeSet(`${KEY_PREFIX.suppressedBg}${s.sessionID}`, Object.fromEntries(capped));
+  }
+
   private persistTurnHistoryCheckpoints = (s: BridgeSession, turn: ActiveTurn, interrupted: boolean) =>
     turn.historySaved || turn.skipHistorySave || turn.abortedOnApiError || this.disposed || !turn.submittedHistory?.checkpoints.length
       ? Promise.resolve()
       : ((turn.historySaved = true), this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted }));
 
-  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean }): Promise<void> {
+  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean }): Promise<void> {
     const existing = this.sessions.get(sessionID);
     if (existing?.activeTurn) existing.activeTurn.skipHistorySave = true;
     await this.handleInterrupt(sessionID, options?.reason ?? "Session reset");
@@ -1828,10 +1937,11 @@ export class AgySessionBridge {
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
+        ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
     }
-    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.date, KEY_PREFIX.history]);
+    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.date, KEY_PREFIX.history]);
   }
 
   async disposeSessionProcess(sessionID: string, options?: { readonly guard?: () => boolean }): Promise<void> {
@@ -2476,13 +2586,14 @@ export class AgySessionBridge {
     return { hasExternalHistory: true, trailingExternalAssistantCount: count, contextList };
   }
 
-  private async loadPriorMessagesFromContext(sessionID: string, preloaded?: ReadonlyArray<any>): Promise<any[]> {
+  private async loadPriorMessagesFromContext(sessionID: string, preloaded?: ReadonlyArray<any>, suppressedCounts?: ReadonlyMap<string, number>): Promise<any[]> {
     let list = preloaded;
     if (!list) { try { list = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal }); } catch { return []; } }
-    return extractPriorPromptMessages(list.flatMap((m: any) =>
+    const mapped = list.flatMap((m: any) =>
       !m || typeof m !== "object" ? [] : m.type === "user" && !isLocalStatusMessage(m) && typeof m.text === "string" && m.text.trim() ? [{ role: "user", content: m.text }]
         : m.type === "assistant" && !isLocalStatusMessage(m) && Array.isArray(m.content) && m.content.length > 0 ? [{ role: "assistant", content: m.content }] : [],
-    ));
+    );
+    return extractPriorPromptMessages(suppressedCounts && suppressedCounts.size > 0 ? filterSettledBackgroundPrompt(mapped, undefined, suppressedCounts).prompt : mapped);
   }
 
   private async assembleTurnContextBlocks(
@@ -2499,10 +2610,20 @@ export class AgySessionBridge {
       if (remaining.length > 0) blocks = [{ type: "text", text: remaining.join("\n\n") }, ...blocks];
     }
     const handoff = sessionState === "fresh"
-      ? (buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ?? buildPlainTextHandoffBlock(await this.loadPriorMessagesFromContext(sessionID, history.contextList), { mode: "full" }))
+      ? (buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ?? buildPlainTextHandoffBlock(await this.loadPriorMessagesFromContext(sessionID, history.contextList, s.suppressedBackgroundCounts), { mode: "full" }))
       : historyDecision.kind === "catch-up" ? buildPlainTextHandoffBlock(priorPrompt.slice(historyDecision.deltaStart), { mode: "delta" })
         : historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0 ? buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" }) : undefined;
     if (handoff) blocks = [handoff, ...blocks];
+    if (sessionState === "resumed") {
+      const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
+      if (activeRuns.length > 0) {
+        const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
+        blocks = [{
+          type: "text",
+          text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]`,
+        }, ...blocks];
+      }
+    }
 
     if (sessionState === "fresh") {
       s.injectedAgentInstructions = s.lastOpenCodeDate = undefined;
@@ -2599,7 +2720,10 @@ export class AgySessionBridge {
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed, pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
 
-        const broker = bridge.bridgeOptions.subagentBroker, bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker), s = bridge.getOrCreateSession(sessionID);
+        const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID);
+        const priorSuppressed = await bridge.loadSuppressedBackgroundCounts(s);
+        const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker, priorSuppressed);
+        await bridge.saveSuppressedBackgroundCounts(s, bgFilter.nextSuppressedCounts);
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
@@ -2651,7 +2775,7 @@ export class AgySessionBridge {
           const hadRev = Boolean(s.revertStaged), carried = permissionContinueTurn ? s.permissionAutoContinuesInUserTurn : undefined;
           historyRebuilt = true; s.revertStaged = false;
           if (hadRev) s.pendingRevertCommitAck = true;
-          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev });
+          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev, clearSuppressedBg: hadRev });
           if (permissionContinueTurn) s.permissionAutoContinuesInUserTurn = carried;
           savedHistory = { checkpoints: [], interrupted: false }; historyDecision = { kind: "untracked" };
         }

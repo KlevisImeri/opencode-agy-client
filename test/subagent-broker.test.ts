@@ -994,5 +994,193 @@ describe("SubagentBroker node tests", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("MCP initialize instructions clarify Antigravity restart notices apply only to native subagents", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const result = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+        new AbortController().signal,
+      )) as { instructions?: string };
+      expect(result.instructions).toContain(
+        'Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads, so wait for <background-result kind="subagent"> and do not launch duplicate runs.',
+      );
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("listActiveRuns exposes hydrated reload runs before restore and the handed-off run without duplicates", async () => {
+    const harness = createHarness();
+    const childSessionID = "resume-visible-child";
+    const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+    harness.store.set(storageKey, {
+      savedAt: Date.now(),
+      runs: [
+        {
+          runID: "resume-visible-run",
+          parentSessionID: "p1",
+          childSessionID,
+          parentCwd: process.cwd(),
+          description: "visible resumed task",
+          agent: "explore",
+          model: { providerID: "openai", id: "gpt-5.4" },
+          readOnly: true,
+        },
+      ],
+    });
+    harness.sessions.set(childSessionID, {
+      id: childSessionID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {
+        opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-visible-run" },
+      },
+      permissions: [],
+      messages: [],
+      waiters: [],
+      inFlightPrompts: 0,
+    });
+    harness.seededResumeChildIDs.add(childSessionID);
+    try {
+      await harness.broker.start();
+      await harness.broker.hydrateReloadCancelledChildren();
+      expect(harness.broker.listActiveRuns("p1")).toEqual([
+        { sessionID: childSessionID, agent: "explore", description: "visible resumed task" },
+      ]);
+      expect(harness.broker.listActiveRuns("other-parent")).toEqual([]);
+
+      await harness.broker.restoreInterruptedRuns();
+      expect(harness.broker.listActiveRuns("p1").map((r) => r.sessionID)).toEqual([childSessionID]);
+      expect(harness.promptedSeededChildIDs.has(childSessionID)).toBe(true);
+
+      const deadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      expect(harness.broker.listActiveRuns("p1")).toEqual([]);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("listActiveRuns clears pending reload runs on resume failure, skipped restore, and dispose", async () => {
+    {
+      const harness = createHarness();
+      const ctx = makeBrokerContext(harness) as any;
+      ctx.session.synthetic = async () => {
+        throw new Error("resume delivery failed");
+      };
+      const broker = new SubagentBroker(ctx, process.cwd());
+      const childSessionID = "resume-fail-visible";
+      const storageKey = (broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "resume-fail-visible-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "failing resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      harness.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-fail-visible-run" },
+        },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      try {
+        await broker.start();
+        await broker.hydrateReloadCancelledChildren();
+        expect(broker.listActiveRuns("p1").map((r) => r.sessionID)).toEqual([childSessionID]);
+        await broker.restoreInterruptedRuns();
+        expect(broker.listActiveRuns("p1")).toEqual([]);
+        expect(broker.hasActiveRuns("p1")).toBe(false);
+      } finally {
+        await broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      const childSessionID = "resume-skip-visible";
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "resume-skip-visible-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "skipped resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      try {
+        await harness.broker.start();
+        await harness.broker.hydrateReloadCancelledChildren();
+        expect(harness.broker.listActiveRuns("p1").map((r) => r.sessionID)).toEqual([childSessionID]);
+        await harness.broker.restoreInterruptedRuns();
+        expect(harness.broker.listActiveRuns("p1")).toEqual([]);
+        expect(harness.store.has(storageKey)).toBe(false);
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      const childSessionID = "resume-dispose-visible";
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "resume-dispose-visible-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "disposed resumed task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      try {
+        await harness.broker.hydrateReloadCancelledChildren();
+        expect(harness.broker.listActiveRuns("p1").map((r) => r.sessionID)).toEqual([childSessionID]);
+        await harness.broker.dispose();
+        expect(harness.broker.listActiveRuns("p1")).toEqual([]);
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
 });
 
