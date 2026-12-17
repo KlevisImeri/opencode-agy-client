@@ -76,13 +76,67 @@ function formatPillPaceText(summary: string): string | undefined {
   return summary;
 }
 
-export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean }) {
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function pad2(n: number): string {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function toLocalParts(ms: number, utcOffsetSeconds: number) {
+  const d = new Date(ms + utcOffsetSeconds * 1000);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth(),
+    day: d.getUTCDate(),
+    hours: d.getUTCHours(),
+    minutes: d.getUTCMinutes(),
+  };
+}
+
+export function formatLocalTime(ms: number, utcOffsetSeconds: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const p = toLocalParts(ms, utcOffsetSeconds);
+  return pad2(p.hours) + ":" + pad2(p.minutes);
+}
+
+function formatCompactDuration(iso: string | undefined, nowMs: number): string | undefined {
+  const resetMs = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(resetMs)) return undefined;
+  const diffMs = resetMs - nowMs;
+  if (diffMs <= 0) return "now";
+  const totalMinutes = Math.floor(diffMs / 60000);
+  if (totalMinutes < 1) return "<1m";
+  if (totalMinutes < 60) return totalMinutes + "m";
+  if (totalMinutes < 1440) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes === 0 ? hours + "h" : hours + "h" + minutes + "m";
+  }
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  return hours === 0 ? days + "d" : days + "d" + hours + "h";
+}
+
+function formatBriefLocalDateTime(resetMs: number, nowMs: number, resetOffsetSeconds: number, nowOffsetSeconds: number): string | undefined {
+  if (!Number.isFinite(resetMs)) return undefined;
+  const target = toLocalParts(resetMs, resetOffsetSeconds);
+  const now = toLocalParts(nowMs, nowOffsetSeconds);
+  const time = pad2(target.hours) + ":" + pad2(target.minutes);
+  const targetDayIndex = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000);
+  const nowDayIndex = Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
+  if (targetDayIndex === nowDayIndex) return time;
+  const datePart = pad2(target.day) + " " + SHORT_MONTHS[target.month];
+  return target.year !== now.year ? datePart + " " + target.year + " " + time : datePart + " " + time;
+}
+
+export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number }) {
   const view = buildGuiComposerPillView({
     ...input,
     actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
   });
   if (!view) return undefined;
   const nowMs = input.nowMs ?? Date.now();
+  const getOffset = input.utcOffset ?? ((ms: number) => -new Date(ms).getTimezoneOffset() * 60);
   const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, { block: input.block, alert: input.alert });
   const rows = view.rows.map((row) => {
     if (row.id === "alert") return { ...row, kind: "info" as const };
@@ -91,15 +145,29 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
       const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
-      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}) };
+      const resetTimeIso = entry && percent !== undefined && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
+      const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetTimeIso, nowMs) : undefined;
+      const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN;
+      const resetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs)
+        ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs))
+        : undefined;
+      return { ...row, ...(percent !== undefined ? { percent } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }
     if (row.id === "quota") {
       const { detail: _detail, tone: _tone, ...rest } = row;
+      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
+      const feedback = input.loading
+        ? { detail: "refreshing…" }
+        : input.quotaRefreshed
+          ? { detail: "updated", tone: "success" as const }
+          : updatedClock !== ""
+            ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const }
+            : {};
       return {
         ...rest,
         label: "Refresh quota",
         icon: "refresh" as const,
-        ...(input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" as const } : {}),
+        ...feedback,
         keepOpen: true as const,
         kind: "action" as const,
       };
