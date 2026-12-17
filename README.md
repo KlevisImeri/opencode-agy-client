@@ -11,11 +11,11 @@ Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`
 - **Code Mode**: Gives Antigravity a read-only sandbox for fast workspace searches, file reads, web fetches, and OpenCode lookups, plus any read-only OpenCode MCP servers you allow in Settings.
 - **OpenCode subagents**: Lets Antigravity delegate tasks to your configured OpenCode subagents automatically, and lets your other OpenCode agents call `agy-client/*` subagents.
 - **OpenCode skills and worktrees**: Gives Antigravity access to your session's OpenCode skills and Git worktree tools.
-- **Settings, quota, and status UI**: Adds an **Antigravity** Settings page (or TUI dialog), command-palette actions, and live quota and alert indicators across OpenCode TUI, Desktop, and Rune.
+- **Settings, quota, and status UI**: Adds an **Antigravity** Settings page (or TUI dialog), command-palette actions, and live quota and alert indicators across OpenCode TUI and OpenCode Desktop (Rune).
 
 ## Requirements
 
-- **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output.
+- **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output (`1.5.31+` for server effort defaults and eager built-in bridges).
 - **OpenCode**: `v2.5.1+` (tested on `v2.5.1`) for server and TUI, and OpenCode Desktop (Rune) for the desktop GUI. Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
 - **Node.js `24+` or Bun `1.4+`**: Required on `PATH` for Code Mode. To skip this requirement, turn off **Code Mode bridge** in Antigravity Settings.
 - **Platform**: Windows is tested. macOS and Linux code paths exist and remain untested.
@@ -51,7 +51,7 @@ Install and verify opencode-agy-client for me.
 4. Restart OpenCode if required, run /connect (or `opencode auth login agy-client`), connect Antigravity Client (ACP), and select Google login (personal, via agy) or another auth method, then select an agy-client/* model and run /agy-status verbose.
 5. Show me the agy binary path, auth source, and model catalog lines from /agy-status verbose so I can confirm all three show connected with no alerts.
 6. For optional bridges, ask me which MCP servers to allow.
-7. Open Antigravity Settings in the TUI, Desktop, or Rune and set the Code Mode MCP Access and ACP MCP Forwarding allowlists with my answers. Leave out example server names from documentation.
+7. Open Antigravity Settings in OpenCode TUI or OpenCode Desktop (Rune) and set the Code Mode MCP Access and ACP MCP Forwarding allowlists with my answers. Leave out example server names from documentation.
 8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an agy-client/* model.
 ```
 
@@ -72,7 +72,7 @@ To avoid personal-account enforcement risk, choose `Gemini API key` or `Vertex A
 
 ## Commands
 
-Local commands (also available in the TUI, Desktop, and Rune command palettes):
+Local commands (also available in the OpenCode TUI and Desktop (Rune) command palettes):
 
 - `/agy-status` (or `/agy-status verbose`): Shows plugin and `agy` CLI versions, auth source, active sessions, model catalog, cached quota, bridge status, and session state. Add `verbose` (`--verbose` or `-v`) for binary paths, worker paths, quota bridge URL, and permission diagnostics.
 - `/agy-quota`: Shows your current Antigravity quota from `agy usage`.
@@ -84,7 +84,7 @@ Forwarded Antigravity workflow commands (require an `agy-client/*` model): `/agy
 
 A minimal install needs no manual config. Manage runtime settings in **Antigravity Settings**:
 
-- **OpenCode Desktop & Rune**: Open **Settings → Antigravity**.
+- **OpenCode Desktop (Rune)**: Open **Settings → Antigravity**.
 - **OpenCode TUI**: Open the command palette and run **Antigravity: Settings**.
 
 How changes take effect:
@@ -123,7 +123,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
 2. Ask me which OpenCode servers to allow for Code Mode and which to
    forward to Antigravity, skipping servers already provided by agy.
    Wait for my answers.
-3. Open Antigravity Settings in the TUI, Desktop, or Rune and apply my answers
+3. Open Antigravity Settings in OpenCode TUI or OpenCode Desktop (Rune) and apply my answers
    under Code Mode MCP Access and ACP MCP Forwarding. Leave out example
    server names from documentation.
 4. Run /agy-status verbose and show me the agy binary path, auth source, and bridge status lines.
@@ -178,12 +178,12 @@ Your session's OpenCode skills are exposed automatically and appear as standard 
 | **TUI command palette actions** | on | Shows Antigravity command-palette commands in the TUI. |
 | **TUI quota badge** | Auto | Footer quota badge mode: Auto (hides when `opencode-quota` is active), On, or Off. |
 | **TUI sidebar quota panel** | on | Shows the sidebar quota and alert panel in the TUI. |
-| **Desktop command palette actions** | on | Shows Antigravity command-palette commands in OpenCode Desktop and Rune. |
-| **Desktop quota pill** | on | Shows the composer quota pill in OpenCode Desktop and Rune. |
-| **Automatic update checks** | on | Runs 24-hour background update checks in TUI, Desktop, and Rune. |
+| **Desktop command palette actions** | on | Shows Antigravity command-palette commands in OpenCode Desktop (Rune). |
+| **Desktop quota pill** | on | Shows the composer quota pill in OpenCode Desktop (Rune). |
+| **Automatic update checks** | on | Runs 24-hour background update checks in OpenCode TUI and OpenCode Desktop (Rune). |
 | **Enable local quota bridge** | on | Serves the local HTTP quota bridge on `127.0.0.1` at `/quota`. |
 | **Quota Bridge port** | `0` (Auto) | Fixed port (`1` to `65535`) or `0` for an automatic OS-assigned port. Falls back to an automatic port on collision. |
-| **Quota bridge Bearer token** | generated | HTTP Bearer token (at least 32 characters) for the quota bridge. Raw values are masked after saving. |
+| **Quota bridge access token** | generated | HTTP Bearer token (at least 32 characters) for the quota bridge. Raw values are masked after saving. |
 
 </details>
 
@@ -247,7 +247,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 
 ## Advanced documentation
 
-See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for local checkout setup, Rune Desktop packaging, settings keys and reconciliation, permissions mapping, Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI/Desktop/Rune internals, session and bridge internals, and quota bridge security notes.
+See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for local checkout setup, Rune Desktop packaging, settings keys and reconciliation, permissions mapping, Plugin Remote Procedure Call (RPC) (`opencode-agy-client/rpc`), TUI and Desktop (Rune) internals, session and bridge internals, and quota bridge security notes.
 
 ## Terms notice
 

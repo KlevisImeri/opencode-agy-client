@@ -6,7 +6,6 @@ import {
   AGY_COMMAND_DESCRIPTORS,
   AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
-  QUOTA_COLOR_LEGEND,
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
   areUtilityCommandsEnabled,
@@ -85,12 +84,10 @@ function createRpcEventSource() {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
+  const promise = new Promise<T>((res) => {
     resolve = res;
-    reject = rej;
   });
-  return { promise, resolve, reject };
+  return { promise, resolve };
 }
 
 describe("createQuotaSequenceGuard", () => {
@@ -562,9 +559,7 @@ describe("structured RPC events and block state helpers", () => {
       "Claude     ███░░░░░░░   30%  ·  running low",
     ]);
     expect(message).not.toContain("\n\n");
-    expect(message).not.toContain(QUOTA_COLOR_LEGEND);
-    expect(QUOTA_COLOR_LEGEND).toBe("Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.");
-    expect(QUOTA_COLOR_LEGEND).not.toContain("\n");
+    expect(message).not.toContain("Colors shift automatically");
 
     const edgeMessage = formatQuotaDialogMessage(
       [
@@ -1407,7 +1402,7 @@ describe("TUI settings helpers", () => {
     const portRow = buildSettingsMenuRows(snapWithPortOverride).find(
       (item) => item.kind === "row" && item.id === "quotaBridge.port",
     );
-    expect(portRow).toMatchObject({ value: "47921 (saved)", overridden: true, disabled: false });
+    expect(portRow).toMatchObject({ value: "47921 (saved)", overridden: true });
 
     // An env-locked port renders read-only
     const envPortRow = buildSettingsMenuRows(
@@ -1415,7 +1410,7 @@ describe("TUI settings helpers", () => {
         quotaBridgePort: { port: 47922, source: "env", readOnly: true },
       }),
     ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
-    expect(envPortRow).toMatchObject({ value: "47922 (read-only)", disabled: true });
+    expect(envPortRow).toMatchObject({ value: "47922 (read-only)" });
   });
 
   test("runAgyUpdateFlow dismisses updating indicator in finally and respects abort guard", async () => {
@@ -1666,7 +1661,7 @@ propTest(
         expect(line).toMatch(/[█░]{10}/);
         expect(line).toMatch(/\d{1,3}%/);
       }
-      expect(dialog).not.toContain(QUOTA_COLOR_LEGEND);
+      expect(dialog).not.toContain("Colors shift automatically");
     }
   })
     .example([

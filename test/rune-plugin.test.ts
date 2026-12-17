@@ -3023,6 +3023,5 @@ describe("Rune host runtime", () => {
   test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
     expect("describeQuotaPace" in helpers).toBe(false);
     expect(helpers.describeQuotaPace).toBeUndefined();
-    expect(helpers.QUOTA_COLOR_LEGEND).toBeUndefined();
   });
 });

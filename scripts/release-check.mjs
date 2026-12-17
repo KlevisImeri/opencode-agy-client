@@ -352,6 +352,19 @@ if (!existsSync(tscPath)) {
   }
 }
 
+// --- 3c. TUI bundle check -------------------------------------------------------
+const tuiCheck = run("bun", ["build", "src/tui.tsx", "--no-bundle", "--target=bun"]);
+if (tuiCheck.error && tuiCheck.error.code === "ENOENT") {
+  warn("TUI check (npm run check:tui) skipped (bun is not installed)");
+} else if (tuiCheck.error) {
+  fail(`TUI check (npm run check:tui) runs (${tuiCheck.error.message})`);
+} else if (tuiCheck.status !== 0) {
+  const out = `${tuiCheck.stdout || ""}\n${tuiCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+  fail(`TUI check (npm run check:tui) succeeds (exit ${tuiCheck.status}${out ? `: ${out}` : ""})`);
+} else {
+  pass("TUI check (npm run check:tui)");
+}
+
 // --- 4. Git ---------------------------------------------------------------------
 if (skipGit) {
   console.log("SKIP git checks (--skip-git)");

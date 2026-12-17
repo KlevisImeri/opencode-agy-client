@@ -306,7 +306,6 @@ export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now
   return describeQuotaPace(pct, entry, nowMs).level;
 }
 
-export const QUOTA_COLOR_LEGEND = "Colors shift automatically when usage outpaces the time elapsed in a 5h or 7d window.";
 const buildBarCells = (pct: number, cells: number) => {
   const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
   return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
@@ -463,7 +462,6 @@ export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const QUOTA_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 export const AUTO_UPDATE_DELAY_MS = 1500;
 export type PluginUpdateStatus = "idle" | "checking" | "updating";
-export interface PluginUpdatePrefs { readonly autoCheck: boolean; readonly lastCheckedAt: number; }
 type AgyPackageInstallInfo = { readonly kind: "package"; readonly target: string; readonly version?: string; readonly outdated: boolean; readonly updating: boolean };
 type AgyPluginInstallInfo = AgyPackageInstallInfo | { readonly kind: "local"; readonly path?: string } | { readonly kind: "other"; readonly sourceType?: string } | { readonly kind: "not_found" };
 
@@ -560,7 +558,7 @@ export type SettingsRowId =
   | "codeMode.mcpAllow" | "codeMode.mcpDeny" | "mcpForward.enabled" | "mcpForward.allow" | "mcpForward.deny" | "reset.all";
 type SettingsMenuItem =
   | { readonly kind: "section"; readonly title: string }
-  | { readonly kind: "row"; readonly id: SettingsRowId; readonly label: string; readonly value: string; readonly description: string; readonly overridden?: boolean; readonly disabled?: boolean };
+  | { readonly kind: "row"; readonly id: SettingsRowId; readonly label: string; readonly value: string; readonly description: string; readonly overridden?: boolean };
 
 const SETTINGS_ERROR_CODES = /* @__PURE__ */ new Set<AgySettingsErrorCode>([
   "token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed",
@@ -759,7 +757,7 @@ export function countSettingsOverrides(overrides: AgySettingsOverrides | undefin
 
 export const hasAnySettingsOverride = (overrides: AgySettingsOverrides | undefined) => countSettingsOverrides(overrides) > 0;
 
-// --- Shared Declarative Settings Table (TUI + Electron + Rune) ---
+// --- Shared Declarative Settings Table (TUI + Rune) ---
 
 type GuiSectionKey = "desktop-tui" | "updates" | "bridges" | "mcp-forward" | "quota-bridge";
 export type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
@@ -862,8 +860,8 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     { kind: "section", title: "Updates" }, ctrl("updates.autoCheck"), row("updates.checkNow", "Check for updates now", "Run ▸", "Manually check npm for a newer version of opencode-agy-client."),
     { kind: "section", title: "Bridge & Auth" },
     ctrl("codeMode.enabled"), ctrl("skills"), ctrl("worktrees"), ctrl("authMethod"), ctrl("quotaBridge.enabled"),
-    row("quotaBridge.port", "Quota Bridge port", portView.valueText, portView.description, { overridden: overrides.quotaBridge?.port !== undefined, disabled: !portView.canEdit }),
-    row("quotaBridge.token", "Quota Bridge token", tokenView.valueText, tokenView.description, { overridden: overrides.quotaBridge?.hasTokenOverride === true, disabled: !tokenView.canEdit }),
+    row("quotaBridge.port", "Quota Bridge port", portView.valueText, portView.description, { overridden: overrides.quotaBridge?.port !== undefined }),
+    row("quotaBridge.token", "Quota Bridge token", tokenView.valueText, tokenView.description, { overridden: overrides.quotaBridge?.hasTokenOverride === true }),
     ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved quota bridge token", "Clear", "Remove the saved token and use a temporary per-session token.")] : []),
     { kind: "section", title: "MCP Servers" },
     mcpRow(0), mcpRow(1), ctrl("mcpForward.enabled"), mcpRow(2), mcpRow(3),
