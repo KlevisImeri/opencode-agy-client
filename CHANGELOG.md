@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-18
+
+### Highlights
+
+- **Faster Code Mode and Session Turns**: Pre-warms single-use Code Mode workers, deduplicates session instructions on resume, skips redundant model config RPCs, and parallelizes turn and startup I/O. ([`1c1b7f0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1c1b7f0))
+- **Reliable Reload and Restart Recovery**: Resumes active Antigravity turns and subagent runs across hot reloads, cascading reloads, and service restarts while keeping user-stopped sessions stopped. ([`fc94839`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc94839))
+- **Subagent Safety and User Documentation**: Lets `agy-client` subagents read their own step outputs, allows non-sensitive shell port variables in URLs, and updates the README guide and desktop/TUI media. ([`30066c4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/30066c4), [`533b4dc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/533b4dc), [`29f3e73`](https://github.com/bukanpeneliti/opencode-agy-client/commit/29f3e73))
+
+### Provider
+
+#### Improvements
+
+- Split static and dynamic session instructions (`KEY_PREFIX.instructionsBase`) so `session/resume` and live turns send only bridge deltas when base instructions stay unchanged, seeded `configOptions` values to skip redundant `session/set_config_option` RPCs, added a 30 s per-directory `manualOpenCodeSkillsCache` invalidated on `config.updated`, cached `fork.sessionID` per session in `model.request`, raised orphan KV sweep page size to `1000`, and parallelized independent startup, MCP setup, and turn reads. ([`1c1b7f0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1c1b7f0))
+- Rewrote `README.md` in plain user-facing language covering all plugin features, updated `docs/advanced.md` and `AGENTS.md`, refreshed `docs/assets/demo.gif`, and added `docs/assets/rune-desktop.png` and `docs/assets/tui.png`. ([`29f3e73`](https://github.com/bukanpeneliti/opencode-agy-client/commit/29f3e73))
+
+#### Bug fixes
+
+- Fixed hot-reload, `/api/location/reload`, cascading-reload, and service-restart hangs by closing deferred shutdown streams on replacement boot or after a 5 s fallback timer, tracking pre-stream and already-disposed turns for auto-resume, merging persisted resume records across cascading reloads, ignoring reload notices during post-save deduplication, serializing startup resume calls, bounding settings queue drain on disposal, and clearing persisted resume state on user stops. ([`fc94839`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc94839))
+
+### Code Mode
+
+#### Improvements
+
+- Added a pre-warmed single-use standby Node.js worker pool per active workspace (up to 4 workspaces, 60 s idle TTL, microtask refill after first `execute`, torn down on disable, session revocation, or dispose) to cut warm `execute` latency while keeping process isolation. ([`1c1b7f0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1c1b7f0))
+
+### Subagents
+
+#### Improvements
+
+- Parallelized `session.get` and `session.context` reads in `waitForChild` and reused fetched context on failed or interrupted outcomes. ([`1c1b7f0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1c1b7f0))
+
+#### Bug fixes
+
+- Preserved active and `awaitingBackground` subagent runs across hot reloads, cascading reloads, and service restarts with a 10-minute TTL while ignoring child shutdown interrupts, requiring prompt dispatch before persistence, and pruning persisted runs when the parent stops. ([`fc94839`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc94839))
+- Allowed `agy-client` child subagents read-only access to their own Antigravity `.system_generated/steps` outputs while keeping edits, other brain directories, sensitive basenames, traversal paths, and non-`agy-client` children denied. ([`30066c4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/30066c4))
+- Fixed `isSensitiveResource` URL validation in `src/security.mjs` so non-sensitive shell port-variable placeholders (`$port`, `${PORT}`, `$env:PORT`, `%PORT%`) are allowed in plain `http(s)` URLs while credential userinfo, sensitive variable names, sensitive query parameters, and sensitive paths remain blocked. ([`533b4dc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/533b4dc))
+
 ## 0.9.0 - 2026-12-18
 
 ### Highlights

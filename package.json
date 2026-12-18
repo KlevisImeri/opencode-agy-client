@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-client",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Antigravity (Agent Client Protocol / agy acp) provider for OpenCode v2",
   "license": "MIT",
   "type": "module",
