@@ -1196,28 +1196,86 @@ describe("AgySessionBridge reload auto-resume", () => {
     await withTempDir("agy-reload-dedup-", async (root) => {
       const directory = path.join(root, "loc");
       fs.mkdirSync(directory);
+      let idx = 0;
+      for (const buildMsg of [
+        (savedAt: number) => ({ type: "user", text: "follow-up", time: { created: savedAt + 100 } }),
+        (savedAt: number) => ({ type: "assistant", time: { created: savedAt + 100 } }),
+        (savedAt: number) => ({
+          type: "synthetic",
+          text: "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+          time: { created: savedAt + 100 },
+        }),
+        (savedAt: number) => ({
+          type: "synthetic",
+          description: "opencode-agy-client reload resume",
+          text: "[OpenCode plugin reloaded; continue from where you left off.]",
+          time: { created: savedAt + 100 },
+        }),
+      ]) {
+        idx += 1;
+        const locDir = path.join(directory, `case_${idx}`);
+        fs.mkdirSync(locDir);
+        const storage = createReloadTestStorage();
+        const synthetic: any[] = [];
+        let msgTime = 0;
+        const session = {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+          wait: async () => {},
+          context: async () => [buildMsg(msgTime)],
+          synthetic: async (input: any) => {
+            synthetic.push(input);
+          },
+        };
+
+        const owner = createReloadTestBridge({ directory: locDir, storage, session });
+        markInterruptedTurn(owner, `ses_already_resumed_${idx}`);
+        await owner.disposeAll({ allowHandover: false });
+        const key = (owner as any).interruptedTurnsStorageKey() as string;
+        msgTime = (storage.data.get(key) as any).savedAt as number;
+
+        const reloaded = createReloadTestBridge({ directory: locDir, storage, session });
+        await reloaded.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(synthetic).toHaveLength(0);
+        expect(storage.data.size).toBe(0);
+        await reloaded.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("ignores idle, system, and non-resume synthetic rows written after savedAt during reload resume", async () => {
+    await withTempDir("agy-reload-idle-after-save-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
       const storage = createReloadTestStorage();
       const synthetic: any[] = [];
-      let msgTime = 0;
+      let savedAt = 0;
+      const messages: any[] = [];
       const session = {
         get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        context: async () => [{ type: "synthetic", time: { created: msgTime } }],
+        wait: async () => {
+          messages.push(
+            { type: "idle", outcome: "succeeded", time: { created: savedAt + 500 } },
+            { type: "system", text: "<system-update>catalog</system-update>", time: { created: savedAt + 600 } },
+            { type: "agent-switched", agent: "build", time: { created: savedAt + 650 } },
+            { type: "synthetic", text: '<background-result kind="shell">lost</background-result>', time: { created: savedAt + 700 } },
+          );
+        },
+        context: async () => [...messages],
         synthetic: async (input: any) => {
           synthetic.push(input);
         },
       };
 
       const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_already_resumed");
+      markInterruptedTurn(owner, "ses_idle_after_save");
       await owner.disposeAll({ allowHandover: false });
       const key = (owner as any).interruptedTurnsStorageKey() as string;
-      const savedAt = (storage.data.get(key) as any).savedAt as number;
-      msgTime = savedAt + 100;
+      savedAt = (storage.data.get(key) as any).savedAt as number;
+      messages.push({ type: "assistant", time: { created: savedAt - 5_000 } });
 
       const reloaded = createReloadTestBridge({ directory, storage, session });
       await reloaded.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
-      expect(synthetic).toHaveLength(0);
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_idle_after_save"]);
       expect(storage.data.size).toBe(0);
       await reloaded.disposeAll({ allowHandover: false });
     });

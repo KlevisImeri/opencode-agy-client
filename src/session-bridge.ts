@@ -718,6 +718,18 @@ const isSessionNotFoundError = (err: unknown): boolean => {
   const msg = typeof rec.message === "string" ? rec.message : "";
   return /\bnot\s*found\b/i.test(msg);
 };
+const isPostSaveTurnActivity = (msg: unknown, savedAt: number): boolean => {
+  if (!msg || typeof msg !== "object") return false;
+  const rec = msg as Record<string, unknown>;
+  const time = rec.time && typeof rec.time === "object" ? (rec.time as Record<string, unknown>) : undefined;
+  if (typeof time?.created !== "number" || !Number.isFinite(time.created) || time.created <= savedAt) return false;
+  if (rec.type === "user" || rec.type === "assistant") return true;
+  if (rec.type === "synthetic") {
+    if (rec.description === "opencode-agy-client reload resume") return true;
+    if (typeof rec.text === "string" && (rec.text.includes("The server restarted while you were working") || rec.text.includes("[OpenCode plugin reloaded;"))) return true;
+  }
+  return false;
+};
 export function formatDuplicateConnectionsWarning(
   groups: readonly { readonly methodID: string; readonly entries: readonly { readonly label: string; readonly active: boolean }[] }[],
 ): string | undefined {
@@ -2670,9 +2682,11 @@ export class AgySessionBridge {
       if (live?.activeTurn || (live && live.lastActivityAt > savedAt)) { remaining.delete(sessionID); await persist(); continue; }
       if (typeof this.ctx.session.wait === "function") await this.waitAbortable(opts.settleTimeoutMs, () => this.ctx.session.wait({ sessionID }, { signal: this.disposeAbort.signal }));
       if (this.disposed) return;
+      const liveAfterWait = this.sessions.get(sessionID);
+      if (liveAfterWait?.activeTurn || (liveAfterWait && liveAfterWait.lastActivityAt > savedAt)) { remaining.delete(sessionID); await persist(); continue; }
       if (typeof this.ctx.session.context === "function") {
         const ctxMsgs = await Promise.resolve(this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal })).catch(() => undefined);
-        if (Array.isArray(ctxMsgs) && ctxMsgs.some((m: any) => typeof m?.time?.created === "number" && m.time.created > savedAt)) {
+        if (Array.isArray(ctxMsgs) && ctxMsgs.some((m) => isPostSaveTurnActivity(m, savedAt))) {
           remaining.delete(sessionID); await persist(); continue;
         }
       }
