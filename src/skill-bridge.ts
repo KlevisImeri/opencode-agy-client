@@ -280,7 +280,7 @@ export function buildOpenCodeSkillsInstructionBlock(
   const useMcp = options?.useMcp !== false;
   const homeDir = options?.homeDir ?? os.homedir();
   const nativePaths = new Map<string, string>();
-  for (const root of [path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agents", "skills"), path.join(homeDir, ".gemini", "config", "skills"), path.join(homeDir, ".gemini", "skills")]) {
+  for (const root of [path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agents", "skills"), path.join(homeDir, ".gemini", "config", "skills"), path.join(homeDir, ".gemini", "skills"), path.join(homeDir, ".agents", "skills")]) {
     let names: string[];
     try { names = fs.readdirSync(root); } catch { continue; }
     for (const name of names) {
@@ -547,11 +547,13 @@ export class SkillBridgeHost {
             id: { type: "string", description: "OpenCode skill ID to load." },
             file: { type: "string", description: "Optional relative path to a companion file inside the skill directory (for example references/guide.md)." },
           }, ["id"]),
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
         {
           name: SKILL_TOOL_LIST,
           description: "List available auto-invokable OpenCode skills in this session (excludes autoinvoke: false skills).",
           inputSchema: mcpObjectSchema({}),
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
       ],
       callTool: async (toolName, rawArgs) => {

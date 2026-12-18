@@ -698,6 +698,14 @@ describe("quota error parsing, classification, and cooldown duration formatting"
       kind: "allowance",
     });
 
+    expect(classifyQuotaError("third-party quota reached", fixedNow)).toEqual({
+      kind: "allowance",
+    });
+
+    expect(classifyQuotaError("rate limit: third-party quota reached", fixedNow)).toEqual({
+      kind: "allowance",
+    });
+
     expect(classifyQuotaError("RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", fixedNow)).toEqual({
       kind: "allowance",
       retrySeconds: 19_104,
@@ -764,9 +772,11 @@ describe("usage failure classification", () => {
       "login required: please sign in again",
       "GEMINI_API_KEY is missing",
       "api_key_invalid",
+      "Your account is not eligible. Run /logout to sign in with another account.",
     ]) {
       expect(isAuthFailureText(text)).toBe(true);
     }
+    expect(isAuthFailureText("third-party quota reached. Run /logout to sign in with another account.")).toBe(false);
     for (const text of [
       "RESOURCE_EXHAUSTED (code 429): quota exceeded",
       "429 too many requests",

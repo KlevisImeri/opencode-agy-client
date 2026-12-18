@@ -171,6 +171,15 @@ function parseEligibleRemoteUrl(rawUrl: unknown): string | undefined {
   return trimmed;
 }
 
+export function isSafeMcpIdentifier(name: string): boolean {
+  if (typeof name !== "string") return false;
+  if (name.trim().length === 0) return false;
+  if (name !== name.trim()) return false;
+  if (/[\x00-\x1f\x7f/\\]/.test(name)) return false;
+  if (name === "." || name === ".." || name.includes("..")) return false;
+  return true;
+}
+
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
@@ -191,7 +200,7 @@ function collectEligibleMcpEntries(
 ): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
   const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
-    if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || !allowSet.has(name)) continue;
+    if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || !allowSet.has(name)) continue;
     if (!config || typeof config !== "object" || config.disabled === true || (options.respectCodeModeFlag && config.codemode === false)) continue;
 
     if (config.type === "local") {
@@ -238,6 +247,7 @@ function collectEligibleMcpEntries(
       }
     }
   }
+  targets.sort((a, b) => a.name.localeCompare(b.name));
   return targets;
 }
 

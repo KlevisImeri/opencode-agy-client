@@ -770,6 +770,7 @@ export class AgySessionBridge {
   private lastKnownAgyVersion?: string;
   private lastKnownAccountTier?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
+  private readonly probedDefaultThoughtLevels = new Map<string, string>();
   private contextLimitsByModel = new Map<string, number>();
   private catalogHydratedFromSource = false;
   private catalogWriteChain: Promise<void> = Promise.resolve();
@@ -1366,16 +1367,26 @@ export class AgySessionBridge {
     const opts = Array.isArray(res?.configOptions) ? res.configOptions : [], modelOpt = opts.find((c: any) => c?.id === "model"), thoughtOpt = opts.find((c: any) => c?.id === "thought_level");
     const curModel = explicitModelId ?? (typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined);
     let probedUpdated = false;
+    let curThought = "";
     if (curModel && thoughtOpt) {
       const levels = Array.isArray(thoughtOpt.options) ? thoughtOpt.options.map((o: any) => String(o?.value ?? "").trim()).filter(Boolean) : [];
       if (JSON.stringify(this.probedThoughtLevels.get(curModel)) !== JSON.stringify(levels)) { this.probedThoughtLevels.set(curModel, levels); probedUpdated = true; }
+      curThought = typeof thoughtOpt.currentValue === "string" ? thoughtOpt.currentValue.trim().toLowerCase() : "";
+      if (curThought && (levels.length === 0 || levels.includes(curThought)) && this.probedDefaultThoughtLevels.get(curModel) !== curThought) { this.probedDefaultThoughtLevels.set(curModel, curThought); probedUpdated = true; }
+    }
+    if (curModel && !curThought) {
+      const currentModelId = typeof (res?.models as any)?.currentModelId === "string" ? (res!.models as any).currentModelId.trim() : "";
+      if (currentModelId.startsWith(`${curModel}-`)) {
+        const suffix = currentModelId.slice(curModel.length + 1).trim().toLowerCase();
+        if (suffix && this.probedDefaultThoughtLevels.get(curModel) !== suffix) { this.probedDefaultThoughtLevels.set(curModel, suffix); probedUpdated = true; }
+      }
     }
     const source = this.lastSessionCatalogSource;
     if (!source || !hasLiveModelSource(source)) return;
     const connKey = this.activeConnectionKey();
     this.syncCatalogToStorage((stored) => {
       if (expectedConnKey !== undefined && this.activeConnectionKey() !== expectedConnKey) return undefined;
-      const live = buildModelCatalog(source, this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined, this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined);
+      const live = buildModelCatalog(source, this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined, this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined, this.probedDefaultThoughtLevels.size > 0 ? this.probedDefaultThoughtLevels : undefined);
       if (live.length === 0) return undefined;
       const merged = mergeDiscoveredCatalog(live, this.catalogHydratedFromSource ? [...this.catalog, ...stored.models] : stored.models, this.contextLimitsByModel);
       this.catalogHydratedFromSource = true;

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
-import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
+import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, isSafeMcpIdentifier, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/session-tools.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -143,6 +143,18 @@ rl.on("line", (line) => {
             { name: "get_secret_things", description: "secret tool", inputSchema: { type: "object", properties: {} }, annotations: { destructiveHint: true } },
             { name: "list_dangerous", description: "dangerous tool", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
             { name: "terminal_search", description: "terminal tool", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }
+          ]
+        };
+      }
+      if (process.env.FAKE_MCP_MODE === "unsafe-names") {
+        result = {
+          tools: [
+            tool("zebra_read", { readOnlyHint: true }),
+            tool("../secret", { readOnlyHint: true }),
+            tool("alpha_read", { readOnlyHint: true }),
+            tool("dir/tool", { readOnlyHint: true }),
+            tool("bad\\ntool", { readOnlyHint: true }),
+            tool("get_thing", { readOnlyHint: true })
           ]
         };
       }
@@ -884,7 +896,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     ];
     const allow = ["slow", "medium", ...builtinNames];
     const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow });
-    expect(targets.map((t) => t.name)).toEqual(["slow", "medium"]);
+    expect(targets.map((t) => t.name)).toEqual(["medium", "slow"]);
     const slow = targets.find((t) => t.name === "slow")!;
     expect(slow.type).toBe("stdio");
     if (slow.type === "stdio") {
@@ -895,7 +907,93 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
     expect(targets.find((t) => t.name === "medium")!.executionTimeoutMs).toBe(300_000);
     expect(parseClampedTimeoutMs(1_200_000, CODE_MODE_BACKGROUND_TIMEOUT_MS)).toBe(900_000);
-    expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(allow);
+    expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(["builtin", "fetch", "glob", "grep", "medium", "read", "search", "slow", "webfetch"]);
+  });
+
+  test("isSafeMcpIdentifier rejects unsafe names and accepts normal names with spaces or hyphens", () => {
+    for (const name of ["my-server", "my server", "get_weather", "a.b", "alpha"]) {
+      expect(isSafeMcpIdentifier(name)).toBe(true);
+    }
+    for (const name of ["../escape", "foo/bar", "foo\\bar", "bad\x00name", "bad\ntool", ".", "..", "a..b", "", "   "]) {
+      expect(isSafeMcpIdentifier(name)).toBe(false);
+    }
+    expect(isSafeMcpIdentifier(42 as any)).toBe(false);
+    expect(isSafeMcpIdentifier(undefined as any)).toBe(false);
+  });
+
+  test("resolveCodeModeMcpTargets and buildForwardedMcpServers reject unsafe server names and sort deterministically", () => {
+    const local = { type: "local", command: ["node"] };
+    const entries: Array<readonly [string, any]> = [
+      ["zeta", local],
+      ["../escape", local],
+      ["alpha", { type: "remote", url: "https://mcp.example.com" }],
+      ["foo/bar", local],
+      ["beta server", local],
+      ["foo\\bar", local],
+      ["bad\x00name", local],
+      [".", local],
+      ["mid", local],
+    ];
+    const allow = entries.map(([name]) => name);
+    const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow });
+    expect(targets.map((t) => t.name)).toEqual(["alpha", "beta server", "mid", "zeta"]);
+    expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(["alpha", "beta server", "mid", "zeta"]);
+  });
+
+  test("CodeModeHost skips unsafe registered MCP tool names and returns deterministic tool ordering", async () => {
+    const cwd = process.cwd();
+    const makeHandler = (name: string) => ({
+      name,
+      description: name,
+      annotations: { readOnlyHint: true },
+      options: { namespace: "regsafe" },
+      input: { type: "object", properties: {} },
+      execute: async () => ({ output: { ok: true } }),
+    });
+    const handlers: any[] = [
+      makeHandler("zebra_read"),
+      makeHandler("../secret"),
+      makeHandler("alpha_read"),
+      makeHandler("dir/tool"),
+      makeHandler("bad\ntool"),
+      makeHandler("get_thing"),
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["regsafe"] },
+      () => [["regsafe", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const found = await hostAny.handleProxiedSearch({ server: "regsafe" }, Date.now() + 10_000) as Array<Record<string, any>>;
+      expect(found.map((item) => item.tool)).toEqual(["alpha_read", "get_thing", "zebra_read"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("CodeModeHost skips unsafe stdio MCP tool names and returns deterministic tool ordering", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["unsafemcp"] },
+      () => [["unsafemcp", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "unsafe-names" } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const found = await hostAny.handleProxiedSearch({ server: "unsafemcp" }, Date.now() + 30_000) as Array<Record<string, any>>;
+      expect(found.map((item) => item.tool)).toEqual(["alpha_read", "get_thing", "zebra_read"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
   });
 
   test("protocol 2026-07-28 rejects the Code Mode stdio fallback proxy with a clear error", async () => {

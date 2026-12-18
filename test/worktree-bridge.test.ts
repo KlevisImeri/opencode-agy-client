@@ -93,6 +93,39 @@ describe("opencode-worktree tool names and instructions", () => {
   });
 });
 
+describe("opencode-worktree tools/list annotations", () => {
+  test("tools/list returns exact annotations for all four tools", async () => {
+    await withTempDir("agy-worktree-annotations-", async (root) => {
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_1",
+          worktree: {
+            list: async () => [],
+            create: async () => ({ directory: root }),
+            remove: async () => {},
+          },
+          session: { move: async () => {} },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_annotations", root);
+        expect(server).toBeDefined();
+        const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
+        expect(listRes.status).toBe(200);
+        const byName = new Map<string, any>((listRes.body.result.tools as any[]).map((t) => [t.name, t]));
+        expect(byName.get("worktree_list")?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+        expect(byName.get("worktree_create")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+        expect(byName.get("worktree_remove")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
+        expect(byName.get("session_move")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});
+
 describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
   test("advertises only host-supported tools, returns undefined without APIs, and serves initialize", async () => {
     await withTempDir("agy-worktree-host-", async (root) => {

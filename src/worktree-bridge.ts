@@ -202,9 +202,10 @@ export class WorktreeBridgeHost {
   }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
-    const schemas: Record<string, { readonly description: string; readonly inputSchema: Record<string, unknown> }> = {
+    const schemas: Record<string, { readonly description: string; readonly inputSchema: Record<string, unknown>; readonly annotations: { readonly readOnlyHint: boolean; readonly destructiveHint: boolean; readonly idempotentHint: boolean; readonly openWorldHint: boolean } }> = {
       [WORKTREE_TOOL_LIST]: {
         description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: mcpObjectSchema({
           refresh: {
             type: "boolean",
@@ -214,6 +215,7 @@ export class WorktreeBridgeHost {
       },
       [WORKTREE_TOOL_CREATE]: {
         description: "Create an OpenCode Git worktree for this project and return its directory. Leave directory omitted so OpenCode's worktree.directory setting applies.",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
         inputSchema: mcpObjectSchema({
           name: { type: "string", description: "Optional leaf directory name created under the worktree parent." },
           branch: { type: "string", description: "Optional existing Git starting ref (branch, tag, or commit). This selects the base commit and does not create a new branch name." },
@@ -223,6 +225,7 @@ export class WorktreeBridgeHost {
       },
       [WORKTREE_TOOL_REMOVE]: {
         description: "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
         inputSchema: mcpObjectSchema({
           directory: { type: "string", description: "Directory of a recorded worktree to remove." },
           force: { type: "boolean", description: "Remove even when the worktree has local changes." },
@@ -230,6 +233,7 @@ export class WorktreeBridgeHost {
       },
       [WORKTREE_TOOL_SESSION_MOVE]: {
         description: "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         inputSchema: mcpObjectSchema({
           directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
         }, ["directory"]),

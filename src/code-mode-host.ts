@@ -8,7 +8,7 @@ import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, normalizeCodeModeOptions, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinary, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
@@ -390,8 +390,9 @@ class StdioMcpProxyClient {
         if (!item || typeof item !== "object" || Array.isArray(item) || !isReadOnlyMcpTool(item as any)) continue;
         const rawName = (item as any).name;
         if (typeof rawName !== "string") continue;
+        if (/[\x00-\x1f\x7f]/.test(rawName)) continue;
         const name = rawName.trim();
-        if (!name || allowedNames.has(name)) continue;
+        if (!name || !isSafeMcpIdentifier(name) || allowedNames.has(name)) continue;
         allowedNames.add(name);
         const inputSchema: Record<string, unknown> = isPlainObject((item as any).inputSchema) ? { ...(item as any).inputSchema } : { type: "object", properties: {} };
         delete inputSchema.$schema;
@@ -400,6 +401,7 @@ class StdioMcpProxyClient {
         tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
       } catch { continue; }
     }
+    tools.sort((a, b) => a.name.localeCompare(b.name));
     this.tools = tools; this.allowedNames = allowedNames; this.lastUsedAt = Date.now();
     if (this.toolsGeneration === startGen) this.toolsStale = false;
   }
@@ -861,8 +863,10 @@ export class CodeModeHost {
       const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
       const annotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
       if (tool.options?.codemode === false || !isReadOnlyMcpTool({ name: tool.name, annotations })) continue;
-      const name = typeof tool.name === "string" ? tool.name.trim() : "";
-      if (!name || seen.has(name)) continue;
+      const rawToolName = typeof tool.name === "string" ? tool.name : "";
+      if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
+      const name = rawToolName.trim();
+      if (!name || !isSafeMcpIdentifier(name) || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
       const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
       const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
@@ -871,6 +875,7 @@ export class CodeModeHost {
       const title = typeof titleRaw === "string" && titleRaw.trim() ? scrubSecrets(titleRaw, secrets).slice(0, 1_500) : undefined;
       tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, secrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
     }
+    tools.sort((a, b) => a.name.localeCompare(b.name));
     return { hasRegisteredTools: rawMatched.length > 0, tools, handlers };
   }
 

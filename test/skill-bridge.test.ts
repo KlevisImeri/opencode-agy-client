@@ -149,6 +149,40 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
+  test("buildOpenCodeSkillsInstructionBlock mirrors ~/.agents/skills skills and keeps ~/.gemini precedence", async () => {
+    await withTempDir("agy-skill-agents-", (root) => {
+      const cwd = path.join(root, "ws");
+      const homeDir = path.join(root, "home");
+      const agentsSkill = path.join(homeDir, ".agents", "skills", "agents-skill", "SKILL.md");
+      const geminiPrecedence = path.join(homeDir, ".gemini", "skills", "precedence-skill", "SKILL.md");
+      const agentsPrecedence = path.join(homeDir, ".agents", "skills", "precedence-skill", "SKILL.md");
+      const openCodeAgents = path.join(cwd, ".opencode", "skills", "agents-skill", "SKILL.md");
+      const openCodePrecedence = path.join(cwd, ".opencode", "skills", "precedence-skill", "SKILL.md");
+      for (const [file, content] of [
+        [agentsSkill, "Same agents body\n"],
+        [geminiPrecedence, "Gemini body\n"],
+        [agentsPrecedence, "Agents body\n"],
+        [openCodeAgents, "Same agents body\n"],
+        [openCodePrecedence, "Gemini body\n"],
+      ]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, content, "utf8");
+      }
+      const block = buildOpenCodeSkillsInstructionBlock(
+        [
+          { id: "agents-skill", description: "Agents skill", path: openCodeAgents },
+          { id: "precedence-skill", description: "Precedence skill", path: openCodePrecedence },
+        ],
+        cwd,
+        { useMcp: true, homeDir },
+      );
+      expect(block).toBeDefined();
+      expect(block!).toContain('Mirrored OpenCode skills (load via opencode-skill "load" tool): agents-skill, precedence-skill');
+      expect(block!).not.toContain("- agents-skill");
+      expect(block!).not.toContain("- precedence-skill");
+    });
+  });
+
   test("buildOpenCodeSkillsInstructionBlock skips virtual URIs in detached fallback while keeping filesystem paths", async () => {
     await withTempDir("agy-skill-detached-", (root) => {
       const block = buildOpenCodeSkillsInstructionBlock(
@@ -845,6 +879,27 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         });
       } finally {
         await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("opencode-skill tools/list annotations", () => {
+  test("tools/list returns read-only annotations for load and list", async () => {
+    await withTempDir("agy-skill-annotations-", async (root) => {
+      const host = new SkillBridgeHost(() => [{ id: "demo-skill", description: "Demo", content: "Body" }]);
+      try {
+        const server = await host.buildMcpServer("ses_annotations", root);
+        expect(server).toBeDefined();
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const listRes = await callMcpRpc(server!.url, token, "tools/list");
+        expect(listRes.status).toBe(200);
+        const tools = listRes.body.result.tools as Array<{ name: string; annotations?: unknown }>;
+        const expected = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+        expect(tools.find((t) => t.name === "load")?.annotations).toEqual(expected);
+        expect(tools.find((t) => t.name === "list")?.annotations).toEqual(expected);
+      } finally {
+        await host.dispose();
       }
     });
   });

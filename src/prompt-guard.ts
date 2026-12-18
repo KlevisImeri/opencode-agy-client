@@ -34,7 +34,7 @@ export const isQuotaFailureError = (message: string): boolean =>
 /** Identifies 401 authentication and expired-login failures while excluding quota and rate-limit errors. */
 export const isAuthFailureText = (message: string): boolean =>
   typeof message === "string" && !isQuotaFailureError(message) &&
-  /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in/i.test(message);
+  /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account/i.test(message);
 export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();
@@ -65,7 +65,7 @@ const CONTEXTUAL_ISO_RE = new RegExp(`(?:reset(?:s|ting|Time(?:Stamp)?)?|quotaRe
 const ANY_ISO_RE = new RegExp(`(${ISO_TS})`, "g");
 
 const QUOTA_UNAVAILABLE_RE = /\blimit\s*:\s*0\b|\bzero[- ]quota\b|\bquota\s+(?:is\s+)?0\b|\bno\s+(?:remaining\s+)?quota\s+(?:available|allocated|granted)\b|\bmodel_not_available\b|\bmodel\b[^\n.]{0,80}\b(?:not\s+available|unavailable|not\s+supported|not\s+enabled|restricted)\b|\b(?:not\s+available|unavailable)\s+(?:on|for|in)\s+(?:your|this)\s+(?:plan|tier|account|region|subscription)\b|\b(?:tier\s+upgrade|upgrade\s+(?:to|your)\s+(?:a\s+)?(?:paid|pro|ultra|higher|plan|tier)|requires?\s+(?:a\s+)?(?:paid|pro|ultra|billing|upgrade)|enable\s+billing|billing\s+(?:account\s+)?required)\b|\bfree\s+tier\b[^\n.]{0,80}\b(?:not\s+available|unavailable|restricted|unsupported)\b/i;
-const QUOTA_LONG_RE = /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b/i;
+const QUOTA_LONG_RE = /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b|\bthird-party\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
 const QUOTA_BURST_RE = /\b(?:per\s+(?:minute|second)|requests?\s+per\s+min(?:ute)?|tokens?\s+per\s+min(?:ute)?|RPM|TPM|QPM|QPS|RequestsPerMinute|TokensPerMinute|too\s+many\s+requests|rate\s+limit(?:ed)?|burst)\b/i;
 const QUOTA_GENERIC_RE = /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\s+reset|resets?)\b|\b(?:resets?\s+(?:in|at)|will\s+reset)\b/i;
 

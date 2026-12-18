@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
-import { FALLBACK_MODELS, resolveAcpModelTarget } from "../src/acp-client.js";
+import { FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
@@ -1106,6 +1106,82 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
 }
 
 describe("agy 1.5.31 compatibility", () => {
+  test("buildModelCatalog honors server-reported per-family default thought levels", () => {
+    const families = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"] as const;
+    const availableModels = families.flatMap((id) => ["low", "medium", "high"].map((level) => ({ modelId: `${id}-${level}`, name: id })));
+    const configOptions = [
+      { id: "model", currentValue: "gemini-4-neon", options: families.map((id) => ({ value: id, name: id })) },
+      {
+        id: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    const probedDefaults = new Map<string, string>([["gemini-4-carbon", "low"]]);
+
+    const withCurrent = buildModelCatalog(
+      { models: { currentModelId: "gemini-4-neon-high", availableModels }, configOptions },
+      undefined,
+      undefined,
+      probedDefaults,
+    );
+    expect(withCurrent.find((m) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high");
+    expect(withCurrent.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe("gemini-4-carbon-low");
+    expect(withCurrent.find((m) => m.id === "gemini-4-hydrogen")?.defaultAcpModelId).toBe("gemini-4-hydrogen-medium");
+
+    const withoutCurrent = buildModelCatalog({ models: { availableModels }, configOptions });
+    expect(withoutCurrent.find((m) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high");
+    expect(withoutCurrent.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe("gemini-4-carbon-medium");
+
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-4-hydrogen")?.defaultAcpModelId).toBe("gemini-4-hydrogen-high");
+  });
+
+  test("SessionBridge records probed default thought level from setConfigOption result and updates catalog default", async () => {
+    await withTempDir("agy-160-probed-default-", async (directory) => {
+      const harness = createAg151Harness(directory);
+      try {
+        const families = ["gemini-4-neon", "gemini-4-carbon"] as const;
+        const modelOptions = families.map((id) => ({ value: id, name: id }));
+        const thoughtOptions = [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ];
+        const availableModels = families.flatMap((id) => ["low", "medium", "high"].map((level) => ({ modelId: `${id}-${level}`, name: id })));
+        const bridgeAny = harness.bridge as any;
+        bridgeAny.updateCatalogFromSessionData({
+          models: { availableModels },
+          configOptions: [
+            { id: "model", currentValue: "gemini-4-neon", options: modelOptions },
+            { id: "thought_level", currentValue: "medium", options: thoughtOptions },
+          ],
+        });
+        await bridgeAny.catalogWriteChain;
+        expect(harness.bridge.getModels().find((m: any) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-medium");
+
+        // Mirrors applyModelSelection: setConfigOption("model", ...) returns configOptions carrying thought_level.currentValue.
+        bridgeAny.updateCatalogFromSessionData(
+          {
+            configOptions: [
+              { id: "model", currentValue: "gemini-4-neon", options: modelOptions },
+              { id: "thought_level", currentValue: "high", options: thoughtOptions },
+            ],
+          },
+          "gemini-4-neon",
+        );
+        await bridgeAny.catalogWriteChain;
+        expect(bridgeAny.probedDefaultThoughtLevels.get("gemini-4-neon")).toBe("high");
+        expect(harness.bridge.getModels().find((m: any) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("resolveAcpModelTarget omits default thoughtLevel while keeping explicit variants", () => {
     expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", undefined)).toEqual({
       baseModelId: "gemini-4-neon",

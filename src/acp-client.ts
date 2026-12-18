@@ -72,7 +72,7 @@ const makeModel = (id: string, name: string, levels: readonly string[], defaultL
 export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
   makeModel("gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"], "high"),
   makeModel("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium"),
-  makeModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"], "medium"),
+  makeModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"], "high"),
   makeModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []),
   makeModel("gemini-pro-orchestrator", "Orchestrator (Carbon)", []),
   makeModel("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", []),
@@ -87,10 +87,14 @@ export function buildModelCatalog(
   sessionResult: any,
   thoughtLevelsByModel?: ReadonlyMap<string, readonly string[]>,
   contextLimitsByModel?: ReadonlyMap<string, number>,
+  probedDefaultThoughtLevels?: ReadonlyMap<string, string>,
 ): readonly AcpDiscoveredModel[] {
   const available: Array<{ modelId: string; name?: string }> = sessionResult?.models?.availableModels ?? [];
   const configOpts: Array<any> = sessionResult?.configOptions ?? [];
   const modelOpt = configOpts.find((c) => c?.id === "model"), thoughtOpt = configOpts.find((c) => c?.id === "thought_level");
+  const currentModelId: string | undefined = typeof sessionResult?.models?.currentModelId === "string" ? sessionResult.models.currentModelId.trim() : undefined;
+  const activeConfigModel: string | undefined = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined;
+  const activeThoughtLevel: string | undefined = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue.trim().toLowerCase() : undefined;
   const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : ["low", "medium", "high", "xhigh", "max"];
   const knownLevels = new Set(thoughtOrder);
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options) ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) })) : [];
@@ -136,7 +140,16 @@ export function buildModelCatalog(
       seen.add(suffix);
       matched.add(m.modelId);
     }
-    const defId = availIds.has(base.value) ? base.value : variants.find((v) => v.id === "medium")?.acpModelId ?? variants.find((v) => v.id === "high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
+    let defId: string;
+    if (availIds.has(base.value)) {
+      defId = base.value;
+    } else {
+      const probedDefault = probedDefaultThoughtLevels?.get(base.value)?.toLowerCase();
+      const reported = (currentModelId ? variants.find((v) => v.acpModelId === currentModelId) : undefined)
+        ?? (activeConfigModel === base.value && activeThoughtLevel ? variants.find((v) => v.id === activeThoughtLevel) : undefined)
+        ?? (probedDefault ? variants.find((v) => v.id === probedDefault) : undefined);
+      defId = reported?.acpModelId ?? variants.find((v) => v.id === "medium")?.acpModelId ?? variants.find((v) => v.id === "high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
+    }
     return makeEntry(base.value, base.name, variants, defId);
   });
   for (const m of available) if (!matched.has(m.modelId) && !baseIds.has(m.modelId)) catalog.push(makeEntry(m.modelId, m.name, [], m.modelId));

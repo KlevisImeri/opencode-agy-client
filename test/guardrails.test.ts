@@ -6070,7 +6070,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
     expect(resolveCodeModeMcpTargets(entries, { enabled: true })).toEqual([]);
 
     const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow, mcpDeny: ["remote-denied"] });
-    expect(targets.map((t) => t.name)).toEqual(["clamped", "invalid-timeouts", "remote-plain", "remote-oauth"]);
+    expect(targets.map((t) => t.name)).toEqual(["clamped", "invalid-timeouts", "remote-oauth", "remote-plain"]);
     expect(targets[0]).toMatchObject({
       type: "stdio",
       name: "clamped",
@@ -6091,16 +6091,16 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
     }
     expect(targets[2]).toEqual({
       type: "remote",
+      name: "remote-oauth",
+      url: "http://127.0.0.1:8787/mcp",
+      oauth: true,
+    });
+    expect(targets[3]).toEqual({
+      type: "remote",
       name: "remote-plain",
       url: "https://mcp.example.com/rpc",
       oauth: false,
       executionTimeoutMs: 15_500,
-    });
-    expect(targets[3]).toEqual({
-      type: "remote",
-      name: "remote-oauth",
-      url: "http://127.0.0.1:8787/mcp",
-      oauth: true,
     });
 
     // Direct ACP forwarding ignores codemode:false but still excludes OAuth remotes, invalid URLs, and denied servers.
@@ -6108,7 +6108,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       allow: ["opt-out", "clamped", "remote-plain", "remote-oauth", "remote-file", "remote-denied"],
       deny: ["remote-denied"],
     });
-    expect(forwarded.names).toEqual(["opt-out", "clamped", "remote-plain"]);
+    expect(forwarded.names).toEqual(["clamped", "opt-out", "remote-plain"]);
     expect(forwarded.servers.find((s) => s.name === "remote-plain")).toMatchObject({ type: "http", url: "https://mcp.example.com/rpc" });
     expect(forwarded.names).not.toContain("remote-oauth");
     expect(forwarded.names).not.toContain("remote-file");
@@ -6548,7 +6548,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(typeof seenContexts[0].progress).toBe("function");
         expect(seenContexts[0].nestedError).toContain("Nested tool calls are not supported inside Code Mode");
         expect(host.getDiagnostics().connectedMcps).toEqual([]);
-        expect(host.getProxiedMcpNames()).toEqual(["remote.docs", "oauth.docs"]);
+        expect(host.getProxiedMcpNames()).toEqual(["oauth.docs", "remote.docs"]);
 
         for (const toolName of ["create_item", "delete_item", "delete_record", "get_hidden"]) {
           const blocked = await callCodeModeRpc(server!, "tools/call", {
@@ -9481,6 +9481,7 @@ propTest(
             allowSet.has(s.name) &&
             !denySet.has(s.name),
         );
+        expectedProxiedSpecs.sort((a, b) => a.name.localeCompare(b.name));
         expect(proxied.map((t) => t.name)).toEqual(expectedProxiedSpecs.map((s) => s.name));
         expectedProxiedSpecs.forEach((spec, index) => {
           const target = proxied[index];
@@ -9517,7 +9518,7 @@ propTest(
               (s.kind === "local" || ((s.kind === "remote_https" || s.kind === "remote_http") && !s.oauth)),
           )
           .map((s) => s.name);
-        expect(forwarded.names).toEqual(expectedForwardedNames);
+        expect(forwarded.names).toEqual(expectedForwardedNames.sort((a, b) => a.localeCompare(b)));
       }
     },
   ).example([
