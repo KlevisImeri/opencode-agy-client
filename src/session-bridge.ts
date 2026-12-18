@@ -365,6 +365,20 @@ export function collectAntigravityNativeRulePaths(options?: { readonly cwd?: str
   return out;
 }
 
+export const ANTIGRAVITY_NATIVE_RULE_MAX_BYTES = 24_000;
+export const ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES = 1_000;
+
+function extractNativeRuleTailContinuation(body: string, rawPath: string): string | undefined {
+  const buf = Buffer.from(body, "utf8");
+  if (buf.length <= ANTIGRAVITY_NATIVE_RULE_MAX_BYTES) return undefined;
+  const rawStart = Math.max(0, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES);
+  const lineBreak = buf.lastIndexOf(0x0a, rawStart);
+  let start = lineBreak >= 0 ? lineBreak + 1 : rawStart;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  const tail = buf.subarray(start).toString("utf8").trimStart();
+  return tail ? `Continuation of ${rawPath} (truncated by Antigravity native rule loader):\n${tail}` : undefined;
+}
+
 function deduplicateFileBackedInstructions(text: string, nativeRulePaths: ReadonlySet<string>, cwd: string | undefined, homeDir: string): string {
   if (nativeRulePaths.size === 0 || !text.includes("Instructions from: ")) return text;
   const kept: string[] = [];
@@ -375,7 +389,12 @@ function deduplicateFileBackedInstructions(text: string, nativeRulePaths: Readon
     if (!rawPath) { kept.push(trimmed); continue; }
     const resolved = rawPath.startsWith("~/") || rawPath.startsWith("~\\") ? path.join(homeDir, rawPath.slice(2))
       : path.isAbsolute(rawPath) ? path.resolve(rawPath) : cwd ? path.resolve(cwd, rawPath) : path.resolve(rawPath);
-    if (!nativeRulePaths.has(canonicalPathForCompare(resolved))) kept.push(trimmed);
+    if (!nativeRulePaths.has(canonicalPathForCompare(resolved))) {
+      kept.push(trimmed);
+    } else if (nl !== -1) {
+      const continuation = extractNativeRuleTailContinuation(trimmed.slice(nl + 1), rawPath);
+      if (continuation) kept.push(continuation);
+    }
   }
   return kept.join("\n\n").trim();
 }

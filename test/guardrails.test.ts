@@ -44,6 +44,8 @@ import {
   type NormalizedStep,
 } from "../src/session-tools.js";
 import {
+  ANTIGRAVITY_NATIVE_RULE_MAX_BYTES,
+  ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES,
   AgySessionBridge,
   CATALOG_REFRESH_TTL_MS,
   COOLDOWN_MAX_MS,
@@ -2226,6 +2228,106 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       const extracted = extractOpenCodeInstructions(system, { cwd: childDir, homeDir });
       expect(extracted).toContain("parent rule outside git");
       expect(extracted).not.toContain("child rule");
+    });
+  });
+
+  test("deduplicates a native AGENTS.md at or below ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
+    await withTempDir("agy-instr-at-max-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const body = "x".repeat(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
+      fs.writeFileSync(rootAgents, body, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+    });
+  });
+
+  test("forwards a line-aligned tail continuation when a native AGENTS.md exceeds ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
+    await withTempDir("agy-instr-tail-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const overlapStart = ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES;
+      const prefix = `EARLY_MARKER\n${"a".repeat(overlapStart - 20)}\n`;
+      const body = `${prefix}line-before\nOVERLAP_MARKER\n${"b".repeat(2_000)}\nTAIL_MARKER`;
+      const overlapOffset = Buffer.byteLength(`${prefix}line-before\n`, "utf8");
+      expect(overlapOffset).toBeGreaterThanOrEqual(overlapStart);
+      expect(overlapOffset).toBeLessThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
+      expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
+      fs.writeFileSync(rootAgents, body, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      expect(extracted).toBeDefined();
+      expect(extracted!.startsWith(`Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`)).toBe(true);
+      expect(extracted).not.toContain("EARLY_MARKER");
+      expect(extracted).toContain("OVERLAP_MARKER");
+      expect(extracted).toContain("TAIL_MARKER");
+    });
+  });
+
+  test("slices a single-line oversized multibyte UTF-8 native rule file on a valid code-point boundary", async () => {
+    await withTempDir("agy-instr-utf8-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const body = "界".repeat(8_500);
+      expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
+      const rawStart = ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES;
+      expect((Buffer.from(body, "utf8")[rawStart]! & 0xc0)).toBe(0x80);
+      fs.writeFileSync(rootAgents, body, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const header = `Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`;
+      expect(extracted).toBeDefined();
+      expect(extracted!.startsWith(`${header}界`)).toBe(true);
+      expect(extracted).not.toContain("\uFFFD");
+      expect(extracted!.endsWith("界")).toBe(true);
     });
   });
 });
