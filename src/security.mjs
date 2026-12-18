@@ -12,6 +12,8 @@ const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase(
 const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const isSensitiveQueryName = (name) =>
   name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
+const SHELL_PORT_VAR_URL_RE =
+  /^(https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)):(?:\$(?:\{(?:env:)?([a-z_][a-z0-9_]*)\}|(?:env:)?([a-z_][a-z0-9_]*))|%([a-z_][a-z0-9_]*)%)(?=$|[/?#])/i;
 
 function isAllowedEnvKey(key, extraLowerSet, extraSet) {
   return process.platform === "win32"
@@ -119,8 +121,13 @@ export function isSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
   if (!value) return false;
   if (/^https?:\/\//i.test(value)) {
+    const portVarMatch = SHELL_PORT_VAR_URL_RE.exec(value);
+    const portVarName = portVarMatch ? (portVarMatch[2] ?? portVarMatch[3] ?? portVarMatch[4] ?? "") : "";
+    const parseable = portVarMatch && portVarName && !isSensitiveQueryName(portVarName)
+      ? `${portVarMatch[1]}:0${value.slice(portVarMatch[0].length)}`
+      : value;
     try {
-      const url = new URL(value);
+      const url = new URL(parseable);
       if (url.username || url.password) return true;
       for (const name of url.searchParams.keys()) {
         if (isSensitiveQueryName(name)) {

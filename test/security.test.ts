@@ -597,4 +597,24 @@ describe("isSensitiveResource URL handling", () => {
     expect(isSensitiveResource("http://[::1")).toBe(true);
     expect(isSensitiveResource("https://exa mple.com/")).toBe(true);
   });
+
+  test("allows non-sensitive shell variable placeholders in the port slot of plain http(s) URLs", () => {
+    expect(isSensitiveResource("http://127.0.0.1:$port")).toBe(false);
+    expect(isSensitiveResource("http://127.0.0.1:$env:PORT/api/health")).toBe(false);
+    expect(isSensitiveResource("http://localhost:${PORT}/status?ok=1")).toBe(false);
+    expect(isSensitiveResource("http://127.0.0.1:%PORT%")).toBe(false);
+    expect(isSensitiveResource("http://[::1]:$port/health")).toBe(false);
+  });
+
+  test("blocks credential, sensitive-variable, sensitive-query, and sensitive-path URLs with port placeholders", () => {
+    expect(isSensitiveResource("http://127.0.0.1:$token")).toBe(true);
+    expect(isSensitiveResource("http://127.0.0.1:$env:API_KEY")).toBe(true);
+    expect(isSensitiveResource("http://user:pass@127.0.0.1:$port")).toBe(true);
+    expect(isSensitiveResource("http://$user:$pass@127.0.0.1:$port")).toBe(true);
+    expect(isSensitiveResource("http://$host:$port")).toBe(true);
+    expect(isSensitiveResource("http://127.0.0.1:$port/.env")).toBe(true);
+    expect(isSensitiveResource("http://127.0.0.1:$port/.git/config")).toBe(true);
+    expect(isSensitiveResource("http://127.0.0.1:$port?token=abc")).toBe(true);
+    expect(isSensitiveResource("http://127.0.0.1:$port?api_key=abc")).toBe(true);
+  });
 });

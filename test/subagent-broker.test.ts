@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SubagentBroker, isAgyCommand, isChildStepOutputPath, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isChildStepOutputPath, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -2421,6 +2421,12 @@ describe("SubagentBroker node tests", () => {
   test("index.ts wires getChildAcpSessionID to bridgeRef.getAcpSessionId", () => {
     const indexSource = fs.readFileSync(path.join(process.cwd(), "src", "index.ts"), "utf8");
     expect(indexSource).toContain("getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID)");
+  });
+
+  test("hasSensitiveShellToken allows non-sensitive port placeholder URLs while blocking sensitive ones", () => {
+    expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://127.0.0.1:$port"')).toBe(false);
+    expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://127.0.0.1:$port?token=abc"')).toBe(true);
+    expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://user:pass@127.0.0.1:$port"')).toBe(true);
   });
 });
 
