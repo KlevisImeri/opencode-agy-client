@@ -1781,6 +1781,11 @@ export class AgySessionBridge {
     return cooldown ? formatCircuitOpenMessage(cooldown) : undefined;
   }
 
+  getAcpSessionId(sessionID: string): string | undefined {
+    if (!sessionID) return undefined;
+    return this.sessions.get(sessionID)?.acpSessionId;
+  }
+
   private isPromptTargetStale = (s: BridgeSession, proc: AcpProcess, sid: string) =>
     this.disposed || s.deleted === true || proc.isClosed || s.proc !== proc || s.acpSessionId !== sid;
 

@@ -147,6 +147,7 @@ export default Plugin.define({
       subagentBroker = new SubagentBroker(ctx, ctx.location.directory, {
         resolveSessionProviderID,
         checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
+        getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID),
       });
       await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
     }

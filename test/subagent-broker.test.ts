@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SubagentBroker, isAgyCommand, type SubagentCapability } from "../src/subagent-broker.js";
+import { pathToFileURL } from "node:url";
+import { SubagentBroker, isAgyCommand, isChildStepOutputPath, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -94,6 +95,8 @@ interface HarnessOptions {
   readonly models?: readonly any[];
   readonly defaultModel?: any;
   readonly checkAgyModelBlocked?: (modelID: string) => string | undefined;
+  readonly getChildAcpSessionID?: (sessionID: string) => string | undefined;
+  readonly homeDir?: string;
   readonly onPermissionAssert?: () => void;
 }
 
@@ -295,6 +298,8 @@ function createHarness(rootOrOpts: string | HarnessOptions = process.cwd()): Bro
   };
   harness.broker = new SubagentBroker(makeBrokerContext(harness, root, options), root, {
     ...(options.checkAgyModelBlocked ? { checkAgyModelBlocked: options.checkAgyModelBlocked } : {}),
+    ...(options.getChildAcpSessionID ? { getChildAcpSessionID: options.getChildAcpSessionID } : {}),
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
   });
   return harness;
 }
@@ -2166,6 +2171,222 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
     }
+  });
+
+  test("agy-client child session can read own Antigravity step outputs while other .gemini paths and edits stay denied", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-step-out-"));
+    const homeDir = path.join(tmpBase, "Home With Spaces");
+    const workspaceDir = path.join(tmpBase, "workspace");
+    const acpId = "11111111-2222-4333-8444-555555555555";
+    const otherAcpId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    const cliStepsDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "15");
+    const appStepsDir = path.join(homeDir, ".gemini", "antigravity", "brain", acpId, ".system_generated", "steps", "15");
+    const otherStepsDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", otherAcpId, ".system_generated", "steps", "15");
+    const ownLogsDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpId, "logs");
+    const ownScratchDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpId, "scratch");
+    const geminiDir = path.join(homeDir, ".gemini");
+
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(cliStepsDir, { recursive: true });
+    fs.mkdirSync(appStepsDir, { recursive: true });
+    fs.mkdirSync(otherStepsDir, { recursive: true });
+    fs.mkdirSync(ownLogsDir, { recursive: true });
+    fs.mkdirSync(ownScratchDir, { recursive: true });
+
+    const ownCliOutput = path.join(cliStepsDir, "output.txt");
+    const ownAppOutput = path.join(appStepsDir, "output.txt");
+    const otherOutput = path.join(otherStepsDir, "output.txt");
+    const ownTranscript = path.join(ownLogsDir, "transcript.jsonl");
+    const ownScratch = path.join(ownScratchDir, "tmp.txt");
+    const oauthCreds = path.join(geminiDir, "oauth_creds.json");
+    const stepEnv = path.join(cliStepsDir, ".env");
+
+    fs.writeFileSync(ownCliOutput, "truncated output\n");
+    fs.writeFileSync(ownAppOutput, "app truncated output\n");
+    fs.writeFileSync(otherOutput, "other output\n");
+    fs.writeFileSync(ownTranscript, "{}\n");
+    fs.writeFileSync(ownScratch, "scratch\n");
+    fs.writeFileSync(oauthCreds, "{\"secret\":true}\n");
+    fs.writeFileSync(stepEnv, "SECRET=1\n");
+
+    const ownCliFileUri = pathToFileURL(ownCliOutput).href;
+    const traversalPath = path.join(cliStepsDir, "..", "..", "..", "logs", "transcript.jsonl");
+    const encodedTraversalUri = `${pathToFileURL(cliStepsDir).href}/%2e%2e/%2e%2e/%2e%2e/logs/transcript.jsonl`;
+    const wildcardPath = path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "*", "output.txt");
+    const adsPath = `${ownCliOutput}:$DATA`;
+
+    let symlinkLeakPath: string | undefined;
+    try {
+      const candidate = path.join(cliStepsDir, "leak.txt");
+      fs.symlinkSync(oauthCreds, candidate, "file");
+      symlinkLeakPath = candidate;
+    } catch {
+      try {
+        const junctionDir = path.join(cliStepsDir, "gemini-junction");
+        fs.symlinkSync(geminiDir, junctionDir, "junction");
+        symlinkLeakPath = path.join(junctionDir, "oauth_creds.json");
+      } catch {
+        symlinkLeakPath = undefined;
+      }
+    }
+
+    const harness = createHarness({
+      root: workspaceDir,
+      homeDir,
+      defaultModel: { providerID: "agy-client", id: "gemini-3-flash" },
+      agents: [{ id: "general", name: "general", mode: "subagent", permission: [] }],
+      getChildAcpSessionID: (sid) => (sid ? acpId : undefined),
+    });
+
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", workspaceDir, "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "agy child", prompt: "inspect", agent: "general" });
+      const childID = await activeChildID(harness);
+
+      const evaluate = harness.hookRefs.evaluate!;
+      const beforeTool = harness.hookRefs.beforeTool!;
+      expect(typeof evaluate).toBe("function");
+      expect(typeof beforeTool).toBe("function");
+
+      // Allowed reads: antigravity-cli, antigravity, file:/// URI, homeDir with spaces
+      for (const allowedPath of [ownCliOutput, ownAppOutput, ownCliFileUri]) {
+        const ev: any = { sessionID: childID, action: "read", resources: [allowedPath], effect: "ask" };
+        evaluate(ev);
+        expect(ev.effect).toBe("allow");
+        expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: allowedPath } })).not.toThrow();
+        expect(() => beforeTool({ sessionID: childID, tool: "read_file", args: { file_path: allowedPath } })).not.toThrow();
+      }
+
+      // Allowed shell commands targeting own step output
+      for (const cmd of [
+        `Get-Content "${ownCliOutput}"`,
+        `cat "${ownCliOutput}"`,
+        `python script.py --file="${ownCliOutput}"`,
+      ]) {
+        const ev: any = { sessionID: childID, action: "shell", resources: [cmd], effect: "ask" };
+        evaluate(ev);
+        expect(ev.effect).not.toBe("deny");
+        expect(() => beforeTool({ sessionID: childID, tool: "shell", args: { command: cmd } })).not.toThrow();
+      }
+
+      // Denied edits/writes targeting own step output
+      for (const writeAction of ["edit", "write", "write_file", "edit_file"]) {
+        const ev: any = { sessionID: childID, action: writeAction, resources: [ownCliOutput], effect: "ask" };
+        evaluate(ev);
+        expect(ev.effect).toBe("deny");
+        expect(() => beforeTool({ sessionID: childID, tool: writeAction, args: { path: ownCliOutput } })).toThrow(
+          /credential or secret/,
+        );
+      }
+
+      // Denied paths in both evaluatePermission and beforeTool
+      const deniedPaths = [
+        otherOutput,
+        ownTranscript,
+        ownScratch,
+        oauthCreds,
+        traversalPath,
+        encodedTraversalUri,
+        wildcardPath,
+        adsPath,
+        stepEnv,
+        ...(symlinkLeakPath ? [symlinkLeakPath] : []),
+      ];
+      for (const deniedPath of deniedPaths) {
+        expect(isChildStepOutputPath(workspaceDir, deniedPath, acpId, homeDir)).toBe(false);
+        const ev: any = { sessionID: childID, action: "read", resources: [deniedPath], effect: "ask" };
+        evaluate(ev);
+        expect(ev.effect).toBe("deny");
+        expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: deniedPath } })).toThrow(
+          /credential or secret/,
+        );
+      }
+
+      // Denied compound shell command accessing both own step output and oauth_creds.json
+      const compoundCmd = `cat "${ownCliOutput}" && cat "${oauthCreds}"`;
+      const compoundEv: any = { sessionID: childID, action: "shell", resources: [compoundCmd], effect: "ask" };
+      evaluate(compoundEv);
+      expect(compoundEv.effect).toBe("deny");
+      expect(() => beforeTool({ sessionID: childID, tool: "shell", args: { command: compoundCmd } })).toThrow(
+        /credential or secret/,
+      );
+
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await activeRun;
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("non-agy-client child model cannot read Antigravity step outputs even when getChildAcpSessionID returns an ID", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-step-nonagy-"));
+    const homeDir = path.join(tmpBase, "home");
+    const workspaceDir = path.join(tmpBase, "workspace");
+    const acpId = "11111111-2222-4333-8444-555555555555";
+    const cliStepsDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "15");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(cliStepsDir, { recursive: true });
+    const ownCliOutput = path.join(cliStepsDir, "output.txt");
+    fs.writeFileSync(ownCliOutput, "truncated output\n");
+
+    const harness = createHarness({
+      root: workspaceDir,
+      homeDir,
+      defaultModel: { providerID: "openai", id: "gpt-5" },
+      agents: [{ id: "general", name: "general", mode: "subagent", permission: [] }],
+      getChildAcpSessionID: () => acpId,
+    });
+
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", workspaceDir, "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "openai child", prompt: "inspect", agent: "general" });
+      const childID = await activeChildID(harness);
+
+      const evaluate = harness.hookRefs.evaluate!;
+      const beforeTool = harness.hookRefs.beforeTool!;
+
+      const ev: any = { sessionID: childID, action: "read", resources: [ownCliOutput], effect: "ask" };
+      evaluate(ev);
+      expect(ev.effect).toBe("deny");
+      expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: ownCliOutput } })).toThrow(
+        /credential or secret/,
+      );
+
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await activeRun;
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("index.ts wires getChildAcpSessionID to bridgeRef.getAcpSessionId", () => {
+    const indexSource = fs.readFileSync(path.join(process.cwd(), "src", "index.ts"), "utf8");
+    expect(indexSource).toContain("getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID)");
   });
 });
 

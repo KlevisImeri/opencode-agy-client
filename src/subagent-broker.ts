@@ -60,6 +60,7 @@ const CHILD_INTERRUPT_MS = 2_000, CHILD_SETTLE_MS = 5_000, SETTLED_NOTICE_TTL_MS
 const INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY = "opencode-agy-client:interrupted-subagents";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000, MAX_TRACKED_RECORDS = 100, CATALOG_CACHE_TTL_MS = 30_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 
 const READ_SEARCH_ACTIONS = new Set(["read", "glob", "grep", "list", "search", "find"]);
 const EDIT_ACTIONS = new Set(["edit", "write", "patch", "delete", "move", "apply_patch", "multiedit"]);
@@ -155,24 +156,29 @@ function isSensitiveGlobToken(token: string): boolean {
   return false;
 }
 
-function isSensitiveShellToken(token: string): boolean {
+function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
   for (const cand of [cleaned, cleaned.replace(/\\(.)/g, "$1")]) {
-    if (isSensitiveResource(cand) || isSensitiveGlobToken(cand)) return true;
+    if (isAllowedPath?.(cand)) return false;
     const eq = cand.indexOf("=");
     if (eq > 0 && eq < cand.length - 1) {
+      const key = cand.slice(0, eq);
       const val = cand.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
+      if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) return false;
       if (val && (isSensitiveResource(val) || isSensitiveGlobToken(val))) return true;
     }
+    if (isSensitiveResource(cand) || isSensitiveGlobToken(cand)) return true;
   }
   return false;
 }
 
-export function hasSensitiveShellToken(command: string): boolean {
+export function hasSensitiveShellToken(command: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   for (const raw of shellTokens(String(command ?? ""))) {
+    const cleanedRaw = raw.replace(/^["'`]+|["'`,;]+$/g, "");
+    if (cleanedRaw && isAllowedPath?.(cleanedRaw)) continue;
     for (const c of new Set<string>([raw, ...raw.split(/[\s"'`]+/), ...raw.split(/[()[\]{},;]+/)])) {
-      if (c && isSensitiveShellToken(c)) return true;
+      if (c && isSensitiveShellToken(c, isAllowedPath)) return true;
     }
   }
   return false;
@@ -229,13 +235,40 @@ function extractModelVariants(raw: unknown): string[] {
   return [];
 }
 
-function resolveResourcePath(cwd: string, resource: string): string | undefined {
+function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
   if (/^file:\/\//i.test(value)) { try { value = decodeURIComponent(new URL(value).pathname); } catch { return undefined; } }
   if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
   if (value === "*" || value === ".") return cwd;
-  return canonicalizePath(value.startsWith("~") ? path.join(os.homedir(), value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
+  return canonicalizePath(value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
+}
+
+export function isChildStepOutputPath(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): boolean {
+  if (!acpSessionId || !ACP_BRAIN_ID_PATTERN.test(acpSessionId)) return false;
+  let raw = resource.trim();
+  if (!raw || /^(?:https?|data|media):/i.test(raw)) return false;
+  if (/^file:\/\//i.test(raw)) {
+    try { raw = decodeURIComponent(new URL(raw).pathname); } catch { return false; }
+    if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(raw)) raw = raw.slice(1);
+  }
+  if (/[\x00-\x1f\x7f*?[\]]/.test(raw)) return false;
+  const withoutDrive = raw.replace(/^[A-Za-z]:(?=[\\/])/, "");
+  if (withoutDrive.includes(":")) return false;
+  if (raw.replaceAll("\\", "/").split("/").some((seg) => seg === "..")) return false;
+  const resolved = resolveResourcePath(cwd, resource, homeDir);
+  if (!resolved) return false;
+  const roots = [
+    canonicalizePath(path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpSessionId, ".system_generated", "steps")),
+    canonicalizePath(path.join(homeDir, ".gemini", "antigravity", "brain", acpSessionId, ".system_generated", "steps")),
+  ];
+  for (const root of roots) {
+    if (isPathInsideRoot(root, resolved)) {
+      const rel = path.relative(root, resolved);
+      if (!isSensitiveRelativePath(rel, { blockGitDir: true, blockColonSegments: true })) return true;
+    }
+  }
+  return false;
 }
 
 function evaluateExplicitPermission(permissions: ReadonlyArray<AgentPermissionRule> | undefined, action: string, resource: string): "allow" | "deny" | "ask" | undefined {
@@ -328,6 +361,8 @@ export class SubagentBroker {
   private disposed = false;
   private resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   private checkAgyModelBlocked?: (modelID: string) => string | undefined;
+  private getChildAcpSessionID?: (sessionID: string) => string | undefined;
+  private readonly homeDir: string;
 
   constructor(
     private readonly ctx: SubagentContext,
@@ -335,12 +370,16 @@ export class SubagentBroker {
     options?: {
       readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
       readonly checkAgyModelBlocked?: (modelID: string) => string | undefined;
+      readonly getChildAcpSessionID?: (sessionID: string) => string | undefined;
+      readonly homeDir?: string;
     },
   ) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("SubagentBroker requires a workspace root");
     this.workspaceRoot = canonicalizePath(workspaceRoot);
     this.resolveSessionProviderID = options?.resolveSessionProviderID;
     this.checkAgyModelBlocked = options?.checkAgyModelBlocked;
+    this.getChildAcpSessionID = options?.getChildAcpSessionID;
+    this.homeDir = options?.homeDir?.trim() ? options.homeDir.trim() : os.homedir();
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "SubagentBroker", maxBodyBytes: MAX_REQUEST_BYTES,
       formatError: (error) => sanitizeText(errorText(error)),
@@ -1357,6 +1396,13 @@ export class SubagentBroker {
       : (run.readOnly && EDIT_ACTIONS.has(lowerAction)) ? "readonly" as const : undefined;
   };
 
+  private childStepOutputMatcher(run: SubagentRun): ((candidate: string) => boolean) | undefined {
+    if (run.model.providerID.toLowerCase() !== ACP_PROVIDER_ID || !run.childSessionID) return undefined;
+    const acpId = this.getChildAcpSessionID?.(run.childSessionID);
+    if (!acpId) return undefined;
+    return (candidate: string) => isChildStepOutputPath(run.parentCwd, candidate, acpId, this.homeDir);
+  }
+
   private evaluatePermission(event: any): void {
     try {
       const run = this.childRuns.get(event.sessionID);
@@ -1382,14 +1428,20 @@ export class SubagentBroker {
         return;
       }
       const checked = [...(Array.isArray(event.resources) ? event.resources : []), ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
+      const isAllowedStepOutput = this.childStepOutputMatcher(run);
       if (action === "shell" || action === "bash") {
         if (checked.some((r) => typeof r === "string" && isAgyCommand(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot invoke agy."; }
-        else if (checked.some((r) => typeof r === "string" && hasSensitiveShellToken(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; }
+        else if (checked.some((r) => typeof r === "string" && hasSensitiveShellToken(r, isAllowedStepOutput))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; }
         return;
       }
-      if (checked.some(isSensitiveResource)) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
-      if (READ_SEARCH_ACTIONS.has(action) && event.effect !== "deny") {
-        if ((checked.length > 0 ? checked : ["."]).every((r) => { const p = resolveResourcePath(run.parentCwd, r); return !p || isPathInsideRoot(run.parentCwd, p); })) event.effect = "allow";
+      const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
+      if (checked.some((r) => isSensitiveResource(r) && !(isReadOnlyAction && typeof r === "string" && isAllowedStepOutput?.(r)))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+      if (isReadOnlyAction && event.effect !== "deny") {
+        if ((checked.length > 0 ? checked : ["."]).every((r) => {
+          if (typeof r === "string" && isAllowedStepOutput?.(r)) return true;
+          const p = resolveResourcePath(run.parentCwd, r, this.homeDir);
+          return !p || isPathInsideRoot(run.parentCwd, p);
+        })) event.effect = "allow";
       }
     } catch {}
   }
@@ -1409,17 +1461,20 @@ export class SubagentBroker {
       ?? (run.readOnly ? this.isDeniedAction(nonEmpty(event.info?.options?.permission).toLowerCase(), "", run) : undefined);
     if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is disabled for OpenCode subagent sessions` : `Tool ${toolName} is disabled for read-only OpenCode subagent sessions`);
     const args = isRecord(event?.args) ? event.args : isRecord(event?.input) ? event.input : {};
+    const isAllowedStepOutput = this.childStepOutputMatcher(run);
+    const isReadOnlyTool = READ_SEARCH_ACTIONS.has(lower) || lower === "read_file" || lower === "view_file";
     if (lower === "shell" || lower === "bash") {
       const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";
       if (isAgyCommand(cmd)) throw new Error("OpenCode subagent sessions cannot invoke agy");
-      if (hasSensitiveShellToken(cmd)) throw new Error("OpenCode subagent sessions cannot access credential or secret paths");
+      if (hasSensitiveShellToken(cmd, isAllowedStepOutput)) throw new Error("OpenCode subagent sessions cannot access credential or secret paths");
     }
     for (const k of ["path", "filePath", "file_path", "targetPath", "directory", "cwd", "url"]) {
       const val = args[k];
       if (typeof val !== "string" || !val.trim()) continue;
+      if (isReadOnlyTool && isAllowedStepOutput?.(val)) continue;
       if (isSensitiveResource(val)) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
       if (k !== "url") {
-        const res = resolveResourcePath(run.parentCwd, val);
+        const res = resolveResourcePath(run.parentCwd, val, this.homeDir);
         if (res && isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true })) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
       }
     }
