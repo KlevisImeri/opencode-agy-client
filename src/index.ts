@@ -18,20 +18,20 @@ import {
 } from "./settings-store.js";
 
 const ACP_WORKFLOW_COMMANDS = [
-  ["agy-goal", "goal", "Run until the specified goal is completely finished (Antigravity native /goal)."],
-  ["plan", "plan", "Plan carefully before executing a task (Antigravity ACP)."],
-  ["grill-me", "grill-me", "Interview me to align on a plan (Antigravity ACP)."],
-  ["browser", "browser", "Invoke Antigravity's browser agent for web tasks (Antigravity ACP)."],
-  ["schedule", "schedule", "Run an instruction on a recurring schedule or one-time timer (Antigravity ACP)."],
-  ["teamwork", "teamwork", "Invoke a team of Antigravity agents for large projects (Antigravity ACP)."],
-  ["learn", "learn", "Reflect on recent successes or corrections to capture reusable skills or rules (Antigravity ACP)."],
-  ["boost", "boost", "Run Antigravity's multi-agent workflow for complex tasks (Antigravity ACP)."],
-  ["swarm", "swarm", "Run parallel Antigravity agents (Preview, uses high quota; Antigravity ACP)."],
+  ["agy-goal", "goal", "Keep working until the goal is complete (Antigravity /goal)."],
+  ["plan", "plan", "Plan step by step before starting a task (Antigravity)."],
+  ["grill-me", "grill-me", "Answer questions to align on a plan (Antigravity)."],
+  ["browser", "browser", "Use Antigravity's browser agent for web tasks (Antigravity)."],
+  ["schedule", "schedule", "Run an instruction on a schedule or timer (Antigravity)."],
+  ["teamwork", "teamwork", "Use a team of Antigravity agents for large tasks (Antigravity)."],
+  ["learn", "learn", "Review recent work to save reusable skills or rules (Antigravity)."],
+  ["boost", "boost", "Run Antigravity's multi-agent workflow for complex tasks (Antigravity)."],
+  ["swarm", "swarm", "Run parallel Antigravity agents (Preview, high quota use; Antigravity)."],
 ] as const;
 
 const AUTH_METHODS = [
-  { id: "oauth-personal", type: "external", label: "Google login (personal, via agy)" },
-  { id: "oauth-business", type: "external", label: "Google login (Enterprise / Workspace, via agy)" },
+  { id: "oauth-personal", type: "external", label: "Google login (personal, with agy)" },
+  { id: "oauth-business", type: "external", label: "Google login (Work or Enterprise, with agy)" },
   { type: "key", label: "Gemini API key" },
   { id: "agent-platform", type: "external", label: "Vertex AI / Agent Platform (Application Default Credentials)" },
 ] as const;
@@ -107,10 +107,10 @@ export default Plugin.define({
       const merged = mergeImportedOverrides(storedOverrides, imported);
       if (Object.keys(merged).length > 0) { storedOverrides = merged; await ctx.storage.set(SETTINGS_STORAGE_KEY, merged as any); }
       await ctx.storage.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 } as any);
-      legacyOptionsNotice = "Plugin options from opencode.json(c) were imported into Antigravity Settings. You can remove the options block from opencode.json(c); it is no longer read.";
+      legacyOptionsNotice = "Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.";
       legacyWarnings.push(...warnings);
     } else if (legacyPresent) {
-      legacyOptionsNotice = "Plugin options in opencode.json(c) are no longer read. Manage settings in Antigravity Settings and remove the options block from opencode.json(c).";
+      legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
     }
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
     let stopped = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
@@ -306,7 +306,7 @@ export default Plugin.define({
       const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
       input.result = res.compacted
         ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
-        : { summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
+        : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
     }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }));
     trackRegistration(await ctx.session.hook("experimental.idle", async (input) => {
@@ -361,18 +361,18 @@ export default Plugin.define({
     const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
     trackRegistration(await ctx.command.transform((ed) => {
       const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
-      addCmd("agy-status", "Show Antigravity plugin, session, and integration status (pass 'verbose' for details).", async (input) => {
+      addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
         await bridge.resolveAuth().catch(() => {});
         await bridge.refreshDuplicateConnectionWarning().catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
-      addCmd("agy-quota", "Show Antigravity model quota from agy usage.", async (input) => {
+      addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
         const r = await fetchAndBroadcastQuota();
         await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
       });
-      addCmd("agy-refresh", "Refresh the current session's Antigravity ACP session while preserving OpenCode chat history.", async (input) => {
+      addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
         if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
-        await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
+        await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
       });
       for (const { name, acpCommand, description } of commandTargets) {
         const get = (ed as { readonly get?: (name: string) => unknown }).get;
@@ -381,7 +381,7 @@ export default Plugin.define({
           const sid = input?.sessionID;
           if (typeof sid !== "string" || !sid) return;
           const prov = await resolveSessionProviderID(sid);
-          if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an agy-client/* model. Switch this session's model to Antigravity to run /${acpCommand}.`, prov); return; }
+          if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an Antigravity model. Switch to an Antigravity model to run /${acpCommand}.`, prov); return; }
           const args = extractCommandArgs(input).trim(), text = args ? `/${acpCommand} ${args}` : `/${acpCommand}`;
           const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
           await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});

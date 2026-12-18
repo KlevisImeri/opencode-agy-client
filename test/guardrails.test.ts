@@ -2398,7 +2398,7 @@ describe("provider model registration", () => {
         const skippedInput: any = { sessionID: "sess_uncompacted", result: undefined };
         await compactionHook!(skippedInput);
         expect(skippedInput.result).toEqual({
-          summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.",
+          summary: "Antigravity manages conversation context directly. Local compaction was skipped.",
           metadata: { "agy-client": { localStatus: true, compactionSkipped: true } },
         });
         expect(skippedInput.result.native).toBeUndefined();
@@ -3361,7 +3361,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(burstErr.statusCode).toBe(429);
         expect(burstErr.isRetryable).toBe(false);
         expect(Number(burstErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
-        expect(burstErr.message).toContain("60s cooldown");
+        expect(burstErr.message).toContain("cooldown 60s");
         expect(burstErr.message).toContain("15s");
 
         // Unavailable / zero-quota model stays at 60s floor and suggests switching model or API key.
@@ -3391,7 +3391,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(unavailErr.statusCode).toBe(429);
         expect(unavailErr.isRetryable).toBe(false);
         expect(unavailErr.responseBody).toContain("insufficient_quota");
-        expect(unavailErr.message).toContain("model unavailable or zero quota");
+        expect(unavailErr.message).toContain("model is unavailable or out of quota");
         expect(unavailErr.message).toContain("/connect");
 
         const blocked = await drainStream(
@@ -3410,7 +3410,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(blockedErr.statusCode).toBe(429);
         expect(blockedErr.isRetryable).toBe(false);
         expect(Number(blockedErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(1);
-        expect(blockedErr.message).toContain("model unavailable or zero quota");
+        expect(blockedErr.message).toContain("model unavailable or out of quota");
         expect(blockedErr.message).toContain("/connect");
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -3529,7 +3529,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(blockedExtErr.statusCode).toBe(429);
         expect(blockedExtErr.isRetryable).toBe(false);
         expect(Number(blockedExtErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(19_000);
-        expect(blockedExtErr.message).toContain("5h 18m remaining");
+        expect(blockedExtErr.message).toContain("5h 18m left");
 
         // Sibling claude-gpt bucket remains usable without tripping circuit_open.
         expect((bridge as any).cooldownForModel("claude-sonnet-4-6")).toBeUndefined();
@@ -3566,7 +3566,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(cappedCooldown.until - beforeCap).toBeGreaterThanOrEqual(COOLDOWN_MAX_MS - 2_000);
         expect(cappedCooldown.until - beforeCap).toBeLessThanOrEqual(COOLDOWN_MAX_MS + 2_000);
         expect(APICallError.isInstance(capCaptured.error)).toBe(true);
-        expect((capCaptured.error as APICallError).message).toContain("1d cooldown");
+        expect((capCaptured.error as APICallError).message).toContain("cooldown 1d");
 
         const cappedBlocked = await drainStream(
           (
@@ -3583,7 +3583,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         const cappedBlockedErr = cappedBlocked.error as APICallError;
         expect(cappedBlockedErr.statusCode).toBe(429);
         expect(cappedBlockedErr.isRetryable).toBe(false);
-        expect(cappedBlockedErr.message).toContain("1d remaining");
+        expect(cappedBlockedErr.message).toContain("1d left");
         expect(cappedBlockedErr.message).toContain("quota resets in");
 
         // Switching credentials to a new auth identity clears bucket cooldowns.
@@ -4771,7 +4771,7 @@ describe("catalog and health probe", () => {
       await cooldownHarness.bridge.resolveAuth();
       const outcome = await cooldownHarness.bridge.probeCatalogAndHealth({ force: true });
       expect(outcome.status).toBe("skipped");
-      expect(outcome.reason).toContain("global cooldown active");
+      expect(outcome.reason).toContain("cooldown is active");
       expect(cooldownProbeCalls).toBe(0);
     } finally {
       await cooldownHarness.bridge.disposeAll({ allowHandover: false });

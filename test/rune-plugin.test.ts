@@ -256,21 +256,21 @@ describe("Rune helper units", () => {
         mode: "allow",
         available: true,
         eligible: false,
-        description: "remote · needs_auth · not eligible for Code Mode",
+        description: "remote · needs_auth · not available in Code Mode",
       },
       {
         name: "ghost",
         mode: "allow",
         available: false,
         eligible: false,
-        description: "Configured in allow list (not currently in OpenCode MCP config)",
+        description: "In allow list (not in OpenCode MCP config)",
       },
       {
         name: "phantom",
         mode: "deny",
         available: false,
         eligible: false,
-        description: "Configured in deny list (not currently in OpenCode MCP config)",
+        description: "In deny list (not in OpenCode MCP config)",
       },
     ]);
 
@@ -291,7 +291,7 @@ describe("Rune helper units", () => {
     expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeToken("k".repeat(31)).ok).toBe(false);
     expect(helpers.validateQuotaBridgeToken(` ${token}`).message).toBe(
-      "Quota Bridge token must not contain leading or trailing whitespace.",
+      "Remove spaces at the start or end of the token.",
     );
     expect(helpers.validateQuotaBridgeToken(42).ok).toBe(false);
   });
@@ -304,30 +304,30 @@ describe("Rune helper units", () => {
     for (const invalid of ["70000", "1.5", "-1", "abc"]) {
       expect(helpers.validateQuotaBridgePortInput(invalid)).toEqual({
         ok: false,
-        message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
+        message: "Enter a whole number from 1 to 65535, or 0 for Auto.",
       });
     }
   });
 
   test("describeQuotaBridgeToken and describeQuotaBridgePort explain each source", () => {
     expect(helpers.describeQuotaBridgeToken({ configured: true, source: "env", readOnly: true, masked: "abcd…wxyz" })).toBe(
-      "Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (abcd…wxyz). Read-only; unset the environment variable to manage the token here.",
+      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (abcd…wxyz). Remove that variable to edit the token here.",
     );
     expect(helpers.describeQuotaBridgeToken({ configured: true, source: "storage", readOnly: false, masked: "abcd…wxyz" })).toBe(
-      "Saved token (abcd…wxyz). Enter a new token (at least 32 characters) to replace it, or clear it below.",
+      "Saved token (abcd…wxyz). Enter 32+ characters to replace it, or click Clear.",
     );
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
-      "No fixed token set (using a temporary per-session token). Enter at least 32 characters to set one.",
+      "Using a temporary session token. Enter 32+ characters to set a fixed token.",
     );
 
     expect(helpers.describeQuotaBridgePort({ port: 0, source: "env", readOnly: true })).toBe(
-      "Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (Auto (OS-assigned)). Read-only; unset the environment variable to manage the port here.",
+      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (Auto). Remove that variable to edit the port here.",
     );
     expect(helpers.describeQuotaBridgePort({ port: 8123, source: "storage", readOnly: false })).toBe(
-      "Fixed localhost port 8123. Enter a new port from 1 to 65535, or 0 to use Auto.",
+      "Fixed localhost port 8123. Enter 1 to 65535, or 0 for Auto.",
     );
     expect(helpers.describeQuotaBridgePort({ port: 0, source: "default", readOnly: false })).toBe(
-      "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.",
+      "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.",
     );
   });
 
@@ -369,8 +369,8 @@ describe("Rune helper units", () => {
         color: "markdown-quote",
         percent: 82,
         kind: "info",
-        tooltip: "Gemini 2.5 Pro: 82% left (healthy).",
-        paceText: "healthy",
+        tooltip: "Gemini 2.5 Pro: 82% left (good).",
+        paceText: "good",
         paceLevel: "ok",
       },
       { id: "status", label: "Show status", icon: "info", kind: "action", run: actions.showStatus },
@@ -391,7 +391,7 @@ describe("Rune helper units", () => {
       },
       {
         id: "refresh",
-        label: "Refresh ACP session",
+        label: "Refresh session",
         icon: "refresh",
         kind: "action",
         run: actions.refreshSession,
@@ -424,8 +424,8 @@ describe("Rune helper units", () => {
         color: "markdown-heading",
         percent: 5,
         kind: "info",
-        tooltip: "Gemini 2.5 Pro: 5% left (critically low).",
-        paceText: "critically low",
+        tooltip: "Gemini 2.5 Pro: 5% left (very low).",
+        paceText: "very low",
         paceLevel: "low",
       },
     ]);
@@ -448,7 +448,7 @@ describe("Rune helper units", () => {
     });
     expect(view.rows.map((row: any) => row.id)).toEqual(["bucket-0", "bucket-1", "bucket-2"]);
     expect(view.rows[0]).toMatchObject({
-      paceText: "lasts to reset",
+      paceText: "enough until reset",
       paceLevel: "ok",
       color: "markdown-quote",
       remaining: "4h",
@@ -707,7 +707,7 @@ describe("Rune helper units", () => {
     expect(lines).toHaveLength(2);
     expect(lines[0].startsWith("Gemini 2.5 Pro  ████░░░░░░")).toBe(true);
     expect(lines[0]).toContain(" 42%");
-    expect(lines[0].endsWith("resets in 2h 0m  ·  healthy")).toBe(true);
+    expect(lines[0].endsWith("resets in 2h 0m  ·  good")).toBe(true);
     expect(lines[1].startsWith("Claude" + " ".repeat(10) + "██████████")).toBe(true);
     expect(lines[1]).toContain("100%");
     expect(lines[1].endsWith("100%  full")).toBe(true);
@@ -720,18 +720,18 @@ describe("Rune helper units", () => {
 
   test("formatSettingsError maps settings_error codes and passthrough messages", () => {
     expect(helpers.formatSettingsError({ data: { code: "token_env_locked" } })).toBe(
-      "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
+      "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
     );
     expect(helpers.formatSettingsError({ data: { code: "port_env_locked" } })).toBe(
-      "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
+      "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
     );
     expect(helpers.formatSettingsError({ data: { code: "invalid_token" } })).toBe(
       "Quota bridge token must be at least 32 characters.",
     );
     expect(helpers.formatSettingsError({ data: { code: "invalid_port" } })).toBe(
-      "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
+      "Enter a whole number from 1 to 65535, or 0 for Auto.",
     );
-    expect(helpers.formatSettingsError({ data: { code: "invalid_auth_method" } })).toBe("Invalid authentication method.");
+    expect(helpers.formatSettingsError({ data: { code: "invalid_auth_method" } })).toBe("Invalid sign-in method.");
     expect(helpers.formatSettingsError({ data: { code: "token_env_locked", message: "Token locked" } })).toBe(
       "Token locked (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
     );
@@ -1414,9 +1414,9 @@ type RuneHarness = ReturnType<typeof createRuneHarness>;
 const SECTION_TITLES = [
   "Desktop & TUI",
   "Updates",
-  "Bridges & Authentication",
+  "Integrations & Sign-in",
   "Code Mode MCP Access",
-  "ACP MCP Forwarding",
+  "MCP Forwarding",
   "Quota Bridge",
   "Reset",
 ];
@@ -1536,7 +1536,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(harness.toasts.at(-1)).toEqual({
       level: "error",
-      args: ["Antigravity", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)."],
+      args: ["Antigravity", "Enter a whole number from 1 to 65535, or 0 for Auto."],
     });
     expect(harness.rpcCalls.filter((call) => call.method === "updateSettings")).toHaveLength(0);
 
@@ -1544,13 +1544,13 @@ describe("Rune host runtime", () => {
     findByKey(page.render(harness.view), "agy-quota-bridge-port-save").props.onPress();
     await flushMicrotasks();
     expect(lastInput(harness, "updateSettings")).toEqual({ quotaBridge: { port: 8080 } });
-    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Local quota bridge port saved."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge port saved."] });
 
     portField.props.editor.SetText("0");
     findByKey(page.render(harness.view), "agy-quota-bridge-port-save").props.onPress();
     await flushMicrotasks();
     expect(lastInput(harness, "updateSettings")).toEqual({ quotaBridge: { port: null } });
-    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Local quota bridge port reset to Auto."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge port set to Auto."] });
 
     const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");
     tokenField.props.editor.SetText("short");
@@ -1558,7 +1558,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(harness.toasts.at(-1)).toEqual({
       level: "error",
-      args: ["Antigravity", "Quota Bridge token must be at least 32 characters."],
+      args: ["Antigravity", "Quota bridge token must be at least 32 characters."],
     });
 
     const token = "t".repeat(40);
@@ -1585,9 +1585,9 @@ describe("Rune host runtime", () => {
       collectNodes(tree)
         .filter((node) => node.type === "text")
         .map((node) => node.props.text);
-    const portMessage = "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).";
-    const tokenShortMessage = "Quota Bridge token must be at least 32 characters.";
-    const tokenWhitespaceMessage = "Quota Bridge token must not contain leading or trailing whitespace.";
+    const portMessage = "Enter a whole number from 1 to 65535, or 0 for Auto.";
+    const tokenShortMessage = "Quota bridge token must be at least 32 characters.";
+    const tokenWhitespaceMessage = "Remove spaces at the start or end of the token.";
 
     expect(texts(page.render(harness.view))).not.toContain(portMessage);
     findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("70000");
@@ -1660,7 +1660,7 @@ describe("Rune host runtime", () => {
     expect(harness.toasts).toHaveLength(toastCount + 1);
     expect(harness.toasts.at(-1)).toEqual({
       level: "info",
-      args: ["Antigravity paused", "Antigravity quota is paused for a cooldown."],
+      args: ["Antigravity paused", "Antigravity quota is paused during cooldown."],
     });
     const blockedCalls = quotaCalls();
 
@@ -1677,7 +1677,7 @@ describe("Rune host runtime", () => {
     expect(harness.toasts).toHaveLength(toastCount + 2);
     expect(harness.toasts.at(-1)).toEqual({
       level: "success",
-      args: ["Antigravity resumed", "Antigravity quota requests are running again."],
+      args: ["Antigravity resumed", "Antigravity quota checks are active again."],
     });
     expect(quotaCalls()).toBe(blockedCalls + 1);
 
@@ -1689,7 +1689,7 @@ describe("Rune host runtime", () => {
       level: "error",
       args: [
         "Antigravity paused",
-        "Antigravity access is disabled on this account for a Terms of Service violation.",
+        "Google disabled Antigravity on this account for a Terms of Service violation.",
       ],
     });
     expect(quotaCalls()).toBe(blockedCalls + 1);
@@ -2064,7 +2064,7 @@ describe("Rune host runtime", () => {
     percentRemaining = 40;
     harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "ACP session reset."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "Antigravity session reset."] });
     expect(harness.rpcCalls.filter((call) => call.method === "quota").length).toBe(quotaCalls + 1);
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 40%");
 
@@ -2114,7 +2114,7 @@ describe("Rune host runtime", () => {
     expect(harness.toastShows).toHaveLength(1);
     expect(harness.toastShows[0].spec).toMatchObject({
       title: "Antigravity Update Available",
-      description: "An update is available for opencode-agy-client (current: 9.9.9).",
+      description: "Update available for Antigravity plugin (current: 9.9.9).",
       variant: "default",
       duration: 10,
     });
@@ -2437,7 +2437,7 @@ describe("Rune host runtime", () => {
     const notice = harness.toastShows[0].spec;
     expect(notice).toMatchObject({
       title: "Antigravity Update Available",
-      description: "An update is available for opencode-agy-client (current: 9.9.9).",
+      description: "Update available for Antigravity plugin (current: 9.9.9).",
       variant: "default",
       duration: 10,
     });
@@ -2447,7 +2447,7 @@ describe("Rune host runtime", () => {
     notice.actions[0].run();
     expect(harness.toastShows).toHaveLength(2);
     expect(harness.toastShows[1].spec).toEqual({
-      title: "Updating opencode-agy-client",
+      title: "Updating Antigravity plugin",
       description: "Downloading and installing update...",
       variant: "loading",
       persistent: true,
@@ -2466,7 +2466,7 @@ describe("Rune host runtime", () => {
       level: "success",
       args: [
         "Antigravity Updated",
-        "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes.",
+        "Antigravity plugin updated. Restart OpenCode Rune to load UI changes.",
       ],
     });
 
@@ -2497,11 +2497,11 @@ describe("Rune host runtime", () => {
 
     expect(harness.confirmCalls).toHaveLength(1);
     expect(harness.toastShows).toHaveLength(1);
-    expect(harness.toastShows[0].spec).toMatchObject({ title: "Updating opencode-agy-client", variant: "loading", persistent: true });
+    expect(harness.toastShows[0].spec).toMatchObject({ title: "Updating Antigravity plugin", variant: "loading", persistent: true });
     expect(harness.toastShows[0].dismissed).toBe(true);
     expect(harness.toasts.at(-1)).toEqual({
       level: "error",
-      args: ["Antigravity Updates", "The update did not install. Check the server's plugin list and try again."],
+      args: ["Antigravity Updates", "Update failed. Check your plugin list and try again."],
     });
   });
 
@@ -2547,7 +2547,7 @@ describe("Rune host runtime", () => {
     expect(harness.confirmCalls).toHaveLength(1);
     expect(harness.confirmCalls[0]).toEqual({
       title: "Reset Antigravity settings",
-      body: "Clear 1 saved setting and revert to built-in defaults?",
+      body: "Clear 1 saved setting and restore defaults?",
       confirmLabel: "Reset all settings",
       destructive: true,
     });
@@ -2684,7 +2684,7 @@ describe("Rune host runtime", () => {
       gap: 10,
       px: 8,
       py: 5,
-      help: "Gemini 2.5 Pro: 82% left (healthy).",
+      help: "Gemini 2.5 Pro: 82% left (good).",
     });
     expect(bucketRow.props.tooltip).toBeUndefined();
     expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "col"]);
@@ -2701,7 +2701,7 @@ describe("Rune host runtime", () => {
     expect(bucketTexts[1].props).toMatchObject({ size: 12, tabular: true, color: "text-strong" });
     expect(collectNodes(bucketCol).some((node) => node.props?.key === "agy-pill-row-sub-bucket-0")).toBe(false);
     const paceLine = bucketCol.children[1];
-    expect(paceLine.props).toMatchObject({ text: "healthy", size: 10, truncate: true, color: "text-weaker" });
+    expect(paceLine.props).toMatchObject({ text: "good", size: 10, truncate: true, color: "text-weaker" });
     expect(paceLine.props.pl).toBeUndefined();
     expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
     expect(collectNodes(menu).some((node) => node.props?.key === "agy-pill-updated")).toBe(false);
@@ -2713,7 +2713,7 @@ describe("Rune host runtime", () => {
     expect(menuTexts).toContain("Show verbose status");
     expect(menuTexts).toContain("Refresh quota");
     expect(menuTexts).not.toContain("Show quota");
-    expect(menuTexts).toContain("Refresh ACP session");
+    expect(menuTexts).toContain("Refresh session");
     expect(menuTexts).toContain("Check for updates");
 
     const statusAction = findByKey(menu, "agy-pill-action-status");
@@ -2964,8 +2964,8 @@ describe("Rune host runtime", () => {
     expect(harness.toasts.at(-1)).toEqual({
       level: "success",
       args: [
-        "Antigravity ACP session refreshed",
-        "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).",
+        "Antigravity session refreshed",
+        "OpenCode keeps your chat history. Your next message starts a new Antigravity session.",
       ],
     });
 
@@ -3795,7 +3795,7 @@ describe("Rune host runtime", () => {
       {
         id: "agy-client.block.server-a.cooldown",
         title: "Antigravity paused",
-        body: "Antigravity quota is paused for a cooldown.",
+        body: "Antigravity quota is paused during cooldown.",
         sessionId: "s2",
         server: "server-a",
       },
@@ -3815,7 +3815,7 @@ describe("Rune host runtime", () => {
     expect(harness.notifications.at(-1)).toEqual({
       id: "agy-client.block.server-a.none",
       title: "Antigravity resumed",
-      body: "Antigravity quota requests are running again.",
+      body: "Antigravity quota checks are active again.",
       sessionId: "s2",
       server: "server-a",
     });
@@ -3827,7 +3827,7 @@ describe("Rune host runtime", () => {
     expect(harness.notifications.at(-1)).toEqual({
       id: "agy-client.block.server-a.tos_disabled",
       title: "Antigravity paused",
-      body: "Antigravity access is disabled on this account for a Terms of Service violation.",
+      body: "Google disabled Antigravity on this account for a Terms of Service violation.",
       sessionId: "s2",
       server: "server-a",
       variant: "error",
@@ -3843,7 +3843,7 @@ describe("Rune host runtime", () => {
     expect(harness.notifications.at(-1)).toEqual({
       id: "agy-client.update.9.9.9",
       title: "Antigravity Update Available",
-      body: "An update is available for opencode-agy-client (current: 9.9.9).",
+      body: "Update available for Antigravity plugin (current: 9.9.9).",
       sessionId: "s2",
       server: "server-a",
     });

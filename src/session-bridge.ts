@@ -148,26 +148,26 @@ const statusUrlForMessage = (msg: string) =>
   /terms of service/i.test(msg) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(msg) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
 
 function formatQuotaHaltedPrefix(opts: { readonly bucket: QuotaBucket; readonly fromStreamNotice: boolean; readonly classification: QuotaErrorClassification; readonly cooldownSec: number }): string {
-  const { bucket, fromStreamNotice, classification, cooldownSec } = opts, cd = formatCooldownDuration(cooldownSec), verb = fromStreamNotice ? "Antigravity halted this turn" : "Antigravity halted";
-  if (classification.kind === "unavailable") return `${verb}: model unavailable or zero quota for the ${bucket} model group (${cd} cooldown). Switch to another model or configure an API key via /connect:`;
+  const { bucket, fromStreamNotice, classification, cooldownSec } = opts, cd = formatCooldownDuration(cooldownSec), verb = fromStreamNotice ? "Antigravity stopped this turn" : "Antigravity stopped";
+  if (classification.kind === "unavailable") return `${verb}: ${bucket} model is unavailable or out of quota (cooldown ${cd}). Switch models or connect an API key with /connect:`;
   if (classification.kind === "allowance") {
-    if (classification.retrySeconds === undefined) return `${verb} on a ${bucket} quota limit (${cd} cooldown). Switch to a model in another quota group or wait for the quota window to reset:`;
+    if (classification.retrySeconds === undefined) return `${verb}: ${bucket} quota limit reached (cooldown ${cd}). Switch to another model group or wait for the quota window to reset:`;
     const rst = formatCooldownDuration(classification.retrySeconds);
-    return `${verb} on a ${bucket} quota limit (${rst === cd ? `resets in ${rst}` : `resets in ${rst}; ${cd} cooldown`}). Switch to a model in another quota group or switch accounts via /connect:`;
+    return `${verb}: ${bucket} quota limit reached (${rst === cd ? `resets in ${rst}` : `resets in ${rst}, cooldown ${cd}`}). Switch to another model group or switch accounts with /connect:`;
   }
   const retryStr = classification.retrySeconds !== undefined ? formatCooldownDuration(classification.retrySeconds) : undefined;
-  return `${verb} on a ${bucket} rate limit (${retryStr && retryStr !== cd ? `${cd} cooldown; retry in ${retryStr}` : `${cd} cooldown`}):`;
+  return `${verb}: ${bucket} rate limit reached (${retryStr && retryStr !== cd ? `cooldown ${cd}, retry in ${retryStr}` : `cooldown ${cd}`}):`;
 }
 
 function formatCircuitOpenMessage(cd: CooldownEntry & { readonly bucket: CooldownBucket }, nowMs = Date.now()): string {
   const rem = formatCooldownDuration(Math.max(1, Math.ceil((cd.until - nowMs) / 1000)));
-  if (cd.bucket === "global") return `Antigravity global cooldown active (${rem} remaining) after an Antigravity API error (${cd.reason}).`;
-  if (cd.kind === "unavailable") return `Antigravity ${cd.bucket} cooldown active (${rem} remaining): model unavailable or zero quota (${cd.reason}). Switch to another model or configure an API key via /connect.`;
+  if (cd.bucket === "global") return `Antigravity cooldown is active (${rem} left) after an API error (${cd.reason}).`;
+  if (cd.kind === "unavailable") return `Antigravity ${cd.bucket} cooldown is active (${rem} left): model unavailable or out of quota (${cd.reason}). Switch models or connect an API key with /connect.`;
   if (cd.kind === "allowance") {
     const cap = cd.retrySeconds !== undefined && cd.retrySeconds > COOLDOWN_MAX_MS / 1000 ? `; quota resets in ${formatCooldownDuration(cd.retrySeconds)}` : "";
-    return `Antigravity ${cd.bucket} quota cooldown active (${rem} remaining${cap}) after an Antigravity error (${cd.reason}). Switch to a model in another quota group or switch accounts via /connect.`;
+    return `Antigravity ${cd.bucket} quota cooldown is active (${rem} left${cap}) after an error (${cd.reason}). Switch to another model group or switch accounts with /connect.`;
   }
-  return `Antigravity ${cd.bucket} cooldown active (${rem} remaining) after an Antigravity API error (${cd.reason}).`;
+  return `Antigravity ${cd.bucket} cooldown is active (${rem} left) after an API error (${cd.reason}).`;
 }
 
 interface ParkedProcessEntry {
@@ -700,6 +700,13 @@ const connectionKey = (conn: unknown) => {
 };
 const catalogConnStorageKey = (key: string) => `${KEY_PREFIX.catalogConn}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 
+const DUPLICATE_METHOD_LABELS: Readonly<Record<string, string>> = {
+  "oauth-personal": "Google login (personal)",
+  "oauth-business": "Google login (Work or Enterprise)",
+  "agent-platform": "Vertex AI / Agent Platform",
+};
+const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS[id] ?? id;
+
 export function formatDuplicateConnectionsWarning(
   groups: readonly { readonly methodID: string; readonly entries: readonly { readonly label: string; readonly active: boolean }[] }[],
 ): string | undefined {
@@ -712,22 +719,22 @@ export function formatDuplicateConnectionsWarning(
     const unused = g.entries.filter((e) => !e.active);
     let message: string;
     if (active && unused.length === 1) {
-      message = `Duplicate ${g.methodID} accounts detected (${q(active.label)} active, ${q(unused[0].label)} unused). Remove ${q(unused[0].label)} in OpenCode Providers settings.`;
+      message = `Duplicate ${methodLabel(g.methodID)} accounts found (${q(active.label)} active, ${q(unused[0].label)} unused). Remove ${q(unused[0].label)} in Provider settings or with /connect.`;
     } else if (active && unused.length > 1) {
-      message = `Duplicate ${g.methodID} accounts detected (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")}). Remove unused duplicates in OpenCode Providers settings.`;
+      message = `Duplicate ${methodLabel(g.methodID)} accounts found (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")}). Remove unused accounts in Provider settings or with /connect.`;
     } else {
-      message = `Duplicate ${g.methodID} accounts detected (${g.entries.map((e) => q(e.label)).join(", ")}). Remove extras in OpenCode Providers settings.`;
+      message = `Duplicate ${methodLabel(g.methodID)} accounts found (${g.entries.map((e) => q(e.label)).join(", ")}). Remove extra accounts in Provider settings or with /connect.`;
     }
     return scrubSecrets(message);
   }
   const parts = dupGroups.map((g) => {
     const active = g.entries.find((e) => e.active);
     const unused = g.entries.filter((e) => !e.active);
-    if (active && unused.length === 1) return `${g.methodID} (${q(active.label)} active, ${q(unused[0].label)} unused)`;
-    if (active && unused.length > 1) return `${g.methodID} (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")})`;
-    return `${g.methodID} (${g.entries.map((e) => q(e.label)).join(", ")})`;
+    if (active && unused.length === 1) return `${methodLabel(g.methodID)} (${q(active.label)} active, ${q(unused[0].label)} unused)`;
+    if (active && unused.length > 1) return `${methodLabel(g.methodID)} (${q(active.label)} active; unused: ${unused.map((e) => q(e.label)).join(", ")})`;
+    return `${methodLabel(g.methodID)} (${g.entries.map((e) => q(e.label)).join(", ")})`;
   });
-  return scrubSecrets(`Duplicate accounts detected: ${parts.join("; ")}. Remove extras in OpenCode Providers settings.`);
+  return scrubSecrets(`Duplicate accounts found: ${parts.join("; ")}. Remove extra accounts in Provider settings or with /connect.`);
 }
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
@@ -900,7 +907,7 @@ export class AgySessionBridge {
     if (existingConn) { if (!migrated) await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); return { fallbackEnabled: false }; }
     const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
     if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiApiKey()) {
-      this.addStartupWarning("auth", 'Using legacy authMethod "gemini-api-key" with GEMINI_API_KEY env var. Run /connect -> Antigravity Client (ACP) -> Gemini API key to migrate to OpenCode credentials.');
+      this.addStartupWarning("auth", 'Using GEMINI_API_KEY with legacy authMethod. Run /connect -> Antigravity Client (ACP) -> Gemini API key to save it in OpenCode.');
       return { fallbackEnabled: true };
     }
     if (migrated) {
@@ -920,7 +927,7 @@ export class AgySessionBridge {
       await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true);
       return { fallbackEnabled: false };
     } catch (err) {
-      this.addStartupWarning("auth", `Could not auto-migrate existing Antigravity login to /connect (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Run /connect to manage credentials.`);
+      this.addStartupWarning("auth", `Could not import your Antigravity login (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Run /connect to sign in.`);
       return { fallbackEnabled: true };
     }
   }
@@ -1042,10 +1049,10 @@ export class AgySessionBridge {
   async syncConnectionHealth(): Promise<void> {
     const diag = this.resolveBinaryDiagnosticFn();
     if (diag.error) { await this.publishConnectionStatus({ message: diag.error, url: ANTIGRAVITY_DOCS_URL }); return; }
-    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is on PATH (or set AGY_BIN).', url: ANTIGRAVITY_DOCS_URL }); return; }
+    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install it, sign in with "agy", and add "agy" to PATH (or set AGY_BIN).', url: ANTIGRAVITY_DOCS_URL }); return; }
     const auth = await this.resolveAuth();
     if (auth.method === "gemini-api-key" && !auth.apiKey && !hasEnvGeminiApiKey()) {
-      await this.publishConnectionStatus({ message: "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.", url: GEMINI_API_KEY_URL });
+      await this.publishConnectionStatus({ message: "Gemini API key is missing. Add a key with /connect or set GEMINI_API_KEY.", url: GEMINI_API_KEY_URL });
       return;
     }
     const tos = this.getTosDisabledState(auth.identity);
@@ -1187,7 +1194,7 @@ export class AgySessionBridge {
     if (blocked) return { status: "skipped", reason: blocked };
     if (this.disposed || signal.aborted) return skipped();
     if (auth.method === "gemini-api-key" && !auth.apiKey && !hasEnvGeminiApiKey()) {
-      const msg = "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.";
+      const msg = "Gemini API key is missing. Add a key with /connect or set GEMINI_API_KEY.";
       await this.publishConnectionStatus({ message: msg, url: GEMINI_API_KEY_URL });
       return { status: "error", reason: msg };
     }
@@ -1639,7 +1646,7 @@ export class AgySessionBridge {
 
   getGlobalBlockState(identity?: string): AgyBlockState {
     const tos = this.getTosDisabledState(identity);
-    if (tos) return { kind: "tos_disabled", message: `Antigravity access is disabled on this account for a Terms of Service violation (${tos.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.` };
+    if (tos) return { kind: "tos_disabled", message: `Google disabled Antigravity on this account for a Terms of Service violation (${tos.reason}). Switch accounts or API keys with /connect, or reload after appeal.` };
     const now = Date.now(), g = this.cooldownsByBucket.get("global");
     return g && g.until > now ? { kind: "cooldown", untilMs: g.until, message: formatCircuitOpenMessage({ ...g, bucket: "global" }, now) } : { kind: "none" };
   }
@@ -1783,7 +1790,7 @@ export class AgySessionBridge {
             void this.storeSet(`${KEY_PREFIX.instructions}${s.sessionID}`, appendedInstructionsHash);
           } else s.systemPromptAppendedHash = undefined;
           Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
-          if (resumeFailed) s.resumeFallbackWarning = "Previous Antigravity ACP session could not be resumed; started a fresh session.";
+          if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
           await this.storeSet(`${KEY_PREFIX.session}${s.sessionID}`, s.acpSessionId);
@@ -2585,8 +2592,8 @@ export class AgySessionBridge {
       void this.storeDel(`${KEY_PREFIX.session}${s.sessionID}`);
       if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
       void this.clearSessionProc(s, proc, { graceMs: 0 }); s.lastModelId = undefined;
-      const prefix = tosDisabled ? 'Google disabled Antigravity access on this account for a Terms of Service violation. Submit an appeal to Google, or switch authMethod to "gemini-api-key" or "agent-platform":'
-        : fromStreamNotice ? "Antigravity halted immediately after upstream error to avoid retry loops:" : "Antigravity halted after upstream error:";
+      const prefix = tosDisabled ? 'Google disabled Antigravity on this account for a Terms of Service violation. Appeal to Google, or switch accounts or API keys with /connect:'
+        : fromStreamNotice ? "Antigravity stopped after an upstream error:" : "Antigravity stopped after an upstream error:";
       const cdSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
       this.finishControllerWithError(t, createAcpApiCallError({ message: `${prefix}\n${errorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
       if (s.activeTurn === t) s.activeTurn = undefined;
@@ -2907,9 +2914,9 @@ export class AgySessionBridge {
         };
       },
       async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
-        if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "opencode-agy-client plugin was unloaded. Send a new message to continue.") };
+        if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.") };
         const hdrs: Record<string, string | undefined> = options?.headers ?? {}, kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
-        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Refused auxiliary request (${kind || "unspecified"}): agy-client runs primary user prompts only.`) };
+        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
 
@@ -2953,7 +2960,7 @@ export class AgySessionBridge {
         if (turnContext.agent || reqAgent) { s.agent = agentForTurn; s.agentExplicit = true; }
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
-          return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot run on Antigravity Orchestrator models (${modelID}) because OpenCode subagents are disabled on those models. Switch to a standard Antigravity model such as gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, prevCtx) };
+          return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot use ${modelID} because OpenCode subagents are disabled on Orchestrator models. Switch to gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, prevCtx) };
         }
 
         const history = await bridge.inspectExternalHistory(sessionID, effectivePrompt), priorPrompt = extractPriorPromptMessages(effectivePrompt);
@@ -2962,7 +2969,7 @@ export class AgySessionBridge {
         await bridge.loadPersistedCooldown();
         const tosDisabled = bridge.getTosDisabledState(s.authIdentity ?? bridge.getLastAuthIdentity());
         if (tosDisabled) {
-          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: `Antigravity access is disabled on this account for a Terms of Service violation (${tosDisabled.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`, statusCode: 403, errorCode: "permission_denied" }), "tos_disabled", prevCtx) };
+          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: `Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`, statusCode: 403, errorCode: "permission_denied" }), "tos_disabled", prevCtx) };
         }
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
@@ -3005,7 +3012,7 @@ export class AgySessionBridge {
           promptBlocks = await bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly);
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
-          if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "opencode-agy-client plugin was unloaded. Send a new message to continue.", prevCtx) };
+          if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.", prevCtx) };
           if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
           throw toUpstreamApiCallError(err);
         }
@@ -3044,7 +3051,7 @@ export class AgySessionBridge {
                   if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
                     const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx).catch(() => undefined);
                     if (!revived || revived.proc.isClosed) {
-                      const msg = "Antigravity ACP session ended before this turn started. Resend your message to continue."; s.lastError = msg;
+                      const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
                       bridge.finishControllerWithError(turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
                       if (s.activeTurn === turn) s.activeTurn = undefined;
                       return;

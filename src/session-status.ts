@@ -107,7 +107,7 @@ function formatBridgeRow(key: StatusBridgeKey, snap: AgyStatusSnapshot, verbose:
 
 function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string; readonly tag: string; readonly subtag?: string; readonly body: string }> {
   return [
-    ...(snap.tosDisabled ? [{ prefix: "Account disabled", tag: "tos", body: `${snap.tosDisabled.reason}. Switch credentials via /connect or reload after appeal.` }] : []),
+    ...(snap.tosDisabled ? [{ prefix: "Account disabled", tag: "tos", body: `${snap.tosDisabled.reason}. Switch accounts or API keys with /connect, or reload after appeal.` }] : []),
     ...snap.cooldowns.map((c) => ({ prefix: "Cooldown", tag: c.bucket, ...(c.kind ? { subtag: c.kind } : {}), body: `${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})` })),
     ...(snap.auth.warning ? [{ prefix: "Warning", tag: "auth", body: snap.auth.warning }] : []),
     ...snap.warnings.map((w) => ({ prefix: "Warning", tag: w.category, body: w.message })),

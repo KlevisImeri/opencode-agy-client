@@ -470,7 +470,7 @@ describe("GUI pure helpers", () => {
         mode: "default",
         available: true,
         eligible: false,
-        description: "remote · connected · not eligible for Code Mode",
+        description: "remote · connected · not available in Code Mode",
       },
       {
         name: "excluded",
@@ -484,7 +484,7 @@ describe("GUI pure helpers", () => {
         mode: "allow",
         available: false,
         eligible: false,
-        description: "Configured in allow list (not currently in OpenCode MCP config)",
+        description: "In allow list (not in OpenCode MCP config)",
       },
     ]);
 
@@ -539,7 +539,7 @@ describe("GUI pure helpers", () => {
         source: "none",
         readOnly: false,
       }),
-    ).toContain("temporary per-session token");
+    ).toContain("temporary session token");
 
     expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toContain(
       "Automatic localhost port",
@@ -548,7 +548,7 @@ describe("GUI pure helpers", () => {
       "Fixed localhost port 47921",
     );
     expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toContain(
-      "Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
+      "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
     );
 
     expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });

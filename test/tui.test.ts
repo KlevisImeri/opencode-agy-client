@@ -111,7 +111,7 @@ describe("src/tui.tsx", () => {
         expect(command).not.toHaveProperty("slash");
         expect(command.description).toBe(
           id === "agy-client.settings"
-            ? "Configure Antigravity bridges, quota display, and update checks"
+            ? "Configure Antigravity settings, quota display, and updates"
             : AGY_COMMAND_DESCRIPTORS.find((d) => `agy-client.${d.id}` === id)?.description,
         );
       }
@@ -255,7 +255,7 @@ describe("src/tui.tsx", () => {
       expect(option("tui.sidebar")).not.toHaveProperty("disabled");
       expect(promptCalls).toBe(0);
       expect(h.toasts).toContainEqual(expect.objectContaining({
-        title: "Quota Bridge Token",
+        title: "Quota bridge token",
         message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.",
         variant: "info",
       }));
@@ -646,8 +646,8 @@ describe("src/tui.tsx", () => {
       await globalCommand(h, "agy-client.settings").run();
       expect(patches).toEqual([{ quotaBridge: { token: null } }]);
       expect(h.toasts).toContainEqual(expect.objectContaining({
-        title: "Quota Bridge Token",
-        message: "Quota Bridge token must not contain leading or trailing whitespace.",
+        title: "Quota bridge token",
+        message: "Remove spaces at the start or end of the token.",
         variant: "error",
       }));
     } finally { cleanup(); await Promise.resolve(); }
@@ -696,13 +696,13 @@ describe("src/tui.tsx", () => {
       });
       expect(h.toasts.at(-1)).toEqual({
         title: "Antigravity paused",
-        message: "Antigravity quota is paused for a cooldown.",
+        message: "Antigravity quota is paused during cooldown.",
         variant: "warning",
         sessionID: "sess-1",
       });
       expect(h.attentions.at(-1)).toEqual({
         title: "Antigravity paused",
-        message: "Antigravity quota is paused for a cooldown.",
+        message: "Antigravity quota is paused during cooldown.",
         notification: { when: "blurred" },
         sound: { name: "error", when: "always" },
       });
@@ -714,7 +714,7 @@ describe("src/tui.tsx", () => {
       });
       expect(h.attentions.at(-1)).toEqual({
         title: "Antigravity resumed",
-        message: "Antigravity quota requests are running again.",
+        message: "Antigravity quota checks are active again.",
         notification: { when: "blurred" },
         sound: { name: "done", when: "always" },
       });
@@ -756,7 +756,7 @@ describe("src/tui.tsx", () => {
       expect(scheduled).toBeDefined();
       scheduled!();
       await flushMicrotasks(20);
-      const message = 'An update is available for opencode-agy-client (current: 0.9.0). Run "Antigravity: Check for updates" to install.';
+      const message = 'Update available for Antigravity plugin (current: 0.9.0). Run "Antigravity: Check for updates" to install.';
       expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Antigravity Update Available", message, variant: "info", duration: 8000 }));
       expect(h.attentions.at(-1)).toEqual({
         title: "Antigravity Update Available",

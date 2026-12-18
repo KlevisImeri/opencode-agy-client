@@ -95,7 +95,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...(capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}), ...(capsule.tone ? { tone: capsule.tone } : {}), run: input.actions.showQuota },
-    { id: "refresh", label: "Refresh ACP session", icon: "refresh", run: input.actions.refreshSession },
+    { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession },
     ...(input.actions.checkForUpdates
       ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download" as IconName, tone: "success" as ComposerPillTone, run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download" as IconName, run: input.actions.checkForUpdates }]
       : []),
@@ -168,7 +168,7 @@ function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeM
   if (server.disabled === true) parts.push("disabled in config");
   if (scope === "codeMode") {
     if (server.codemode === false) parts.push("disabled by codemode: false");
-    else if (!server.codeModeEligible) parts.push("not eligible for Code Mode");
+    else if (!server.codeModeEligible) parts.push("not available in Code Mode");
   } else if (!server.forwardEligible) {
     parts.push("not available for forwarding");
   }
@@ -180,7 +180,7 @@ export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpSer
     const mode: McpServerAccessMode = entry.deny ? "deny" : entry.allow ? "allow" : "default";
     return {
       name: entry.name, mode, available: entry.available, eligible: entry.eligible,
-      description: entry.server ? describeAvailableMcpServer(entry.server, scope) : `Configured in ${mode} list (not currently in OpenCode MCP config)`,
+      description: entry.server ? describeAvailableMcpServer(entry.server, scope) : `In ${mode} list (not in OpenCode MCP config)`,
     };
   });
 }
@@ -199,16 +199,16 @@ export function applyMcpServerMode(allow: readonly string[], deny: readonly stri
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
   const state = resolveQuotaBridgeTokenState(tokenInfo);
   const masked = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
-  if (state.kind === "env") return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Read-only; unset the environment variable to manage the token here.`;
-  if (state.kind === "stored" && tokenInfo.configured) return `Saved token${masked}. Enter a new token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) to replace it, or clear it below.`;
-  return `No fixed token set (using a temporary per-session token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+  if (state.kind === "env") return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit the token here.`;
+  if (state.kind === "stored" && tokenInfo.configured) return `Saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`;
+  return `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`;
 }
 
 export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
-  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (OS-assigned)";
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto";
   const st = resolveQuotaBridgePortState(portInfo);
-  if (st === "env") return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
+  if (st === "env") return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit the port here.`;
   return st === "stored"
-    ? `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.`
-    : "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
+    ? `Fixed localhost port ${shownPort}. Enter 1 to 65535, or 0 for Auto.`
+    : "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.";
 }

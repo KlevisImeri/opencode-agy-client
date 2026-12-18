@@ -16,10 +16,8 @@ const RPC_RETRY_MAX_ATTEMPTS = 2;
 const RPC_TIMEOUT_SECONDS = 30;
 const PLUGIN_REQUEST_TIMEOUT_SECONDS = 30;
 const PLUGIN_UPDATE_TIMEOUT_SECONDS = 120;
-const CODE_MODE_FOOTER =
-    "Allowlisted read-only OpenCode MCP servers are proxied inside Code Mode. Changes apply to new ACP sessions (run /agy-refresh for active sessions).";
-const FORWARD_FOOTER =
-    "Forwarded MCP servers are passed directly to agy acp sessions. Changes apply to new ACP sessions (run /agy-refresh for active sessions).";
+const CODE_MODE_FOOTER = "Allowed MCP servers are available as read-only tools in Code Mode. Applies to new sessions.";
+const FORWARD_FOOTER = "Allowed MCP servers connect directly to Antigravity. Applies to new sessions.";
 
 module.exports = plugin.defineWindow((ctx) => {
     const Sessions = ctx.GetService("Sessions");
@@ -299,7 +297,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const snapshot = helpers.parseSettingsSnapshot(await callAgyRpc("getSettings", {}, undefined));
             if (disposed || isStaleServerKey(requestServerKey)) return;
             if (snapshot) { state.settingsError = ""; commitSnapshot(snapshot); }
-            else state.settingsError = "Antigravity settings response was not recognized.";
+            else state.settingsError = "Could not read Antigravity settings.";
         } catch (err) {
             if (disposed || isStaleServerKey(requestServerKey)) return;
             if (isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS) {
@@ -345,7 +343,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (kind === "port") {
             const check = helpers.validateQuotaBridgePortInput(portEditor.Text());
             if (!check.ok) { Toast.Error("Antigravity", check.message); return; }
-            await mutateSettings({ quotaBridge: { port: check.port } }, check.port === null ? "Local quota bridge port reset to Auto." : "Local quota bridge port saved.");
+            await mutateSettings({ quotaBridge: { port: check.port } }, check.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.");
         } else {
             const check = helpers.validateQuotaBridgeToken(tokenEditor.Text());
             if (!check.ok) { Toast.Error("Antigravity", check.message); return; }
@@ -362,7 +360,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const count = helpers.countSettingsOverrides(state.snapshot ? state.snapshot.overrides : undefined);
         const confirmed = await Dialog.ConfirmAsync({
             title: "Reset Antigravity settings",
-            body: count > 0 ? "Clear " + count + " saved setting" + (count === 1 ? "" : "s") + " and revert to built-in defaults?" : "Revert Antigravity settings to built-in defaults?",
+            body: count > 0 ? "Clear " + count + " saved setting" + (count === 1 ? "" : "s") + " and restore defaults?" : "Restore default Antigravity settings?",
             confirmLabel: "Reset all settings",
             destructive: true,
         });
@@ -418,7 +416,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!showErrors && manual !== true && !isServerLive()) return;
         if (helpers.isBlockActive(state.block, System.Now())) {
             if (manual === true) {
-                Toast.Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Antigravity access is disabled on this account." : "Antigravity quota refresh is paused during cooldown."));
+                Toast.Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Quota refresh is paused during cooldown."));
             }
             return;
         }
@@ -464,15 +462,15 @@ module.exports = plugin.defineWindow((ctx) => {
     async function runRefresh() {
         const session = routedSession();
         const requestServerKey = currentServerKey();
-        if (!session) { Toast.Info("Antigravity", "Open a session first to refresh its Antigravity ACP session."); return; }
+        if (!session) { Toast.Info("Antigravity", "Open a session first before you refresh it."); return; }
         try {
             await callAgyRpc("reset", { sessionID: session.id }, sessionDirectory(session));
             if (disposed || isStaleServerKey(requestServerKey)) return;
             state.needsRefresh = false;
             fire();
-            Toast.Success("Antigravity ACP session refreshed", "Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
+            Toast.Success("Antigravity session refreshed", "OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
         } catch (err) {
-            if (!disposed && !isStaleServerKey(requestServerKey)) Toast.Error("Antigravity: Refresh ACP session", helpers.formatRpcError(err));
+            if (!disposed && !isStaleServerKey(requestServerKey)) Toast.Error("Antigravity: Refresh session", helpers.formatRpcError(err));
         }
     }
 
@@ -500,9 +498,9 @@ module.exports = plugin.defineWindow((ctx) => {
             getStatus: () => state.updateStatus,
             setStatus: (s) => { state.updateStatus = s; fire(); },
             setUpdateAvailable: (a) => { state.updateAvailable = a === true; fire(); },
-            listPlugins: () => requestPlugin("/api/plugin", undefined, "The server's plugin list could not be loaded.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
-            checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "The server could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
-            updatePlugin: (target) => requestPlugin("/api/plugin/update", { targets: [target] }, "The update did not install. Check the server's plugin list and try again.", reqOpts(PLUGIN_UPDATE_TIMEOUT_SECONDS)),
+            listPlugins: () => requestPlugin("/api/plugin", undefined, "Could not load the plugin list.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "Could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            updatePlugin: (target) => requestPlugin("/api/plugin/update", { targets: [target] }, "Update failed. Check your plugin list and try again.", reqOpts(PLUGIN_UPDATE_TIMEOUT_SECONDS)),
             recordLastCheckedAt: () => updateUpdatePrefs(undefined, System.Now()),
             showInfo: (m) => Toast.Info("Antigravity Updates", m),
             showAutoUpdateAvailable: (version, install) => {
@@ -515,19 +513,19 @@ module.exports = plugin.defineWindow((ctx) => {
             confirmInstall: (version) =>
                 Dialog.ConfirmAsync({
                     title: "Antigravity Update Available",
-                    body: helpers.formatUpdateAvailableMessage(version) + " OpenCode will download the update and reload the plugin.",
+                    body: helpers.formatUpdateAvailableMessage(version) + " OpenCode downloads the update and reloads the plugin.",
                     confirmLabel: "Install update", cancelLabel: "Later",
                 }),
             showUpdating: () => {
-                const t = Toast.Show({ title: "Updating opencode-agy-client", description: "Downloading and installing update...", variant: "loading", persistent: true });
+                const t = Toast.Show({ title: "Updating Antigravity plugin", description: "Downloading and installing update...", variant: "loading", persistent: true });
                 return () => t.Dismiss();
             },
-            showUpdated: () => Toast.Success("Antigravity Updated", "opencode-agy-client updated. Reload or restart OpenCode Rune if needed for Rune plugin changes."),
+            showUpdated: () => Toast.Success("Antigravity Updated", "Antigravity plugin updated. Restart OpenCode Rune to load UI changes."),
             showError: (m) => Toast.Error("Antigravity Updates", m),
             describeUnavailableInstall: (install) =>
                 install.kind === "local" ? helpers.formatLocalInstallMessage(install.path)
-                    : install.kind === "other" ? "opencode-agy-client is installed from " + (install.sourceType || "another source") + "; manage updates for that source."
-                    : "opencode-agy-client was not found in the server's plugin list.",
+                    : install.kind === "other" ? "Antigravity plugin is installed from " + (install.sourceType || "another source") + ". Manage updates from that source."
+                    : "Antigravity plugin was not found in the plugin list.",
             reportAutoCheckErrors: true,
         };
     }
@@ -588,7 +586,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (serverRows.length === 0) {
             if (opts.emptyRow) rows.push(opts.emptyRow());
         } else {
-            const scopeLabel = opts.scope === "codeMode" ? "Code Mode" : "ACP MCP forwarding";
+            const scopeLabel = opts.scope === "codeMode" ? "Code Mode" : "MCP forwarding";
             rows.push(
                 ...ui.each(
                     serverRows,
@@ -644,12 +642,12 @@ module.exports = plugin.defineWindow((ctx) => {
             const { effective, overrides, quotaBridgePort: portInfo, quotaBridgeToken: tokenInfo } = snap;
             const sections = [];
             const noticeRows = [];
-            if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Old opencode.json(c) options", description: snap.legacyOptionsNotice }));
+            if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Legacy opencode.json(c) options", description: snap.legacyOptionsNotice }));
             if (snap.duplicateConnectionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-duplicate-connections", key: "agy-notice-duplicate-connections", title: "Duplicate Antigravity accounts", description: snap.duplicateConnectionsNotice }));
             if (state.settingsError) noticeRows.push(ui.settingsRow({ id: "agy-notice-error", key: "agy-notice-error", title: "Settings error", description: state.settingsError }));
             if (state.needsRefresh) {
                 noticeRows.push(ui.settingsRow(
-                    { id: "agy-notice-refresh", key: "agy-notice-refresh", title: "Active ACP sessions need refresh", description: "Bridge, MCP, or authentication settings changed. New ACP sessions pick them up automatically; run /agy-refresh for active sessions." },
+                    { id: "agy-notice-refresh", key: "agy-notice-refresh", title: "Active sessions need refresh", description: "New sessions use the updated settings automatically. Refresh active sessions to apply them now." },
                     routedSession() ? ui.button({ key: "agy-notice-refresh-button", text: "Refresh active session", icon: "refresh", variant: "contrast", size: "small", onPress: () => { void runRefresh(); } }) : undefined,
                 ));
             }
@@ -659,46 +657,46 @@ module.exports = plugin.defineWindow((ctx) => {
             const overrideCount = helpers.countSettingsOverrides(overrides);
 
             sections.push(
-                renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately without restarting active sessions."),
+                renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately."),
                 renderSection("agy-section-updates", "Updates", [
                     ...renderControlRows("updates", effective),
                     ui.settingsRow(
-                        { id: "agy-updates-check-now", title: "Check for updates", description: state.updateAvailable ? "An opencode-agy-client update is available to install." : "Check npm for a newer opencode-agy-client release and install if available." },
+                        { id: "agy-updates-check-now", title: "Check for updates", description: state.updateAvailable ? "An Antigravity plugin update is ready to install." : "Check npm for a newer Antigravity plugin version." },
                         ui.button({ key: "agy-updates-check-now-button", text: state.updateAvailable ? "Install update" : "Check for updates", icon: "download", variant: state.updateAvailable ? "contrast" : "neutral", size: "small", loading: state.updateStatus !== "idle", disabled: state.saving && state.updateStatus === "idle", onPress: () => { void runCheckForUpdates(true); } }),
                     ),
                 ]),
-                renderSection("agy-section-bridges", "Bridges & Authentication", renderControlRows("bridges", effective), "Bridge and authentication changes apply to new ACP sessions. Run /agy-refresh for active sessions."),
+                renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
                 renderMcpSection({
                     key: "agy-section-code-mode", title: "Code Mode MCP Access", footer: CODE_MODE_FOOTER, scope: "codeMode",
                     lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
                     patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
-                    leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No OpenCode MCP servers detected" : "Code Mode MCP allowlist & denylist", description: serverRows.length === 0 ? "Add MCP servers in opencode.jsonc to allowlist or denylist them for Code Mode." : "Select Allow, Deny, or Default for each OpenCode MCP server." })],
+                    leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No MCP servers found" : "Code Mode MCP servers", description: serverRows.length === 0 ? "Add MCP servers in opencode.json(c) to allow or deny them here." : "Choose Allow, Deny, or Default for each MCP server." })],
                 }),
                 renderMcpSection({
-                    key: "agy-section-forward", title: "ACP MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
+                    key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
                     lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
                     patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
                     leadingRows: () => renderControlRows("mcp-forward", effective),
-                    emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No OpenCode MCP servers detected", description: "Add MCP servers in opencode.jsonc to configure forwarding allow/deny lists." }),
+                    emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to allow or deny forwarding." }),
                 }),
                 renderSection("agy-section-quota-bridge", "Quota Bridge", [
                     ...renderControlRows("quota-bridge", effective),
                     ui.settingsRow({ id: "agy-quota-bridge-port", title: "Quota bridge port", description: helpers.describeQuotaBridgePort(portInfo) }, renderBridgeFieldControl({
                         keyPrefix: "agy-quota-bridge-port", editor: portEditor, label: "Quota bridge port", readOnly: portInfo.readOnly,
-                        readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set via OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-                        placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto (OS-assigned)",
+                        readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT",
+                        placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto",
                         validate: helpers.validateQuotaBridgePortInput, onSave: () => { void saveQuotaBridgeField("port"); },
                     })),
-                    ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge access token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
-                        keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge access token", secure: true, readOnly: tokenInfo.readOnly,
-                        readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+                    ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
+                        keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge token", secure: true, readOnly: tokenInfo.readOnly,
+                        readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
                         placeholder: "Enter new token (32+ chars)", validate: helpers.validateQuotaBridgeToken,
                         onSave: () => { void saveQuotaBridgeField("token"); }, onClear: canClearToken ? () => { void clearQuotaBridgeToken(); } : undefined,
                     })),
-                ], "Quota bridge changes apply immediately without restarting active sessions."),
+                ], "Quota bridge changes apply immediately."),
                 renderSection("agy-section-reset", "Reset", [
                     ui.settingsRow(
-                        { id: "agy-settings-reset", title: "Reset Antigravity settings", description: overrideCount > 0 ? "Clear " + overrideCount + " saved setting" + (overrideCount === 1 ? "" : "s") + " and revert to built-in defaults." : "No saved settings; currently using built-in defaults." },
+                        { id: "agy-settings-reset", title: "Reset Antigravity settings", description: overrideCount > 0 ? "Clear " + overrideCount + " saved setting" + (overrideCount === 1 ? "" : "s") + " and restore defaults." : "Using default settings." },
                         ui.button({ key: "agy-settings-reset-button", text: "Reset all settings", icon: "reset", variant: "danger", size: "small", disabled: state.saving || overrideCount === 0, onPress: () => { void resetAllSettings(); } }),
                     ),
                 ]),
@@ -708,7 +706,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     ctx.AddSettingsPage({
-        id: "antigravity", title: "Antigravity", description: "Antigravity bridges, MCP access, and local quota bridge", icon: "antigravity",
+        id: "antigravity", title: "Antigravity", description: "Antigravity display, integrations, MCP access, and quota bridge", icon: "antigravity",
         render: renderSettingsPage,
         renderActions: (view) =>
             view.Memo("agy-settings-actions", String(changed.Version()), () =>
@@ -838,7 +836,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const markdown = typeof data.markdown === "string" ? data.markdown : "";
         return renderTextDialog({
             keyPrefix: "agy-status", heading: typeof data.title === "string" && data.title !== "" ? data.title : "Antigravity Status",
-            description: "Antigravity ACP bridge and session status", body: ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true }),
+            description: "Antigravity connection and session status", body: ui.markdown({ source: markdown, size: 13, lineHeight: 20, selectable: true }),
             bodyGap: 8, copyText: markdown, copyTitle: "Copied Antigravity status",
         });
     };
@@ -899,7 +897,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 persistQuotaMemory();
                 fire();
                 publishModelBadges();
-                Toast.Info("Antigravity", "ACP session reset.");
+                Toast.Info("Antigravity", "Antigravity session reset.");
                 if (session && targetsRouted && !cleared.wasBlocked) void refreshQuota(true);
             },
         },

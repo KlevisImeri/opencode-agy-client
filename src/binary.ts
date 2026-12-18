@@ -8,7 +8,7 @@ import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
-    super(`Antigravity CLI ("${binary}") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN).`);
+    super(`Antigravity CLI ("${binary}") was not found. Install it, sign in with "agy", and add "agy" to PATH (or set AGY_BIN).`);
     this.name = "AgyNotFoundError";
   }
 }
@@ -79,7 +79,7 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
         : rawOverride;
       return override && isExecutableFile(override, isWin)
         ? { path: override, error: null }
-        : { path: null, error: `AGY_BIN does not point to an executable file: ${override}. Set AGY_BIN to the agy executable path or unset it.` };
+        : { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
     }
 
     let shimPath: string | undefined;
@@ -102,7 +102,7 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
       : [...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []), "/opt/homebrew/bin/agy", "/usr/local/bin/agy", "/usr/bin/agy"];
     const fallback = fallbacks.find((c) => isExecutableFile(c, isWin));
     if (fallback) return { path: fallback, error: null };
-    if (shimPath) return { path: null, error: `Found agy shim at ${shimPath}, but a native agy executable is required. Install the native executable (agy.exe) on PATH or set AGY_BIN to it.` };
+    if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
     return { path: null, error: null };
   } catch (err) {
     return { path: null, error: err instanceof Error ? err.message : String(err) };

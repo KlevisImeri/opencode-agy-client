@@ -120,7 +120,7 @@ const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknow
   quotaIndicator: { sanitize: (v) => (isQuotaIndicator(v) ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
   authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
-  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)."] },
+  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or 0 for Auto."] },
 };
 
 const readSpec = (obj: Record<string, any>, spec: SettingFieldSpec): unknown =>
@@ -366,16 +366,16 @@ export function applyPatchToOverrides(
     if (section === "quotaBridge") {
       const portErr = patchQuotaBridgeSecret(
         next, sectionPatch.port, getExternalEnvQuotaPort?.() !== undefined,
-        ["port_env_locked", `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set in the environment.`],
+        ["port_env_locked", `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set.`],
         (v) => v === null || v === 0, normalizeStoredPort,
-        ["invalid_port", "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)."], "port",
+        ["invalid_port", "Enter a whole number from 1 to 65535, or 0 for Auto."], "port",
       );
       if (portErr) return portErr;
       const tokenErr = patchQuotaBridgeSecret(
         next, sectionPatch.token, Boolean(getExternalEnvQuotaToken()),
-        ["token_env_locked", `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set in the environment.`],
+        ["token_env_locked", `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set.`],
         (v) => v === null || v === "", (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined),
-        ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no surrounding whitespace (or empty to clear).`], "token",
+        ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no spaces at the start or end, or empty to clear.`], "token",
       );
       if (tokenErr) return tokenErr;
     }

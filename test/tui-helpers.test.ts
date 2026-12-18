@@ -456,16 +456,16 @@ describe("structured RPC events and block state helpers", () => {
       mode: "pace",
       expectedPct: 50,
       delta: 40,
-      summary: "steady pace (lasts to reset)",
-      tooltip: "Gemini 5h: 90% left, resets in 2h 30m (steady pace, lasts to reset).",
+      summary: "normal pace (enough until reset)",
+      tooltip: "Gemini 5h: 90% left, resets in 2h 30m (normal pace, enough until reset).",
     });
     const runway = describeQuotaPace(45, entry("Gemini 5h", 45, now + 2.5 * H), now);
     expect(runway.level).toBe("ok");
     expect(runway.mode).toBe("pace");
     expect(runway.expectedPct).toBe(50);
     expect(runway.delta).toBe(-5);
-    expect(runway.summary).toBe("steady pace (~2h 3m left)");
-    expect(runway.tooltip).toBe("Gemini 5h: 45% left, resets in 2h 30m (steady pace, ~2h 3m left).");
+    expect(runway.summary).toBe("normal pace (~2h 3m left)");
+    expect(runway.tooltip).toBe("Gemini 5h: 45% left, resets in 2h 30m (normal pace, ~2h 3m left).");
     const behind = describeQuotaPace(50, entry("Weekly", 50, now + 5 * D), now);
     expect(behind.level).toBe("warn");
     expect(behind.mode).toBe("pace");
@@ -510,20 +510,20 @@ describe("structured RPC events and block state helpers", () => {
     expect(describeQuotaPace(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
       level: "warn",
       mode: "static",
-      summary: "running low",
-      tooltip: "Gemini 2.5 Pro: 25% left (running low).",
+      summary: "low",
+      tooltip: "Gemini 2.5 Pro: 25% left (low).",
     });
     expect(describeQuotaPace(15, entry("Gemini 2.5 Pro", 15), now)).toEqual({
       level: "low",
       mode: "static",
-      summary: "critically low",
-      tooltip: "Gemini 2.5 Pro: 15% left (critically low).",
+      summary: "very low",
+      tooltip: "Gemini 2.5 Pro: 15% left (very low).",
     });
     expect(describeQuotaPace(50, undefined, now)).toEqual({
       level: "ok",
       mode: "static",
-      summary: "healthy",
-      tooltip: "Quota: 50% left (healthy).",
+      summary: "good",
+      tooltip: "Quota: 50% left (good).",
     });
     expect(describeQuotaPace(100, entry("Gemini 2.5 Pro", 100), now)).toEqual({
       level: "ok",
@@ -556,8 +556,8 @@ describe("structured RPC events and block state helpers", () => {
       now,
     );
     expect(message.split("\n")).toEqual([
-      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  steady pace (lasts to reset)",
-      "Claude     ███░░░░░░░   30%  ·  running low",
+      "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  normal pace (enough until reset)",
+      "Claude     ███░░░░░░░   30%  ·  low",
     ]);
     expect(message).not.toContain("\n\n");
     expect(message).not.toContain("Colors shift automatically");
@@ -645,7 +645,7 @@ describe("structured RPC events and block state helpers", () => {
         notice: {
           transition: "unblocked",
           title: "Antigravity resumed",
-          message: "Antigravity quota requests are running again.",
+          message: "Antigravity quota checks are active again.",
         },
       }),
     );
@@ -660,28 +660,28 @@ describe("structured RPC events and block state helpers", () => {
     expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual({
       transition: "blocked",
       title: "Antigravity paused",
-      message: "Antigravity quota is paused for a cooldown.",
+      message: "Antigravity quota is paused during cooldown.",
     });
     expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual({
       transition: "blocked",
       title: "Antigravity paused",
-      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+      message: "Google disabled Antigravity on this account for a Terms of Service violation.",
     });
     expect(formatBlockTransitionNotice(cooldown, cooldown, now)).toBeUndefined();
     expect(formatBlockTransitionNotice(tos, { kind: "cooldown", untilMs: now + 5_000 }, now)).toBeUndefined();
     expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now)).toEqual({
       transition: "unblocked",
       title: "Antigravity resumed",
-      message: "Antigravity quota requests are running again.",
+      message: "Antigravity quota checks are active again.",
     });
     expect(formatBlockTransitionNotice(tos, undefined, now)).toEqual({
       transition: "unblocked",
       title: "Antigravity resumed",
-      message: "Antigravity quota requests are running again.",
+      message: "Antigravity quota checks are active again.",
     });
     // An expired cooldown already counts as unblocked, so clearing it emits nothing.
     expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now + 120_000)).toBeUndefined();
-    expect(SESSION_RESET_TOAST_MESSAGE).toBe("ACP session reset.");
+    expect(SESSION_RESET_TOAST_MESSAGE).toBe("Antigravity session reset.");
   });
 
   test("parseSessionResetEvent normalizes payloads and subscribeAgyRpcEvents routes session_reset", () => {
@@ -921,16 +921,16 @@ describe("plugin update helpers", () => {
 
   test("update message formatters include optional version or path details", () => {
     expect(formatUpdateAvailableMessage("0.7.1")).toBe(
-      "An update is available for opencode-agy-client (current: 0.7.1).",
+      "Update available for Antigravity plugin (current: 0.7.1).",
     );
-    expect(formatUpdateAvailableMessage()).toBe("An update is available for opencode-agy-client.");
-    expect(formatUpToDateMessage("0.7.1")).toBe("opencode-agy-client is up to date (0.7.1).");
-    expect(formatUpToDateMessage()).toBe("opencode-agy-client is up to date.");
+    expect(formatUpdateAvailableMessage()).toBe("Update available for Antigravity plugin.");
+    expect(formatUpToDateMessage("0.7.1")).toBe("Antigravity plugin is up to date (0.7.1).");
+    expect(formatUpToDateMessage()).toBe("Antigravity plugin is up to date.");
     expect(formatLocalInstallMessage("D:\\repo")).toBe(
-      "opencode-agy-client is loaded from a local path (D:\\repo); in-app updates apply only to package installs.",
+      "Antigravity plugin loads from a local folder (D:\\repo). Automatic updates work only for npm installs.",
     );
     expect(formatLocalInstallMessage()).toBe(
-      "opencode-agy-client is loaded from a local path; in-app updates apply only to package installs.",
+      "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.",
     );
   });
 });
@@ -1003,7 +1003,7 @@ describe("shared command descriptors", () => {
       "Antigravity: Show status",
       "Antigravity: Show verbose status",
       "Antigravity: Show quota",
-      "Antigravity: Refresh ACP session",
+      "Antigravity: Refresh session",
       "Antigravity: Check for updates",
       "Antigravity: Toggle automatic update checks",
     ]);
@@ -1071,7 +1071,7 @@ describe("TUI settings helpers", () => {
     expect(formatBooleanLabel(true)).toBe("On");
     expect(formatBooleanLabel(false)).toBe("Off");
     expect(formatAuthMethodLabel("")).toBe("Auto (default)");
-    expect(formatAuthMethodLabel("oauth-personal")).toBe("oauth-personal");
+    expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal)");
   });
 
   test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {
@@ -1103,7 +1103,7 @@ describe("TUI settings helpers", () => {
         eligible: false,
         type: "unknown",
         status: "unknown",
-        detail: "not currently configured (select to remove)",
+        detail: "not in config (select to remove)",
       },
     ]);
 
@@ -1151,11 +1151,11 @@ describe("TUI settings helpers", () => {
     });
     expect(none.canEdit).toBe(true);
     expect(none.canClear).toBe(false);
-    expect(none.valueText).toBe("Auto (per-session)");
+    expect(none.valueText).toBe("Auto (temporary)");
 
     const autoPort = formatQuotaBridgePortStatus({ port: 0, source: "default", readOnly: false });
     expect(autoPort.canEdit).toBe(true);
-    expect(autoPort.valueText).toBe("Auto (OS-assigned)");
+    expect(autoPort.valueText).toBe("Auto");
     expect(autoPort.description).toContain("automatic localhost port");
 
     const storedPort = formatQuotaBridgePortStatus({ port: 47921, source: "storage", readOnly: false });
@@ -1178,13 +1178,13 @@ describe("TUI settings helpers", () => {
     for (const nonDecimalPort of ["0x10", "1e3", "+80"]) {
       expect(validateQuotaBridgePortInput(nonDecimalPort)).toEqual({
         ok: false,
-        message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
+        message: "Enter a whole number from 1 to 65535, or 0 for Auto.",
       });
     }
 
     expect(validateQuotaBridgeTokenInput("short")).toEqual({
       ok: false,
-      message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
+      message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
     });
     const validSecret = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
     expect(validateQuotaBridgeTokenInput(validSecret)).toEqual({
@@ -1193,11 +1193,11 @@ describe("TUI settings helpers", () => {
     });
     expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
       ok: false,
-      message: "Quota Bridge token must not contain leading or trailing whitespace.",
+      message: "Remove spaces at the start or end of the token.",
     });
     expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH))).toEqual({
       ok: false,
-      message: "Quota Bridge token must not contain leading or trailing whitespace.",
+      message: "Remove spaces at the start or end of the token.",
     });
 
     expect(

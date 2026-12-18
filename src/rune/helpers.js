@@ -147,8 +147,8 @@ function formatBlockTransitionNotice(previous, next, nowMs = Date.now()) {
   return blocked ? {
     transition: "blocked",
     title: "Antigravity paused",
-    message: next?.kind === "tos_disabled" ? "Antigravity access is disabled on this account for a Terms of Service violation." : "Antigravity quota is paused for a cooldown."
-  } : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota requests are running again." };
+    message: next?.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Antigravity quota is paused during cooldown."
+  } : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
 }
 function nextBlockAlertState(previous, event, nowMs = Date.now()) {
   const prevBlock = previous?.block, wasBlocked = isBlockActive(prevBlock, nowMs);
@@ -269,8 +269,8 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
                 mode: "pace",
                 expectedPct,
                 delta,
-                summary: `steady pace (~${runwayText} left)`,
-                tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, ~${runwayText} left).`
+                summary: `normal pace (~${runwayText} left)`,
+                tooltip: `${label}: ${pct}% left, resets in ${resetText} (normal pace, ~${runwayText} left).`
               };
             }
           }
@@ -279,8 +279,8 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
             mode: "pace",
             expectedPct,
             delta,
-            summary: "steady pace (lasts to reset)",
-            tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, lasts to reset).`
+            summary: "normal pace (enough until reset)",
+            tooltip: `${label}: ${pct}% left, resets in ${resetText} (normal pace, enough until reset).`
           };
         }
         const paceTag = level === "low" ? "very fast pace" : "fast pace";
@@ -314,7 +314,7 @@ function describeQuotaPace(pct, entry, nowMs = Date.now()) {
   if (pct <= 0) {
     return { level, mode: "static", summary: "empty", tooltip: `${label}: 0% left.` };
   }
-  const tag = level === "low" ? "critically low" : level === "warn" ? "running low" : "healthy";
+  const tag = level === "low" ? "very low" : level === "warn" ? "low" : "good";
   return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (${tag}).` };
 }
 function quotaLevel(pct, entry, nowMs = Date.now()) {
@@ -383,7 +383,7 @@ function formatQuotaDialogMessage(entries, fallbackText, nowMs = Date.now()) {
 var truncateAlert = (line) => line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
 function formatSidebarAlert(rawAlert, block, nowMs = Date.now()) {
   if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Antigravity access is disabled on this account for a Terms of Service violation.");
+    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Google disabled Antigravity on this account for a Terms of Service violation.");
     return line ? { level: "low", text: truncateAlert(line) } : undefined;
   }
   if (block?.kind === "cooldown") {
@@ -478,16 +478,16 @@ function shouldRunAutoUpdateCheck(prefs, nowMs = Date.now(), intervalMs = UPDATE
   const t = prefs?.lastCheckedAt;
   return !(typeof t === "number" && Number.isFinite(t) && t > 0 && nowMs - t < intervalMs);
 }
-var formatUpdateAvailableMessage = (v) => v ? `An update is available for ${AGY_PLUGIN_ID} (current: ${v}).` : `An update is available for ${AGY_PLUGIN_ID}.`;
-var formatUpToDateMessage = (v) => v ? `${AGY_PLUGIN_ID} is up to date (${v}).` : `${AGY_PLUGIN_ID} is up to date.`;
-var formatLocalInstallMessage = (p) => p ? `${AGY_PLUGIN_ID} is loaded from a local path (${p}); in-app updates apply only to package installs.` : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+var formatUpdateAvailableMessage = (v) => v ? `Update available for Antigravity plugin (current: ${v}).` : "Update available for Antigravity plugin.";
+var formatUpToDateMessage = (v) => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
+var formatLocalInstallMessage = (p) => p ? `Antigravity plugin loads from a local folder (${p}). Automatic updates work only for npm installs.` : "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.";
 async function runAgyUpdateFlow(adapter, options) {
   if (adapter.isAborted())
     return;
   const st = adapter.getStatus();
   if (st !== "idle") {
     if (options.manual)
-      adapter.showInfo(st === "updating" ? "An opencode-agy-client update is already installing." : "An update check is already in progress.");
+      adapter.showInfo(st === "updating" ? "An Antigravity plugin update is already installing." : "An update check is already running.");
     return;
   }
   adapter.setStatus("checking");
@@ -498,7 +498,7 @@ async function runAgyUpdateFlow(adapter, options) {
     if (install.kind !== "package") {
       adapter.setUpdateAvailable?.(false);
       if (options.manual)
-        adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "opencode-agy-client is not loaded as an npm package."));
+        adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "Antigravity plugin is not installed from npm."));
       return;
     }
     const checked = findAgyPluginInstall(await adapter.checkPlugin(install.target));
@@ -645,7 +645,7 @@ function parseSettingsChangedEvent(raw) {
   return payload && snapshot ? { ...snapshot, requiresRefresh: payload.requiresRefresh === true, changedKeys: Array.isArray(payload.changedKeys) ? payload.changedKeys : [] } : undefined;
 }
 var formatQuotaIndicatorLabel = (v) => v === "auto" ? "Auto" : v ? "On" : "Off";
-var formatAuthMethodLabel = (v) => v === "" ? "Auto (default)" : v;
+var formatAuthMethodLabel = (v) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
 function buildMcpServerRowEntries(availableServers, allow, deny, scope) {
   const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set;
   const entries = [];
@@ -674,14 +674,14 @@ function validateQuotaBridgePortInput(raw) {
   if (trimmed === "" || trimmed === "0")
     return { ok: true, port: null };
   if (!/^\d+$/.test(trimmed))
-    return { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
+    return { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
 }
 function validateQuotaBridgeTokenInput(raw) {
   if (raw !== raw.trim())
-    return { ok: false, message: "Quota Bridge token must not contain leading or trailing whitespace." };
-  return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
+    return { ok: false, message: "Remove spaces at the start or end of the token." };
+  return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 }
 function extractSettingsErrorCode(err) {
   if (!isRecord(err))
@@ -690,11 +690,11 @@ function extractSettingsErrorCode(err) {
   return typeof code === "string" && SETTINGS_ERROR_CODES.has(code) ? code : undefined;
 }
 var SETTINGS_ERROR_FALLBACKS = {
-  token_env_locked: "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
+  token_env_locked: "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-  port_env_locked: "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
-  invalid_port: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
-  invalid_auth_method: "Invalid authentication method.",
+  port_env_locked: "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
+  invalid_port: "Enter a whole number from 1 to 65535, or 0 for Auto.",
+  invalid_auth_method: "Invalid sign-in method.",
   invalid_input: "Invalid setting value.",
   storage_failed: "Failed to save Antigravity settings."
 };
@@ -735,11 +735,11 @@ var TUI_QUOTA_INDICATOR_SELECT_OPTIONS = [
   { value: "false", label: "Hidden" }
 ];
 var AUTH_METHOD_SELECT_OPTIONS = [
-  { value: "", label: "Default (auto)" },
-  { value: "oauth-personal", label: "OAuth Personal (oauth-personal)" },
-  { value: "oauth-business", label: "OAuth Business (oauth-business)" },
-  { value: "gemini-api-key", label: "Gemini API Key (gemini-api-key)" },
-  { value: "agent-platform", label: "Agent Platform (agent-platform)" }
+  { value: "", label: "Auto (default)" },
+  { value: "oauth-personal", label: "Google login (personal)" },
+  { value: "oauth-business", label: "Google login (Work or Enterprise)" },
+  { value: "gemini-api-key", label: "Gemini API key" },
+  { value: "agent-platform", label: "Vertex AI / Agent Platform" }
 ];
 var getRowValue = (obj, rowId) => {
   const [sec, key] = rowId.split(".");
@@ -764,17 +764,16 @@ var sw = (section, rowId, id, title, tuiLabel, description, keywords, extra) => 
   patch: (next) => patchRowValue(rowId, next)
 });
 var AGY_SETTINGS_CONTROL_ROWS = [
-  sw("desktop-tui", "gui.quotaPill", "agy-gui-quota-pill", "Desktop quota pill", "Composer quota pill", "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.", "antigravity agy gui desktop quota pill composer badge", { tuiDesc: "Show the Antigravity quota pill in the OpenCode Desktop composer." }),
-  sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette actions", "Desktop palette actions", "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.", "antigravity agy gui desktop commands palette", { tuiDesc: "Register Antigravity actions in the OpenCode Desktop command palette." }),
+  sw("desktop-tui", "gui.quotaPill", "agy-gui-quota-pill", "Desktop quota pill", "Desktop quota pill", "Show the Antigravity quota pill above the input box in OpenCode Desktop.", "antigravity agy gui desktop quota pill composer badge"),
+  sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette.", "antigravity agy gui desktop commands palette"),
   {
     section: "desktop-tui",
     rowId: "tui.quotaIndicator",
     id: "agy-tui-quota-indicator",
     title: "TUI quota badge",
-    tuiLabel: "Quota indicator",
-    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-    tuiDesc: "Prompt footer quota badge: Auto hides when opencode-quota is active, On always shows, Off hides.",
-    searchDesc: "Control the Antigravity quota badge in the TUI prompt footer",
+    tuiLabel: "TUI quota badge",
+    description: "Show the Antigravity quota badge in the TUI footer. Auto hides it when opencode-quota is active.",
+    searchDesc: "Show or hide the Antigravity quota badge in the TUI footer",
     keywords: "antigravity agy tui quota indicator footer badge auto",
     kind: "select",
     options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS,
@@ -785,20 +784,19 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
     formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator)
   },
-  sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
-  sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette actions", "Command palette actions", "Register Antigravity commands in the TUI command palette.", "antigravity agy tui commands palette", { tuiDesc: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable." }),
-  sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check for opencode-agy-client npm package updates every 24 hours.", "antigravity agy updates auto check 24h npm", { tuiDesc: "Check for new npm versions of opencode-agy-client every 24 hours." }),
-  sw("bridges", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode bridge", "Read-only Code Mode", "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.", "antigravity agy bridge codemode code mode mcp", { tuiDesc: "Expose the isolated read-only Code Mode MCP server to Antigravity sessions.", searchDesc: "Expose the read-only Code Mode MCP server to Antigravity sessions" }),
-  sw("bridges", "skills", "agy-bridge-skills", "Skills bridge", "OpenCode skills bridge", "Expose the read-only opencode-skill MCP server for OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp", { tuiDesc: "Expose read-only opencode-skill tools so Antigravity can load OpenCode skills." }),
-  sw("bridges", "worktrees", "agy-bridge-worktrees", "Worktrees bridge", "OpenCode worktrees bridge", "Expose the opencode-worktree MCP server for git worktree management.", "antigravity agy bridge worktrees git opencode-worktree mcp", { tuiDesc: "Expose opencode-worktree tools for listing, creating, and moving session worktrees." }),
+  sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
+  sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available.", "antigravity agy tui commands palette"),
+  sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check npm for Antigravity plugin updates every 24 hours.", "antigravity agy updates auto check 24h npm"),
+  sw("bridges", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run read-only workspace and web scripts with Code Mode.", "antigravity agy bridge codemode code mode mcp", { searchDesc: "Allow Antigravity to run read-only Code Mode scripts" }),
+  sw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp"),
+  sw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees.", "antigravity agy bridge worktrees git opencode-worktree mcp"),
   {
     section: "bridges",
     rowId: "authMethod",
     id: "agy-bridge-auth-method",
-    title: "Fallback authentication method",
-    tuiLabel: "Fallback auth method",
-    description: "Authentication method passed to agy acp when no explicit account login is configured.",
-    tuiDesc: "Fallback ACP auth method when no explicit provider credential is set.",
+    title: "Fallback sign-in method",
+    tuiLabel: "Fallback sign-in method",
+    description: "Sign-in method to use when no account is connected in OpenCode.",
     keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
     kind: "select",
     options: AUTH_METHOD_SELECT_OPTIONS,
@@ -809,17 +807,17 @@ var AGY_SETTINGS_CONTROL_ROWS = [
     patchSelect: (v) => ({ authMethod: v }),
     formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod)
   },
-  sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "Enable MCP forwarding", "MCP forwarding to ACP", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp", { tuiDesc: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions." }),
-  sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Enable local quota bridge", "Quota HTTP bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { tuiDesc: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).", toastMessage: (next) => next ? "Local quota bridge enabled." : "Local quota bridge disabled." })
+  sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp"),
+  sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { toastMessage: (next) => next ? "Quota bridge is on." : "Quota bridge is off." })
 ];
 var AGY_CONTROL_BY_ROW_ID = /* @__PURE__ */ new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
 var AGY_COMMAND_DESCRIPTORS = [
-  { id: "status", title: "Antigravity: Show status", description: "Show Antigravity ACP bridge and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
-  { id: "status.verbose", title: "Antigravity: Show verbose status", description: "Show detailed Antigravity ACP diagnostics and session state", keywords: "antigravity agy acp status verbose diagnostics", group: "Antigravity", section: "session" },
-  { id: "quota", title: "Antigravity: Show quota", description: "Fetch and display remaining Antigravity model quota", keywords: "antigravity agy quota usage limits", group: "Antigravity", section: "model" },
-  { id: "refresh", title: "Antigravity: Refresh ACP session", description: "Drop the active Antigravity ACP process while preserving OpenCode chat history", keywords: "antigravity agy acp refresh reset restart", group: "Antigravity", section: "session" },
-  { id: "update.check", title: "Antigravity: Check for updates", description: "Check for opencode-agy-client updates and install if available", keywords: "antigravity agy update upgrade version check", group: "Antigravity", section: "general" },
-  { id: "update.auto", title: "Antigravity: Toggle automatic update checks", description: "Toggle automatic 24-hour update checks for opencode-agy-client", keywords: "antigravity agy update auto check toggle", group: "Antigravity", section: "general" }
+  { id: "status", title: "Antigravity: Show status", description: "Show Antigravity connection and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
+  { id: "status.verbose", title: "Antigravity: Show verbose status", description: "Show detailed Antigravity diagnostics and session state", keywords: "antigravity agy acp status verbose diagnostics", group: "Antigravity", section: "session" },
+  { id: "quota", title: "Antigravity: Show quota", description: "Show remaining Antigravity model quota", keywords: "antigravity agy quota usage limits", group: "Antigravity", section: "model" },
+  { id: "refresh", title: "Antigravity: Refresh session", description: "Restart the Antigravity session and keep your chat history", keywords: "antigravity agy acp refresh reset restart", group: "Antigravity", section: "session" },
+  { id: "update.check", title: "Antigravity: Check for updates", description: "Check for Antigravity plugin updates on npm", keywords: "antigravity agy update upgrade version check", group: "Antigravity", section: "general" },
+  { id: "update.auto", title: "Antigravity: Toggle automatic update checks", description: "Turn daily Antigravity plugin update checks on or off", keywords: "antigravity agy update auto check toggle", group: "Antigravity", section: "general" }
 ];
 // src/gui-helpers.ts
 var GUI_PROVIDER_ID = "agy-client";
@@ -847,7 +845,7 @@ function buildComposerPillView(input) {
     { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
     { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
     { id: "quota", label: "Show quota", icon: "speed-test", ...capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}, ...capsule.tone ? { tone: capsule.tone } : {}, run: input.actions.showQuota },
-    { id: "refresh", label: "Refresh ACP session", icon: "refresh", run: input.actions.refreshSession },
+    { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession },
     ...input.actions.checkForUpdates ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download", tone: "success", run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates }] : []
   ];
   return { label: capsule.label, icon: capsule.icon, ...capsule.tone ? { tone: capsule.tone } : {}, title: "Antigravity", rows };
@@ -902,7 +900,7 @@ function describeAvailableMcpServer(server, scope) {
     if (server.codemode === false)
       parts.push("disabled by codemode: false");
     else if (!server.codeModeEligible)
-      parts.push("not eligible for Code Mode");
+      parts.push("not available in Code Mode");
   } else if (!server.forwardEligible) {
     parts.push("not available for forwarding");
   }
@@ -916,7 +914,7 @@ function buildMcpServerRows(availableServers, allow, deny, scope) {
       mode,
       available: entry.available,
       eligible: entry.eligible,
-      description: entry.server ? describeAvailableMcpServer(entry.server, scope) : `Configured in ${mode} list (not currently in OpenCode MCP config)`
+      description: entry.server ? describeAvailableMcpServer(entry.server, scope) : `In ${mode} list (not in OpenCode MCP config)`
     };
   });
 }
@@ -936,20 +934,20 @@ function formatQuotaBridgeTokenDescription(tokenInfo) {
   const state = resolveQuotaBridgeTokenState(tokenInfo);
   const masked = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
   if (state.kind === "env")
-    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Read-only; unset the environment variable to manage the token here.`;
+    return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit the token here.`;
   if (state.kind === "stored" && tokenInfo.configured)
-    return `Saved token${masked}. Enter a new token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) to replace it, or clear it below.`;
-  return `No fixed token set (using a temporary per-session token). Enter at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters to set one.`;
+    return `Saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`;
+  return `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`;
 }
 function formatQuotaBridgePortDescription(portInfo) {
-  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto (OS-assigned)";
+  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto";
   const st = resolveQuotaBridgePortState(portInfo);
   if (st === "env")
-    return `Set by environment variable OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Read-only; unset the environment variable to manage the port here.`;
-  return st === "stored" ? `Fixed localhost port ${shownPort}. Enter a new port from 1 to 65535, or 0 to use Auto.` : "Automatic localhost port. Enter a number from 1 to 65535 to set a fixed port, or 0 for Auto.";
+    return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit the port here.`;
+  return st === "stored" ? `Fixed localhost port ${shownPort}. Enter 1 to 65535, or 0 for Auto.` : "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.";
 }
 // src/rune-helpers-entry.ts
-var validateQuotaBridgeToken = (raw) => typeof raw === "string" ? validateQuotaBridgeTokenInput(raw) : { ok: false, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
+var validateQuotaBridgeToken = (raw) => typeof raw === "string" ? validateQuotaBridgeTokenInput(raw) : { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 function unwrapRpcPayload(method, response) {
   const fallbackType = `rpc.${method}`;
   if (!isRecord(response))
@@ -974,10 +972,10 @@ var quotaLevelToRuneColor = (level) => level === "low" ? "markdown-heading" : le
 function formatPillPaceText(summary) {
   if (!summary)
     return;
-  if (summary === "steady pace (lasts to reset)")
-    return "lasts to reset";
-  if (summary.startsWith("steady pace (") && summary.endsWith(")"))
-    return summary.slice("steady pace (".length, -1);
+  if (summary === "normal pace (enough until reset)")
+    return "enough until reset";
+  if (summary.startsWith("normal pace (") && summary.endsWith(")"))
+    return summary.slice("normal pace (".length, -1);
   return summary;
 }
 var SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

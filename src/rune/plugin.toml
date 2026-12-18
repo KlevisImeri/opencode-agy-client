@@ -3,7 +3,7 @@ id = "opencode-agy-client"
 name = "Antigravity"
 version = "0.8.0"
 contract = "1.20"
-description = "Antigravity provider settings, quota pill, and commands for OpenCode Rune"
+description = "Antigravity settings, quota pill, and commands for OpenCode Rune"
 entry = "init.js"
 capabilities = ["server-write"]
 license = "MIT"
@@ -17,124 +17,124 @@ scope = "global"
 id = "antigravity"
 page = "antigravity"
 title = "Antigravity"
-description = "Configure Antigravity UI, integrations, MCP server access, and local quota bridge settings"
+description = "Configure Antigravity display, integrations, MCP access, and quota bridge settings"
 keywords = "antigravity agy acp plugin settings"
 
 [[settings_search]]
 id = "agy-gui-quota-pill"
 page = "antigravity"
 title = "Desktop quota pill"
-description = "Show the Antigravity quota and status pill above the composer in OpenCode Desktop"
+description = "Show the Antigravity quota pill above the input box in OpenCode Desktop"
 keywords = "antigravity agy gui desktop quota pill composer badge"
 
 [[settings_search]]
 id = "agy-gui-commands"
 page = "antigravity"
-title = "Desktop command palette actions"
-description = "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette"
+title = "Desktop command palette"
+description = "Show Antigravity commands in the OpenCode Desktop command palette"
 keywords = "antigravity agy gui desktop commands palette"
 
 [[settings_search]]
 id = "agy-tui-quota-indicator"
 page = "antigravity"
 title = "TUI quota badge"
-description = "Control the Antigravity quota badge in the TUI prompt footer"
+description = "Show or hide the Antigravity quota badge in the TUI footer"
 keywords = "antigravity agy tui quota indicator footer badge auto"
 
 [[settings_search]]
 id = "agy-tui-sidebar"
 page = "antigravity"
 title = "TUI sidebar quota panel"
-description = "Show Antigravity quota groups and alerts in the TUI sidebar"
+description = "Show Antigravity quota and alerts in the TUI sidebar"
 keywords = "antigravity agy tui sidebar quota panel"
 
 [[settings_search]]
 id = "agy-tui-commands"
 page = "antigravity"
-title = "TUI command palette actions"
-description = "Register Antigravity commands in the TUI command palette"
+title = "TUI command palette"
+description = "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available"
 keywords = "antigravity agy tui commands palette"
 
 [[settings_search]]
 id = "agy-updates-auto-check"
 page = "antigravity"
 title = "Automatic update checks"
-description = "Check for opencode-agy-client npm package updates every 24 hours"
+description = "Check npm for Antigravity plugin updates every 24 hours"
 keywords = "antigravity agy updates auto check 24h npm"
 
 [[settings_search]]
 id = "agy-updates-check-now"
 page = "antigravity"
 title = "Check for updates"
-description = "Check npm for a newer opencode-agy-client release and install if available"
+description = "Check npm for a newer Antigravity plugin version"
 keywords = "antigravity agy update upgrade version check now"
 
 [[settings_search]]
 id = "agy-bridge-code-mode"
 page = "antigravity"
-title = "Code Mode bridge"
-description = "Expose the read-only Code Mode MCP server to Antigravity sessions"
+title = "Code Mode"
+description = "Allow Antigravity to run read-only Code Mode scripts"
 keywords = "antigravity agy bridge codemode code mode mcp"
 
 [[settings_search]]
 id = "agy-bridge-skills"
 page = "antigravity"
-title = "Skills bridge"
-description = "Expose the read-only opencode-skill MCP server for OpenCode skills"
+title = "OpenCode skills"
+description = "Allow Antigravity to list and load your OpenCode skills"
 keywords = "antigravity agy bridge skills opencode-skill mcp"
 
 [[settings_search]]
 id = "agy-bridge-worktrees"
 page = "antigravity"
-title = "Worktrees bridge"
-description = "Expose the opencode-worktree MCP server for git worktree management"
+title = "Git worktrees"
+description = "Allow Antigravity to list, create, remove, and switch Git worktrees"
 keywords = "antigravity agy bridge worktrees git opencode-worktree mcp"
 
 [[settings_search]]
 id = "agy-bridge-auth-method"
 page = "antigravity"
-title = "Fallback authentication method"
-description = "Authentication method passed to agy acp when no explicit account login is configured"
+title = "Fallback sign-in method"
+description = "Sign-in method to use when no account is connected in OpenCode"
 keywords = "antigravity agy auth authentication oauth gemini-api-key agent-platform"
 
 [[settings_search]]
 id = "agy-codemode-mcp"
 page = "antigravity"
-title = "Code Mode MCP access"
-description = "Choose which read-only OpenCode MCP servers are allowed or denied in Code Mode"
+title = "Code Mode MCP servers"
+description = "Choose which OpenCode MCP servers are allowed or denied in Code Mode"
 keywords = "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"
 
 [[settings_search]]
 id = "agy-mcp-forward-enabled"
 page = "antigravity"
-title = "Enable MCP forwarding"
-description = "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions"
+title = "MCP forwarding"
+description = "Connect allowed OpenCode MCP servers directly to Antigravity sessions"
 keywords = "antigravity agy mcpForward mcp forwarding allow deny acp"
 
 [[settings_search]]
 id = "agy-quota-bridge-enabled"
 page = "antigravity"
-title = "Enable local quota bridge"
-description = "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota"
+title = "Quota bridge"
+description = "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota"
 keywords = "antigravity agy quotaBridge quota bridge http opencode-quota"
 
 [[settings_search]]
 id = "agy-quota-bridge-token"
 page = "antigravity"
-title = "Quota bridge access token"
-description = "Manage the optional fixed access token for the local quota bridge"
+title = "Quota bridge token"
+description = "Manage an optional fixed access token for the local quota bridge"
 keywords = "antigravity agy quotaBridge token secret bearer auth"
 
 [[settings_search]]
 id = "agy-quota-bridge-port"
 page = "antigravity"
 title = "Quota bridge port"
-description = "Use a fixed localhost port (1 to 65535) for the local quota bridge, or an automatic localhost port"
+description = "Use a fixed localhost port (1 to 65535) for the quota bridge, or Auto"
 keywords = "antigravity agy quotaBridge port localhost http fixed auto"
 
 [[settings_search]]
 id = "agy-settings-reset"
 page = "antigravity"
 title = "Reset Antigravity settings"
-description = "Clear saved settings and revert to defaults"
+description = "Clear saved settings and restore defaults"
 keywords = "antigravity agy reset defaults saved clear"

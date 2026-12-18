@@ -45,7 +45,7 @@ import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatQuotaBadge, isR
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
     ? validateQuotaBridgeTokenInput(raw)
-    : { ok: false as const, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
+    : { ok: false as const, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
@@ -72,8 +72,8 @@ const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "mark
 
 function formatPillPaceText(summary: string): string | undefined {
   if (!summary) return undefined;
-  if (summary === "steady pace (lasts to reset)") return "lasts to reset";
-  if (summary.startsWith("steady pace (") && summary.endsWith(")")) return summary.slice("steady pace (".length, -1);
+  if (summary === "normal pace (enough until reset)") return "enough until reset";
+  if (summary.startsWith("normal pace (") && summary.endsWith(")")) return summary.slice("normal pace (".length, -1);
   return summary;
 }
 

@@ -87,10 +87,10 @@ export function formatBlockTransitionNotice(previous: AgyBlockState | undefined,
     ? {
         transition: "blocked", title: "Antigravity paused",
         message: next?.kind === "tos_disabled"
-          ? "Antigravity access is disabled on this account for a Terms of Service violation."
-          : "Antigravity quota is paused for a cooldown.",
+          ? "Google disabled Antigravity on this account for a Terms of Service violation."
+          : "Antigravity quota is paused during cooldown.",
       }
-    : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota requests are running again." };
+    : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
 }
 
 export interface BlockAlertTransition {
@@ -117,7 +117,7 @@ export function nextBlockAlertState(
   return { block, alert, wasBlocked, isBlocked, resumed: wasBlocked && !isBlocked, ...(notice ? { notice } : {}) };
 }
 
-export const SESSION_RESET_TOAST_MESSAGE = "ACP session reset.";
+export const SESSION_RESET_TOAST_MESSAGE = "Antigravity session reset.";
 
 export function parseSessionResetEvent(raw: unknown): { readonly sessionID?: string; readonly directory?: string } | undefined {
   if (!isRecord(raw)) return undefined;
@@ -253,8 +253,8 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
                 mode: "pace",
                 expectedPct,
                 delta,
-                summary: `steady pace (~${runwayText} left)`,
-                tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, ~${runwayText} left).`,
+                summary: `normal pace (~${runwayText} left)`,
+                tooltip: `${label}: ${pct}% left, resets in ${resetText} (normal pace, ~${runwayText} left).`,
               };
             }
           }
@@ -263,8 +263,8 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
             mode: "pace",
             expectedPct,
             delta,
-            summary: "steady pace (lasts to reset)",
-            tooltip: `${label}: ${pct}% left, resets in ${resetText} (steady pace, lasts to reset).`,
+            summary: "normal pace (enough until reset)",
+            tooltip: `${label}: ${pct}% left, resets in ${resetText} (normal pace, enough until reset).`,
           };
         }
         const paceTag = level === "low" ? "very fast pace" : "fast pace";
@@ -298,7 +298,7 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
   if (pct <= 0) {
     return { level, mode: "static", summary: "empty", tooltip: `${label}: 0% left.` };
   }
-  const tag = level === "low" ? "critically low" : level === "warn" ? "running low" : "healthy";
+  const tag = level === "low" ? "very low" : level === "warn" ? "low" : "good";
   return { level, mode: "static", summary: tag, tooltip: `${label}: ${pct}% left (${tag}).` };
 }
 
@@ -375,7 +375,7 @@ const truncateAlert = (line: string): string => (line.length > 160 ? `${line.sli
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
   if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Antigravity access is disabled on this account for a Terms of Service violation.");
+    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Google disabled Antigravity on this account for a Terms of Service violation.");
     return line ? { level: "low", text: truncateAlert(line) } : undefined;
   }
   if (block?.kind === "cooldown") {
@@ -486,10 +486,9 @@ export function shouldRunAutoUpdateCheck(prefs: { readonly autoCheck?: boolean; 
   return !(typeof t === "number" && Number.isFinite(t) && t > 0 && nowMs - t < intervalMs);
 }
 
-export const formatUpdateAvailableMessage = (v?: string): string => v ? `An update is available for ${AGY_PLUGIN_ID} (current: ${v}).` : `An update is available for ${AGY_PLUGIN_ID}.`;
-export const formatUpToDateMessage = (v?: string): string => v ? `${AGY_PLUGIN_ID} is up to date (${v}).` : `${AGY_PLUGIN_ID} is up to date.`;
-export const formatLocalInstallMessage = (p?: string): string =>
-  p ? `${AGY_PLUGIN_ID} is loaded from a local path (${p}); in-app updates apply only to package installs.` : `${AGY_PLUGIN_ID} is loaded from a local path; in-app updates apply only to package installs.`;
+export const formatUpdateAvailableMessage = (v?: string): string => v ? `Update available for Antigravity plugin (current: ${v}).` : "Update available for Antigravity plugin.";
+export const formatUpToDateMessage = (v?: string): string => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
+export const formatLocalInstallMessage = (p?: string): string => p ? `Antigravity plugin loads from a local folder (${p}). Automatic updates work only for npm installs.` : "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.";
 
 interface AgyUpdateFlowAdapter {
   isAborted(): boolean; getStatus(): PluginUpdateStatus; setStatus(status: PluginUpdateStatus): void; setUpdateAvailable?(available: boolean): void;
@@ -504,7 +503,7 @@ export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: {
   if (adapter.isAborted()) return;
   const st = adapter.getStatus();
   if (st !== "idle") {
-    if (options.manual) adapter.showInfo(st === "updating" ? "An opencode-agy-client update is already installing." : "An update check is already in progress.");
+    if (options.manual) adapter.showInfo(st === "updating" ? "An Antigravity plugin update is already installing." : "An update check is already running.");
     return;
   }
   adapter.setStatus("checking");
@@ -513,7 +512,7 @@ export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: {
     if (adapter.isAborted()) return;
     if (install.kind !== "package") {
       adapter.setUpdateAvailable?.(false);
-      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "opencode-agy-client is not loaded as an npm package."));
+      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "Antigravity plugin is not installed from npm."));
       return;
     }
     const checked = findAgyPluginInstall(await adapter.checkPlugin(install.target));
@@ -648,7 +647,7 @@ export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSetting
   cur.enabled ? { enabled: true, commands: tui.commands, quotaIndicator: tui.quotaIndicator, sidebar: tui.sidebar } : { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
 
 export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
-export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => (v === "" ? "Auto (default)" : v);
+export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
 export const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[]): string =>
   names.length === 0 ? "None" : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
@@ -673,7 +672,7 @@ export function buildMcpServerRowEntries(availableServers: readonly AgyAvailable
 export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], configuredNames: readonly string[], mode: "codeMode" | "mcpForward") {
   return buildMcpServerRowEntries(availableServers, configuredNames, [], mode).map((e) =>
     !e.available || !e.server
-      ? { name: e.name, selected: true, stale: true, eligible: false, type: "unknown", status: "unknown", detail: "not currently configured (select to remove)" }
+      ? { name: e.name, selected: true, stale: true, eligible: false, type: "unknown", status: "unknown", detail: "not in config (select to remove)" }
       : { name: e.name, selected: e.allow, stale: false, eligible: e.eligible, type: e.server.type, status: e.server.status, detail: [e.server.type, e.server.status, ...(e.eligible ? [] : [mode === "codeMode" ? "not available in Code Mode" : "not available for forwarding"])].join(" · ") },
   );
 }
@@ -692,31 +691,31 @@ export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
 
 export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo) {
   const st = resolveQuotaBridgeTokenState(info);
-  if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN). Unset the environment variable to manage the token here.", canEdit: false, canClear: false };
+  if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description: "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit the token here.", canEdit: false, canClear: false };
   return st.kind === "stored"
-    ? { valueText: `${st.masked} (saved)`, description: `Saved token. Press Enter to replace it (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters) or clear it below.`, canEdit: true, canClear: true }
-    : { valueText: "Auto (per-session)", description: `Using a temporary per-session token. Press Enter to set a fixed token (at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters).`, canEdit: true, canClear: false };
+    ? { valueText: `${st.masked} (saved)`, description: `Saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`, canEdit: true, canClear: true }
+    : { valueText: "Auto (temporary)", description: `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`, canEdit: true, canClear: false };
 }
 
 export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo) {
   const st = resolveQuotaBridgePortState(info);
-  if (st === "env") return { valueText: `${info.port} (read-only)`, description: "Read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT). Unset the environment variable to manage the port here.", canEdit: false };
+  if (st === "env") return { valueText: `${info.port} (read-only)`, description: "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit the port here.", canEdit: false };
   return st === "stored"
-    ? { valueText: `${info.port} (saved)`, description: "Saved port. Press Enter to change it (1 to 65535) or clear it to Auto.", canEdit: true }
-    : { valueText: "Auto (OS-assigned)", description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).", canEdit: true };
+    ? { valueText: `${info.port} (saved)`, description: "Saved port. Press Enter to change it (1 to 65535) or enter 0 for Auto.", canEdit: true }
+    : { valueText: "Auto", description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).", canEdit: true };
 }
 
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
-  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto)." };
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
 }
 
 export function validateQuotaBridgeTokenInput(raw: string): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
-  if (raw !== raw.trim()) return { ok: false, message: "Quota Bridge token must not contain leading or trailing whitespace." };
-  return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota Bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
+  if (raw !== raw.trim()) return { ok: false, message: "Remove spaces at the start or end of the token." };
+  return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 }
 
 export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | undefined {
@@ -726,11 +725,11 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
 }
 
 const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
-  token_env_locked: "Quota bridge token is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
+  token_env_locked: "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-  port_env_locked: "Quota bridge port is read-only (set via OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
-  invalid_port: "Quota bridge port must be an integer from 1 to 65535 (or 0/empty for Auto).",
-  invalid_auth_method: "Invalid authentication method.",
+  port_env_locked: "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
+  invalid_port: "Enter a whole number from 1 to 65535, or 0 for Auto.",
+  invalid_auth_method: "Invalid sign-in method.",
   invalid_input: "Invalid setting value.",
   storage_failed: "Failed to save Antigravity settings.",
 };
@@ -772,9 +771,9 @@ export const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value:
   { value: "false", label: "Hidden" },
 ];
 export const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string }> = [
-  { value: "", label: "Default (auto)" }, { value: "oauth-personal", label: "OAuth Personal (oauth-personal)" },
-  { value: "oauth-business", label: "OAuth Business (oauth-business)" }, { value: "gemini-api-key", label: "Gemini API Key (gemini-api-key)" },
-  { value: "agent-platform", label: "Agent Platform (agent-platform)" },
+  { value: "", label: "Auto (default)" }, { value: "oauth-personal", label: "Google login (personal)" },
+  { value: "oauth-business", label: "Google login (Work or Enterprise)" }, { value: "gemini-api-key", label: "Gemini API key" },
+  { value: "agent-platform", label: "Vertex AI / Agent Platform" },
 ];
 
 export interface AgySettingsControlSpec {
@@ -803,43 +802,42 @@ const sw = (
 });
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
-  sw("desktop-tui", "gui.quotaPill", "agy-gui-quota-pill", "Desktop quota pill", "Composer quota pill", "Show the Antigravity quota and status pill above the composer in OpenCode Desktop.", "antigravity agy gui desktop quota pill composer badge", { tuiDesc: "Show the Antigravity quota pill in the OpenCode Desktop composer." }),
-  sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette actions", "Desktop palette actions", "Register Antigravity status, quota, refresh, and update actions in the Desktop command palette.", "antigravity agy gui desktop commands palette", { tuiDesc: "Register Antigravity actions in the OpenCode Desktop command palette." }),
+  sw("desktop-tui", "gui.quotaPill", "agy-gui-quota-pill", "Desktop quota pill", "Desktop quota pill", "Show the Antigravity quota pill above the input box in OpenCode Desktop.", "antigravity agy gui desktop quota pill composer badge"),
+  sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette.", "antigravity agy gui desktop commands palette"),
   {
-    section: "desktop-tui", rowId: "tui.quotaIndicator", id: "agy-tui-quota-indicator", title: "TUI quota badge", tuiLabel: "Quota indicator",
-    description: "Show the Antigravity quota badge in the TUI prompt footer (Auto hides when opencode-quota is active).",
-    tuiDesc: "Prompt footer quota badge: Auto hides when opencode-quota is active, On always shows, Off hides.",
-    searchDesc: "Control the Antigravity quota badge in the TUI prompt footer", keywords: "antigravity agy tui quota indicator footer badge auto",
+    section: "desktop-tui", rowId: "tui.quotaIndicator", id: "agy-tui-quota-indicator", title: "TUI quota badge", tuiLabel: "TUI quota badge",
+    description: "Show the Antigravity quota badge in the TUI footer. Auto hides it when opencode-quota is active.",
+    searchDesc: "Show or hide the Antigravity quota badge in the TUI footer", keywords: "antigravity agy tui quota indicator footer badge auto",
     kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator,
     readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator), overridden: (o) => o.tui?.quotaIndicator !== undefined,
     patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
     formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator),
   },
-  sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Sidebar quota panel", "Show Antigravity quota groups and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
-  sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette actions", "Command palette actions", "Register Antigravity commands in the TUI command palette.", "antigravity agy tui commands palette", { tuiDesc: "Show status, quota, refresh, and update commands in the palette. Settings stays reachable." }),
-  sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check for opencode-agy-client npm package updates every 24 hours.", "antigravity agy updates auto check 24h npm", { tuiDesc: "Check for new npm versions of opencode-agy-client every 24 hours." }),
-  sw("bridges", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode bridge", "Read-only Code Mode", "Expose the read-only Code Mode MCP server (code) to Antigravity sessions.", "antigravity agy bridge codemode code mode mcp", { tuiDesc: "Expose the isolated read-only Code Mode MCP server to Antigravity sessions.", searchDesc: "Expose the read-only Code Mode MCP server to Antigravity sessions" }),
-  sw("bridges", "skills", "agy-bridge-skills", "Skills bridge", "OpenCode skills bridge", "Expose the read-only opencode-skill MCP server for OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp", { tuiDesc: "Expose read-only opencode-skill tools so Antigravity can load OpenCode skills." }),
-  sw("bridges", "worktrees", "agy-bridge-worktrees", "Worktrees bridge", "OpenCode worktrees bridge", "Expose the opencode-worktree MCP server for git worktree management.", "antigravity agy bridge worktrees git opencode-worktree mcp", { tuiDesc: "Expose opencode-worktree tools for listing, creating, and moving session worktrees." }),
+  sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
+  sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available.", "antigravity agy tui commands palette"),
+  sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check npm for Antigravity plugin updates every 24 hours.", "antigravity agy updates auto check 24h npm"),
+  sw("bridges", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run read-only workspace and web scripts with Code Mode.", "antigravity agy bridge codemode code mode mcp", { searchDesc: "Allow Antigravity to run read-only Code Mode scripts" }),
+  sw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp"),
+  sw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees.", "antigravity agy bridge worktrees git opencode-worktree mcp"),
   {
-    section: "bridges", rowId: "authMethod", id: "agy-bridge-auth-method", title: "Fallback authentication method", tuiLabel: "Fallback auth method",
-    description: "Authentication method passed to agy acp when no explicit account login is configured.",
-    tuiDesc: "Fallback ACP auth method when no explicit provider credential is set.", keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
+    section: "bridges", rowId: "authMethod", id: "agy-bridge-auth-method", title: "Fallback sign-in method", tuiLabel: "Fallback sign-in method",
+    description: "Sign-in method to use when no account is connected in OpenCode.",
+    keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
     kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod,
     overridden: (o) => o.authMethod !== undefined, patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
     formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod),
   },
-  sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "Enable MCP forwarding", "MCP forwarding to ACP", "Forward opt-in OpenCode MCP servers directly to Antigravity ACP sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp", { tuiDesc: "Forward allowlisted OpenCode MCP servers directly to agy acp sessions." }),
-  sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Enable local quota bridge", "Quota HTTP bridge", "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { tuiDesc: "Expose Antigravity quota on localhost (127.0.0.1) for tools like opencode-quota (applies immediately).", toastMessage: (next) => (next ? "Local quota bridge enabled." : "Local quota bridge disabled.") }),
+  sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp"),
+  sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { toastMessage: (next) => (next ? "Quota bridge is on." : "Quota bridge is off.") }),
 ];
 
 export const AGY_CONTROL_BY_ROW_ID = /* @__PURE__ */ new Map<SettingsRowId, AgySettingsControlSpec>(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
 
 const MCP_PICKER_META: ReadonlyArray<readonly [SettingsRowId, string, string, (e: AgyEffectiveSettings) => readonly string[], (o: AgySettingsOverrides) => unknown]> = [
-  ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Pick OpenCode MCP servers whose read-only tools are proxied into Code Mode.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
-  ["codeMode.mcpDeny", "Code Mode: Denied MCP servers", "Exclude specific MCP servers from Code Mode proxying.", (e) => e.codeMode.mcpDeny, (o) => o.codeMode?.mcpDeny],
-  ["mcpForward.allow", "MCP Forward: Allowed servers", "Pick OpenCode MCP servers to forward directly to Antigravity ACP sessions.", (e) => e.mcpForward.allow, (o) => o.mcpForward?.allow],
-  ["mcpForward.deny", "MCP Forward: Denied servers", "Exclude specific MCP servers from ACP forwarding.", (e) => e.mcpForward.deny, (o) => o.mcpForward?.deny],
+  ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Choose MCP servers that Code Mode can read.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
+  ["codeMode.mcpDeny", "Code Mode: Denied MCP servers", "Block specific MCP servers from Code Mode.", (e) => e.codeMode.mcpDeny, (o) => o.codeMode?.mcpDeny],
+  ["mcpForward.allow", "MCP forwarding: Allowed servers", "Choose MCP servers to connect directly to Antigravity.", (e) => e.mcpForward.allow, (o) => o.mcpForward?.allow],
+  ["mcpForward.deny", "MCP forwarding: Denied servers", "Block specific MCP servers from Antigravity.", (e) => e.mcpForward.deny, (o) => o.mcpForward?.deny],
 ];
 
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
@@ -859,16 +857,16 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   return [
     { kind: "section", title: "TUI" }, ctrl("tui.quotaIndicator"), ctrl("tui.sidebar"), ctrl("tui.commands"),
     { kind: "section", title: "Desktop GUI" }, ctrl("gui.quotaPill"), ctrl("gui.commands"),
-    { kind: "section", title: "Updates" }, ctrl("updates.autoCheck"), row("updates.checkNow", "Check for updates now", "Run ▸", "Manually check npm for a newer version of opencode-agy-client."),
-    { kind: "section", title: "Bridge & Auth" },
+    { kind: "section", title: "Updates" }, ctrl("updates.autoCheck"), row("updates.checkNow", "Check for updates", "Run ▸", "Check npm for a newer Antigravity plugin version."),
+    { kind: "section", title: "Integrations & Sign-in" },
     ctrl("codeMode.enabled"), ctrl("skills"), ctrl("worktrees"), ctrl("authMethod"), ctrl("quotaBridge.enabled"),
-    row("quotaBridge.port", "Quota Bridge port", portView.valueText, portView.description, { overridden: overrides.quotaBridge?.port !== undefined }),
-    row("quotaBridge.token", "Quota Bridge token", tokenView.valueText, tokenView.description, { overridden: overrides.quotaBridge?.hasTokenOverride === true }),
-    ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved quota bridge token", "Clear", "Remove the saved token and use a temporary per-session token.")] : []),
+    row("quotaBridge.port", "Quota bridge port", portView.valueText, portView.description, { overridden: overrides.quotaBridge?.port !== undefined }),
+    row("quotaBridge.token", "Quota bridge token", tokenView.valueText, tokenView.description, { overridden: overrides.quotaBridge?.hasTokenOverride === true }),
+    ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved token", "Clear", "Remove the saved token and use a temporary session token.")] : []),
     { kind: "section", title: "MCP Servers" },
     mcpRow(0), mcpRow(1), ctrl("mcpForward.enabled"), mcpRow(2), mcpRow(3),
     { kind: "section", title: "Reset" },
-    row("reset.all", "Reset all settings", hasOverrides ? "Reset" : "No saved settings", "Reset all saved settings back to built-in defaults."),
+    row("reset.all", "Reset all settings", hasOverrides ? "Reset" : "No saved settings", "Clear all saved settings and restore defaults."),
   ];
 }
 
@@ -876,12 +874,12 @@ export type AgyCommandSection = "session" | "model" | "general";
 export interface AgyCommandDescriptor { readonly id: string; readonly title: string; readonly description: string; readonly keywords: string; readonly group: string; readonly section: AgyCommandSection; }
 
 export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
-  { id: "status", title: "Antigravity: Show status", description: "Show Antigravity ACP bridge and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
-  { id: "status.verbose", title: "Antigravity: Show verbose status", description: "Show detailed Antigravity ACP diagnostics and session state", keywords: "antigravity agy acp status verbose diagnostics", group: "Antigravity", section: "session" },
-  { id: "quota", title: "Antigravity: Show quota", description: "Fetch and display remaining Antigravity model quota", keywords: "antigravity agy quota usage limits", group: "Antigravity", section: "model" },
-  { id: "refresh", title: "Antigravity: Refresh ACP session", description: "Drop the active Antigravity ACP process while preserving OpenCode chat history", keywords: "antigravity agy acp refresh reset restart", group: "Antigravity", section: "session" },
-  { id: "update.check", title: "Antigravity: Check for updates", description: "Check for opencode-agy-client updates and install if available", keywords: "antigravity agy update upgrade version check", group: "Antigravity", section: "general" },
-  { id: "update.auto", title: "Antigravity: Toggle automatic update checks", description: "Toggle automatic 24-hour update checks for opencode-agy-client", keywords: "antigravity agy update auto check toggle", group: "Antigravity", section: "general" },
+  { id: "status", title: "Antigravity: Show status", description: "Show Antigravity connection and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
+  { id: "status.verbose", title: "Antigravity: Show verbose status", description: "Show detailed Antigravity diagnostics and session state", keywords: "antigravity agy acp status verbose diagnostics", group: "Antigravity", section: "session" },
+  { id: "quota", title: "Antigravity: Show quota", description: "Show remaining Antigravity model quota", keywords: "antigravity agy quota usage limits", group: "Antigravity", section: "model" },
+  { id: "refresh", title: "Antigravity: Refresh session", description: "Restart the Antigravity session and keep your chat history", keywords: "antigravity agy acp refresh reset restart", group: "Antigravity", section: "session" },
+  { id: "update.check", title: "Antigravity: Check for updates", description: "Check for Antigravity plugin updates on npm", keywords: "antigravity agy update upgrade version check", group: "Antigravity", section: "general" },
+  { id: "update.auto", title: "Antigravity: Toggle automatic update checks", description: "Turn daily Antigravity plugin update checks on or off", keywords: "antigravity agy update auto check toggle", group: "Antigravity", section: "general" },
 ];
 
 export const AUTO_UPDATE_COMMAND_TITLES = { on: "Antigravity: Automatic update checks (On)", off: "Antigravity: Automatic update checks (Off)" } as const;

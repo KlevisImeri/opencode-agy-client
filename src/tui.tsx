@@ -25,8 +25,8 @@ type McpListMeta =
 const MCP_LIST_META: Record<AgyMcpListKind, McpListMeta> = {
   codeModeAllow: { title: "Code Mode: Allowed MCP servers", section: "codeMode", key: "mcpAllow" },
   codeModeDeny: { title: "Code Mode: Denied MCP servers", section: "codeMode", key: "mcpDeny" },
-  mcpForwardAllow: { title: "MCP Forward: Allowed servers", section: "mcpForward", key: "allow" },
-  mcpForwardDeny: { title: "MCP Forward: Denied servers", section: "mcpForward", key: "deny" },
+  mcpForwardAllow: { title: "MCP forwarding: Allowed servers", section: "mcpForward", key: "allow" },
+  mcpForwardDeny: { title: "MCP forwarding: Denied servers", section: "mcpForward", key: "deny" },
 };
 
 interface ScrollBoxLike {
@@ -404,12 +404,12 @@ export default Plugin.define({
 
     async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
-      if (!sessionID) { toast(undefined, "Open a session first to refresh its Antigravity ACP session.", "warning"); return; }
+      if (!sessionID) { toast(undefined, "Open a session first before you refresh it.", "warning"); return; }
       try {
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         if (disposed) return;
         setRequiresRefresh(false);
-        toast(undefined, "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).", "success", undefined, sessionID);
+        toast(undefined, "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.", "success", undefined, sessionID);
       } catch (err) {
         if (disposed) return;
         toast(undefined, formatRpcError(err), "error", undefined, sessionID);
@@ -434,9 +434,9 @@ export default Plugin.define({
             toast("Antigravity Update Available", message, "info", 8000);
             notifyAttention("Antigravity Update Available", message, "done");
           },
-          confirmInstall: async (v) => (await context.ui.dialog.confirm({ title: "Antigravity Update Available", message: `${formatUpdateAvailableMessage(v)}\n\nInstall the update now? OpenCode will download the update and reload the plugin.`, label: { confirm: "Install update", cancel: "Later" } })) === true,
-          showUpdating: () => toast("Antigravity Update", "Updating opencode-agy-client...", "info"),
-          showUpdated: () => toast("Antigravity Update", "opencode-agy-client updated. Reopen TUI windows if needed for TUI changes.", "success"),
+          confirmInstall: async (v) => (await context.ui.dialog.confirm({ title: "Antigravity Update Available", message: `${formatUpdateAvailableMessage(v)}\n\nInstall now? OpenCode downloads the update and reloads the plugin.`, label: { confirm: "Install update", cancel: "Later" } })) === true,
+          showUpdating: () => toast("Antigravity Update", "Updating Antigravity plugin...", "info"),
+          showUpdated: () => toast("Antigravity Update", "Antigravity plugin updated. Reopen TUI windows to load TUI changes.", "success"),
           showError: (m) => toast("Antigravity Updates", m, "error"),
         },
         options,
@@ -448,7 +448,7 @@ export default Plugin.define({
         const res = parseSettingsChangedEvent(await rpc.updateSettings(patch, currentRpcOptions()));
         if (disposed || !res) return false;
         applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-        const msg = note ?? (res.requiresRefresh ? "Saved. Run Refresh ACP session for active sessions." : undefined);
+        const msg = note ?? (res.requiresRefresh ? "Saved. Refresh active sessions to apply changes now." : undefined);
         if (msg) toast("Antigravity Settings", msg, "info");
         return true;
       } catch (err) {
@@ -465,7 +465,7 @@ export default Plugin.define({
         if (!snap) return;
         const list = meta.section === "codeMode" ? snap.effective.codeMode[meta.key] : snap.effective.mcpForward[meta.key];
         const items = buildMcpServerPickerItems(snap.availableMcpServers, list, meta.section);
-        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers discovered.", "info"); return; }
+        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers found.", "info"); return; }
         const picking = context.ui.dialog.select<string>({
           title: meta.title, placeholder: "Filter MCP servers...", current: currentName, search: filterSelectOptions,
           options: items.map((item) => ({ value: item.name, title: `${item.selected ? "[x] " : "[ ] "}${item.name}`, footer: item.selected ? "Selected" : "Off", description: item.detail })),
@@ -483,14 +483,14 @@ export default Plugin.define({
 
     async function confirmAndResetAll(): Promise<void> {
       const snap = settingsSnapshot();
-      if (!snap || !hasAnySettingsOverride(snap.overrides)) { toast("Antigravity Settings", "Already using built-in defaults.", "info"); return; }
-      const ok = await context.ui.dialog.confirm({ title: "Reset Antigravity Settings", message: "Clear all saved Antigravity settings and revert to defaults?", label: { confirm: "Reset", cancel: "Cancel" } });
+      if (!snap || !hasAnySettingsOverride(snap.overrides)) { toast("Antigravity Settings", "Already using default settings.", "info"); return; }
+      const ok = await context.ui.dialog.confirm({ title: "Reset Antigravity Settings", message: "Clear all saved Antigravity settings and restore defaults?", label: { confirm: "Reset", cancel: "Cancel" } });
       if (!ok || disposed) return;
       try {
         const res = parseSettingsChangedEvent(await rpc.resetSettings({}, currentRpcOptions()));
         if (disposed || !res) return;
         applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
-        toast("Antigravity Settings", "Saved settings cleared.", "success");
+        toast("Antigravity Settings", "Settings reset to defaults.", "success");
       } catch (err) {
         if (!disposed) toast("Antigravity Settings", formatSettingsError(err), "error");
       }
@@ -498,21 +498,21 @@ export default Plugin.define({
 
     async function editQuotaBridgePrompt(snap: AgySettingsSnapshot, field: "port" | "token"): Promise<void> {
       if (field === "port") {
-        if (snap.quotaBridgePort.readOnly) { toast("Quota Bridge Port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info"); return; }
-        const raw = await context.ui.dialog.prompt({ title: "Quota Bridge Port", description: "Enter a localhost port (1-65535), or 0 for Auto.", value: snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "0" });
+        if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info"); return; }
+        const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or 0 for Auto.", value: snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "0" });
         if (raw === undefined || disposed) return;
         const parsed = validateQuotaBridgePortInput(raw);
-        if (parsed.ok === false) { toast("Quota Bridge Port", parsed.message, "error"); return; }
+        if (parsed.ok === false) { toast("Quota bridge port", parsed.message, "error"); return; }
         await commitSettingsPatch({ quotaBridge: { port: parsed.port } }, parsed.port === null ? "Quota bridge port set to Auto." : `Quota bridge port set to ${parsed.port}.`);
         return;
       }
-      if (snap.quotaBridgeToken.readOnly) { toast("Quota Bridge Token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
-      const raw = await context.ui.dialog.prompt({ title: "Quota Bridge Access Token", description: "Enter at least 32 characters (no surrounding whitespace), or submit empty to clear.", placeholder: "Leave empty to clear saved token" });
+      if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
+      const raw = await context.ui.dialog.prompt({ title: "Quota bridge token", description: "Enter 32+ characters with no spaces at the start or end. Submit empty to clear.", placeholder: "Leave empty to clear saved token" });
       if (raw === undefined || disposed) return;
-      if (raw === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); return; }
+      if (raw === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); return; }
       const parsed = validateQuotaBridgeTokenInput(raw);
-      if (parsed.ok === false) { toast("Quota Bridge Token", parsed.message, "error"); return; }
-      await commitSettingsPatch({ quotaBridge: { token: parsed.token } }, "Saved quota bridge token.");
+      if (parsed.ok === false) { toast("Quota bridge token", parsed.message, "error"); return; }
+      await commitSettingsPatch({ quotaBridge: { token: parsed.token } }, "Quota bridge token saved.");
     }
 
     async function openSettingsDialog(): Promise<void> {
@@ -537,7 +537,7 @@ export default Plugin.define({
         let category: string | undefined;
         const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string; category?: string }> = [];
         if (requiresRefresh() && currentSessionID()) {
-          options.push({ value: "refresh.now", category: "Pending Session Refresh", title: "Apply changes to active session", footer: "Run /agy-refresh", description: "Bridge or auth changes need an ACP session refresh in this chat." });
+          options.push({ value: "refresh.now", category: "Pending refresh", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." });
         }
         for (const item of buildSettingsMenuRows(snap)) {
           if (item.kind === "section") { category = item.title; continue; }
@@ -561,7 +561,7 @@ export default Plugin.define({
         if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
         if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
         if (selected === "reset.all") { await confirmAndResetAll(); continue; }
-        if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Cleared saved quota bridge token."); continue; }
+        if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); continue; }
         if (selected === "quotaBridge.port" || selected === "quotaBridge.token") {
           await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token");
           continue;
@@ -591,14 +591,14 @@ export default Plugin.define({
       refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
       "update.auto": async () => {
         const next = !autoUpdateCheckEnabled();
-        await commitSettingsPatch({ updates: { autoCheck: next } }, next ? "Automatic update checks enabled (checks every 24h)." : "Automatic update checks disabled.");
+        await commitSettingsPatch({ updates: { autoCheck: next } }, next ? "Automatic update checks are on." : "Automatic update checks are off.");
       },
     };
 
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity bridges, quota display, and update checks", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
+        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
         ...AGY_COMMAND_DESCRIPTORS.map((d) => ({
           id: `agy-client.${d.id}`,
           title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,

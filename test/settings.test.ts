@@ -1185,7 +1185,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.',
+      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.',
     );
   });
 
@@ -1202,7 +1202,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused duplicates in OpenCode Providers settings.',
+      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused accounts in Provider settings or with /connect.',
     );
   });
 
@@ -1218,7 +1218,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extras in OpenCode Providers settings.',
+      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extra accounts in Provider settings or with /connect.',
     );
   });
 
@@ -1241,14 +1241,14 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate accounts detected: oauth-personal ("Personal" active, "Personal 2" unused); oauth-business ("Work", "Work 2"). Remove extras in OpenCode Providers settings.',
+      'Duplicate accounts found: Google login (personal) ("Personal" active, "Personal 2" unused); Google login (Work or Enterprise) ("Work", "Work 2"). Remove extra accounts in Provider settings or with /connect.',
     );
   });
 });
 
 describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshots", () => {
   const duplicateWarning =
-    'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.';
+    'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
 
   function createDuplicateBridge(params: {
     readonly connections: any[];
@@ -1344,8 +1344,8 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
         expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
         expect(resolveCalls).toEqual(["personal-1", "business-1"]);
         expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-        expect(bridge.getStatusMarkdown()).not.toContain("Duplicate oauth");
-        expect(bridge.getStatusSummary()).not.toContain("Duplicate oauth");
+        expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login");
+        expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login");
       },
     );
   });
@@ -1420,8 +1420,8 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
           connections.splice(1, 1);
           expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
           expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate oauth-personal");
-          expect(bridge.getStatusSummary()).not.toContain("Duplicate oauth-personal");
+          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login (personal)");
+          expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login (personal)");
 
           connections.push({
             id: "conn-dup-2",
@@ -1442,7 +1442,7 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
 
 describe("duplicate external connections plugin wiring", () => {
   const duplicateWarning =
-    'Duplicate oauth-personal accounts detected ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in OpenCode Providers settings.';
+    'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
 
   test("getSettings and status surface duplicateConnectionsNotice only while duplicates exist", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
@@ -1471,8 +1471,8 @@ describe("duplicate external connections plugin wiring", () => {
       expect("duplicateConnectionsNotice" in after).toBe(false);
 
       const afterStatus = await harness.callRpc("status", { verbose: true });
-      expect(afterStatus.markdown).not.toContain("Duplicate oauth-personal");
-      expect(afterStatus.summary).not.toContain("Duplicate oauth-personal");
+      expect(afterStatus.markdown).not.toContain("Duplicate Google login (personal)");
+      expect(afterStatus.summary).not.toContain("Duplicate Google login (personal)");
     } finally {
       await harness.cleanup();
     }
@@ -2011,7 +2011,7 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
         expect(isRpcError(quota)).toBe(true);
         if (!isRpcError(quota)) return;
         expect(quota.data.kind).toBe("cooldown");
-        expect(quota.message).toContain("global cooldown");
+        expect(quota.message).toContain("cooldown is active");
       });
     } finally {
       await harness.cleanup();
