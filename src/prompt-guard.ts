@@ -6,7 +6,7 @@ import { scrubSecrets } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
-export const PLUGIN_VERSION = "0.8.0";
+export const PLUGIN_VERSION = "0.9.0";
 const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 

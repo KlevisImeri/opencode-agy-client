@@ -267,21 +267,32 @@ const worktreeHost = host<App, Action, Reply, Snap>({
         },
       },
       permission: {
-        assert: async (request: { resources?: readonly string[] }) => {
+        assert: async (request: { action?: string; resources?: readonly string[]; save?: readonly string[] }) => {
           app.permissionCalls += 1;
           const resource = request.resources?.[0] ?? "";
           const key = normalizePathKey(resource);
-          const allowedDirs = new Set([
-            normalizePathKey(recordedAllowDir),
-            normalizePathKey(recordedFaultDir),
-            normalizePathKey(recordedDenyDir),
-          ]);
-          if (!allowedDirs.has(key)) {
+          if (request.save !== undefined) {
             app.badPermissionCalls += 1;
           }
-          if (key === normalizePathKey(recordedDenyDir)) {
-            app.deniedRemoveCalls += 1;
-            throw new Error("permission denied by test");
+          if (request.action === "edit") {
+            const allowedDirs = new Set([
+              normalizePathKey(recordedAllowDir),
+              normalizePathKey(recordedFaultDir),
+              normalizePathKey(recordedDenyDir),
+            ]);
+            if (!allowedDirs.has(key)) {
+              app.badPermissionCalls += 1;
+            }
+            if (key === normalizePathKey(recordedDenyDir)) {
+              app.deniedRemoveCalls += 1;
+              throw new Error("permission denied by test");
+            }
+          } else if (request.action === "external_directory") {
+            if (key !== normalizePathKey(moveValidDir)) {
+              app.badPermissionCalls += 1;
+            }
+          } else {
+            app.badPermissionCalls += 1;
           }
         },
       },
@@ -941,8 +952,8 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
     );
     assert(
       snap.badPermissionCalls === 0,
-      "permission-only-requested-for-recorded-worktrees",
-      `permission requested ${snap.badPermissionCalls} time(s) outside recorded worktrees`,
+      "permission-only-requested-for-valid-targets",
+      `unexpected permission request ${snap.badPermissionCalls} time(s)`,
     );
     assert(
       snap.invalidMoveCalls === 0,
