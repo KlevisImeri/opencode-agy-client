@@ -1,22 +1,24 @@
 # opencode-agy-client
 
-[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.5.1%20tested-2563eb?style=flat-square)
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.6.3%20tested-2563eb?style=flat-square)
 
-Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. The plugin adds the `agy-client` provider through the unmodified `agy` CLI and connects your Antigravity sessions to OpenCode permissions, quota tracking, skills, worktrees, and subagents.
+Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. The plugin registers the `agy-client` provider through the unmodified `agy` CLI and connects Antigravity sessions to OpenCode permissions, quota tracking, Code Mode, skills, Git worktrees, and subagents.
 
-![Antigravity Client in OpenCode Web: selecting a model, streaming Code Mode tools, and checking /agy-quota](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
+![Antigravity Client in OpenCode Desktop (Rune): composer quota pill, live quota popover, and in-place refresh](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
 
 ### Included
 
-- **Code Mode**: Gives Antigravity a read-only sandbox for fast workspace searches, file reads, web fetches, and OpenCode lookups, plus any read-only OpenCode MCP servers you allow in Settings.
-- **OpenCode subagents**: Lets Antigravity delegate tasks to your configured OpenCode subagents automatically, and lets your other OpenCode agents call `agy-client/*` subagents.
-- **OpenCode skills and worktrees**: Gives Antigravity access to your session's OpenCode skills and Git worktree tools.
-- **Settings, quota, and status UI**: Adds an **Antigravity** Settings page (or TUI dialog), command-palette actions, and live quota and alert indicators across OpenCode TUI and OpenCode Desktop (Rune).
+- **Antigravity models and attachments**: Use `agy-client/*` models with reasoning effort levels, live tool progress, and image, PDF, audio, video, and file attachments.
+- **Smooth sessions and recovery**: Send follow-up messages mid-turn without losing your session, recover automatically after reloads or restarts, use `/compact` and `/fork`, switch models mid-conversation, and run multiple sessions at once.
+- **Code Mode**: Gives Antigravity a fast, read-only sandbox to search files, fetch web pages, inspect your OpenCode workspace, and query allowed MCP servers, including long background runs.
+- **OpenCode subagents**: Lets Antigravity delegate work to your OpenCode subagents in the background (with follow-ups and cancellation), and lets other OpenCode agents call Antigravity models as subagents.
+- **OpenCode skills and Git worktrees**: Gives Antigravity access to your session's OpenCode skills and Git worktree management.
+- **Desktop (Rune) and TUI UI, permissions, and quota protection**: Adds an **Antigravity** Settings page, live quota indicators, model-picker quota badges, alerts, automatic update checks, OpenCode permission prompts, and automatic rate-limit pauses.
 
 ## Requirements
 
 - **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output (`1.5.31+` for server effort defaults and eager built-in bridges; `1.6.0+` for MCP tool annotations and default effort probing).
-- **OpenCode**: `v2.5.1+` (tested on `v2.5.1`) for server and TUI, and OpenCode Desktop (Rune) for the desktop GUI. Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
+- **OpenCode**: `v2.5.1+` (`v2.6.3` tested; `v2.6+` recommended for full TUI and OpenCode Desktop (Rune) support). Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
 - **Node.js `24+` or Bun `1.4+`**: Required on `PATH` for Code Mode. To skip this requirement, turn off **Code Mode** in Antigravity Settings.
 - **Platform**: Windows is tested. macOS and Linux code paths exist and remain untested.
 
@@ -98,13 +100,17 @@ For local checkout setup, raw setting keys, and environment-variable overrides, 
 
 ### Code Mode and MCP servers
 
-Code Mode runs batched read-only scripts in a sandboxed worker and returns compact JSON to Antigravity:
+Code Mode runs batched read-only scripts in an isolated sandbox and returns compact results to Antigravity so it can explore large projects in fewer turns:
 
 ![Code Mode execute call expanded in OpenCode Web showing batched tools.glob and tools.read with JSON output](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/code-mode.gif)
 
+- **Workspace and web lookup**: Reads files, searches code, lists matching files, and fetches web pages in a single read-only batch.
+- **OpenCode project access**: Lets Antigravity inspect your available OpenCode models, Git status, worktrees, skills, agents, and web search (when enabled and allowed), and discover read-only tools across allowed MCP servers.
+- **Fast isolated background runs**: Supports long-running scripts in the background (up to 15 minutes) with automatic completion notices and cancellation, while running every script in a fresh isolated process that strips secrets automatically.
+
 Two allowlists in **Antigravity Settings** control which OpenCode MCP servers Antigravity can reach (both are empty by default):
 
-- **Code Mode MCP servers** (under **Code Mode MCP Access** in Desktop): Exposes OpenCode MCP servers inside the read-only Code Mode sandbox. Tools that modify files or state are filtered out automatically.
+- **Code Mode MCP servers** (under **Code Mode MCP Access** in Desktop): Exposes local, remote, and OAuth OpenCode MCP servers inside the read-only Code Mode sandbox. Tools that modify files or state are filtered out automatically.
 - **MCP forwarding**: Passes OpenCode MCP servers directly into Antigravity's built-in tool loop. OAuth and identity-authenticated remote MCP servers are excluded.
 
 Use the exact MCP server names from your OpenCode config. Leave out servers already configured in `agy` (`agy mcp list`) to avoid duplicate server processes and extra prompt tokens.
@@ -134,6 +140,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
 ### Subagents
 
 - **From Antigravity to OpenCode**: Works automatically at depth 1 whenever you have eligible OpenCode subagents configured with non-`agy-client` or non-Orchestrator `agy-client/*` models. Antigravity Orchestrator models cannot invoke or run as OpenCode subagents, and built-in `explore` and `general` stay callable even when configured with non-Orchestrator `agy-client/*` models.
+- **How delegated tasks run**: Subagents run in the background, accept follow-up instructions or cancellation, keep long-running background shell jobs tracked across reloads, and automatically block file edits on read-only subagents such as `explore`.
 
 ![Antigravity delegating a task to the OpenCode @explore subagent on a non-agy-client model](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/subagents.gif)
 
@@ -155,9 +162,29 @@ You can also configure `explore`, `general`, or custom subagents with non-Orches
 
 ### OpenCode skills
 
-Your session's OpenCode skills are exposed automatically and appear as standard `Skill` tool calls in OpenCode. Turn off **OpenCode skills** in Antigravity Settings to disable this bridge.
+Your session's OpenCode skills are exposed automatically and appear as standard `Skill` tool calls in OpenCode. Manual-only skills stay hidden until you ask for them and require permission to load. Turn off **OpenCode skills** in Antigravity Settings to disable this bridge.
 
 ![Antigravity loading an OpenCode skill via opencode-skill in OpenCode Web](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/skills.gif)
+
+### Git worktrees
+
+Antigravity can list, create, safely remove (with your permission), and switch your session between OpenCode Git worktrees. Turn off **Git worktrees** in Antigravity Settings to disable this bridge.
+
+### Desktop (Rune) and TUI
+
+- **OpenCode Desktop (Rune)**: Loads automatically with no separate install step, adding an always-on **Settings → Antigravity** page, a live composer quota pill (with pace details, tooltips, and one-click **Refresh quota**), model-picker quota badges, a titlebar update indicator, alert notifications, command-palette actions, and per-server isolation when connected to multiple OpenCode servers.
+
+![Antigravity composer quota pill and popover in OpenCode Desktop (Rune)](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/rune-desktop.png)
+
+- **OpenCode TUI**: Adds command-palette actions, an interactive **Antigravity: Settings** dialog (searchable pickers, MCP allowlists, and `ctrl+r` reset), themed `/agy-status` and `/agy-quota` dialogs, a footer quota badge, a sidebar quota and alert panel, and automatic daily update checks.
+
+![Antigravity Settings dialog in OpenCode TUI](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/tui.png)
+
+### Reliability, permissions, and quota protection
+
+- **Mid-turn follow-ups and automatic recovery**: Send a follow-up message while Antigravity is working and it adjusts at the next safe pause without dropping your session or showing a false error. Active tasks and background subagent jobs resume automatically after plugin reloads or server restarts, while manually stopped turns stay stopped.
+- **Compaction, forking, and model switching**: Use `/compact` and `/fork` directly, switch between Antigravity and other providers inside the same conversation without losing context, and run multiple Antigravity sessions at the same time.
+- **Permissions and rate-limit protection**: File edits, shell commands, web fetches, skills, worktrees, subagents, and interactive questions all go through OpenCode's normal permission prompts. When you hit a quota or rate limit, the plugin pauses retries until the reset window to avoid retry loops, and alerts you to sign-in errors or duplicate Antigravity accounts.
 
 ## Reference
 
