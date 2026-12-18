@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
 import { gen, property } from "@anomaly/tear/pbt";
@@ -30,7 +33,14 @@ import {
   summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
 import { isSensitiveRelativePath } from "../src/security.mjs";
-import { clearAgyQuotaCache, shouldFallbackToPlainAgyUsage } from "../src/binary.js";
+import {
+  clearAgyBinaryCache,
+  clearAgyQuotaCache,
+  fetchAgyQuotaStructured,
+  resolveAgyBinary,
+  resolveAgyBinaryDiagnostic,
+  shouldFallbackToPlainAgyUsage,
+} from "../src/binary.js";
 import {
   PERMISSION_CONTINUE_PREFIX,
   buildPermissionContinuationPrompt,
@@ -2594,5 +2604,176 @@ describe("subagent background-result capping and state=running banner", () => {
     expect(out).toContain("Background work still running:");
     expect(out).toContain("full output remains in OpenCode child session ses_long");
     expect(out.length).toBeLessThan(35_000);
+  });
+});
+
+describe("resolveAgyBinary memoization and Windows early exit", () => {
+  test("returns first Windows agy.exe immediately, memoizes positive hits, and invalidates when deleted", () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-cache-"));
+    try {
+      const dir1 = path.join(root, "dir1");
+      const dir2 = path.join(root, "dir2");
+      fs.mkdirSync(dir1, { recursive: true });
+      fs.mkdirSync(dir2, { recursive: true });
+      const exe1 = path.join(dir1, "agy.exe");
+      const exe2 = path.join(dir2, "agy.exe");
+      fs.writeFileSync(exe1, "");
+      fs.writeFileSync(exe2, "");
+
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${dir1}${path.delimiter}${dir2}`,
+        PATHEXT: ".EXE;.CMD",
+      };
+
+      expect(resolveAgyBinary(env, "win32")).toBe(exe1);
+      // Second call hits memoized positive cache
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe1, error: null });
+
+      // Deleting the cached binary forces cache invalidation and rescan to dir2
+      fs.unlinkSync(exe1);
+      expect(resolveAgyBinary(env, "win32")).toBe(exe2);
+    } finally {
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("does not cache negative lookup results", () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-"));
+    try {
+      const binDir = path.join(root, "bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+
+      const exe = path.join(binDir, "agy.exe");
+      fs.writeFileSync(exe, "");
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+    } finally {
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fetchAgyQuotaStructured stale-while-revalidate", () => {
+  test("returns stale snapshot immediately within window and triggers single-flight background refresh", async () => {
+    clearAgyQuotaCache();
+    let now = 1_000_000;
+    let calls = 0;
+    let resolveBg!: (value: string) => void;
+    const bgPromise = new Promise<string>((resolve) => {
+      resolveBg = resolve;
+    });
+
+    const usageRunner = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return "Gemini\t5h\t80%\n";
+      }
+      return bgPromise;
+    };
+
+    const first = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-1",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(first.buckets[0]?.percentRemaining).toBe(80);
+    expect(calls).toBe(1);
+
+    // Advance past TTL (60s) but inside SWR window (60s + 120s)
+    now += 90_000;
+    const stale1 = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-1",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(stale1.buckets[0]?.percentRemaining).toBe(80);
+    expect(calls).toBe(2);
+
+    // Second concurrent call within SWR window coalesces and does not spawn another refresh
+    const stale2 = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-1",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(stale2.buckets[0]?.percentRemaining).toBe(80);
+    expect(calls).toBe(2);
+
+    // Complete background refresh and verify cache is updated
+    resolveBg("Gemini\t5h\t65%\n");
+    await new Promise((r) => setTimeout(r, 10));
+
+    const fresh = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-1",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(fresh.buckets[0]?.percentRemaining).toBe(65);
+    expect(calls).toBe(2);
+    clearAgyQuotaCache();
+  });
+
+  test("respects canBackgroundRefresh returning false and forceRefresh bypassing stale window", async () => {
+    clearAgyQuotaCache();
+    let now = 2_000_000;
+    let calls = 0;
+    const usageRunner = async () => {
+      calls += 1;
+      return `Gemini\t5h\t${calls === 1 ? 90 : 50}%\n`;
+    };
+
+    const initial = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-2",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(initial.buckets[0]?.percentRemaining).toBe(90);
+    expect(calls).toBe(1);
+
+    // Advance into SWR window with canBackgroundRefresh: () => false -> zero background spawn
+    now += 90_000;
+    const paused = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-2",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      canBackgroundRefresh: () => false,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(paused.buckets[0]?.percentRemaining).toBe(90);
+    expect(calls).toBe(1);
+
+    // forceRefresh: true bypasses stale window and fetches fresh synchronously
+    const forced = await fetchAgyQuotaStructured({
+      authMethod: "swr-test-2",
+      cacheTtlMs: 60_000,
+      staleWhileRevalidateMs: 120_000,
+      forceRefresh: true,
+      nowMs: () => now,
+      usageRunner,
+    });
+    expect(forced.buckets[0]?.percentRemaining).toBe(50);
+    expect(calls).toBe(2);
+    clearAgyQuotaCache();
   });
 });

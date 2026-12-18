@@ -181,13 +181,16 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       }
       if (closed) return send(503, { error: "Quota bridge is closing." });
       try {
+        const cacheTtlMs = options.cacheTtlMs ?? 60_000;
         const snapshot = await fetchAgyQuotaStructured({
           authMethod,
           apiKey,
           cwd: options.cwd,
           agyVersion: options.getAgyVersion(),
           timeoutMs: options.timeoutMs ?? 10_000,
-          cacheTtlMs: options.cacheTtlMs ?? 60_000,
+          cacheTtlMs,
+          staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0,
+          canBackgroundRefresh: () => !closed,
         });
         if (snapshot.buckets.length === 0) return send(503, { error: "No quota buckets returned by agy usage" });
         const payload = toQuotaV1Payload(snapshot.buckets);

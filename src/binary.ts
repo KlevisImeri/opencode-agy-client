@@ -47,6 +47,25 @@ export function findExecutableInPath(candidates: readonly string[], env: NodeJS.
   return undefined;
 }
 
+const MAX_BINARY_CACHE_ENTRIES = 16;
+const agyBinaryCache = new Map<string, string>();
+
+const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string =>
+  `${env.AGY_BIN ?? ""}\0${env.PATH ?? env.Path ?? ""}\0${env.PATHEXT ?? ""}\0${platform}`;
+
+/** Clears the positive `agy` binary resolution cache. */
+export function clearAgyBinaryCache(): void {
+  agyBinaryCache.clear();
+}
+
+function cacheResolvedAgyBinary(key: string, resolvedPath: string): void {
+  if (!agyBinaryCache.has(key) && agyBinaryCache.size >= MAX_BINARY_CACHE_ENTRIES) {
+    const oldest = agyBinaryCache.keys().next().value;
+    if (oldest !== undefined) agyBinaryCache.delete(oldest);
+  }
+  agyBinaryCache.set(key, resolvedPath);
+}
+
 function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
   const rawExt = findEnvValue(env, "PATHEXT", true);
   const parts = (typeof rawExt === "string" && rawExt.trim() ? rawExt : ".EXE;.CMD;.BAT;.COM").split(";").map((p) => p.trim().toLowerCase()).filter(Boolean).map((p) => (p.startsWith(".") ? p : `.${p}`));
@@ -58,8 +77,8 @@ function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
     for (const ext of exts) {
       const candidate = path.join(dir, `agy${ext}`);
       if (!isExecutableFile(candidate, true)) continue;
-      if (ext === ".exe") exe ??= candidate;
-      else if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
+      if (ext === ".exe") return { exe: candidate, other, extensionless, shim };
+      if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
       else other ??= candidate;
     }
     const bare = path.join(dir, "agy");
@@ -72,25 +91,40 @@ function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
 export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): AgyBinaryDiagnostic {
   try {
     const isWin = platform === "win32";
+    const cacheKey = binaryCacheKey(env, platform);
+    const cachedPath = agyBinaryCache.get(cacheKey);
+    if (cachedPath !== undefined) {
+      if (isExecutableFile(cachedPath, isWin)) return { path: cachedPath, error: null };
+      agyBinaryCache.delete(cacheKey);
+    }
+
     const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
     if (rawOverride) {
       const override = rawOverride.length >= 2 && (rawOverride[0] === '"' || rawOverride[0] === "'") && rawOverride[0] === rawOverride[rawOverride.length - 1]
         ? rawOverride.slice(1, -1)
         : rawOverride;
-      return override && isExecutableFile(override, isWin)
-        ? { path: override, error: null }
-        : { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
+      if (override && isExecutableFile(override, isWin)) {
+        cacheResolvedAgyBinary(cacheKey, override);
+        return { path: override, error: null };
+      }
+      return { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
     }
 
     let shimPath: string | undefined;
     if (isWin) {
       const found = searchWindowsPathForAgy(env);
       const native = found.exe ?? found.other ?? found.extensionless;
-      if (native) return { path: native, error: null };
+      if (native) {
+        cacheResolvedAgyBinary(cacheKey, native);
+        return { path: native, error: null };
+      }
       shimPath = found.shim;
     } else {
       const inPath = findExecutableInPath(["agy"], env, isWin);
-      if (inPath) return { path: inPath, error: null };
+      if (inPath) {
+        cacheResolvedAgyBinary(cacheKey, inPath);
+        return { path: inPath, error: null };
+      }
     }
 
     const home = env.HOME || env.USERPROFILE || os.homedir();
@@ -101,7 +135,10 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
         ]
       : [...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []), "/opt/homebrew/bin/agy", "/usr/local/bin/agy", "/usr/bin/agy"];
     const fallback = fallbacks.find((c) => isExecutableFile(c, isWin));
-    if (fallback) return { path: fallback, error: null };
+    if (fallback) {
+      cacheResolvedAgyBinary(cacheKey, fallback);
+      return { path: fallback, error: null };
+    }
     if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
     return { path: null, error: null };
   } catch (err) {
@@ -441,14 +478,16 @@ export function getLastSeenAgyQuota(options?: {
 export async function fetchAgyQuotaStructured(options?: {
   readonly authMethod?: string; readonly apiKey?: string; readonly cwd?: string; readonly timeoutMs?: number;
   readonly agyVersion?: string; readonly cacheTtlMs?: number; readonly failureCacheTtlMs?: number;
+  readonly forceRefresh?: boolean; readonly staleWhileRevalidateMs?: number; readonly canBackgroundRefresh?: () => boolean;
   readonly usageRunner?: (args: readonly string[]) => Promise<string>; readonly nowMs?: () => number;
   readonly signal?: AbortSignal;
 }): Promise<AgyQuotaSnapshot> {
   const callerSignal = options?.signal;
   if (callerSignal?.aborted) throw abortError(callerSignal);
   const binary = resolveAgyBinary(process.env), authMethod = options?.authMethod;
-  const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
   const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS, nowMs = options?.nowMs ?? Date.now;
+  const forceRefresh = options?.forceRefresh === true;
+  const staleWhileRevalidateMs = Math.max(0, options?.staleWhileRevalidateMs ?? 0);
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
 
@@ -472,45 +511,59 @@ export async function fetchAgyQuotaStructured(options?: {
     });
   };
 
-  const cached = cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
+  const startInFlightFetch = (): AgyQuotaInFlightEntry => {
+    const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
+    const controller = new AbortController();
+    const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey, controller.signal));
+    const entry: AgyQuotaInFlightEntry = {
+      controller,
+      waiters: 0,
+      promise: (async (): Promise<AgyQuotaSnapshot> => {
+        try {
+          let buckets: AgyQuotaBucket[], text: string | undefined, parsedJson: ParsedAgyUsage | undefined;
+          if (tryJson) {
+            try {
+              const out = await runUsage(["usage", "--json"]);
+              parsedJson = parseAgyUsageJson(out);
+              if (parsedJson) buckets = [...parsedJson.buckets];
+              else buckets = parseAgyUsageTsv(out);
+            } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
+          } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
+          const now = nowMs();
+          if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
+          const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}) };
+          agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
+          agyQuotaFailureCache.delete(cacheKey);
+          if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
+          return snapshot;
+        } catch (err) {
+          if (!controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
+          throw err;
+        }
+      })(),
+    };
+
+    agyQuotaInFlight.set(cacheKey, entry);
+    const cleanup = () => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
+    entry.promise.then(cleanup, cleanup);
+    return entry;
+  };
+
+  const cached = !forceRefresh && cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
   if (cached) { if (cached.expiresAtMs > nowMs()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
-  const failed = agyQuotaFailureCache.get(cacheKey);
+  const failed = !forceRefresh ? agyQuotaFailureCache.get(cacheKey) : undefined;
   if (failed) { if (failed.expiresAtMs > nowMs()) throw new Error(failed.message); agyQuotaFailureCache.delete(cacheKey); }
+  if (!forceRefresh && cacheTtlMs > 0 && staleWhileRevalidateMs > 0) {
+    const lastSeen = agyQuotaLastSeen.get(lastSeenKey);
+    if (lastSeen && Math.max(0, nowMs() - lastSeen.fetchedAtMs) <= cacheTtlMs + staleWhileRevalidateMs) {
+      if (!agyQuotaInFlight.has(cacheKey) && options?.canBackgroundRefresh?.() !== false) {
+        void startInFlightFetch().promise.catch(() => {});
+      }
+      return lastSeen.snapshot;
+    }
+  }
   const inFlight = agyQuotaInFlight.get(cacheKey);
   if (inFlight) return awaitInFlight(inFlight, callerSignal);
 
-  const controller = new AbortController();
-  const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey, controller.signal));
-  const entry: AgyQuotaInFlightEntry = {
-    controller,
-    waiters: 0,
-    promise: (async (): Promise<AgyQuotaSnapshot> => {
-      try {
-        let buckets: AgyQuotaBucket[], text: string | undefined, parsedJson: ParsedAgyUsage | undefined;
-        if (tryJson) {
-          try {
-            const out = await runUsage(["usage", "--json"]);
-            parsedJson = parseAgyUsageJson(out);
-            if (parsedJson) buckets = [...parsedJson.buckets];
-            else buckets = parseAgyUsageTsv(out);
-          } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
-        } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
-        const now = nowMs();
-        if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
-        const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}) };
-        agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
-        agyQuotaFailureCache.delete(cacheKey);
-        if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
-        return snapshot;
-      } catch (err) {
-        if (!controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
-        throw err;
-      }
-    })(),
-  };
-
-  agyQuotaInFlight.set(cacheKey, entry);
-  const cleanup = () => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
-  entry.promise.then(cleanup, cleanup);
-  return awaitInFlight(entry, callerSignal);
+  return awaitInFlight(startInFlightFetch(), callerSignal);
 }
