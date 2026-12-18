@@ -108,7 +108,7 @@ interface BridgeSession {
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string;
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[];
-  injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; systemPromptAppendedHash?: string; openCodeDate?: string; lastOpenCodeDate?: string;
+  injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; injectedBaseChunkHashes?: readonly string[]; systemPromptAppendedHash?: string; openCodeDate?: string; lastOpenCodeDate?: string;
   bufferedBackgroundResults?: string[]; batchFlushTimer?: ReturnType<typeof setTimeout>; pendingBatchFlush?: boolean;
   availableCommands?: ReadonlySet<string>; supportsEmbeddedContext?: boolean; supportsImage?: boolean;
   supportsAudio?: boolean; supportsSystemPromptAppend?: boolean;
@@ -133,12 +133,12 @@ export const COOLDOWN_MIN_MS = 60_000, COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
 
 const KEY_PREFIX = {
   session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:",
-  instructions: "opencode-agy-client:instructions:", instructionsBase: "opencode-agy-client:instructions-base:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
+  instructions: "opencode-agy-client:instructions:", instructionsBase: "opencode-agy-client:instructions-base:", instructionsBridge: "opencode-agy-client:instructions-bridge:", instructionsBaseChunks: "opencode-agy-client:instructions-base-chunks:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
   suppressedBg: "opencode-agy-client:suppressed-bg:",
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
-const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
-const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
+const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
+const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 5_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
@@ -361,12 +361,118 @@ export function collectAntigravityNativeRulePaths(options?: { readonly cwd?: str
   if (homeDir) {
     addExistingRuleFiles(["AGENTS.md", "GEMINI.md"].flatMap((f) => [path.join(homeDir, ".gemini", f), path.join(homeDir, ".gemini", "config", f)]), out);
     collectAlwaysOnRuleDir(path.join(homeDir, ".gemini", "config", "rules"), out);
+    const pluginsDir = path.join(homeDir, ".gemini", "config", "plugins");
+    try {
+      for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (entry.isDirectory() || entry.isSymbolicLink()) {
+          collectAlwaysOnRuleDir(path.join(pluginsDir, entry.name, "rules"), out);
+        }
+      }
+    } catch {}
   }
   return out;
 }
 
 export const ANTIGRAVITY_NATIVE_RULE_MAX_BYTES = 24_000;
 export const ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES = 1_000;
+export const OPENCODE_INSTRUCTIONS_MAX_CHARS = 32_000;
+const OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE = "\n\n[OpenCode instructions truncated to 32,000 chars]";
+
+const normalizeRuleText = (text: string): string => text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").trim();
+const hashNormalizedText = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+function splitMarkdownSections(body: string): { readonly preamble: string; readonly sections: readonly string[] } {
+  const lines = body.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
+  let fenceChar: string | undefined;
+  let fenceLen = 0;
+  const preambleLines: string[] = [];
+  const sections: string[] = [];
+  let currentSection: string[] | undefined;
+  for (const line of lines) {
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const marker = fence[1];
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        fenceChar = undefined;
+        fenceLen = 0;
+      }
+    }
+    if (!fenceChar && /^#{1,6}[ \t]+\S/.test(line)) {
+      if (currentSection) {
+        const joined = currentSection.join("\n").trim();
+        if (joined) sections.push(joined);
+      }
+      currentSection = [line];
+      continue;
+    }
+    if (currentSection) currentSection.push(line);
+    else preambleLines.push(line);
+  }
+  if (currentSection) {
+    const joined = currentSection.join("\n").trim();
+    if (joined) sections.push(joined);
+  }
+  return { preamble: preambleLines.join("\n").trim(), sections };
+}
+
+function collectNativeRuleSectionHashes(nativeRulePaths: ReadonlySet<string>): ReadonlySet<string> {
+  const hashes = new Set<string>();
+  for (const filePath of nativeRulePaths) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      const fd = fs.openSync(filePath, "r");
+      let end: number;
+      let buf: Buffer;
+      try {
+        buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
+        end = fs.readSync(fd, buf, 0, buf.length, 0);
+      } finally { fs.closeSync(fd); }
+      if (stat.size > ANTIGRAVITY_NATIVE_RULE_MAX_BYTES && end > 0) {
+        let i = end - 1;
+        while (i >= 0 && (buf[i] & 0xc0) === 0x80) i -= 1;
+        if (i >= 0) {
+          const lead = buf[i];
+          const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+          if (end - i < expected) end = i;
+        }
+      }
+      const raw = buf.subarray(0, end).toString("utf8").replace(/^\uFEFF/, "");
+      const stripped = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+      const normalizedBody = normalizeRuleText(stripped);
+      if (!normalizedBody) continue;
+      hashes.add(hashNormalizedText(normalizedBody));
+      const { preamble, sections } = splitMarkdownSections(normalizedBody);
+      if (preamble) hashes.add(hashNormalizedText(preamble));
+      for (const section of sections) hashes.add(hashNormalizedText(section));
+    } catch {}
+  }
+  return hashes;
+}
+
+function deduplicateMarkdownSections(body: string, rawPath: string, nativeSectionHashes: ReadonlySet<string>): string {
+  if (nativeSectionHashes.size === 0) return `Instructions from: ${rawPath}\n${body}`;
+  const normalizedBody = normalizeRuleText(body);
+  if (!normalizedBody || nativeSectionHashes.has(hashNormalizedText(normalizedBody))) return "";
+  const { preamble, sections } = splitMarkdownSections(body);
+  if (sections.length === 0) return `Instructions from: ${rawPath}\n${body}`;
+  const keptParts: string[] = [];
+  let dropped = false;
+  if (preamble) {
+    if (nativeSectionHashes.has(hashNormalizedText(preamble))) dropped = true;
+    else keptParts.push(preamble);
+  }
+  for (const section of sections) {
+    if (nativeSectionHashes.has(hashNormalizedText(section))) dropped = true;
+    else keptParts.push(section);
+  }
+  if (!dropped) return `Instructions from: ${rawPath}\n${body}`;
+  if (keptParts.length === 0) return "";
+  return `Instructions from: ${rawPath} (sections not already in Antigravity native rules):\n${keptParts.join("\n\n")}`;
+}
 
 function extractNativeRuleTailContinuation(body: string, rawPath: string): string | undefined {
   const buf = Buffer.from(body, "utf8");
@@ -379,7 +485,13 @@ function extractNativeRuleTailContinuation(body: string, rawPath: string): strin
   return tail ? `Continuation of ${rawPath} (truncated by Antigravity native rule loader):\n${tail}` : undefined;
 }
 
-function deduplicateFileBackedInstructions(text: string, nativeRulePaths: ReadonlySet<string>, cwd: string | undefined, homeDir: string): string {
+function deduplicateFileBackedInstructions(
+  text: string,
+  nativeRulePaths: ReadonlySet<string>,
+  cwd: string | undefined,
+  homeDir: string,
+  getNativeSectionHashes?: () => ReadonlySet<string>,
+): string {
   if (nativeRulePaths.size === 0 || !text.includes("Instructions from: ")) return text;
   const kept: string[] = [];
   for (const chunk of text.split(/\n\n(?=Instructions from: )/)) {
@@ -390,7 +502,12 @@ function deduplicateFileBackedInstructions(text: string, nativeRulePaths: Readon
     const resolved = rawPath.startsWith("~/") || rawPath.startsWith("~\\") ? path.join(homeDir, rawPath.slice(2))
       : path.isAbsolute(rawPath) ? path.resolve(rawPath) : cwd ? path.resolve(cwd, rawPath) : path.resolve(rawPath);
     if (!nativeRulePaths.has(canonicalPathForCompare(resolved))) {
-      kept.push(trimmed);
+      if (nl !== -1 && getNativeSectionHashes) {
+        const deduped = deduplicateMarkdownSections(trimmed.slice(nl + 1), rawPath, getNativeSectionHashes());
+        if (deduped) kept.push(deduped);
+      } else {
+        kept.push(trimmed);
+      }
     } else if (nl !== -1) {
       const continuation = extractNativeRuleTailContinuation(trimmed.slice(nl + 1), rawPath);
       if (continuation) kept.push(continuation);
@@ -404,6 +521,9 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
   const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
   const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
   let nativePaths: ReadonlySet<string> | undefined;
+  let nativeSectionHashes: ReadonlySet<string> | undefined;
+  const getNativePaths = () => (nativePaths ??= collectAntigravityNativeRulePaths({ cwd, homeDir }));
+  const getNativeSectionHashes = () => (nativeSectionHashes ??= collectNativeRuleSectionHashes(getNativePaths()));
   const priority: string[] = [], core: string[] = [];
   for (const part of system.slice(1) as readonly any[]) {
     const entries = part?.metadata?.experimental?.instructions;
@@ -414,14 +534,57 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
         const key = typeof entry?.key === "string" ? entry.key : "";
         if (!key.startsWith("core/")) priority.push(text);
         else if (!SKIPPED_CORE_INSTRUCTIONS.has(key)) {
-          const out = FILE_BACKED_CORE_INSTRUCTIONS.has(key) ? deduplicateFileBackedInstructions(text, nativePaths ??= collectAntigravityNativeRulePaths({ cwd, homeDir }), cwd, homeDir) : text;
+          const out = FILE_BACKED_CORE_INSTRUCTIONS.has(key)
+            ? deduplicateFileBackedInstructions(text, getNativePaths(), cwd, homeDir, getNativeSectionHashes)
+            : text;
           if (out) core.push(out);
         }
       }
     } else if (typeof part?.text === "string" && part.text.trim()) priority.push(part.text.trim());
   }
   const joined = [...priority, ...core].join("\n\n").trim();
-  return joined ? joined.slice(0, 32_000) : undefined;
+  if (!joined) return undefined;
+  if (joined.length <= OPENCODE_INSTRUCTIONS_MAX_CHARS) return joined;
+  const budget = OPENCODE_INSTRUCTIONS_MAX_CHARS - OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE.length;
+  return `${joined.slice(0, budget).trimEnd()}${OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE}`;
+}
+
+export function splitBaseInstructionChunks(baseText: string): string[] {
+  const trimmed = baseText.trim();
+  if (!trimmed) return [];
+  const chunks: string[] = [];
+  for (const segment of trimmed.split(/\n\n(?=Instructions from: |Continuation of )/)) {
+    const seg = segment.trim();
+    if (!seg) continue;
+    if (seg.startsWith("Instructions from: ") || seg.startsWith("Continuation of ")) {
+      chunks.push(seg);
+    } else {
+      for (const part of seg.split(/\n\n+/)) {
+        const p = part.trim();
+        if (p) chunks.push(p);
+      }
+    }
+  }
+  return chunks;
+}
+
+function computeBaseInstructionDelta(
+  baseText: string | undefined,
+  previousChunkHashes: readonly string[] | undefined,
+): { readonly deltaText?: string; readonly chunkHashes: readonly string[] } {
+  const trimmed = baseText?.trim();
+  if (!trimmed) return { chunkHashes: [] };
+  const chunks = splitBaseInstructionChunks(trimmed);
+  const chunkHashes = chunks.map((chunk) => hashNormalizedText(chunk));
+  if (!previousChunkHashes || previousChunkHashes.length === 0) return { deltaText: trimmed, chunkHashes };
+  const prevSet = new Set(previousChunkHashes);
+  const changed = chunks.filter((_, idx) => !prevSet.has(chunkHashes[idx]));
+  return { ...(changed.length > 0 ? { deltaText: changed.join("\n\n").trim() } : {}), chunkHashes };
+}
+
+function parseStoredStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 }
 
 export function extractOpenCodeDate(system: unknown): string | undefined {
@@ -1614,7 +1777,7 @@ export class AgySessionBridge {
     turnCtx?: AcpTurnContext,
     storedCtx?: AcpTurnContext,
     bridgeFlags?: { readonly worktreeBridgeAttached?: boolean; readonly skillBridgeAttached?: boolean },
-  ): Promise<{ readonly text?: string; readonly hash: string; readonly baseText?: string; readonly baseHash: string; readonly bridgeText?: string; readonly bridgeHash: string }> {
+  ): Promise<{ readonly text?: string; readonly hash: string; readonly baseText?: string; readonly baseHash: string; readonly baseChunkHashes: readonly string[]; readonly bridgeText?: string; readonly bridgeHash: string }> {
     const wtAttached = bridgeFlags?.worktreeBridgeAttached ?? (s.worktreeBridgeAttached === true);
     const skAttached = bridgeFlags?.skillBridgeAttached ?? (s.skillBridgeAttached === true);
     const codeBlock = this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning ? buildCodeModeInstructionBlock(this.codeModeHost.getProxiedMcpNames(), this.codeModeHost.getOpenCodeToolNames()) : undefined;
@@ -1626,10 +1789,11 @@ export class AgySessionBridge {
     const bridgeText = [codeBlock, wtBlock, skBlock].filter(Boolean).join("\n\n") || undefined;
     const baseText = (turnCtx?.instructions ?? storedCtx?.instructions)?.trim() || undefined;
     const text = [bridgeText, baseText].filter(Boolean).join("\n\n") || undefined;
-    const hash = text ? createHash("sha256").update(text).digest("hex") : "";
-    const baseHash = baseText ? createHash("sha256").update(baseText).digest("hex") : "";
-    const bridgeHash = bridgeText ? createHash("sha256").update(bridgeText).digest("hex") : "";
-    return { ...(text ? { text } : {}), hash, ...(baseText ? { baseText } : {}), baseHash, ...(bridgeText ? { bridgeText } : {}), bridgeHash };
+    const hash = text ? hashNormalizedText(text) : "";
+    const baseHash = baseText ? hashNormalizedText(baseText) : "";
+    const baseChunkHashes = baseText ? splitBaseInstructionChunks(baseText).map((c) => hashNormalizedText(c)) : [];
+    const bridgeHash = bridgeText ? hashNormalizedText(bridgeText) : "";
+    return { ...(text ? { text } : {}), hash, ...(baseText ? { baseText } : {}), baseHash, baseChunkHashes, ...(bridgeText ? { bridgeText } : {}), bridgeHash };
   }
   private isSubagentBrokerEnabled = () => Boolean(this.bridgeOptions.subagentBroker?.isEnabled);
   private isSkillBridgeEnabled = () => this.skillsEnabled && Boolean(this.skillBridgeHost?.isEnabled);
@@ -1985,13 +2149,15 @@ export class AgySessionBridge {
             this.computeSessionInstructions(s, turnCtx, storedCtx ?? this.sessionStoredTurnContext(s), { worktreeBridgeAttached: worktreeAttached, skillBridgeAttached: skillAttached }),
           ]);
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
-          const [storedFullInsHash, storedBaseInsHash] = hashSourceId
+          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes] = hashSourceId
             ? await Promise.all([
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructions),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBase),
+                this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBridge),
+                this.resolveStoredBaseChunkHashes(hashSourceId),
               ])
-            : [undefined, undefined];
-          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, ins };
+            : [undefined, undefined, undefined, undefined];
+          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, ins };
         };
 
         try {
@@ -2030,7 +2196,7 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedFullInsHash, storedBaseInsHash, ins } = prepRes;
+          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, ins } = prepRes;
           const buildMeta = (appendBody?: string) => {
             const meta: Record<string, unknown> = {};
             if (eagerServerNames.length > 0) meta.eagerMcpServers = [...eagerServerNames];
@@ -2038,13 +2204,21 @@ export class AgySessionBridge {
             return Object.keys(meta).length > 0 ? { antigravity: meta } : undefined;
           };
           const newSessionMeta = buildMeta(s.supportsSystemPromptAppend ? ins.text : undefined);
-          const resumeBridgeOnly = Boolean(
-            s.supportsSystemPromptAppend && ins.text && storedBaseInsHash && ins.baseHash
-            && storedBaseInsHash === ins.baseHash && storedFullInsHash && storedFullInsHash !== ins.hash,
-          );
-          const resumeSessionMeta = buildMeta(
-            s.supportsSystemPromptAppend && ins.text ? (resumeBridgeOnly ? ins.bridgeText : ins.text) : undefined,
-          );
+          let resumeAppendBody: string | undefined;
+          if (s.supportsSystemPromptAppend && ins.text) {
+            if (storedFullInsHash && storedFullInsHash === ins.hash) {
+              resumeAppendBody = undefined;
+            } else if (storedFullInsHash) {
+              const bridgeChanged = Boolean(ins.bridgeText && (!storedBridgeInsHash || storedBridgeInsHash !== ins.bridgeHash));
+              const basePart = storedBaseInsHash && ins.baseHash && storedBaseInsHash === ins.baseHash
+                ? undefined
+                : computeBaseInstructionDelta(ins.baseText, storedBaseChunkHashes).deltaText;
+              resumeAppendBody = [bridgeChanged ? ins.bridgeText : undefined, basePart].filter(Boolean).join("\n\n") || undefined;
+            } else {
+              resumeAppendBody = ins.text;
+            }
+          }
+          const resumeSessionMeta = buildMeta(resumeAppendBody);
           let res: any, resumeFailed = false, forkedFromParentId: string | undefined;
           if (typeof storedId === "string" && storedId && proc.supportsResumeSession()) {
             try { res = await proc.withAuthRetry(() => proc.resumeSession(storedId, s.cwd, resumeSessionMeta, this.disposeAbort.signal), authed); } catch { res = undefined; resumeFailed = true; }
@@ -2068,16 +2242,22 @@ export class AgySessionBridge {
           s.hasConfigModelOption = false; this.recordSessionConfigOptions(s, res);
           if (sessionState === "resumed") {
             for (const [field, prefix] of SESSION_STRING_FIELDS) if (s[field] === undefined) { const v = await this.resolveStoredSessionString(s.sessionID, prefix); if (v) s[field] = v; }
+            if (s.injectedBaseChunkHashes === undefined) { const chunks = await this.resolveStoredBaseChunkHashes(s.sessionID); if (chunks?.length) s.injectedBaseChunkHashes = chunks; }
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
           }
           if (s.supportsSystemPromptAppend && ins.text) {
             s.injectedOpenCodeInstructionsHash = ins.hash;
             s.injectedBaseInstructionsHash = ins.baseHash;
             s.injectedBridgeInstructionsHash = ins.bridgeHash;
+            s.injectedBaseChunkHashes = ins.baseChunkHashes;
             s.systemPromptAppendedHash = ins.hash;
             void this.storeSet(`${KEY_PREFIX.instructions}${s.sessionID}`, ins.hash);
             if (ins.baseHash) void this.storeSet(`${KEY_PREFIX.instructionsBase}${s.sessionID}`, ins.baseHash);
             else void this.storeDel(`${KEY_PREFIX.instructionsBase}${s.sessionID}`);
+            if (ins.bridgeHash) void this.storeSet(`${KEY_PREFIX.instructionsBridge}${s.sessionID}`, ins.bridgeHash);
+            else void this.storeDel(`${KEY_PREFIX.instructionsBridge}${s.sessionID}`);
+            if (ins.baseChunkHashes.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`, [...ins.baseChunkHashes]);
+            else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`);
           } else s.systemPromptAppendedHash = undefined;
           Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
           if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
@@ -2474,8 +2654,8 @@ export class AgySessionBridge {
       s.historyCheckpoints = s.historyInterrupted = s.historyPrefix = s.injectedAgentInstructions = undefined;
       if (s.systemPromptAppendedHash) await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent]);
       else {
-        s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = undefined;
-        await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase]);
+        s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
+        await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks]);
       }
       const tokens = buildTokenUsage(promptResult?.usage);
       this.clearAuthConnectionStatus();
@@ -2557,7 +2737,7 @@ export class AgySessionBridge {
       await this.clearSessionProc(s, s.proc, { closeAcpId: s.acpSessionId });
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
-        injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
+        injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
@@ -2565,7 +2745,7 @@ export class AgySessionBridge {
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
     }
-    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
+    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
   }
 
   async disposeSessionProcess(sessionID: string, options?: { readonly guard?: () => boolean }): Promise<void> {
@@ -2747,6 +2927,13 @@ export class AgySessionBridge {
     return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
   }
 
+  private async resolveStoredBaseChunkHashes(sessionID: string, inMem?: readonly string[]): Promise<readonly string[] | undefined> {
+    if (inMem !== undefined) return inMem;
+    const cur = this.sessions.get(sessionID)?.injectedBaseChunkHashes;
+    if (cur !== undefined) return cur;
+    return parseStoredStringArray(await this.storeGet(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`));
+  }
+
   private async inheritForkedSessionState(childID: string, parentID: string, target?: BridgeSession): Promise<void> {
     if (this.deletedSessionIds.has(childID)) return;
     const parent = this.sessions.get(parentID);
@@ -2756,6 +2943,13 @@ export class AgySessionBridge {
       if (!inherited) continue;
       if (target) { target[field] = inherited; void this.storeSet(`${prefix}${childID}`, inherited); }
       else await this.storeSet(`${prefix}${childID}`, inherited);
+    }
+    if (target?.injectedBaseChunkHashes === undefined) {
+      const inheritedChunks = await this.resolveStoredBaseChunkHashes(parentID, parent?.injectedBaseChunkHashes);
+      if (inheritedChunks?.length) {
+        if (target) { target.injectedBaseChunkHashes = inheritedChunks; void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${childID}`, [...inheritedChunks]); }
+        else await this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${childID}`, [...inheritedChunks]);
+      }
     }
     const hist = parent?.historyCheckpoints?.length
       ? { checkpoints: parent.historyCheckpoints, interrupted: parent.historyInterrupted === true, ...(parent.historyPrefix ? { prefixCount: parent.historyPrefix.count, prefixDigest: parent.historyPrefix.digest, prefixMessages: parent.historyPrefix.messages } : {}) }
@@ -3439,7 +3633,7 @@ export class AgySessionBridge {
 
     if (sessionState === "fresh") {
       s.injectedAgentInstructions = s.lastOpenCodeDate = undefined;
-      if (!s.systemPromptAppendedHash) s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = undefined;
+      if (!s.systemPromptAppendedHash) s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
     }
     const baseIns = (turnCtx.instructions ?? storedCtx.instructions)?.trim() || undefined;
     if (s.injectedAgentInstructions !== agentForTurn) {
@@ -3455,24 +3649,37 @@ export class AgySessionBridge {
     const ins = await this.computeSessionInstructions(s, turnCtx, storedCtx);
     const nextIns = ins.text, nextHash = ins.hash;
     if (nextIns && s.injectedOpenCodeInstructionsHash !== nextHash) {
-      if (s.injectedBaseInstructionsHash && ins.baseHash && s.injectedBaseInstructionsHash === ins.baseHash) {
-        if (ins.bridgeText) blocks = [{ type: "text", text: wrapOpenCodeInstructions(ins.bridgeText) }, ...blocks];
+      if (s.injectedOpenCodeInstructionsHash) {
+        const bridgeChanged = Boolean(ins.bridgeText && s.injectedBridgeInstructionsHash !== ins.bridgeHash);
+        const basePart = s.injectedBaseInstructionsHash && ins.baseHash && s.injectedBaseInstructionsHash === ins.baseHash
+          ? undefined
+          : computeBaseInstructionDelta(ins.baseText, s.injectedBaseChunkHashes).deltaText;
+        const delta = [bridgeChanged ? ins.bridgeText : undefined, basePart].filter(Boolean).join("\n\n") || undefined;
+        if (delta) blocks = [{ type: "text", text: wrapOpenCodeInstructions(delta) }, ...blocks];
       } else {
         blocks = [{ type: "text", text: wrapOpenCodeInstructions(nextIns) }, ...blocks];
       }
       s.injectedOpenCodeInstructionsHash = nextHash;
       s.injectedBaseInstructionsHash = ins.baseHash;
       s.injectedBridgeInstructionsHash = ins.bridgeHash;
+      s.injectedBaseChunkHashes = ins.baseChunkHashes;
       void this.storeSet(`${KEY_PREFIX.instructions}${sessionID}`, nextHash);
       if (ins.baseHash) void this.storeSet(`${KEY_PREFIX.instructionsBase}${sessionID}`, ins.baseHash);
       else void this.storeDel(`${KEY_PREFIX.instructionsBase}${sessionID}`);
+      if (ins.bridgeHash) void this.storeSet(`${KEY_PREFIX.instructionsBridge}${sessionID}`, ins.bridgeHash);
+      else void this.storeDel(`${KEY_PREFIX.instructionsBridge}${sessionID}`);
+      if (ins.baseChunkHashes.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`, [...ins.baseChunkHashes]);
+      else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`);
     } else if (!nextIns && s.injectedOpenCodeInstructionsHash) {
       blocks = [{ type: "text", text: "[OpenCode session instructions cleared. Previous OpenCode session instructions no longer apply.]" }, ...blocks];
       s.injectedOpenCodeInstructionsHash = "";
       s.injectedBaseInstructionsHash = "";
       s.injectedBridgeInstructionsHash = "";
+      s.injectedBaseChunkHashes = undefined;
       void this.storeDel(`${KEY_PREFIX.instructions}${sessionID}`);
       void this.storeDel(`${KEY_PREFIX.instructionsBase}${sessionID}`);
+      void this.storeDel(`${KEY_PREFIX.instructionsBridge}${sessionID}`);
+      void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`);
     }
     const nextDate = (turnCtx.date ?? storedCtx.date)?.trim() || undefined;
     if (nextDate) {

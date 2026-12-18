@@ -1398,7 +1398,7 @@ describe("agy 1.5.31 compatibility", () => {
     });
   });
 
-  test("systemPrompt.append is sent on session/new and session/resume, skips duplicate user-turn injection, and survives compact", async () => {
+  test("systemPrompt.append is sent on session/new, skipped on unchanged session/resume, skips duplicate user-turn injection, and survives compact", async () => {
     await withTempDir("agy-151-system-prompt-append-", async (directory) => {
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
       const sessionID = "ses_151_append";
@@ -1440,7 +1440,84 @@ describe("agy 1.5.31 compatibility", () => {
         const beforeResumeTurn = harness.promptCalls.length;
         await runTurn();
         expect(harness.resumeSessionCalls).toHaveLength(1);
-        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append).toContain("APPENDED INSTRUCTIONS");
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("mid-session model switch injects only the changed baseText chunk delta without resending unchanged file rules or bridge blocks", async () => {
+    await withTempDir("agy-perf-ins-model-delta-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const sessionID = "ses_perf_ins_model_delta";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const turn1Instructions = "# Your Model\n- Name: Gemini 4 Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
+        const turn2Instructions = "# Your Model\n- Name: Gemini Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
+
+        const { stream: s1 } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } },
+        } as any);
+        await drainStream(s1);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const newAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(newAppend).toContain("Gemini 4 Neon");
+        expect(newAppend).toContain("STATIC_FILE_RULE");
+        expect(newAppend).toContain("[OpenCode worktrees]");
+
+        const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const { stream: s2 } = await model.doStream({
+          prompt: turn2Prompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } },
+        } as any);
+        await drainStream(s2);
+        const turn2Text = promptText(harness.promptCalls.slice(1, 2));
+        expect(turn2Text).toContain("# Your Model");
+        expect(turn2Text).toContain("Gemini Neon");
+        expect(turn2Text).not.toContain("STATIC_FILE_RULE");
+        expect(turn2Text).not.toContain("[OpenCode worktrees]");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/resume with a changed baseText chunk appends only the changed chunk delta", async () => {
+    await withTempDir("agy-perf-ins-resume-chunk-delta-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const sessionID = "ses_perf_ins_resume_chunk_delta";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const turn1Instructions = "# Your Model\n- Name: Gemini 4 Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
+        const turn2Instructions = "# Your Model\n- Name: Gemini Helium\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
+
+        const { stream: s1 } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } },
+        } as any);
+        await drainStream(s1);
+        expect(harness.newSessionCalls).toHaveLength(1);
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResumeTurn = harness.promptCalls.length;
+        const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const { stream: s2 } = await model.doStream({
+          prompt: turn2Prompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } },
+        } as any);
+        await drainStream(s2);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toContain("Gemini Helium");
+        expect(resumeAppend).not.toContain("STATIC_FILE_RULE");
+        expect(resumeAppend).not.toContain("[OpenCode worktrees]");
         expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
       } finally {
         await harness.bridge.disposeAll({ allowHandover: false });

@@ -50,6 +50,7 @@ import {
   CATALOG_REFRESH_TTL_MS,
   COOLDOWN_MAX_MS,
   COOLDOWN_MIN_MS,
+  OPENCODE_INSTRUCTIONS_MAX_CHARS,
   buildCodeModeInstructionBlock,
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
@@ -2329,6 +2330,189 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       expect(extracted).not.toContain("\uFFFD");
       expect(extracted!.endsWith("界")).toBe(true);
     });
+  });
+
+  test("deduplicates always-on and frontmatter-free plugin rules while keeping manual plugin rules", async () => {
+    await withTempDir("agy-instr-plugins-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      const pluginRulesDir = path.join(homeDir, ".gemini", "config", "plugins", "sample-plugin", "rules");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(pluginRulesDir, { recursive: true });
+
+      const alwaysOnRule = path.join(pluginRulesDir, "always.md");
+      const plainRule = path.join(pluginRulesDir, "plain.md");
+      const manualRule = path.join(pluginRulesDir, "manual.md");
+      fs.writeFileSync(alwaysOnRule, "---\ntrigger: always_on\n---\nPlugin always-on rule", "utf8");
+      fs.writeFileSync(plainRule, "Plugin frontmatter-free rule", "utf8");
+      fs.writeFileSync(manualRule, "---\ntrigger: manual\n---\nPlugin manual rule", "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                {
+                  key: "core/instructions",
+                  text: [
+                    `Instructions from: ${alwaysOnRule}\nPlugin always-on rule`,
+                    `Instructions from: ${plainRule}\nPlugin frontmatter-free rule`,
+                    `Instructions from: ${manualRule}\nPlugin manual rule`,
+                  ].join("\n\n"),
+                },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      expect(extracted).toBeDefined();
+      expect(extracted).not.toContain("Plugin always-on rule");
+      expect(extracted).not.toContain("Plugin frontmatter-free rule");
+      expect(extracted).toContain("Plugin manual rule");
+    });
+  });
+
+  test("deduplicates matching Markdown sections across different paths without splitting fenced code blocks", async () => {
+    await withTempDir("agy-instr-sec-dedup-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      const sharedSection = "## Shared Rules\n```bash\n# comment inside fence\necho ok\n```\nAfter fence line.";
+      const nativeAgents = path.join(repoRoot, "AGENTS.md");
+      const mirroredFile = path.join(root, "other", "MIRROR.md");
+      fs.mkdirSync(path.dirname(mirroredFile), { recursive: true });
+
+      fs.writeFileSync(
+        nativeAgents,
+        `Shared preamble.\n\n${sharedSection}\n\n## Modified Section\nOriginal native body.`,
+        "utf8",
+      );
+      const mirroredBody = [
+        "Shared preamble.",
+        sharedSection,
+        "## Modified Section\nDivergent mirror body.",
+        "## Mirror Only\nUnique mirror content.",
+      ].join("\n\n");
+      fs.writeFileSync(mirroredFile, mirroredBody, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${mirroredBody}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      expect(extracted).toBeDefined();
+      expect(extracted).toContain(`Instructions from: ${mirroredFile} (sections not already in Antigravity native rules):`);
+      expect(extracted).not.toContain("Shared preamble.");
+      expect(extracted).not.toContain("## Shared Rules");
+      expect(extracted).not.toContain("# comment inside fence");
+      expect(extracted).toContain("## Modified Section\nDivergent mirror body.");
+      expect(extracted).toContain("## Mirror Only\nUnique mirror content.");
+    });
+  });
+
+  test("drops an exact mirror file at a different path completely", async () => {
+    await withTempDir("agy-instr-mirror-exact-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      const nativeAgents = path.join(repoRoot, "AGENTS.md");
+      const mirroredFile = path.join(root, "mirror", "AGENTS.md");
+      fs.mkdirSync(path.dirname(mirroredFile), { recursive: true });
+      const body = "# Root Policy\nAlways follow exact rules.\n\n## Details\nLine two.";
+      fs.writeFileSync(nativeAgents, `---\ntrigger: always_on\n---\n${body}`, "utf8");
+      fs.writeFileSync(mirroredFile, body, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${body}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+    });
+  });
+
+  test("preserves a mirrored section that only appears after ANTIGRAVITY_NATIVE_RULE_MAX_BYTES in a native rule file", async () => {
+    await withTempDir("agy-instr-sec-after-max-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      const nativeAgents = path.join(repoRoot, "AGENTS.md");
+      const otherFile = path.join(root, "other", "EXTRA.md");
+      fs.mkdirSync(path.dirname(otherFile), { recursive: true });
+
+      const earlySection = "## Early Section\nLoaded within native window.";
+      const padding = `## Padding\n${"p".repeat(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES)}`;
+      const lateSection = "## Late Section\nBeyond native truncation window.";
+      fs.writeFileSync(nativeAgents, `${earlySection}\n\n${padding}\n\n${lateSection}`, "utf8");
+
+      const otherBody = `${earlySection}\n\n${lateSection}`;
+      fs.writeFileSync(otherFile, otherBody, "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${otherFile}\n${otherBody}` },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      expect(extracted).toBeDefined();
+      expect(extracted).not.toContain("## Early Section");
+      expect(extracted).toContain("## Late Section\nBeyond native truncation window.");
+    });
+  });
+
+  test("appends an explicit truncation notice within OPENCODE_INSTRUCTIONS_MAX_CHARS when output overflows", () => {
+    const oversized = "x".repeat(OPENCODE_INSTRUCTIONS_MAX_CHARS + 500);
+    const system = [
+      { text: "base" },
+      {
+        metadata: {
+          experimental: {
+            instructions: [
+              { key: "plugin/oversized", text: oversized },
+            ],
+          },
+        },
+      },
+    ];
+
+    const extracted = extractOpenCodeInstructions(system);
+    expect(extracted).toBeDefined();
+    expect(extracted!.length).toBeLessThanOrEqual(OPENCODE_INSTRUCTIONS_MAX_CHARS);
+    expect(extracted!.endsWith("\n\n[OpenCode instructions truncated to 32,000 chars]")).toBe(true);
   });
 });
 
