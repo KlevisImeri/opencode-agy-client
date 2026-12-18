@@ -5,7 +5,7 @@ import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { AgySessionBridge, deriveToolTitle, normalizeToolDisplayName } from "../src/session-bridge.js";
-import { canonicalizePath, normalizePathKey } from "../src/mcp-http.js";
+import { canonicalizePath, canonicalizePathAsync, createNdjsonLineParser, normalizePathKey } from "../src/mcp-http.js";
 import { isBlockedSubagentName } from "../src/subagent-broker.js";
 import {
   WorktreeBridgeHost,
@@ -1707,5 +1707,33 @@ describe("worktree_remove hardening regressions", () => {
         await host.dispose();
       }
     });
+  });
+
+  test("canonicalizePathAsync resolves existing paths and preserves missing leaf segments", async () => {
+    await withTempDir("agy-canon-async-", async (root) => {
+      const existing = path.join(root, "existing");
+      fs.mkdirSync(existing);
+      const missingLeaf = path.join(existing, "does-not-exist", "leaf.txt");
+      expect(await canonicalizePathAsync(existing)).toBe(canonicalizePath(existing));
+      expect(await canonicalizePathAsync(missingLeaf)).toBe(canonicalizePath(missingLeaf));
+    });
+  });
+
+  test("createNdjsonLineParser handles multi-line chunks and maxBytes UTF-8 boundaries", () => {
+    const lines: string[] = [];
+    let overflowed = 0;
+    const parser = createNdjsonLineParser((line) => lines.push(line), {
+      maxBytes: 10,
+      onOverflow: () => { overflowed += 1; },
+    });
+    parser.push(Buffer.from('{"a":1}\n\n  {"b":2}  \n{"c":', "utf8"));
+    parser.push(Buffer.from('3}\n', "utf8"));
+    expect(lines).toEqual(['{"a":1}', '{"b":2}', '{"c":3}']);
+    expect(overflowed).toBe(0);
+
+    // 4 emoji chars = 8 UTF-16 code units (<= 10) but 16 UTF-8 bytes (> 10).
+    parser.push(Buffer.from("😀😀😀😀\n", "utf8"));
+    expect(overflowed).toBe(1);
+    expect(lines).toEqual(['{"a":1}', '{"b":2}', '{"c":3}']);
   });
 });

@@ -2428,5 +2428,58 @@ describe("SubagentBroker node tests", () => {
     expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://127.0.0.1:$port?token=abc"')).toBe(true);
     expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://user:pass@127.0.0.1:$port"')).toBe(true);
   });
+
+  test("discoverAgentCatalog runs agent.list in parallel with model calls and deduplicates cold-cache fan-out", async () => {
+    const order: string[] = [];
+    let agentListCalls = 0;
+    let releaseModels!: () => void;
+    const modelGate = new Promise<void>((resolve) => { releaseModels = resolve; });
+    const harness = createHarness();
+    const ctx = (harness.broker as any).ctx;
+    ctx.model.default = async () => {
+      order.push("model.default:start");
+      await modelGate;
+      return { data: { providerID: "openai", id: "gpt-4o" } };
+    };
+    ctx.model.list = async () => {
+      order.push("model.list:start");
+      await modelGate;
+      return { data: [{ providerID: "openai", id: "gpt-4o", type: "chat" }] };
+    };
+    ctx.agent.list = async () => {
+      agentListCalls += 1;
+      order.push("agent.list:start");
+      return { data: [{ id: "explore", mode: "subagent", description: "Explore" }] };
+    };
+    try {
+      const p1 = (harness.broker as any).discoverAgentCatalog(process.cwd());
+      const p2 = (harness.broker as any).discoverAgentCatalog(process.cwd());
+      await delay(10);
+      expect(order).toContain("agent.list:start");
+      expect(agentListCalls).toBe(1);
+      releaseModels();
+      const [c1, c2] = await Promise.all([p1, p2]);
+      expect(c1).toBe(c2);
+      expect(c1.subagents.has("explore")).toBe(true);
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
+  test("isChildStepOutputPath rejects non-matching paths and accepts valid cached step output paths", () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-step-root-"));
+    try {
+      const acpId = "abcd1234-ef56-7890";
+      const stepDir = path.join(tmpHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps");
+      fs.mkdirSync(stepDir, { recursive: true });
+      const validFile = path.join(stepDir, "output.txt");
+      fs.writeFileSync(validFile, "ok", "utf8");
+      expect(isChildStepOutputPath(process.cwd(), path.join(process.cwd(), "src", "index.ts"), acpId, tmpHome)).toBe(false);
+      expect(isChildStepOutputPath(process.cwd(), validFile, acpId, tmpHome)).toBe(true);
+      expect(isChildStepOutputPath(process.cwd(), validFile, acpId, tmpHome)).toBe(true);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });
 

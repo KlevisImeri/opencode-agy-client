@@ -9,6 +9,7 @@ import { AgySessionBridge, unwrapLazyMcpToolCall } from "../src/session-bridge.j
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
+  clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
   hasManualOpenCodeSkills,
   isOpenCodeSkillToolName,
@@ -1577,6 +1578,80 @@ describe("SkillBridgeHost regression hardening", () => {
       } finally {
         await host.dispose();
       }
+    });
+  });
+
+  test("deduplicates concurrent in-flight skillApi.list calls per cwd", async () => {
+    await withTempDir("agy-skill-inflight-", async (root) => {
+      let listCalls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const host = new SkillBridgeHost(() => [], {
+        skillApi: {
+          list: async ({ location }) => {
+            listCalls += 1;
+            await gate;
+            return {
+              location,
+              data: [{ id: "manual-dedup", description: "Manual skill", autoinvoke: false, content: "Dedup body" }],
+            };
+          },
+        },
+        permission: { assert: async () => {} },
+      });
+      try {
+        const server = await host.buildMcpServer("ses_dedup", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const p1 = callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-dedup" } });
+        const p2 = callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-dedup" } });
+        await new Promise((r) => setTimeout(r, 20));
+        release();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(listCalls).toBe(1);
+        expect(r1.body.result.content[0].text).toContain("Dedup body");
+        expect(r2.body.result.content[0].text).toContain("Dedup body");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("caches native skill directory scans until clearNativeSkillCaches is called", async () => {
+    await withTempDir("agy-skill-native-cache-", async (root) => {
+      clearNativeSkillCaches();
+      const home = path.join(root, "home");
+      const skillDir = path.join(home, ".gemini", "config", "skills", "cached-native");
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillFile = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillFile, "---\nname: cached-native\n---\nBody A\n", "utf8");
+
+      const first = buildOpenCodeSkillsInstructionBlock(
+        [{ id: "cached-native", description: "Native skill", content: "Body A" }],
+        root,
+        { homeDir: home },
+      );
+      expect(first).toContain("Mirrored OpenCode skills");
+
+      // Replace file on disk; same mtime/size would hit file cache, adding a new skill dir hits dir cache.
+      const secondDir = path.join(home, ".gemini", "config", "skills", "added-later");
+      fs.mkdirSync(secondDir, { recursive: true });
+      fs.writeFileSync(path.join(secondDir, "SKILL.md"), "---\nname: added-later\n---\nAdded\n", "utf8");
+
+      const cached = buildOpenCodeSkillsInstructionBlock(
+        [{ id: "added-later", description: "Added skill", content: "Added" }],
+        root,
+        { homeDir: home },
+      );
+      expect(cached).toContain("- added-later:");
+      expect(cached).not.toContain("Mirrored OpenCode skills");
+
+      clearNativeSkillCaches();
+      const refreshed = buildOpenCodeSkillsInstructionBlock(
+        [{ id: "added-later", description: "Added skill", content: "Added" }],
+        root,
+        { homeDir: home },
+      );
+      expect(refreshed).toContain("Mirrored OpenCode skills");
     });
   });
 });

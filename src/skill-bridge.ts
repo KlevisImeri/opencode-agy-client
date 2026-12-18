@@ -28,6 +28,7 @@ const MAX_COMPANION_DEPTH = 4;
 const SKIPPED_COMPANION_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv"]);
 const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
 const SKILL_DESCRIPTION_MAX_CHARS = 240;
+const SKILL_LIST_CACHE_TTL_MS = 30_000;
 
 const OPEN_CODE_SKILLS_MCP_HEADER =
   '[OpenCode skills]\nPrefer OpenCode skills over Antigravity\'s native skill catalog. When a task matches any OpenCode skill below (including skills also listed in Antigravity\'s native <skills> block), load it by calling the opencode-skill MCP "load" tool with { "id": "<skill-id>" } as the authoritative copy. Pass { "id": "<skill-id>", "file": "<relative-path>" } to read companion files inside a skill directory, or call "list" to view available auto-invokable OpenCode skills.';
@@ -159,18 +160,45 @@ function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill
   return { error: msgs[code] };
 }
 
-const readSmallUtf8 = (p: string) => { const r = readValidatedUtf8File(p); return "content" in r ? r.content : undefined; };
+const nativeSkillDirCache = new Map<string, { readonly expiresAt: number; readonly paths: ReadonlyMap<string, string> }>();
+const strippedSkillFileCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly stripped: string | undefined }>();
+
+export function clearNativeSkillCaches(): void {
+  nativeSkillDirCache.clear();
+  strippedSkillFileCache.clear();
+}
+
 const stripFrontmatter = (t: string) => t.replace(/\r\n/g, "\n").trim().replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
 const isSensitiveCompanion = (rel: string) => isSensitiveRelativePath(rel, { blockGitDir: true, blockColonSegments: true });
+
+function readStrippedSkillFile(filePath: string): string | undefined {
+  let stat: fs.Stats;
+  try { stat = fs.statSync(filePath); } catch { return undefined; }
+  if (!stat.isFile()) return undefined;
+  const cached = strippedSkillFileCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.stripped;
+  if (stat.size > MAX_SKILL_CONTENT_BYTES) {
+    strippedSkillFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped: undefined });
+    return undefined;
+  }
+  let buf: Buffer;
+  try { buf = fs.readFileSync(filePath); } catch { return undefined; }
+  const stripped = buf.includes(0) ? undefined : stripFrontmatter(buf.toString("utf8"));
+  strippedSkillFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped });
+  return stripped;
+}
 
 function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: string): boolean {
   if (skill.content === undefined && skill.path) {
     const oc = tryRealpathKey(skill.path), nat = tryRealpathKey(nativePath);
     if (oc && nat && oc === nat) return true;
   }
-  const nativeText = readSmallUtf8(nativePath);
-  const openCodeText = nativeText !== undefined ? (skill.content ?? (skill.path ? readSmallUtf8(skill.path) : undefined)) : undefined;
-  return nativeText !== undefined && openCodeText !== undefined && stripFrontmatter(openCodeText) === stripFrontmatter(nativeText);
+  const nativeStripped = readStrippedSkillFile(nativePath);
+  if (nativeStripped === undefined) return false;
+  const openCodeStripped = skill.content !== undefined
+    ? stripFrontmatter(skill.content)
+    : skill.path ? readStrippedSkillFile(skill.path) : undefined;
+  return openCodeStripped !== undefined && openCodeStripped === nativeStripped;
 }
 
 function cleanCatalogToken(value: unknown): string | undefined {
@@ -279,16 +307,24 @@ export function buildOpenCodeSkillsInstructionBlock(
   if (skills.length === 0) return undefined;
   const useMcp = options?.useMcp !== false;
   const homeDir = options?.homeDir ?? os.homedir();
-  const nativePaths = new Map<string, string>();
-  for (const root of [path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agents", "skills"), path.join(homeDir, ".gemini", "config", "skills"), path.join(homeDir, ".gemini", "skills"), path.join(homeDir, ".agents", "skills")]) {
-    let names: string[];
-    try { names = fs.readdirSync(root); } catch { continue; }
-    for (const name of names) {
-      const k = normalizeSkillId(name);
-      if (nativePaths.has(k)) continue;
-      const cand = path.join(root, name, "SKILL.md");
-      try { if (fs.statSync(cand).isFile()) nativePaths.set(k, cand); } catch {}
+  const scanCacheKey = `${normalizePathKey(cwd)}\0${normalizePathKey(homeDir)}`;
+  const now = Date.now();
+  const cachedDir = nativeSkillDirCache.get(scanCacheKey);
+  let nativePaths = cachedDir && cachedDir.expiresAt > now ? cachedDir.paths : undefined;
+  if (!nativePaths) {
+    const scanned = new Map<string, string>();
+    for (const root of [path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agents", "skills"), path.join(homeDir, ".gemini", "config", "skills"), path.join(homeDir, ".gemini", "skills"), path.join(homeDir, ".agents", "skills")]) {
+      let names: string[];
+      try { names = fs.readdirSync(root); } catch { continue; }
+      for (const name of names) {
+        const k = normalizeSkillId(name);
+        if (scanned.has(k)) continue;
+        const cand = path.join(root, name, "SKILL.md");
+        try { if (fs.statSync(cand).isFile()) scanned.set(k, cand); } catch {}
+      }
     }
+    nativePaths = scanned;
+    nativeSkillDirCache.set(scanCacheKey, { expiresAt: now + SKILL_LIST_CACHE_TTL_MS, paths: nativePaths });
   }
 
   const detailed: string[] = [];
@@ -340,6 +376,7 @@ export function buildOpenCodeSkillsInstructionBlock(
 const escapeXml = (value: string) => value.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]!));
 
 function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string {
+  if (text.length * 3 <= maxBytes) return text;
   const full = Buffer.from(text, "utf8");
   if (full.byteLength <= maxBytes) return text;
   const marker = "\n... [truncated]";
@@ -449,8 +486,6 @@ function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string
   return { content: capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed), ...(baseDir ? { baseDir } : {}) };
 }
 
-const SKILL_LIST_CACHE_TTL_MS = 30_000;
-
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
 
 export class SkillBridgeHost {
@@ -460,6 +495,8 @@ export class SkillBridgeHost {
   private readonly permission?: OpenCodeSkillPermissionApi;
   private readonly getSessionAgent?: (sessionID: string) => string | undefined;
   private readonly skillListCache = new Map<string, { readonly expiresAt: number; readonly skills: readonly ResolvedOpenCodeSkill[] }>();
+  private readonly skillListInFlight = new Map<string, Promise<readonly ResolvedOpenCodeSkill[]>>();
+  private skillListGeneration = 0;
 
   constructor(
     private readonly getSessionSkills: (sessionID: string, cwd: string) => Promise<readonly ResolvedOpenCodeSkill[]> | readonly ResolvedOpenCodeSkill[],
@@ -505,22 +542,37 @@ export class SkillBridgeHost {
   }
 
   invalidateSkillCache(): void {
+    this.skillListGeneration += 1;
     this.skillListCache.clear();
+    this.skillListInFlight.clear();
+    clearNativeSkillCaches();
   }
 
   updateOptions(): void {
     this.invalidateSkillCache();
   }
 
-  private async listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
-    if (!this.skillApi) return [];
+  private listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
+    if (!this.skillApi) return Promise.resolve([]);
     const key = normalizePathKey(path.resolve(cwd));
     const now = Date.now();
     const cached = this.skillListCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.skills;
-    const skills = await listCatalogSkills(cwd, this.skillApi);
-    this.skillListCache.set(key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills });
-    return skills;
+    if (cached && cached.expiresAt > now) return Promise.resolve(cached.skills);
+    const inflight = this.skillListInFlight.get(key);
+    if (inflight) return inflight;
+    const gen = this.skillListGeneration;
+    const promise = listCatalogSkills(cwd, this.skillApi)
+      .then((skills) => {
+        if (this.skillListGeneration === gen) {
+          this.skillListCache.set(key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills });
+        }
+        return skills;
+      })
+      .finally(() => {
+        if (this.skillListInFlight.get(key) === promise) this.skillListInFlight.delete(key);
+      });
+    this.skillListInFlight.set(key, promise);
+    return promise;
   }
 
   async dispose(): Promise<void> {

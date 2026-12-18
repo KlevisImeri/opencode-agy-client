@@ -115,31 +115,47 @@ export function normalizeGlobPattern(pattern) {
   return normalized.includes("/") ? normalized : `**/${normalized}`;
 }
 
-async function* iterateSafeFiles(root, start, pattern) {
+async function* iterateSafeFiles(root, start, pattern, options) {
+  const skipBinaryExtensions = options?.skipBinaryExtensions === true;
+  const onSkipped = options?.onSkipped;
+  const dirRealCache = new Map();
+  const resolveDirReal = async (dir) => {
+    if (dirRealCache.has(dir)) return dirRealCache.get(dir);
+    let real;
+    try { real = await fs.realpath(dir); } catch { real = undefined; }
+    dirRealCache.set(dir, real);
+    return real;
+  };
   const startStat = await fs.stat(start);
   if (startStat.isFile()) {
     const rel = path.relative(root, start), normalized = rel.split(path.sep).join("/");
     if (!path.matchesGlob(normalized, pattern) && !path.matchesGlob(path.posix.basename(normalized), pattern)) return;
-    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) yield { full: start, rel: normalized, stat: startStat };
+    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) {
+      if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(start).toLowerCase())) { onSkipped?.(); return; }
+      yield { full: start, rel: normalized, stat: startStat };
+    }
     return;
   }
   if (!startStat.isDirectory()) return;
   for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
     const full = path.join(start, matchRel);
+    const relative = path.relative(root, full);
+    if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
     let st, real;
     try { st = await fs.lstat(full); } catch { continue; }
     if (!st.isFile() || st.isSymbolicLink()) continue;
-    const relative = path.relative(root, full);
-    if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
-    try { real = await fs.realpath(full); } catch { continue; }
-    if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+    if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
+    const dirReal = await resolveDirReal(path.dirname(full));
+    if (dirReal === undefined) continue;
+    real = st.isSymbolicLink() ? await fs.realpath(full).catch(() => undefined) : path.join(dirReal, path.basename(full));
+    if (!real || !isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
     yield { full, rel: relative.split(path.sep).join("/"), stat: st };
   }
 }
 
-async function readTextFile(root, absolute, maxFileBytes) {
+async function readTextFile(root, absolute, maxFileBytes, knownStat) {
   assertReadablePath(root, absolute);
-  const stat = await fs.stat(absolute), rel = path.relative(root, absolute);
+  const stat = knownStat ?? await fs.stat(absolute), rel = path.relative(root, absolute);
   if (!stat.isFile()) throw new Error(`Path is not a file: ${rel}`);
   if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${rel}`);
   const buffer = await fs.readFile(absolute);
@@ -309,7 +325,7 @@ async function readTool(input, root, limits) {
     return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${relativePosix}`);
-  const rawLines = (await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const rawLines = (await readTextFile(root, absolute, limits.maxFileBytes, stat)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
   let startOffset = offset, tail = false;
   if (offset < 0) { startOffset = Math.max(1, rawLines.length + offset + 1); tail = true; }
   else if (offset > rawLines.length && rawLines.length > 0) { startOffset = Math.max(1, rawLines.length - limit + 1); tail = true; }
@@ -421,11 +437,12 @@ async function grepTool(input, root, limits) {
           if (--pending.remaining <= 0) pendingAfter.splice(i, 1);
         }
       }
-      if (expr.test(line)) {
+      const match = expr.exec(line);
+      if (match !== null) {
         if (filesOnly) count += 1;
         else if (perFile < maxPerFile) {
           perFile += 1;
-          const matchIndex = line.search(expr);
+          const matchIndex = match.index;
           const entry = { path: rel, line: lineNumber, text: scrubbedGrepLine(line, matchIndex) };
           if (line.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(line, expr); }
           if (contextLines > 0) { entry.before = beforeBuffer.slice(-contextLines).map((l) => scrubbedGrepLine(l)); entry.after = []; pendingAfter.push({ entry, remaining: contextLines }); }
@@ -486,61 +503,71 @@ async function grepTool(input, root, limits) {
     }
   };
 
-  const processLineBatch = async (batch) => {
-    const items = await Promise.all(batch.map(({ full, rel }) => scanFileStreaming(full, rel)));
-    for (const item of items) {
-      if (!item.ok) { skippedFiles += 1; continue; }
-      if (filesOnly) {
-        if (item.count > 0) { fileCounts.push({ path: item.rel, count: item.count }); if (fileCounts.length >= limit) { truncated = true; return true; } }
-        continue;
+  const recordLineItem = (item) => {
+    if (truncated) return;
+    if (!item.ok) { skippedFiles += 1; return; }
+    if (filesOnly) {
+      if (item.count > 0) {
+        fileCounts.push({ path: item.rel, count: item.count });
+        if (fileCounts.length >= limit) truncated = true;
       }
-      for (const entry of item.matches) { matches.push(entry); if (matches.length >= limit) { truncated = true; return true; } }
+      return;
     }
-    return false;
+    for (const entry of item.matches) {
+      matches.push(entry);
+      if (matches.length >= limit) { truncated = true; break; }
+    }
   };
 
-  const processMultilineBatch = async (batch) => {
-    const items = await Promise.all(batch.map(async ({ full, rel }) => {
-      try { return { ok: true, rel, text: await readTextFile(root, full, limits.maxFileBytes) }; } catch { return { ok: false }; }
-    }));
-    for (const item of items) {
-      if (!item.ok) { skippedFiles += 1; continue; }
-      const lines = item.text.split(/\r?\n/), starts = lineStartsOf(item.text);
-      expr.lastIndex = 0;
-      let perFile = 0, count = 0, match;
-      while ((match = expr.exec(item.text)) !== null) {
-        const zeroLength = match[0].length === 0;
-        if (filesOnly) count += 1;
-        else if (perFile < maxPerFile) {
-          const startLine = lineNumberAt(starts, match.index), endLine = lineNumberAt(starts, match.index + Math.max(0, match[0].length - 1));
-          const rawEntryText = lines.slice(startLine - 1, endLine).join("\n");
-          const entryOffsetInText = match.index - (starts[startLine - 1] ?? 0);
-          const entry = { path: item.rel, line: startLine, text: rawEntryText.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(rawEntryText, entryOffsetInText)) : scrubSecrets(rawEntryText) };
-          if (rawEntryText.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(rawEntryText, expr); }
-          if (contextLines > 0) {
-            entry.before = lines.slice(Math.max(0, startLine - 1 - contextLines), startLine - 1).map((l) => scrubbedGrepLine(l));
-            entry.after = lines.slice(endLine, Math.min(lines.length, endLine + contextLines)).map((l) => scrubbedGrepLine(l));
-          }
-          matches.push(entry);
-          perFile += 1;
-          if (matches.length >= limit) { truncated = true; expr.lastIndex = 0; return true; }
+  const recordMultilineItem = (item) => {
+    if (truncated) return;
+    if (!item.ok) { skippedFiles += 1; return; }
+    const lines = item.text.split(/\r?\n/), starts = lineStartsOf(item.text);
+    expr.lastIndex = 0;
+    let perFile = 0, count = 0, match;
+    while ((match = expr.exec(item.text)) !== null) {
+      const zeroLength = match[0].length === 0;
+      if (filesOnly) count += 1;
+      else if (perFile < maxPerFile) {
+        const startLine = lineNumberAt(starts, match.index), endLine = lineNumberAt(starts, match.index + Math.max(0, match[0].length - 1));
+        const rawEntryText = lines.slice(startLine - 1, endLine).join("\n");
+        const entryOffsetInText = match.index - (starts[startLine - 1] ?? 0);
+        const entry = { path: item.rel, line: startLine, text: rawEntryText.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(rawEntryText, entryOffsetInText)) : scrubSecrets(rawEntryText) };
+        if (rawEntryText.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(rawEntryText, expr); }
+        if (contextLines > 0) {
+          entry.before = lines.slice(Math.max(0, startLine - 1 - contextLines), startLine - 1).map((l) => scrubbedGrepLine(l));
+          entry.after = lines.slice(endLine, Math.min(lines.length, endLine + contextLines)).map((l) => scrubbedGrepLine(l));
         }
-        if (zeroLength) expr.lastIndex += 1;
-        if (!filesOnly && perFile >= maxPerFile) break;
+        matches.push(entry);
+        perFile += 1;
+        if (matches.length >= limit) { truncated = true; expr.lastIndex = 0; return; }
       }
-      expr.lastIndex = 0;
-      if (filesOnly && count > 0) { fileCounts.push({ path: item.rel, count }); if (fileCounts.length >= limit) { truncated = true; return true; } }
+      if (zeroLength) expr.lastIndex += 1;
+      if (!filesOnly && perFile >= maxPerFile) break;
     }
-    return false;
+    expr.lastIndex = 0;
+    if (filesOnly && count > 0) { fileCounts.push({ path: item.rel, count }); if (fileCounts.length >= limit) truncated = true; }
   };
 
-  let batch = [];
-  for await (const item of iterateSafeFiles(root, start, includePattern)) {
-    if (BINARY_EXTENSIONS.has(path.extname(item.full).toLowerCase())) { skippedFiles += 1; continue; }
-    batch.push(item);
-    if (batch.length >= GREP_CONCURRENCY) { const done = await (multiline ? processMultilineBatch(batch) : processLineBatch(batch)); batch = []; if (done) break; }
+  const scanMultiline = async ({ full, rel, stat }) => {
+    try { return { ok: true, rel, text: await readTextFile(root, full, limits.maxFileBytes, stat) }; } catch { return { ok: false }; }
+  };
+
+  const inFlight = new Set();
+  const launch = (item) => {
+    const task = (multiline ? scanMultiline(item).then(recordMultilineItem) : scanFileStreaming(item.full, item.rel).then(recordLineItem))
+      .finally(() => { inFlight.delete(task); });
+    inFlight.add(task);
+  };
+  for await (const item of iterateSafeFiles(root, start, includePattern, { skipBinaryExtensions: true, onSkipped: () => { if (!truncated) skippedFiles += 1; } })) {
+    if (truncated) break;
+    launch(item);
+    if (inFlight.size >= GREP_CONCURRENCY) {
+      await Promise.race(inFlight);
+      if (truncated) break;
+    }
   }
-  if (!truncated && batch.length > 0) await (multiline ? processMultilineBatch(batch) : processLineBatch(batch));
+  if (inFlight.size > 0) await Promise.all(inFlight);
   return filesOnly ? { files: fileCounts, truncated, skippedFiles } : { matches, truncated, skippedFiles };
 }
 
@@ -936,7 +963,32 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
     try { onToolEvent?.({ event: "end", callId: tracked.callId, tool: tracked.tool, status, input: tracked.input, durationMs, ...(error !== undefined ? { error } : {}) }); } catch {}
   };
   const failResult = (tracked, kind, error) => { endCall(tracked, "error", error); return { ok: false, kind, error }; };
-  const failPayload = (tracked, kind, error) => JSON.stringify(failResult(tracked, kind, error));
+
+  const estimateMaxJsonBytes = (value, budget, depth = 0) => {
+    if (depth > 64 || budget < 0) return Number.POSITIVE_INFINITY;
+    if (value === null || value === undefined) return 4;
+    const t = typeof value;
+    if (t === "string") return value.length * 6 + 2;
+    if (t === "boolean") return 5;
+    if (t === "number") return Number.isFinite(value) ? 24 : 4;
+    if (t !== "object") return Number.POSITIVE_INFINITY;
+    if (typeof value.toJSON === "function") return Number.POSITIVE_INFINITY;
+    if (Array.isArray(value)) {
+      let total = 2 + value.length;
+      for (let i = 0; i < value.length; i += 1) {
+        total += estimateMaxJsonBytes(value[i], budget - total, depth + 1);
+        if (total > budget) return total;
+      }
+      return total;
+    }
+    if (!isPlainRecord(value)) return Number.POSITIVE_INFINITY;
+    let total = 2;
+    for (const k of Object.keys(value)) {
+      total += k.length * 6 + 4 + estimateMaxJsonBytes(value[k], budget - total, depth + 1);
+      if (total > budget) return total;
+    }
+    return total;
+  };
 
   const invoke = async (name, inputJson) => {
     let input, inputError;
@@ -946,14 +998,14 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
     } catch (e) { inputError = e; }
     const shaped = input ?? {};
     const tracked = beginCall(callToolName(name, shaped), summarizeCallInput(name, shaped));
-    if (inputError) return failPayload(tracked, inputError instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(inputError));
-    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failPayload(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    if (inputError) return failResult(tracked, inputError instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(inputError));
+    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     if (name === "__mcp_search") {
       try {
         const value = await hostBridge.search(input);
         endCall(tracked, "completed");
-        return JSON.stringify({ ok: true, value });
-      } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+        return { ok: true, value };
+      } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
     }
     try {
       const value = name === "__mcp_call" ? await hostBridge.call(input)
@@ -962,11 +1014,15 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
         : name === "grep" ? await grepTool(input, root, limits)
         : name === "webfetch" ? await webfetchTool(input, limits)
         : (() => { throw new Error("Unknown tool: " + name); })();
-      const payload = JSON.stringify({ ok: true, value });
-      if (Buffer.byteLength(payload, "utf8") > limits.maxFileBytes) return failPayload(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
+      if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) > limits.maxFileBytes) {
+        const serialized = JSON.stringify({ ok: true, value });
+        if (serialized.length > limits.maxFileBytes || (serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) {
+          return failResult(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
+        }
+      }
       endCall(tracked, "completed");
-      return payload;
-    } catch (e) { return failPayload(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+      return { ok: true, value };
+    } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
   };
 
   const invokeFetch = async (rawUrl, init) => {
@@ -987,8 +1043,7 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
 
   const runStep = async (name, input) => {
     const raw = input === undefined ? null : JSON.stringify(input);
-    const json = await invoke(name, raw ?? null);
-    const payload = JSON.parse(json);
+    const payload = await invoke(name, raw ?? null);
     if (!payload.ok) throw Host.fail(payload.kind ?? "ToolFailure", payload.error);
     return payload.value;
   };

@@ -93,6 +93,29 @@ export function canonicalizePath(value: string): string {
   }
 }
 
+export async function canonicalizePathAsync(value: string): Promise<string> {
+  const resolved = path.resolve(value);
+  const isEnoent = (err: unknown) => Boolean(err && typeof err === "object" && (err as NodeJS.ErrnoException).code === "ENOENT");
+  try {
+    return await fs.promises.realpath(resolved);
+  } catch (err) {
+    if (!isEnoent(err)) return resolved;
+  }
+  const missing: string[] = [];
+  let cur = resolved;
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return resolved;
+    missing.unshift(path.basename(cur));
+    cur = parent;
+    try {
+      return path.join(await fs.promises.realpath(cur), ...missing);
+    } catch (err) {
+      if (!isEnoent(err)) return resolved;
+    }
+  }
+}
+
 export function readToolArguments(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined || raw === null) return {};
   return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
@@ -378,8 +401,9 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         return jsonErr(400, "Request stream error");
       }
 
+      const bodyBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
       let message: any;
-      try { message = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return rpcErr(400, null, -32700, "Parse error"); }
+      try { message = JSON.parse(bodyBuf.toString("utf8")); } catch { return rpcErr(400, null, -32700, "Parse error"); }
       if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") return rpcErr(400, message?.id, -32600, "Invalid Request");
       if (message.id === undefined || message.id === null) {
         if (!res.writableEnded && !res.destroyed) { res.writeHead(202); res.end(); }
@@ -410,21 +434,25 @@ export function createNdjsonLineParser(
   const decoder = new StringDecoder("utf8");
   let buffer = "";
   const maxBytes = options?.maxBytes;
+  const exceedsMax = (s: string, limit: number) =>
+    s.length > limit || (s.length * 3 > limit && Buffer.byteLength(s, "utf8") > limit);
   return {
     push(chunk: Buffer) {
       buffer += decoder.write(chunk);
+      let cursor = 0;
       let nl: number;
-      while ((nl = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (maxBytes !== undefined && Buffer.byteLength(line, "utf8") > maxBytes) {
+      while ((nl = buffer.indexOf("\n", cursor)) !== -1) {
+        const line = buffer.slice(cursor, nl).trim();
+        cursor = nl + 1;
+        if (maxBytes !== undefined && exceedsMax(line, maxBytes)) {
           buffer = "";
           options?.onOverflow?.();
           return;
         }
         if (line.length > 0) onLine(line);
       }
-      if (maxBytes !== undefined && Buffer.byteLength(buffer, "utf8") > maxBytes) {
+      if (cursor > 0) buffer = buffer.slice(cursor);
+      if (maxBytes !== undefined && exceedsMax(buffer, maxBytes)) {
         buffer = "";
         options?.onOverflow?.();
       }

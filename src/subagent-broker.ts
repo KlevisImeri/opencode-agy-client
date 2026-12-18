@@ -244,6 +244,25 @@ function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir
   return canonicalizePath(value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
 }
 
+const MAX_STEP_ROOT_CACHE = 256;
+const childStepRootsCache = new Map<string, readonly [string, string]>();
+
+function getChildStepRoots(acpSessionId: string, homeDir: string): readonly [string, string] {
+  const key = `${normalizePathKey(homeDir)}\0${acpSessionId}`;
+  const cached = childStepRootsCache.get(key);
+  if (cached) return cached;
+  const roots: readonly [string, string] = [
+    canonicalizePath(path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpSessionId, ".system_generated", "steps")),
+    canonicalizePath(path.join(homeDir, ".gemini", "antigravity", "brain", acpSessionId, ".system_generated", "steps")),
+  ];
+  if (childStepRootsCache.size >= MAX_STEP_ROOT_CACHE) {
+    const oldest = childStepRootsCache.keys().next().value;
+    if (oldest !== undefined) childStepRootsCache.delete(oldest);
+  }
+  childStepRootsCache.set(key, roots);
+  return roots;
+}
+
 export function isChildStepOutputPath(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): boolean {
   if (!acpSessionId || !ACP_BRAIN_ID_PATTERN.test(acpSessionId)) return false;
   let raw = resource.trim();
@@ -256,12 +275,17 @@ export function isChildStepOutputPath(cwd: string, resource: string, acpSessionI
   const withoutDrive = raw.replace(/^[A-Za-z]:(?=[\\/])/, "");
   if (withoutDrive.includes(":")) return false;
   if (raw.replaceAll("\\", "/").split("/").some((seg) => seg === "..")) return false;
+  const lexicalExpanded = raw.startsWith("~")
+    ? path.join(homeDir, raw.slice(1).replace(/^[\\/]+/, ""))
+    : path.isAbsolute(raw) ? raw : path.join(cwd, raw);
+  const lexicalNorm = path.resolve(lexicalExpanded).replaceAll("\\", "/");
+  const needle = `/${acpSessionId}/.system_generated/steps`;
+  const checkStr = process.platform === "win32" ? lexicalNorm.toLowerCase() : lexicalNorm;
+  const needleStr = process.platform === "win32" ? needle.toLowerCase() : needle;
+  if (!checkStr.includes(needleStr)) return false;
   const resolved = resolveResourcePath(cwd, resource, homeDir);
   if (!resolved) return false;
-  const roots = [
-    canonicalizePath(path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpSessionId, ".system_generated", "steps")),
-    canonicalizePath(path.join(homeDir, ".gemini", "antigravity", "brain", acpSessionId, ".system_generated", "steps")),
-  ];
+  const roots = getChildStepRoots(acpSessionId, homeDir);
   for (const root of roots) {
     if (isPathInsideRoot(root, resolved)) {
       const rel = path.relative(root, resolved);
@@ -271,6 +295,21 @@ export function isChildStepOutputPath(cwd: string, resource: string, acpSessionI
   return false;
 }
 
+const MAX_PERMISSION_PATTERN_CACHE = 256;
+const permissionPatternCache = new Map<string, RegExp>();
+
+function compilePermissionPattern(pat: string): RegExp {
+  const cached = permissionPatternCache.get(pat);
+  if (cached) return cached;
+  const compiled = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  if (permissionPatternCache.size >= MAX_PERMISSION_PATTERN_CACHE) {
+    const oldest = permissionPatternCache.keys().next().value;
+    if (oldest !== undefined) permissionPatternCache.delete(oldest);
+  }
+  permissionPatternCache.set(pat, compiled);
+  return compiled;
+}
+
 function evaluateExplicitPermission(permissions: ReadonlyArray<AgentPermissionRule> | undefined, action: string, resource: string): "allow" | "deny" | "ask" | undefined {
   if (!Array.isArray(permissions)) return undefined;
   const target = action.trim().toLowerCase();
@@ -278,7 +317,7 @@ function evaluateExplicitPermission(permissions: ReadonlyArray<AgentPermissionRu
   for (const p of permissions) {
     if (typeof p?.action !== "string" || p.action.trim().toLowerCase() !== target) continue;
     const pat = typeof p.resource === "string" ? p.resource : "";
-    const ok = pat === "*" || new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(resource);
+    const ok = pat === "*" || compilePermissionPattern(pat).test(resource);
     if (ok && (p.effect === "allow" || p.effect === "deny" || p.effect === "ask")) matched = p.effect;
   }
   return matched;
@@ -352,6 +391,7 @@ export class SubagentBroker {
   private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number }>();
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
+  private readonly agentCatalogInFlight = new Map<string, Promise<{ subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined }>>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
   private persistedInterruptedRunChildIds = new Set<string>();
   private persistedInterruptedRunsReason: "reload" | "shutdown" = "reload";
@@ -607,33 +647,43 @@ export class SubagentBroker {
     return { defaultModel, hasChatModels, chatModels };
   }
 
-  private async discoverAgentCatalog(cwd: string) {
+  private discoverAgentCatalog(cwd: string) {
     const key = canonicalizePath(cwd), cached = this.agentCatalogCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.data;
-    const { defaultModel, hasChatModels, chatModels } = await this.resolveModelEnvironment(cwd);
-    const subagents = new Map<string, SubagentTarget>(), primaryAgents = new Map<string, PrimaryAgentPolicy>();
-    try {
-      const res = await this.ctx.agent.list({ location: { directory: cwd } });
-      for (const entry of res?.data ?? []) {
-        const id = nonEmpty(entry?.id);
-        if (!id || !AGENT_ID_PATTERN.test(id)) continue;
-        const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
-        if (entry.mode === "primary" || entry.mode === "all") {
-          primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy: permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent") });
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
+    const inflight = this.agentCatalogInFlight.get(key);
+    if (inflight) return inflight;
+    const promise = (async () => {
+      try {
+        const [{ defaultModel, hasChatModels, chatModels }, res] = await Promise.all([
+          this.resolveModelEnvironment(cwd),
+          this.ctx.agent.list({ location: { directory: cwd } }),
+        ]);
+        const subagents = new Map<string, SubagentTarget>(), primaryAgents = new Map<string, PrimaryAgentPolicy>();
+        for (const entry of res?.data ?? []) {
+          const id = nonEmpty(entry?.id);
+          if (!id || !AGENT_ID_PATTERN.test(id)) continue;
+          const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
+          if (entry.mode === "primary" || entry.mode === "all") {
+            primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy: permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent") });
+          }
+          if (entry.hidden === true || entry.mode === "primary") continue;
+          const configuredModel = parseModelObject(entry.model);
+          if (configuredModel && !isAllowedSubagentModel(configuredModel)) continue;
+          const model = configuredModel ?? defaultModel;
+          if (!model && !hasChatModels) continue;
+          subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || evaluateExplicitPermission(permissions, "edit", "*") === "deny", description: sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160) });
         }
-        if (entry.hidden === true || entry.mode === "primary") continue;
-        const configuredModel = parseModelObject(entry.model);
-        if (configuredModel && !isAllowedSubagentModel(configuredModel)) continue;
-        const model = configuredModel ?? defaultModel;
-        if (!model && !hasChatModels) continue;
-        subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || evaluateExplicitPermission(permissions, "edit", "*") === "deny", description: sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160) });
+        const data = { subagents, primaryAgents, chatModels };
+        this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data });
+        return data;
+      } catch {
+        return { subagents: new Map<string, SubagentTarget>(), primaryAgents: new Map<string, PrimaryAgentPolicy>(), chatModels: undefined };
       }
-      const data = { subagents, primaryAgents, chatModels };
-      this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data });
-      return data;
-    } catch {
-      return { subagents: new Map(), primaryAgents: new Map(), chatModels: undefined };
-    }
+    })().finally(() => {
+      if (this.agentCatalogInFlight.get(key) === promise) this.agentCatalogInFlight.delete(key);
+    });
+    this.agentCatalogInFlight.set(key, promise);
+    return promise;
   }
 
   private async discoverSubagentsForParent(cwd: string, parentAgent: string) {
@@ -1323,6 +1373,9 @@ export class SubagentBroker {
       let roundEmpty = false;
       const hadPriorResult = lastText.trim().length > 0;
       const maxAttempts = hadPriorResult ? 3 : 12;
+      const maxWaitBudgetMs = (maxAttempts - 1) * 150;
+      let elapsedWaitMs = 0;
+      let nextDelayMs = 150;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         this.throwIfAborted(run);
         await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
@@ -1366,7 +1419,13 @@ export class SubagentBroker {
             }
           }
         }
-        if (attempt < maxAttempts - 1) await delay(150);
+        if (attempt < maxAttempts - 1) {
+          if (elapsedWaitMs >= maxWaitBudgetMs) break;
+          const waitMs = Math.min(nextDelayMs, maxWaitBudgetMs - elapsedWaitMs);
+          await delay(waitMs);
+          elapsedWaitMs += waitMs;
+          nextDelayMs = Math.min(600, nextDelayMs * 2);
+        }
       }
       if (!roundText && !roundEmpty && !this.hasRunningBackgroundWork(run)) {
         if (lastText.trim()) return lastText;

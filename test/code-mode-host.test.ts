@@ -2413,17 +2413,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("single-use standby worker pool does not pre-spawn on buildMcpServer, consumes standby on next execute, isolates state, and cleans up on revokeSession/dispose", async () => {
+  test("single-use standby worker pool pre-warms on buildMcpServer, consumes standby on execute, isolates state, and cleans up on revokeSession/dispose", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
     const hostAny = host as any;
     try {
-      const server1 = await host.buildMcpServer("warm-s1", cwd);
-      expect(server1).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(0);
-
-      const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
-
       const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
       const spawnedPids: number[] = [];
       hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
@@ -2432,13 +2426,23 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         return child;
       };
 
-      // First execute spawns cold worker and schedules 1 standby worker for this workspace.
+      const server1 = await host.buildMcpServer("warm-s1", cwd);
+      expect(server1).toBeDefined();
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect(spawnedPids.length).toBe(1);
+      const prewarmedPool = [...hostAny.warmWorkers.values()][0];
+      expect(prewarmedPool.slots.length).toBe(1);
+      const prewarmedPid = prewarmedPool.slots[0].child.pid;
+
+      const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
+
+      // First execute consumes the pre-warmed standby worker and schedules 1 fresh standby worker.
       const res1 = await runExecute(target1, "const callOneLocal = 'from-call-1'; return { ok: 1, callOneLocal };");
       expect(res1.ok).toBe(true);
       expect(res1.result).toEqual({ ok: 1, callOneLocal: "from-call-1" });
       expect(hostAny.warmWorkers.size).toBe(1);
       expect(spawnedPids.length).toBe(2);
-      const firstCallPid = spawnedPids[0];
+      const firstCallPid = prewarmedPid;
 
       const standbyPool1 = [...hostAny.warmWorkers.values()][0];
       expect(standbyPool1).toBeDefined();
@@ -2606,6 +2610,68 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       }
     } finally {
       await host.dispose().catch(() => {});
+    }
+  });
+
+  test("deduplicates concurrent tool.list calls in getOpenCodeRegisteredTools", async () => {
+    let listCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const host = new CodeModeHost(
+      process.cwd(),
+      { enabled: true },
+      () => [],
+      {
+        tool: {
+          list: async () => {
+            listCalls += 1;
+            await gate;
+            return [{ name: "ping", options: { namespace: "demo", codemode: true }, input: { type: "object", properties: {} }, execute: async () => ({ output: "ok" }) }];
+          },
+        },
+      } as any,
+    );
+    try {
+      const hostAny = host as any;
+      const p1 = hostAny.getOpenCodeRegisteredTools();
+      const p2 = hostAny.getOpenCodeRegisteredTools();
+      release();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(listCalls).toBe(1);
+      expect(r1).toBe(r2);
+      const r3 = await hostAny.getOpenCodeRegisteredTools();
+      expect(listCalls).toBe(1);
+      expect(r3).toBe(r1);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("buildMcpServer pre-warms one isolated worker and clean done exits with code 0 without forced termination", async () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    try {
+      const target = await host.buildMcpServer("warm-init-s1", process.cwd());
+      expect(target).toBeDefined();
+      const hostAny = host as any;
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool).toBeDefined();
+      expect(pool.slots.length).toBe(1);
+      const warmedChild = pool.slots[0].child;
+
+      const cap = hostAny.server.capabilities.get("warm-init-s1");
+      const result = await hostAny.runInWorker(cap, "return 42;", new AbortController().signal);
+      expect(result).toEqual({ result: 42 });
+
+      if (warmedChild.exitCode === null && warmedChild.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          warmedChild.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      expect(warmedChild.exitCode).toBe(0);
+      expect(warmedChild.signalCode).toBeNull();
+    } finally {
+      await host.dispose();
     }
   });
 });

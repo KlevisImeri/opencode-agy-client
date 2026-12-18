@@ -1736,4 +1736,33 @@ describe("code-mode-mcp polish2: depth, fetch bytes, read paging, canonical reco
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "grep stops at limit across many files and skips binary extensions",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          for (let i = 0; i < 30; i += 1) {
+            fs.writeFileSync(path.join(root, `match-${String(i).padStart(2, "0")}.txt`), `alpha needle line ${i}\n`, "utf8");
+          }
+          fs.writeFileSync(path.join(root, "image.png"), "needle inside fake png\n", "utf8");
+          const code = 'return await tools.grep({ pattern: "needle", limit: 5 });';
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          expect(done.output.result.matches).toHaveLength(5);
+          expect(done.output.result.truncated).toBe(true);
+          expect(done.output.result.matches.every((m: any) => m.path.endsWith(".txt"))).toBe(true);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });

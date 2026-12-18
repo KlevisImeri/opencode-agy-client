@@ -7,6 +7,7 @@ import {
   LoopbackMcpHttpServer,
   assertCapabilityActive,
   canonicalizePath,
+  canonicalizePathAsync,
   dispatchMcpRpc,
   mcpObjectSchema,
   mcpTextResult,
@@ -305,7 +306,7 @@ export class WorktreeBridgeHost {
       if ("content" in checked) return checked;
       if (field === "from") {
         let stat: fs.Stats | undefined;
-        try { stat = fs.statSync(checked.resolved); } catch {}
+        try { stat = await fs.promises.stat(checked.resolved); } catch {}
         if (!stat?.isDirectory()) {
           return fail(`Parameter "from" must be an existing source directory ("${checked.resolved}" ${stat ? "is not a directory" : "does not exist"}). Pass "branch" to select a starting ref (branch, tag, or commit).`);
         }
@@ -330,21 +331,33 @@ export class WorktreeBridgeHost {
       return fail("worktree_remove is unavailable in this OpenCode host.");
     }
 
-    const target = canonicalizePath(expandDir(dirArg.value, cap.cwd));
+    const target = await canonicalizePathAsync(expandDir(dirArg.value, cap.cwd));
     if (isSensitiveResource(target)) return fail(`Refused sensitive path "directory": "${scrubSecrets(target)}".`);
-    const findMatch = (raw: unknown) =>
-      normalizeRecordedWorktrees(raw).find((e) => normalizePathKey(canonicalizePath(e.directory)) === normalizePathKey(target));
-    let match = findMatch(await wt.list.call(wt, { projectID }));
+    const targetKey = normalizePathKey(target);
+    const findMatch = async (raw: unknown): Promise<RecordedWorktree | undefined> => {
+      const entries = normalizeRecordedWorktrees(raw);
+      for (const e of entries) {
+        if (normalizePathKey(e.directory) === targetKey && normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey) {
+          return e;
+        }
+      }
+      for (const e of entries) {
+        if (normalizePathKey(e.directory) === targetKey) continue;
+        if (normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey) return e;
+      }
+      return undefined;
+    };
+    let match = await findMatch(await wt.list.call(wt, { projectID }));
     if (!match && typeof wt.refresh === "function") {
       try {
         await wt.refresh.call(wt, { projectID });
-        match = findMatch(await wt.list.call(wt, { projectID }));
+        match = await findMatch(await wt.list.call(wt, { projectID }));
       } catch {}
     }
     this.assertCapabilityActive(cap);
     if (!match) return fail(`Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
 
-    const matchedDir = canonicalizePath(match.directory), canonicalCwd = canonicalizePath(cap.cwd);
+    const matchedDir = await canonicalizePathAsync(match.directory), canonicalCwd = await canonicalizePathAsync(cap.cwd);
     if (normalizePathKey(matchedDir) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDir), normalizePathKey(canonicalCwd))) {
       return fail(`Refused to remove "${scrubSecrets(matchedDir)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`);
     }
@@ -361,7 +374,7 @@ export class WorktreeBridgeHost {
         return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
       }
       this.assertCapabilityActive(cap);
-      const stillRecorded = findMatch(await wt.list.call(wt, { projectID }));
+      const stillRecorded = await findMatch(await wt.list.call(wt, { projectID }));
       this.assertCapabilityActive(cap);
       if (!stillRecorded) {
         return fail(`Refused to remove "${scrubSecrets(matchedDir)}": it is no longer a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
@@ -393,21 +406,38 @@ export class WorktreeBridgeHost {
     if (typeof move !== "function") return fail("session_move is unavailable in this OpenCode host.");
     const resolved = expandDir(dirArg.value, cap.cwd);
     let stat: fs.Stats;
-    try { stat = fs.statSync(resolved); } catch { return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`); }
+    try { stat = await fs.promises.stat(resolved); } catch { return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`); }
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
-    const canonical = canonicalizePath(resolved);
+    const canonical = await canonicalizePathAsync(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
     const session = await this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined);
     this.assertCapabilityActive(cap);
     if (session?.location?.workspaceID !== undefined) return fail("Cannot move a workspace-managed session to another directory.");
     const resolvedDir = canonical;
-    if (!isPathInsideRoot(canonicalizePath(cap.cwd), resolvedDir)) {
+    const canonicalCwd = await canonicalizePathAsync(cap.cwd);
+    if (!isPathInsideRoot(canonicalCwd, resolvedDir)) {
       let insideRecordedWorktree = false;
       const wt = this.openCodeCtx.worktree, projectID = this.projectID();
       if (typeof wt?.list === "function" && projectID) {
         const recorded = await wt.list.call(wt, { projectID }).catch(() => undefined);
         this.assertCapabilityActive(cap);
-        insideRecordedWorktree = normalizeRecordedWorktrees(recorded).some((entry) => isPathInsideRoot(canonicalizePath(entry.directory), resolvedDir));
+        const entries = normalizeRecordedWorktrees(recorded);
+        const resolvedKey = normalizePathKey(resolvedDir);
+        for (const entry of entries) {
+          if (isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey) && isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)) {
+            insideRecordedWorktree = true;
+            break;
+          }
+        }
+        if (!insideRecordedWorktree) {
+          for (const entry of entries) {
+            if (isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey)) continue;
+            if (isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)) {
+              insideRecordedWorktree = true;
+              break;
+            }
+          }
+        }
       }
       if (!insideRecordedWorktree && typeof this.openCodeCtx.permission?.assert === "function") {
         try {
