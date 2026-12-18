@@ -261,7 +261,7 @@ export default Plugin.define({
     await bridge.refreshDuplicateConnectionWarning().catch(() => {});
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string; readonly emitNoticeChange?: boolean }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
-      if (opts?.refreshCredentials) clearAgyQuotaCache();
+      if (opts?.refreshCredentials) { clearAgyQuotaCache(); bridge.invalidateAuthCache(); }
       const nextFallback = await bridge.resolveProviderFallbackActivation().catch(() => false);
       const activationChanged = providerFallbackEnabled !== nextFallback;
       if (activationChanged) providerFallbackEnabled = nextFallback;
@@ -441,7 +441,7 @@ export default Plugin.define({
     trackRegistration(await ctx.command.transform((ed) => {
       const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
       addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
-        await bridge.resolveAuth().catch(() => {});
+        await bridge.resolveAuth({ bypassCache: true }).catch(() => {});
         await bridge.refreshDuplicateConnectionWarning().catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
@@ -450,6 +450,7 @@ export default Plugin.define({
         await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
       });
       addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
+        bridge.invalidateAuthCache();
         if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
         await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
       });
@@ -514,6 +515,7 @@ export default Plugin.define({
           if (snapshotChanged) settingsUpdatedAt = Date.now();
           const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
+          bridge.invalidateAuthCache();
           if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
           const snapshot = await buildCurrentSettingsSnapshot();
@@ -531,7 +533,7 @@ export default Plugin.define({
         status: async (input: any, rpcCtx) => {
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
-          const auth = await bridge.resolveAuth().catch(() => undefined);
+          const auth = await bridge.resolveAuth({ bypassCache: true }).catch(() => undefined);
           await bridge.refreshDuplicateConnectionWarning().catch(() => {});
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
@@ -599,8 +601,10 @@ export default Plugin.define({
         } finally {
           await quotaBridgeHandle?.close().catch(() => {});
         }
-        for (const reg of registrations) await reg.dispose().catch(() => {});
-        await rpcRegistration?.dispose().catch(() => {});
+        await Promise.allSettled([
+          ...registrations.map((reg) => reg.dispose()),
+          ...(rpcRegistration ? [rpcRegistration.dispose()] : []),
+        ]);
         await subagentBroker?.dispose({ reason }).catch(() => {});
         await bridge.disposeAll({ allowHandover, reason }).catch(() => {});
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
@@ -637,6 +641,7 @@ export default Plugin.define({
               await subagentBroker?.handleEvent(evt).catch(() => {});
               if (evt.type === "config.updated") {
                 bridge.invalidateManualSkillsCache();
+                bridge.invalidateAuthCache();
                 await bridge.refreshCodeModeWebsearchState().catch(() => {});
               }
             } else if (evt.type === "mcp.status.changed") {

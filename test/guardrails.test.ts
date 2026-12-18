@@ -3529,16 +3529,19 @@ describe("Provider model limits and pricing lookup", () => {
 
           activeConnection = { id: "conn_vertex", label: "Vertex AI" };
           resolvedCredential = { type: "external", methodID: "agent-platform" };
+          bridge.invalidateAuthCache();
           await bridge.resolveAuth();
           expect(bridge.getPricingProviderId()).toBe("google-vertex");
 
           activeConnection = { id: "conn_oauth_personal", label: "Personal" };
           resolvedCredential = { type: "external", methodID: "oauth-personal" };
+          bridge.invalidateAuthCache();
           await bridge.resolveAuth();
           expect(bridge.getPricingProviderId()).toBeUndefined();
 
           activeConnection = { id: "conn_oauth_business", label: "Business" };
           resolvedCredential = { type: "external", methodID: "oauth-business" };
+          bridge.invalidateAuthCache();
           await bridge.resolveAuth();
           expect(bridge.getPricingProviderId()).toBeUndefined();
 
@@ -5000,6 +5003,7 @@ describe("catalog and health probe", () => {
         if (next.apiKey !== undefined) apiKey = next.apiKey;
         if (next.type !== undefined) connType = next.type;
         connId = next.id ?? `conn_${authMethod}`;
+        bridge.invalidateAuthCache();
       },
     };
   }

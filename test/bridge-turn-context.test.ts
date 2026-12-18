@@ -990,6 +990,7 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
   let nextSessionNum = 0;
 
   const createProc = (procOptions: any): any => {
+    const snapshotIndex = mcpServerSnapshots.length;
     mcpServerSnapshots.push(procOptions?.mcpServers ?? []);
     const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
     const proc: any = {
@@ -1035,7 +1036,7 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
       notifyCancel: () => {},
       closeSession: async () => {},
       rebindHandlers: (next: any) => Object.assign(handlers, next),
-      setMcpServers: () => {},
+      setMcpServers: (servers: ReadonlyArray<any>) => { mcpServerSnapshots[snapshotIndex] = servers; },
       dispose: async () => {
         if (proc.isClosed) return;
         proc.isClosed = true;
@@ -2887,6 +2888,9 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
             p.initialize = async () => origInit();
             const sidMatch = opts?.env?.OPENCODE_SESSION_ID || currentSessionId;
             mcpSnapshots.set(sidMatch, (opts?.mcpServers ?? []).map((s: any) => s.name));
+            p.setMcpServers = (servers: ReadonlyArray<any>) => {
+              mcpSnapshots.set(sidMatch, servers.map((s: any) => s.name));
+            };
             p.prompt = async (sid: string) => {
               opts?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
               return { stopReason: "end_turn" };
@@ -3046,6 +3050,291 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         releaseAll();
         await bridge.disposeAll({ allowHandover: false });
       }
+    });
+  });
+
+  describe("session bridge performance optimizations (Options 4-7)", () => {
+    test("cold-start overlaps proc.initialize() with buildMcpServers(), applies setMcpServers() before newSession, and disposes proc on prep error", async () => {
+      await withTempDir("agy-perf-cold-overlap-", async (directory) => {
+        const events: string[] = [];
+        let releaseInit!: () => void;
+        let initStarted!: () => void;
+        const initGate = new Promise<void>((r) => { releaseInit = r; });
+        const initStartedPromise = new Promise<void>((r) => { initStarted = r; });
+        let prepStartedWhileInitInFlight = false;
+        let initInFlight = false;
+        const setMcpCalls: ReadonlyArray<any>[] = [];
+        let newSessionMcpSnapshot: ReadonlyArray<any> | undefined;
+        let disposedCount = 0;
+
+        const makeBridge = (failPrep: boolean) => new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_perf" } },
+            storage: createStorage(),
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async () => ({ location: { directory } }), context: async () => [] },
+            skill: { list: async () => ({ location: { directory }, data: [] }) },
+          } as any,
+          directory,
+          {
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: true,
+            disableHandover: true,
+            createProc: ((opts: any) => {
+              let currentServers: ReadonlyArray<any> = opts?.mcpServers ?? [];
+              const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
+              const proc: any = {
+                isClosed: false,
+                agentVersion: "1.5.31",
+                supportsEmbeddedContext: () => true,
+                supportsImage: () => true,
+                supportsAudio: () => true,
+                supportsSystemPromptAppend: () => false,
+                supportsResumeSession: () => true,
+                supportsForkSession: () => true,
+                supportsCloseSession: () => true,
+                setMcpServers: (servers: ReadonlyArray<any>) => {
+                  currentServers = servers;
+                  setMcpCalls.push(servers);
+                  events.push("setMcpServers");
+                },
+                initialize: async () => {
+                  events.push("init:start");
+                  initInFlight = true;
+                  initStarted();
+                  await initGate;
+                  initInFlight = false;
+                  events.push("init:end");
+                  return { agentInfo: { version: "1.5.31" } };
+                },
+                authenticateIfConfigured: async () => false,
+                withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+                newSession: async () => {
+                  newSessionMcpSnapshot = currentServers;
+                  events.push("newSession");
+                  return { sessionId: "acp-overlap-1", models: { currentModelId: "gemini-4-neon" } };
+                },
+                resumeSession: async () => ({ sessionId: "acp-overlap-1" }),
+                forkSession: async () => ({ sessionId: "acp-overlap-1" }),
+                setConfigOption: async () => ({ configOptions: [] }),
+                setModel: async () => ({}),
+                prompt: async (sid: string) => {
+                  handlers.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                  return { stopReason: "end_turn" };
+                },
+                notifyCancel: () => {},
+                closeSession: async () => {},
+                rebindHandlers: (next: any) => Object.assign(handlers, next),
+                dispose: async () => {
+                  if (proc.isClosed) return;
+                  proc.isClosed = true;
+                  disposedCount += 1;
+                  handlers.onExit?.(0, null, "");
+                },
+              };
+              return proc;
+            }) as any,
+          },
+        );
+
+        const bridge = makeBridge(false);
+        (bridge as any).worktreesEnabled = true;
+        (bridge as any).worktreeBridgeHost = {
+          isEnabled: true,
+          buildMcpServer: async () => {
+            await initStartedPromise;
+            prepStartedWhileInitInFlight = initInFlight;
+            events.push("buildMcpServer");
+            releaseInit();
+            return { type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/wt", headers: [] };
+          },
+          revokeSession: async () => {},
+          getAvailableToolNames: () => ["worktree_list"],
+          getStatusInfo: () => ({ enabled: true, tools: ["worktree_list"], activeSessions: 1 }),
+          dispose: async () => {},
+        };
+
+        try {
+          const model = bridge.createLanguageModel("gemini-4-neon");
+          const { stream } = await model.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            headers: primaryHeaders("ses_overlap_ok", "build"),
+          } as any);
+          await drainStream(stream);
+          expect(prepStartedWhileInitInFlight).toBe(true);
+          expect(setMcpCalls.length).toBe(1);
+          expect(newSessionMcpSnapshot?.map((s: any) => s.name)).toContain("opencode-worktree");
+          expect(events.indexOf("setMcpServers")).toBeLessThan(events.indexOf("newSession"));
+        } finally {
+          releaseInit();
+          await bridge.disposeAll({ allowHandover: false });
+        }
+
+        // Verify speculative proc is disposed when prep fails.
+        disposedCount = 0;
+        const failingBridge = makeBridge(true);
+        (failingBridge as any).buildMcpServers = async () => {
+          throw new Error("prep boom");
+        };
+        try {
+          const model = failingBridge.createLanguageModel("gemini-4-neon");
+          await expect(model.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            headers: primaryHeaders("ses_overlap_fail", "build"),
+          } as any)).rejects.toThrow("prep boom");
+          expect(disposedCount).toBe(1);
+        } finally {
+          await failingBridge.disposeAll({ allowHandover: false });
+        }
+      });
+    });
+
+    test("resolveAuth caches resolved credentials until invalidateAuthCache() or bypassCache", async () => {
+      await withTempDir("agy-perf-auth-cache-", async (directory) => {
+        let activeCalls = 0;
+        let activeConn: any = { id: "conn_1", label: "First" };
+        let resolvedCred: any = { type: "external", methodID: "oauth-personal" };
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_auth" } },
+            storage: createStorage(),
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async () => ({ location: { directory } }), context: async () => [] },
+            integration: {
+              connection: {
+                active: async () => { activeCalls += 1; return activeConn; },
+                resolve: async () => ({ credential: resolvedCred }),
+              },
+            },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+        );
+        try {
+          const first = await bridge.resolveAuth();
+          const second = await bridge.resolveAuth();
+          expect(activeCalls).toBe(1);
+          expect(second.identity).toBe(first.identity);
+
+          activeConn = { id: "conn_2", label: "Second" };
+          resolvedCred = { type: "external", methodID: "agent-platform" };
+          const stillCached = await bridge.resolveAuth();
+          expect(activeCalls).toBe(1);
+          expect(stillCached.method).toBe("oauth-personal");
+
+          const bypassed = await bridge.resolveAuth({ bypassCache: true });
+          expect(activeCalls).toBe(2);
+          expect(bypassed.method).toBe("agent-platform");
+
+          activeConn = { id: "conn_3", label: "Third" };
+          resolvedCred = { type: "key", key: "test-key-123" };
+          bridge.invalidateAuthCache();
+          const afterInvalidate = await bridge.resolveAuth();
+          expect(activeCalls).toBe(3);
+          expect(afterInvalidate.method).toBe("gemini-api-key");
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
+    });
+
+    test("inspectExternalHistory skips ctx.session.context on live turns with no trailing external assistant turn", async () => {
+      await withTempDir("agy-perf-ext-history-", async (directory) => {
+        let contextCalls = 0;
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_hist" } },
+            storage: createStorage(),
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: {
+              get: async () => ({ location: { directory } }),
+              context: async () => {
+                contextCalls += 1;
+                return [
+                  { type: "assistant", model: { providerID: "other-provider" }, content: [{ type: "text", text: "ext" }] },
+                  { type: "assistant", native: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp" }] },
+                ];
+              },
+            },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+        );
+        try {
+          const promptNoTrailingExt = [
+            { role: "user", content: [{ type: "text", text: "q1" }] },
+            { role: "assistant", content: [{ type: "text", text: "ext reply" }] },
+            { role: "user", content: [{ type: "text", text: "q2" }] },
+            { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp reply" }] },
+            { role: "user", content: [{ type: "text", text: "q3" }] },
+          ];
+          const liveSkip = await (bridge as any).inspectExternalHistory("ses_h1", promptNoTrailingExt, "live");
+          expect(liveSkip).toEqual({ hasExternalHistory: false, trailingExternalAssistantCount: 0 });
+          expect(contextCalls).toBe(0);
+
+          const resumedCheck = await (bridge as any).inspectExternalHistory("ses_h1", promptNoTrailingExt, "resumed");
+          expect(resumedCheck.hasExternalHistory).toBe(true);
+          expect(contextCalls).toBe(1);
+
+          const promptWithTrailingExt = [
+            { role: "user", content: [{ type: "text", text: "q1" }] },
+            { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp reply" }] },
+            { role: "user", content: [{ type: "text", text: "q2" }] },
+            { role: "assistant", content: [{ type: "text", text: "new ext reply" }] },
+            { role: "user", content: [{ type: "text", text: "q3" }] },
+          ];
+          await (bridge as any).inspectExternalHistory("ses_h1", promptWithTrailingExt, "live");
+          expect(contextCalls).toBe(2);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
+    });
+
+    test("sweepOrphanStorageKeys performs a single prefix scan pass and deletes orphan keys", async () => {
+      await withTempDir("agy-perf-orphan-scan-", async (directory) => {
+        const kv = new Map<string, unknown>([
+          ["opencode-agy-client:session:ses_orphan", "acp-old"],
+          ["opencode-agy-client:title:ses_orphan", "Old Title"],
+          ["opencode-agy-client:session:ses_live", "acp-live"],
+        ]);
+        const scanPrefixes: string[] = [];
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_sweep" } },
+            storage: {
+              get: async (k: string) => kv.get(k),
+              set: async (k: string, v: unknown) => { kv.set(k, v); },
+              remove: async (k: string) => { kv.delete(k); },
+              scan: async ({ prefix }: { prefix: string }) => {
+                scanPrefixes.push(prefix);
+                return { entries: [...kv.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
+              },
+            },
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: {
+              get: async ({ sessionID }: { sessionID: string }) => (sessionID === "ses_live" ? { id: sessionID } : undefined),
+              context: async () => [],
+            },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+        );
+        try {
+          await bridge.sweepOrphanStorageKeys();
+          expect(scanPrefixes).toEqual(["opencode-agy-client:"]);
+          expect(kv.has("opencode-agy-client:session:ses_orphan")).toBe(false);
+          expect(kv.has("opencode-agy-client:title:ses_orphan")).toBe(false);
+          expect(kv.has("opencode-agy-client:session:ses_live")).toBe(true);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
     });
   });
 });
