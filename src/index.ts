@@ -545,7 +545,14 @@ export default Plugin.define({
           subagentBroker?.persistInterruptedRuns({ reason }).catch(() => {}),
         ]);
         try {
-          await settingsMutationQueue.drain();
+          let drainTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            settingsMutationQueue.drain(),
+            new Promise<void>((resolve) => {
+              drainTimer = setTimeout(resolve, 2_000);
+              drainTimer.unref?.();
+            }),
+          ]).finally(() => clearTimeout(drainTimer));
         } finally {
           await quotaBridgeHandle?.close().catch(() => {});
         }
@@ -602,7 +609,13 @@ export default Plugin.define({
                 const t = evt.type;
                 if (t === "session.execution.interrupted") {
                   await subagentBroker?.handleEvent(evt);
-                  if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
+                  const interruptReason = typeof data?.reason === "string" ? data.reason : undefined;
+                  if (interruptReason === "shutdown") {
+                    await bridge.handleShutdownInterrupt(sid).catch(() => {});
+                  } else {
+                    if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
+                    await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
+                  }
                 } else {
                 await subagentBroker?.handleEvent(evt);
                 if (t === "session.deleted") await bridge.deleteSession(sid);
@@ -634,7 +647,7 @@ export default Plugin.define({
       }
     })();
 
-    resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.resumeInterruptedTurns()]); }, 300);
+    resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
     if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });

@@ -48,6 +48,7 @@ import {
   COOLDOWN_MAX_MS,
   COOLDOWN_MIN_MS,
   buildCodeModeInstructionBlock,
+  clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
   collectAntigravityNativeRulePaths,
   createAcpApiCallError,
@@ -866,6 +867,7 @@ function createReloadTestBridge(options: {
   readonly storage: ReloadTestStorage;
   readonly session: Record<string, unknown>;
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
+  readonly deferredShutdownCloseMs?: number;
 }): AgySessionBridge {
   const ctx = {
     location: { directory: options.directory, project: { id: "proj_reload" } },
@@ -880,6 +882,7 @@ function createReloadTestBridge(options: {
     skills: false,
     worktrees: false,
     ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
+    ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
   } as any);
 }
 
@@ -1411,6 +1414,263 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_steered_pivot"]);
       expect(storage.data.size).toBe(0);
       await reloadedSteered.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("defers shutdown stream close until replacement boot and closes via fallback timer without replacement", async () => {
+    await withTempDir("agy-reload-shutdown-defer-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      try {
+        const owner = createReloadTestBridge({ directory, storage, session });
+        markInterruptedTurn(owner, "ses_loc_reload");
+        const enqueued: any[] = [];
+        let closed = false;
+        const turn = (owner as any).getOrCreateSession("ses_loc_reload").activeTurn;
+        turn.controller = {
+          enqueue(chunk: any) {
+            enqueued.push(chunk);
+          },
+          close() {
+            closed = true;
+          },
+        };
+        await owner.disposeAll({ allowHandover: false, reason: "shutdown" });
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+
+        const replacement = createReloadTestBridge({ directory, storage, session });
+        expect(enqueued.some((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toBe(true);
+        expect(closed).toBe(true);
+        await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_loc_reload"]);
+        await replacement.disposeAll({ allowHandover: false });
+
+        const evicted = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+        markInterruptedTurn(evicted, "ses_loc_evict");
+        const enqueuedEvict: any[] = [];
+        let closedEvict = false;
+        const evictTurn = (evicted as any).getOrCreateSession("ses_loc_evict").activeTurn;
+        evictTurn.controller = {
+          enqueue(chunk: any) {
+            enqueuedEvict.push(chunk);
+          },
+          close() {
+            closedEvict = true;
+          },
+        };
+        await evicted.disposeAll({ allowHandover: false, reason: "shutdown" });
+        expect(enqueuedEvict).toHaveLength(0);
+        expect(closedEvict).toBe(false);
+        await delay(80);
+        expect(enqueuedEvict.some((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toBe(true);
+        expect(closedEvict).toBe(true);
+      } finally {
+        clearDeferredShutdownTurns(directory);
+      }
+    });
+  });
+
+  test("persists and resumes turns interrupted during pre-stream setup or arriving on an already-disposed bridge", async () => {
+    await withTempDir("agy-reload-prestream-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const readAllChunks = async (stream: ReadableStream<any>): Promise<any[]> => {
+        const reader = stream.getReader();
+        const chunks: any[] = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+        }
+        return chunks;
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      let signalEnsureStarted!: () => void;
+      const ensureStarted = new Promise<void>((resolve) => { signalEnsureStarted = resolve; });
+      let rejectEnsure!: (err: Error) => void;
+      (owner as any).ensureAcpSession = () => {
+        signalEnsureStarted();
+        return new Promise((_res, rej) => { rejectEnsure = rej; });
+      };
+      const model = owner.createLanguageModel("gemini-3-pro-preview");
+      const prepCall = model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_prestream" },
+      } as any);
+      await ensureStarted;
+      await owner.disposeAll({ allowHandover: false, reason: "reload" });
+      rejectEnsure(new Error("opencode-agy-client plugin was disposed"));
+      const prepResult = await prepCall;
+      const prepChunks = await readAllChunks(prepResult.stream);
+      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+
+      const replacement = createReloadTestBridge({ directory, storage, session });
+      await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream"]);
+
+      const lateResult = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "late" }] }],
+        headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_late_disposed" },
+      } as any);
+      const lateChunks = await readAllChunks(lateResult.stream);
+      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+
+      await delay(50);
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream", "ses_late_disposed"]);
+      await replacement.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("merges interrupted sessions across cascading reloads before resume runs", async () => {
+    await withTempDir("agy-reload-cascade-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const bridgeA = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(bridgeA, "ses_a");
+      await bridgeA.disposeAll({ allowHandover: false, reason: "reload" });
+
+      const bridgeB = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(bridgeB, "ses_b");
+      await bridgeB.disposeAll({ allowHandover: false, reason: "reload" });
+
+      const bridgeC = createReloadTestBridge({ directory, storage, session });
+      await bridgeC.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID).sort()).toEqual(["ses_a", "ses_b"]);
+      expect(storage.data.size).toBe(0);
+      await bridgeC.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("preserves deliberate user-stop fidelity across steer pivots, reload-window stops, and shutdown interrupts", async () => {
+    await withTempDir("agy-reload-user-stop-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      try {
+        const bridge1 = createReloadTestBridge({ directory, storage, session });
+        markInterruptedTurn(bridge1, "ses_steer_then_stop");
+        const steerTurn = (bridge1 as any).getOrCreateSession("ses_steer_then_stop").activeTurn;
+        steerTurn.cancelled = true;
+        steerTurn.steerPivotFired = true;
+        await bridge1.handleInterrupt("ses_steer_then_stop", "Interrupted by user");
+        expect(steerTurn.steerPivotFired).toBe(false);
+        const prepSession = (bridge1 as any).getOrCreateSession("ses_internal_interrupt_prep");
+        prepSession.preparingTurn = { cancelled: false };
+        await bridge1.handleInterrupt("ses_internal_interrupt_prep", "Superseded by new prompt");
+        await bridge1.handleInterrupt("ses_internal_interrupt_prep", "Session history changed");
+        expect(prepSession.preparingTurn.cancelled).toBe(false);
+        await bridge1.disposeAll({ allowHandover: false, reason: "reload" });
+
+        const bridge2 = createReloadTestBridge({ directory, storage, session });
+        await bridge2.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_internal_interrupt_prep"]);
+        synthetic.length = 0;
+
+        markInterruptedTurn(bridge2, "ses_stop_in_window");
+        await bridge2.persistInterruptedTurns({ reason: "reload" });
+        await bridge2.clearPersistedInterruptedTurn("ses_stop_in_window");
+        await bridge2.persistInterruptedTurns({ reason: "shutdown", extraSessionIds: ["ses_shutdown_keep"] });
+        await bridge2.disposeAll({ allowHandover: false, reason: "shutdown" });
+
+        const bridge3 = createReloadTestBridge({ directory, storage, session });
+        await bridge3.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_shutdown_keep"]);
+        await bridge3.disposeAll({ allowHandover: false });
+      } finally {
+        clearDeferredShutdownTurns(directory);
+      }
+    });
+  });
+
+  test("ignores post-save reload notice assistant messages while suppressing resume on real assistant or user activity", async () => {
+    await withTempDir("agy-reload-notice-filter-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const savedAt = Date.now() - 1_000;
+      const contextBySession: Record<string, any[]> = {
+        ses_notice_only: [
+          {
+            type: "assistant",
+            time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "Plugin reloading; Antigravity session will resume automatically." }],
+          },
+        ],
+        ses_real_assistant: [
+          {
+            type: "assistant",
+            time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "Real assistant reply." }],
+          },
+        ],
+        ses_real_user: [
+          {
+            type: "user",
+            time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "Follow-up user message." }],
+          },
+        ],
+      };
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        context: async ({ sessionID }: any) => contextBySession[sessionID] ?? [],
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const bridge = createReloadTestBridge({ directory, storage, session });
+      storage.data.set((bridge as any).interruptedTurnsStorageKey(), {
+        savedAt,
+        reason: "reload",
+        sessions: ["ses_notice_only", "ses_real_assistant", "ses_real_user"],
+      });
+      await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_notice_only"]);
+      await bridge.disposeAll({ allowHandover: false });
     });
   });
 });

@@ -1936,5 +1936,236 @@ describe("SubagentBroker node tests", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("ignores child session.execution.interrupted with reason=shutdown while user or omitted reason still cancels it", async () => {
+    for (const reason of [undefined, "user"] as const) {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callTool(harness, "run", {
+          description: `child interrupt ${reason ?? "omitted"}`,
+          prompt: "do work",
+          agent: "explore",
+        });
+        const childID = await activeChildID(harness);
+
+        await harness.broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: { sessionID: childID, reason: "shutdown" },
+        });
+        expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+        expect(harness.sessions.get(childID)?.outcome).toBeUndefined();
+
+        const eventP = harness.broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: reason ? { sessionID: childID, reason } : { sessionID: childID },
+        });
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const [outcome] = await Promise.all([activeRun, eventP]);
+        expect(outcome.errorCode).toBe("CHILD_INTERRUPTED");
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("dispose with reason=shutdown persists awaitingBackground runs and restores them within the 10-minute shutdown TTL", async () => {
+    const harness = createHarness();
+    let resumedSyntheticCount = 0;
+    const ctx: any = (harness.broker as any).ctx;
+    ctx.session.synthetic = async () => {
+      resumedSyntheticCount += 1;
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callTool(harness, "run", {
+        description: "shutdown bg shell",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = started.childSessionID!;
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_shutdown", command: "sleep" }],
+      });
+      await delay(25);
+
+      await harness.broker.dispose({ reason: "shutdown" });
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      const stored = harness.store.get(storageKey) as any;
+      expect(stored?.reason).toBe("shutdown");
+      expect(Array.isArray(stored?.runs)).toBe(true);
+      expect(stored.runs.length).toBe(1);
+      expect(stored.runs[0]?.awaitingBackground).toBe(true);
+
+      // Simulate 5 minutes elapsed (past 60s reload TTL, within 10-minute shutdown TTL)
+      harness.store.set(storageKey, { ...stored, savedAt: Date.now() - 5 * 60_000 });
+
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        await reloaded.restoreInterruptedRuns();
+        await delay(25);
+        expect(resumedSyntheticCount).toBe(0);
+        expect(reloaded.hasActiveRuns("p1")).toBe(true);
+      } finally {
+        await reloaded.dispose();
+      }
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("cascading reloads preserve prior persisted runs both with 0 new runs and when merging a new active run", async () => {
+    // Case 1: Broker B boots and disposes with 0 new active runs
+    {
+      const harness = createHarness();
+      const ctx: any = (harness.broker as any).ctx;
+      const resumedIDs: string[] = [];
+      ctx.session.synthetic = async ({ sessionID }: { sessionID: string }) => {
+        resumedIDs.push(sessionID);
+      };
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const started = await callTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
+        const child1 = started.childSessionID!;
+        await harness.broker.dispose({ reason: "reload" });
+
+        const brokerB = new SubagentBroker(ctx, process.cwd());
+        await brokerB.start();
+        await brokerB.dispose({ reason: "reload" });
+
+        const brokerC = new SubagentBroker(ctx, process.cwd());
+        try {
+          await brokerC.restoreInterruptedRuns();
+          expect(resumedIDs).toEqual([child1]);
+        } finally {
+          await brokerC.dispose();
+        }
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+
+    // Case 2: Broker B boots, starts child2, and disposes before restoreInterruptedRuns runs
+    {
+      const harness = createHarness();
+      const ctx: any = (harness.broker as any).ctx;
+      const resumedIDs: string[] = [];
+      ctx.session.synthetic = async ({ sessionID }: { sessionID: string }) => {
+        resumedIDs.push(sessionID);
+      };
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const started1 = await callTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
+        const child1 = started1.childSessionID!;
+        await harness.broker.dispose({ reason: "reload" });
+
+        const brokerB = new SubagentBroker(ctx, process.cwd());
+        await brokerB.start();
+        const capB = await brokerB.issueCapability("p1", process.cwd(), "build");
+        const started2 = await callTool({ ...harness, broker: brokerB, cap: capB }, "run", { description: "child2", prompt: "work2", agent: "explore" });
+        const child2 = started2.childSessionID!;
+        await brokerB.dispose({ reason: "reload" });
+
+        const brokerC = new SubagentBroker(ctx, process.cwd());
+        try {
+          await brokerC.restoreInterruptedRuns();
+          expect(resumedIDs.sort()).toEqual([child1, child2].sort());
+        } finally {
+          await brokerC.dispose();
+        }
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("dispose during pending ctx.session.prompt does not persist unprompted child for reload resume", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "launch race", prompt: "work", agent: "explore" });
+      await activeChildID(harness);
+
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      const disposeP = harness.broker.dispose({ reason: "reload" });
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await Promise.allSettled([activeRun, disposeP]);
+
+      expect(harness.store.has(storageKey)).toBe(false);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("deliberate parent stop during post-reload window drops persisted child runs before restoreInterruptedRuns", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    let resumedCount = 0;
+    ctx.session.synthetic = async () => {
+      resumedCount += 1;
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callTool(harness, "run", { description: "child to drop", prompt: "work", agent: "explore" });
+      const childID = started.childSessionID!;
+      await harness.broker.dispose({ reason: "reload" });
+
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      expect(harness.store.has(storageKey)).toBe(true);
+
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        await reloaded.hydrateReloadCancelledChildren();
+        expect(reloaded.isChildSession(childID)).toBe(true);
+
+        await reloaded.handleEvent({
+          type: "session.execution.interrupted",
+          data: { sessionID: "p1", reason: "user" },
+        });
+        expect(harness.store.has(storageKey)).toBe(false);
+        expect(reloaded.isChildSession(childID)).toBe(false);
+
+        await reloaded.restoreInterruptedRuns();
+        expect(resumedCount).toBe(0);
+        expect(reloaded.hasActiveRuns("p1")).toBe(false);
+      } finally {
+        await reloaded.dispose();
+      }
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });
 
