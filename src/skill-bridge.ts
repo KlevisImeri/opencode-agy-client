@@ -23,6 +23,7 @@ const SKILL_TOOL_LOAD = "load";
 const SKILL_TOOL_LIST = "list";
 const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
 const MAX_COMPANION_FILES = 30;
+const MAX_COMPANION_SCAN = 300;
 const MAX_COMPANION_DEPTH = 4;
 const SKIPPED_COMPANION_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv"]);
 const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
@@ -363,14 +364,14 @@ function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): string | undefined
 
 function listCompanionFiles(realDir: string): { readonly files: string[]; readonly truncated: boolean } {
   const files: string[] = [];
-  let truncated = false;
+  let scanCapped = false;
   const visited = new Set<string>([normalizePathKey(realDir)]);
   const walk = (dir: string, relPrefix: string, depth: number): void => {
-    if (truncated || depth > MAX_COMPANION_DEPTH) return;
+    if (scanCapped || depth > MAX_COMPANION_DEPTH) return;
     let entries: fs.Dirent[];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
     for (const entry of entries) {
-      if (truncated) return;
+      if (scanCapped) return;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (depth === 0 && entry.name.toLowerCase() === "skill.md") continue;
       if (isSensitiveCompanion(rel)) continue;
@@ -391,13 +392,15 @@ function listCompanionFiles(realDir: string): { readonly files: string[]; readon
         visited.add(k);
         walk(targetPath, rel, depth + 1);
       } else if (isFile) {
-        if (files.length >= MAX_COMPANION_FILES) { truncated = true; return; }
+        if (files.length >= MAX_COMPANION_SCAN) { scanCapped = true; return; }
         files.push(rel);
       }
     }
   };
   walk(realDir, "", 0);
-  return { files, truncated };
+  files.sort((a, b) => a.localeCompare(b));
+  const truncated = scanCapped || files.length > MAX_COMPANION_FILES;
+  return { files: files.slice(0, MAX_COMPANION_FILES), truncated };
 }
 
 function readCompanionFile(

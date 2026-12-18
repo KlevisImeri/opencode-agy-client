@@ -504,6 +504,171 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     });
   });
 
+  test("session_move refuses workspace-managed sessions and gates external directories without save widening", async () => {
+    await withTempDir("agy-worktree-move-gate-", async (root) => {
+      const projectRoot = path.join(root, "project");
+      const insideRoot = path.join(projectRoot, "sub");
+      const recordedWt = path.join(root, "recorded-wt");
+      const recordedSub = path.join(recordedWt, "nested");
+      const externalDir = path.join(root, "external");
+      const externalDenied = path.join(root, "external-denied");
+      for (const dir of [insideRoot, recordedSub, externalDir, externalDenied]) fs.mkdirSync(dir, { recursive: true });
+
+      const moveCalls: any[] = [];
+      const permissionCalls: any[] = [];
+      let workspaceID: string | undefined;
+      let getThrows = false;
+      let denyExternal = false;
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_1",
+          worktree: { list: async () => [{ directory: recordedWt }] },
+          session: {
+            get: async () => {
+              if (getThrows) throw new Error("session lookup failed");
+              return { id: "ses_move_gate", location: { directory: projectRoot, ...(workspaceID !== undefined ? { workspaceID } : {}) } };
+            },
+            move: async (input: any) => {
+              moveCalls.push(input);
+            },
+          },
+          permission: {
+            assert: async (request: any) => {
+              permissionCalls.push(request);
+              if (denyExternal) throw new Error("external directory denied by test");
+            },
+          },
+        } as unknown as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_move_gate", projectRoot);
+
+        // Workspace-managed sessions are refused with the fixed message and never move.
+        workspaceID = "ws_1";
+        const refused = await callTool(server!, "session_move", { directory: insideRoot });
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0].text).toBe("Cannot move a workspace-managed session to another directory.");
+        expect(moveCalls.length).toBe(0);
+        expect(permissionCalls.length).toBe(0);
+        workspaceID = undefined;
+
+        // A failing session lookup fails open and the move proceeds.
+        getThrows = true;
+        const lookupFailOpen = await callTool(server!, "session_move", { directory: insideRoot });
+        expect(lookupFailOpen.isError).toBeUndefined();
+        getThrows = false;
+        expect(moveCalls.length).toBe(1);
+        expect(permissionCalls.length).toBe(0);
+
+        // Moving inside the project root needs no external-directory prompt.
+        const movesBeforeInside = moveCalls.length;
+        const inside = await callTool(server!, "session_move", { directory: insideRoot });
+        expect(inside.isError).toBeUndefined();
+        expect(moveCalls.length).toBe(movesBeforeInside + 1);
+        expect(permissionCalls.length).toBe(0);
+
+        // Moving to a recorded worktree (or inside it) needs no external-directory prompt.
+        const recorded = await callTool(server!, "session_move", { directory: recordedWt });
+        expect(recorded.isError).toBeUndefined();
+        const recordedNested = await callTool(server!, "session_move", { directory: recordedSub });
+        expect(recordedNested.isError).toBeUndefined();
+        expect(permissionCalls.length).toBe(0);
+
+        // Moving outside the project root and recorded worktrees asserts external_directory without save.
+        const external = await callTool(server!, "session_move", { directory: externalDir });
+        expect(external.isError).toBeUndefined();
+        expect(permissionCalls.length).toBe(1);
+        expect(permissionCalls[0]).toEqual({
+          sessionID: "ses_move_gate",
+          action: "external_directory",
+          resources: [fs.realpathSync(externalDir)],
+        });
+        expect("save" in permissionCalls[0]).toBe(false);
+        expect(moveCalls.at(-1)).toEqual({ sessionID: "ses_move_gate", directory: fs.realpathSync(externalDir), delivery: "queue" });
+
+        // A denied external-directory assertion blocks the move.
+        denyExternal = true;
+        const movesBeforeDenied = moveCalls.length;
+        const denied = await callTool(server!, "session_move", { directory: externalDenied });
+        expect(denied.isError).toBe(true);
+        expect(moveCalls.length).toBe(movesBeforeDenied);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_remove maps non-forceRequired failures to fixed strings without leaking raw Git prose", async () => {
+    await withTempDir("agy-worktree-remove-fixed-", async (root) => {
+      const cwd = path.join(root, "current");
+      const worktreeDir = path.join(root, "wt-fixed");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(worktreeDir);
+
+      let failureMode: "generic" | "missing" | "strategy" = "generic";
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_1",
+          worktree: {
+            list: async () => [{ directory: worktreeDir }],
+            remove: async () => {
+              if (failureMode === "missing") {
+                throw Object.assign(new Error("fatal: '/gone' does not exist raw-git-prose"), {
+                  _tag: "WorktreeError",
+                  name: "WorktreeError",
+                  data: { message: "fatal: '/gone' does not exist raw-git-prose" },
+                });
+              }
+              if (failureMode === "strategy") {
+                throw Object.assign(new Error("No removal strategy is available on this platform raw-git-prose"), {
+                  _tag: "WorktreeError",
+                  name: "WorktreeError",
+                  data: { message: "No removal strategy is available on this platform raw-git-prose" },
+                });
+              }
+              throw Object.assign(new Error("fatal: git prose exploded token=ghp_1234567890abcdef"), {
+                _tag: "WorktreeError",
+                name: "WorktreeError",
+                data: { message: "fatal: git prose exploded token=ghp_1234567890abcdef" },
+              });
+            },
+          },
+          permission: { assert: async () => {} },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_remove_fixed", cwd);
+
+        const generic = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
+        expect(generic.isError).toBe(true);
+        expect(generic.content[0].text).toContain("Failed to remove worktree");
+        expect(generic.content[0].text).toContain("Call worktree_list");
+        expect(generic.content[0].text).not.toContain("fatal:");
+        expect(generic.content[0].text).not.toContain("git prose exploded");
+        expect(generic.content[0].text).not.toContain("ghp_1234567890abcdef");
+
+        failureMode = "missing";
+        const missing = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
+        expect(missing.isError).toBe(true);
+        expect(missing.content[0].text).toContain("no longer exists");
+        expect(missing.content[0].text).toContain("Call worktree_list");
+        expect(missing.content[0].text).not.toContain("fatal:");
+        expect(missing.content[0].text).not.toContain("raw-git-prose");
+
+        failureMode = "strategy";
+        const strategy = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
+        expect(strategy.isError).toBe(true);
+        expect(strategy.content[0].text).toContain("removal strategy is unavailable");
+        expect(strategy.content[0].text).toContain("Call worktree_list");
+        expect(strategy.content[0].text).not.toContain("raw-git-prose");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
   test("rotates tokens on cwd change, rejects bad Bearer tokens, and revokes on demand", async () => {
     await withTempDir("agy-worktree-token-", async (root) => {
       const other = path.join(root, "other");
@@ -733,11 +898,13 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(forceGitMsg.content[0].text).toContain("forceRequired: true");
         expect(forceGitMsg.content[0].text).toContain("contains modified or untracked files");
 
-        // Generic WorktreeError without forceRequired
+        // Generic WorktreeError without forceRequired maps to a fixed string (raw prose must not leak)
         removeErrorMode = "genericWorktree";
         const genericErr = await callTool(server!, "worktree_remove", { directory: dirtyWt, force: true });
         expect(genericErr.isError).toBe(true);
-        expect(genericErr.content[0].text).toContain("Git failed to prune worktree");
+        expect(genericErr.content[0].text).toContain("Failed to remove worktree");
+        expect(genericErr.content[0].text).toContain("Call worktree_list");
+        expect(genericErr.content[0].text).not.toContain("Git failed to prune worktree");
         expect(genericErr.content[0].text).not.toContain("forceRequired: true");
       } finally {
         await host.dispose();
@@ -1239,14 +1406,15 @@ propTest(
       expect(outcome.threw).toBe(false);
       if (outcome.threw) return;
       expect(outcome.isError).toBe(true);
-      if (expectedForceRequired || style !== "errorMessage") {
-        expect(outcome.text).toContain(leaf.text);
-      }
       if (!force && expectedForceRequired) {
+        expect(outcome.text).toContain(leaf.text);
         expect(outcome.text).toContain("forceRequired: true");
         expect(outcome.text).toContain("force: true");
       } else {
+        // Non-forceRequired failures map to fixed strings; raw upstream prose must not leak.
         expect(outcome.text).not.toContain("forceRequired: true");
+        expect(outcome.text).toContain("Failed to remove worktree");
+        expect(outcome.text).not.toContain(leaf.text);
       }
     },
   ).example([

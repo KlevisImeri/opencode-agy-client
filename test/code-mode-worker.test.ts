@@ -20,6 +20,7 @@ import {
   isPrivateIpv6,
   normalizeGlobPattern,
   readLimitedResponseBody,
+  readLimitedResponseBytes,
   resolvePinnedTarget,
   scrubJsonValue,
   webfetchTool,
@@ -453,6 +454,63 @@ describe("code-mode-mcp pure helpers", () => {
     expect(await readLimitedResponseBody(small as any, 8)).toEqual({ body: "hi", truncated: false });
   });
 
+  test("readLimitedResponseBytes keeps raw non-UTF-8 bytes and reports truncation at the byte cap", async () => {
+    const response = {
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+        yield Buffer.from([0x00, 0xff, 0x61]);
+      },
+    };
+    const capped = await readLimitedResponseBytes(response as any, 6);
+    expect(capped.truncated).toBe(true);
+    expect([...capped.bytes]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+    const small = {
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from([0x89, 0x50]);
+      },
+    };
+    const full = await readLimitedResponseBytes(small as any, 8);
+    expect(full.truncated).toBe(false);
+    expect([...full.bytes]).toEqual([0x89, 0x50]);
+  });
+
+  test("webfetch rejects binary MIME types and accepts textual MIME types", async () => {
+    for (const [body, contentType, mime] of [
+      ["%PDF-1.7 fake", "application/pdf", "application/pdf"],
+      [Buffer.from([0x89, 0x50, 0x4e, 0x47]), "image/png", "image/png"],
+      ["raw-bytes", "application/octet-stream; charset=binary", "application/octet-stream"],
+    ] as const) {
+      await withWebfetchFixture(body as any, contentType, async (url, limits) => {
+        let caught: unknown;
+        try {
+          await webfetchTool({ url, format: "raw" }, limits);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        const message = String((caught as Error).message);
+        expect(message).toContain(mime);
+        expect(message).toContain("arrayBuffer()");
+      });
+    }
+    await withWebfetchFixture('{"ok":true}', "application/json; charset=utf-8", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "json" }, limits);
+      expect(result.json).toEqual({ ok: true });
+    });
+    await withWebfetchFixture('{"problem":"bad"}', "application/problem+json", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "json" }, limits);
+      expect(result.json).toEqual({ problem: "bad" });
+    });
+    await withWebfetchFixture("<p>hello html</p>", "text/html; charset=utf-8", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "markdown" }, limits);
+      expect(result.content).toContain("hello html");
+    });
+    await withWebfetchFixture("<root><a>1</a></root>", "application/xml", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "text" }, limits);
+      expect(result.content).toContain("<a>1</a>");
+    });
+  });
+
   test("webfetch re-scrubs secrets revealed after HTML-to-markdown conversion", async () => {
     const secret = "sk-ant-api03-htmlconverted123456";
     const encoded = "&#115;" + secret.slice(1);
@@ -511,6 +569,32 @@ describe("code-mode-mcp pure helpers", () => {
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
       expect(outcome.value).toEqual({ isArrayBuffer: true, byteLength: 5, bytes: [104, 101, 108, 108, 111], text: "hello" });
+    });
+  });
+
+  test("fetch().arrayBuffer() is byte-exact for non-UTF-8 payloads while text() stays scrubbed", async () => {
+    const secret = "Bearer abcdefghijklmnop";
+    const payload = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]), Buffer.from(" " + secret, "utf8")]);
+    await withWebfetchFixture(payload, "application/octet-stream", async (url, limits) => {
+      const runtime = Runtime.make({
+        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+        typescript: true,
+        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+        globals: () => ({
+          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+        }),
+      });
+      const code = `const r = await fetch(${JSON.stringify(url)}); const b = await r.arrayBuffer(); const t = await r.text(); return { isArrayBuffer: b instanceof ArrayBuffer, bytes: Array.from(new Uint8Array(b)), textHasReplacement: t.includes("\\uFFFD"), textHasSecret: t.includes("abcdefghijklmnop"), textHasRedacted: t.includes("[REDACTED]") };`;
+      const outcome = await runtime.execute(code);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+      expect(outcome.value).toEqual({
+        isArrayBuffer: true,
+        bytes: [...payload],
+        textHasReplacement: true,
+        textHasSecret: false,
+        textHasRedacted: true,
+      });
     });
   });
 });
@@ -1333,6 +1417,167 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
         expect(done.output.warnings.length).toBeGreaterThan(0);
         expect(JSON.stringify(done.output.warnings)).toContain("warn-boom-secret");
       }, { OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096" });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});
+
+describe("code-mode-mcp polish2: depth, fetch bytes, read paging, canonical recovery, typo tiers", () => {
+  test(
+    "deep values beyond 40 nesting levels execute under maxValueDepth 256",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "let v = { leaf: 1 }; for (let i = 0; i < 80; i += 1) { v = { next: v }; } return v;" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        let depth = 0;
+        let current: any = done.output.result;
+        while (current && typeof current === "object") {
+          depth += 1;
+          if ("leaf" in current) break;
+          current = current.next;
+        }
+        expect(depth).toBeGreaterThan(40);
+        expect(current.leaf).toBe(1);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read strips BOM, supports negative offset tail and positive past-end tail",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(path.join(root, "bom.txt"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("bomline\nsecond line\nthird\n", "utf8")]));
+        const code = [
+          'const bom = await tools.read({ path: "bom.txt" });',
+          'const tail = await tools.read({ path: "notes.txt", offset: -2 });',
+          'const tailClamped = await tools.read({ path: "notes.txt", offset: -100, limit: 2 });',
+          'const pastEnd = await tools.read({ path: "notes.txt", offset: 999, limit: 2 });',
+          'const head = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
+          "return { bom, tail, tailClamped, pastEnd, head };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const { bom, tail, tailClamped, pastEnd, head } = done.output.result;
+        expect(bom.content.startsWith("\uFEFF")).toBe(false);
+        expect(bom.content).toBe("bomline\nsecond line\nthird\n");
+        expect(tail.tail).toBe(true);
+        expect(tail.content).toBe("gamma\n");
+        expect(tail.totalLines).toBe(6);
+        expect(tail.truncated).toBe(false);
+        expect(tailClamped.tail).toBe(true);
+        expect(tailClamped.content).toBe("alpha\nneedle one");
+        expect(tailClamped.truncated).toBe(true);
+        expect(tailClamped.next).toBe(3);
+        expect(pastEnd.tail).toBe(true);
+        expect(pastEnd.content).toBe("gamma\n");
+        expect(pastEnd.truncated).toBe(false);
+        expect(head.tail).toBeUndefined();
+        expect(head.content).toBe("alpha\nneedle one");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read caps oversized single lines with an excerpt and oversized metadata",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          fs.writeFileSync(path.join(root, "minified.txt"), "a".repeat(2_500) + "\nshort\n", "utf8");
+          worker.send({ type: "run", code: 'const r = await tools.read({ path: "minified.txt", limit: 1 }); return r;' });
+          const done = await worker.next((message) => message.type === "done");
+          expect(done.ok).toBe(true);
+          const result = done.output.result;
+          expect(result.oversized).toEqual([{ line: 1, bytes: 2_500, excerpt: "a".repeat(2_000) }]);
+          expect(result.content.length).toBeGreaterThan(2_000);
+          expect(result.content.slice(0, 2_000)).toBe("a".repeat(2_000));
+          expect(result.content).toContain("truncated");
+          expect(result.content).not.toContain("a".repeat(2_001));
+          expect(result.totalLines).toBe(3);
+          expect(result.truncated).toBe(true);
+          expect(result.next).toBe(2);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "8192",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "8192",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read recovers a single canonical filename match, refuses sensitive files, and rejects ambiguity",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(path.join(root, "don\u2019t.txt"), "curly apostrophe content\n", "utf8");
+        fs.writeFileSync(path.join(root, "a\u00A0b.txt"), "nbsp content\n", "utf8");
+        fs.writeFileSync(path.join(root, "secret\u2019s.key"), "SECRETKEYDATA\n", "utf8");
+        fs.writeFileSync(path.join(root, "x\u2018y.txt"), "left quote content\n", "utf8");
+        fs.writeFileSync(path.join(root, "x\u2019y.txt"), "right quote content\n", "utf8");
+        const code = [
+          "const out = {};",
+          `try { out.curly = (await tools.read({ path: ${JSON.stringify("don't.txt")} })).content; } catch (e) { out.curly = String(e && e.message || e); }`,
+          `try { out.nbsp = (await tools.read({ path: ${JSON.stringify("a b.txt")} })).content; } catch (e) { out.nbsp = String(e && e.message || e); }`,
+          `try { await tools.read({ path: ${JSON.stringify("secret's.key")} }); out.sensitive = "resolved"; } catch (e) { out.sensitive = String(e && e.message || e); }`,
+          `try { await tools.read({ path: ${JSON.stringify("x'y.txt")} }); out.ambiguous = "resolved"; } catch (e) { out.ambiguous = String(e && e.message || e); }`,
+          "return out;",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.curly).toContain("curly apostrophe content");
+        expect(result.nbsp).toContain("nbsp content");
+        expect(result.sensitive).toContain("sensitive");
+        expect(result.sensitive).not.toContain("SECRETKEYDATA");
+        expect(result.sensitive).not.toBe("resolved");
+        expect(result.ambiguous).toContain("Path not found:");
+        expect(result.ambiguous).not.toBe("resolved");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "missing-file typo suggestions are gated by requested stem length",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(path.join(root, "ab.txt"), "ab content\n", "utf8");
+        fs.writeFileSync(path.join(root, "wxyz.txt"), "wxyz content\n", "utf8");
+        fs.writeFileSync(path.join(root, "longname.txt"), "longname content\n", "utf8");
+        const attempts: Array<[string, string]> = [
+          ["short", "ac.txt"],
+          ["midOne", "wxaz.txt"],
+          ["midTwo", "waaz.txt"],
+          ["longOne", "longnane.txt"],
+          ["longTwo", "longnaxy.txt"],
+        ];
+        const code = [
+          "const out = {};",
+          ...attempts.map(([key, p]) => `try { await tools.read({ path: ${JSON.stringify(p)} }); out.${key} = "resolved"; } catch (e) { out.${key} = String(e && e.message || e); }`),
+          "return out;",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.short).toContain("Path not found: ac.txt");
+        expect(result.short).not.toContain("ab.txt");
+        expect(result.short).not.toContain("Did you mean");
+        expect(result.midOne).toContain("Did you mean");
+        expect(result.midOne).toContain("wxyz.txt");
+        expect(result.midTwo).toContain("Path not found: waaz.txt");
+        expect(result.midTwo).not.toContain("wxyz.txt");
+        expect(result.longOne).toContain("longname.txt");
+        expect(result.longTwo).toContain("longname.txt");
+      });
     },
     WORKER_TEST_TIMEOUT_MS,
   );

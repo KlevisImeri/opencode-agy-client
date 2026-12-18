@@ -1,21 +1,61 @@
 import { describe, expect, test } from "bun:test";
-import { CodeModeHost } from "../src/code-mode-host.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
 import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
-import { formatCodeModeToolOutput } from "../src/session-tools.js";
+import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/session-tools.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const FAKE_MCP_INLINE = `
 const readline = require("node:readline");
+const fs = require("node:fs");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let catalogVersion = 0;
 let listAttempts = 0;
 let initAttempts = 0;
 let callAttempts = 0;
+let initCaps = null;
+let rootsResponse = null;
+let pendingInitId = null;
+function bumpCounter(key) {
+  const file = process.env.FAKE_MCP_COUNTER_FILE;
+  if (!file) return null;
+  let counts = {};
+  try { counts = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+  counts[key] = (counts[key] || 0) + 1;
+  try { fs.writeFileSync(file, JSON.stringify(counts)); } catch {}
+  return counts[key];
+}
 rl.on("line", (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (process.env.FAKE_MCP_MODE === "roots" && msg.id === 9001 && typeof msg.method !== "string") {
+    rootsResponse = msg;
+    if (pendingInitId !== null) {
+      const pendingId = pendingInitId;
+      pendingInitId = null;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: pendingId, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } } }) + "\\n");
+    }
+    return;
+  }
+  if (process.env.FAKE_MCP_MODE === "roots" && msg.method === "initialize") {
+    initCaps = msg.params && msg.params.capabilities ? msg.params.capabilities : null;
+    pendingInitId = msg.id;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 9001, method: "roots/list", params: {} }) + "\\n");
+    const fallbackTimer = setTimeout(() => {
+      if (pendingInitId !== null) {
+        const pendingId = pendingInitId;
+        pendingInitId = null;
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: pendingId, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } } }) + "\\n");
+      }
+    }, 3000);
+    if (typeof fallbackTimer.unref === "function") fallbackTimer.unref();
+    return;
+  }
   let delay = msg.method === "initialize" ? 45 : 15;
   if (msg.method === "tools/call" && msg.params && msg.params.arguments && typeof msg.params.arguments.delayMs === "number") delay = msg.params.arguments.delayMs;
   if (msg.method === "tools/call" && msg.params && msg.params.arguments && typeof msg.params.arguments.setCatalogVersion === "number") {
@@ -25,11 +65,36 @@ rl.on("line", (line) => {
   setTimeout(() => {
     if (msg.method === "initialize" && process.env.FAKE_MCP_MODE === "flaky-init") {
       initAttempts += 1;
-      if (initAttempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient initialize failure" } }) + "\\n"); return; }
+      const sharedInitAttempts = bumpCounter("init");
+      const attempts = sharedInitAttempts === null ? initAttempts : sharedInitAttempts;
+      if (attempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: 503, message: "transient initialize failure" } }) + "\\n"); return; }
+    }
+    if (msg.method === "initialize" && process.env.FAKE_MCP_MODE === "respawn-init") {
+      initAttempts += 1;
+      const sharedRespawnAttempts = bumpCounter("init");
+      const attempts = sharedRespawnAttempts === null ? initAttempts : sharedRespawnAttempts;
+      if (attempts <= 1) process.exit(3);
+    }
+    if (msg.method === "initialize" && process.env.FAKE_MCP_MODE === "deterministic-init") {
+      initAttempts += 1;
+      bumpCounter("init");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "deterministic initialize failure" } }) + "\\n");
+      return;
+    }
+    if (msg.method === "tools/list" && process.env.FAKE_MCP_MODE === "deterministic-list") {
+      listAttempts += 1;
+      bumpCounter("list");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "deterministic list failure" } }) + "\\n");
+      return;
     }
     if (msg.method === "tools/list" && process.env.FAKE_MCP_MODE === "flaky-list") {
       listAttempts += 1;
-      if (listAttempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient list failure" } }) + "\\n"); return; }
+      if (listAttempts <= 2) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: 503, message: "transient list failure" } }) + "\\n"); return; }
+    }
+    if (msg.method === "tools/call" && msg.params && msg.params.arguments && typeof msg.params.arguments.rpcErrorCode === "number") {
+      const rpcArgs = msg.params.arguments;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: rpcArgs.rpcErrorCode, message: typeof rpcArgs.rpcErrorMessage === "string" ? rpcArgs.rpcErrorMessage : "rpc boom" } }) + "\\n");
+      return;
     }
     if (msg.method === "tools/call" && process.env.FAKE_MCP_MODE === "flaky-call") {
       callAttempts += 1;
@@ -83,7 +148,9 @@ rl.on("line", (line) => {
       }
     } else if (msg.method === "tools/call") {
       const args = msg.params && msg.params.arguments ? msg.params.arguments : {};
-      if (typeof args.rawJsonText === "string") {
+      if (args.echoState === true) {
+        result = { content: [{ type: "text", text: JSON.stringify({ ok: true, capabilities: initCaps, rootsResponse }) }] };
+      } else if (typeof args.rawJsonText === "string") {
         result = { content: [{ type: "text", text: args.rawJsonText }] };
       } else if (args.structuredError !== undefined) {
         result = { isError: true, content: [{ type: "text", text: "plain error text" }], structuredContent: args.structuredError };
@@ -157,6 +224,20 @@ function makeScenarioHost(): { readonly cwd: string; readonly host: CodeModeHost
   );
   return { cwd, host, state };
 }
+
+function makeCounterFile(prefix: string): { readonly dir: string; readonly file: string; readonly read: () => Record<string, number> } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const file = path.join(dir, "counts.json");
+  return {
+    dir,
+    file,
+    read: () => {
+      try { return JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, number>; } catch { return {}; }
+    },
+  };
+}
+
+const removeCounterDir = (dir: string): void => { fs.rmSync(dir, { recursive: true, force: true }); };
 
 async function callToolRaw(target: { readonly url: string; readonly auth: string }, name: string, args: Record<string, unknown>): Promise<string> {
   try {
@@ -1424,10 +1505,12 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
   test("transient initialize and tools/list failures retry on read-only ops, while tools/call is never retried", async () => {
     const cwd = process.cwd();
+    const counterDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-flaky-"));
+    const counterFile = path.join(counterDir, "counts.json");
     const makeModeHost = (name: string, mode: string) => new CodeModeHost(
       cwd,
       { enabled: true, mcpAllow: [name] },
-      () => [[name, { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: mode } }]],
+      () => [[name, { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: mode, ...(mode === "flaky-init" ? { FAKE_MCP_COUNTER_FILE: counterFile } : {}) } }]],
       undefined,
       () => "build",
     );
@@ -1440,6 +1523,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(res.result?.ok).toBe(true);
     } finally {
       await initHost.dispose().catch(() => {});
+      removeCounterDir(counterDir);
     }
     const listHost = makeModeHost("flakylist", "flaky-list");
     try {
@@ -1530,6 +1614,256 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(Array.isArray(payload.warnings)).toBe(true);
       expect(payload.warnings[0].message).toContain("warn-host-1");
       expect(formatCodeModeToolOutput(JSON.stringify(payload))).toContain("Warnings:");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("isTransientMcpError classifies timeout, transport, and HTTP retryable errors and rejects deterministic JSON-RPC errors", () => {
+    const coded = (code: unknown, message: string) => Object.assign(new Error(message), { code });
+    expect(isTransientMcpError(new Error("MCP request fake.initialize timed out after 30000ms"))).toBe(true);
+    expect(isTransientMcpError(coded("EPIPE", "write EPIPE"))).toBe(true);
+    expect(isTransientMcpError(coded("ECONNRESET", "read ECONNRESET"))).toBe(true);
+    expect(isTransientMcpError(new Error("fake exited (code=3, signal=null)"))).toBe(true);
+    expect(isTransientMcpError(new Error("connection reset by peer"))).toBe(true);
+    expect(isTransientMcpError(coded(408, "MCP error 408: request timeout"))).toBe(true);
+    expect(isTransientMcpError(coded(429, "MCP error 429: slow down"))).toBe(true);
+    expect(isTransientMcpError(coded(503, "MCP error 503: unavailable"))).toBe(true);
+    expect(isTransientMcpError(coded(501, "MCP error 501: not implemented"))).toBe(false);
+    expect(isTransientMcpError(coded(404, "MCP error 404: missing"))).toBe(false);
+    expect(isTransientMcpError(coded(-32602, "MCP error -32602: invalid params"))).toBe(false);
+    expect(isTransientMcpError(coded(-32000, "MCP error -32000: server error"))).toBe(false);
+    expect(isTransientMcpError(new Error("HTTP 503 Service Unavailable"))).toBe(true);
+    expect(isTransientMcpError(new Error("HTTP 501 Not Implemented"))).toBe(false);
+    expect(isTransientMcpError(new Error("MCP request fake.tools/list was aborted"))).toBe(false);
+  });
+
+  test("stdio initialize respawns a fresh process after a transient process exit", async () => {
+    const cwd = process.cwd();
+    const counter = makeCounterFile("agy-cm-respawn-");
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["respawn"] },
+      () => [["respawn", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "respawn-init", FAKE_MCP_COUNTER_FILE: counter.file } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const res = await runExecute(target, "return await tools.respawn.get_weather({});");
+      expect(res.ok).toBe(true);
+      expect(res.result?.ok).toBe(true);
+      expect(counter.read().init).toBe(2);
+    } finally {
+      await host.dispose().catch(() => {});
+      removeCounterDir(counter.dir);
+    }
+  });
+
+  test("deterministic JSON-RPC errors are not retried and preserve their error code", async () => {
+    const cwd = process.cwd();
+    const initCounter = makeCounterFile("agy-cm-det-init-");
+    const initHost = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["detinit"] },
+      () => [["detinit", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "deterministic-init", FAKE_MCP_COUNTER_FILE: initCounter.file } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await initHost.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = initHost as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const err = await hostAny.handleProxiedCall(cap, { server: "detinit", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("MCP error -32602: deterministic initialize failure");
+      expect((err as any).code).toBe(-32602);
+      expect(initCounter.read().init).toBe(1);
+    } finally {
+      await initHost.dispose().catch(() => {});
+      removeCounterDir(initCounter.dir);
+    }
+    const listCounter = makeCounterFile("agy-cm-det-list-");
+    const listHost = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["detlist"] },
+      () => [["detlist", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "deterministic-list", FAKE_MCP_COUNTER_FILE: listCounter.file } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await listHost.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = listHost as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const err = await hostAny.handleProxiedCall(cap, { server: "detlist", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("MCP error -32603: deterministic list failure");
+      expect((err as any).code).toBe(-32603);
+      expect(listCounter.read().list).toBe(1);
+    } finally {
+      await listHost.dispose().catch(() => {});
+      removeCounterDir(listCounter.dir);
+    }
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const hostAny = s.host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const err = await hostAny.handleProxiedCall(
+        cap,
+        { server: "fake", tool: "get_weather", args: { rpcErrorCode: -32602, rpcErrorMessage: "call rpc boom" } },
+        Date.now() + 5_000,
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("MCP error -32602: call rpc boom");
+      expect((err as any).code).toBe(-32602);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("stdio proxy advertises the roots capability and answers roots/list with the workspace file URI", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["rootsrv"] },
+      () => [["rootsrv", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "roots" } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const result: any = await hostAny.handleProxiedCall(cap, { server: "rootsrv", tool: "ping_read", args: { echoState: true } }, Date.now() + 10_000);
+      expect(result.ok).toBe(true);
+      expect(result.capabilities).toEqual({ roots: {} });
+      expect(result.rootsResponse.error).toBeUndefined();
+      expect(result.rootsResponse.result.roots).toEqual([{ uri: pathToFileURL(os.tmpdir()).href, name: path.basename(os.tmpdir()) }]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("tools.opencode.models keeps same-day siblings when browsing and keeps every version on named search or all", async () => {
+    const cwd = process.cwd();
+    const data = [
+      { id: "gpt-5", providerID: "p", name: "GPT-5", type: "chat", status: "active", family: "gpt", time: { released: 2000 } },
+      { id: "gpt-5-free", providerID: "p", name: "GPT-5 Free", type: "chat", status: "active", family: "gpt", time: { released: 2000 } },
+      { id: "gpt-4", providerID: "p", name: "GPT-4", type: "chat", status: "deprecated", family: "gpt", time: { released: 1000 } },
+      { id: "gpt-4-turbo", providerID: "p", name: "GPT-4 Turbo", type: "chat", status: "active", family: "gpt", time: { released: 1000 } },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      { model: { list: async () => ({ data }) } } as any,
+      () => "build",
+    );
+    try {
+      const call = async (args: Record<string, unknown>): Promise<string[]> => {
+        const res: any = await (host as any).executeOpenCodeModels(cwd, args);
+        return res.providers.flatMap((provider: any) => provider.models.map((m: any) => m.modelID as string)).sort();
+      };
+      expect(await call({})).toEqual(["gpt-5", "gpt-5-free"]);
+      expect(await call({ query: "gpt-4" })).toEqual(["gpt-4", "gpt-4-turbo"]);
+      expect(await call({ all: true })).toEqual(["gpt-4", "gpt-4-turbo", "gpt-5", "gpt-5-free"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("search() ranks parameter-name matches, applies the brevity boost, matches Unicode queries, and summarizes nested params compactly", async () => {
+    const cwd = process.cwd();
+    const makeHandler = (name: string, description: string, properties: Record<string, unknown> = {}) => ({
+      name,
+      description,
+      options: { namespace: "reg" },
+      input: { type: "object", properties },
+      execute: async () => ({ output: { ok: true } }),
+    });
+    const handlers: any[] = [
+      makeHandler("fetch_thing", "Fetch a thing.", { zebra_token: { type: "string", description: "Zebra token" }, other_text: { type: "string" } }),
+      makeHandler("list_users", "List records."),
+      makeHandler("list_user_groups", "List records."),
+      makeHandler("get_cafe_menu", "Caf\u00e9 \u65e5\u672c\u8a9e menu lookup"),
+      makeHandler("nested_lookup", "Nested lookup tool", {
+        options: {
+          type: "object",
+          description: "Options object",
+          required: ["mode"],
+          properties: {
+            mode: { type: "string", description: "Operating mode" },
+            filters: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  field: { type: "string", description: "Field name sk-ant-api03-abcdefghijklmnop" },
+                  operator: { type: "string" },
+                  limits: { type: "object", description: "Limits object", properties: { hiddenDeep: { type: "string" } } },
+                },
+              },
+            },
+          },
+        },
+        query: { type: "string", description: "d".repeat(200) },
+      }),
+    ];
+    handlers[4].input.required = ["options"];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, Date.now() + 10_000) as Promise<Array<Record<string, any>>>;
+      const byParam = await search({ query: "zebra", server: "reg" });
+      expect(byParam[0]?.tool).toBe("fetch_thing");
+      const brevity = await search({ query: "list", server: "reg" });
+      const brevityTools = brevity.map((item) => item.tool);
+      expect(brevityTools.indexOf("list_users")).toBeGreaterThanOrEqual(0);
+      expect(brevityTools.indexOf("list_users")).toBeLessThan(brevityTools.indexOf("list_user_groups"));
+      const unicode = await search({ query: "cafe\u0301", server: "reg" });
+      expect(unicode.map((item) => item.tool)).toContain("get_cafe_menu");
+      const cjk = await search({ query: "\u65e5\u672c\u8a9e", server: "reg" });
+      expect(cjk.map((item) => item.tool)).toContain("get_cafe_menu");
+      const nestedSearch = await search({ query: "nested", server: "reg" });
+      const nestedItem = nestedSearch.find((item) => item.tool === "nested_lookup");
+      expect(nestedItem).toBeDefined();
+      const params = nestedItem!.params as Record<string, string>;
+      expect(params.options).toContain("{mode: string (required) - Operating mode");
+      expect(params.options).toContain("filters: array<{field: string");
+      expect(params.options).toContain("limits: object");
+      expect(params.options).not.toContain("hiddenDeep");
+      expect(params.options).toContain("[REDACTED]");
+      expect(params.options).not.toContain("sk-ant-api03-abcdefghijklmnop");
+      expect(params.options).toContain("} (required) - Options object");
+      expect(params.query).toBe(`string - ${"d".repeat(120)}`);
+      expect(JSON.stringify(params).length).toBeLessThanOrEqual(600);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("plain JavaScript instruction line appears in the Code Mode tool definition and the instruction block", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    try {
+      const sentence = "Send plain JavaScript without markdown code fences or JSON wrappers.";
+      expect(buildCodeModeInstructionBlock([], [])).toContain(sentence);
+      expect(buildCodeModeInstructionBlock(["fake"], ["models"])).toContain(sentence);
+      const definition = (host as any).buildToolDefinition([]);
+      expect(definition.description).toContain(sentence);
     } finally {
       await host.dispose().catch(() => {});
     }

@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "n
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
@@ -113,13 +113,47 @@ const intProp = (minimum: number, maximum: number | undefined, description: stri
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   const props = schema?.properties;
   if (!isPlainObject(props)) return {};
-  const describe = (d: any): string => !d || typeof d !== "object" ? "unknown"
-    : Array.isArray(d.enum) && d.enum.length > 0 ? `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`
-    : Array.isArray(d.type) ? d.type.join(" | ") : d.type === "array" ? (d.items ? `array<${describe(d.items)}>` : "array")
-    : Array.isArray(d.anyOf) ? d.anyOf.slice(0, 3).map(describe).join(" | ") : Array.isArray(d.oneOf) ? d.oneOf.slice(0, 3).map(describe).join(" | ")
-    : typeof d.type === "string" ? d.type : "any";
-  const req = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : []);
-  return Object.fromEntries(Object.entries(props).map(([k, d]) => [k, req.has(k) ? `${describe(d)} (required)` : describe(d)]));
+  const MAX_SUMMARY_CHARS = 600, MAX_DESCRIPTION_CHARS = 120, MAX_DEPTH = 2;
+  const descriptionSuffix = (d: any): string => {
+    if (!d || typeof d !== "object" || typeof d.description !== "string") return "";
+    const text = scrubSecrets(d.description.trim()).slice(0, MAX_DESCRIPTION_CHARS);
+    return text ? ` - ${text}` : "";
+  };
+  const requiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
+  const describeInner = (d: any, req: Set<string>, depth: number): string => {
+    const entries = Object.entries(d.properties as Record<string, unknown>);
+    const inner = entries.slice(0, 10).map(([k, v]) => `${k}: ${describe(v, depth + 1)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(v)}`);
+    return `{${inner.join(", ")}${entries.length > 10 ? ", ..." : ""}}`;
+  };
+  function describe(d: any, depth: number): string {
+    if (!d || typeof d !== "object") return "unknown";
+    if (Array.isArray(d.enum) && d.enum.length > 0) return `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`;
+    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
+    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
+    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" & ");
+    if (Array.isArray(d.type)) return d.type.join(" | ");
+    if (d.type === "array") return d.items && depth <= MAX_DEPTH ? `array<${describe(d.items, depth + 1)}>` : "array";
+    if (d.type === "object" || isPlainObject(d.properties)) {
+      if (depth <= MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth);
+      if (depth <= MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1)}>`;
+      return "object";
+    }
+    return typeof d.type === "string" ? d.type : "any";
+  }
+  const req = requiredSet(schema);
+  const out: Record<string, string> = {};
+  for (const [k, d] of Object.entries(props)) out[k] = `${describe(d, 0)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(d)}`;
+  let json = JSON.stringify(out);
+  while (json.length > MAX_SUMMARY_CHARS) {
+    const keys = Object.keys(out);
+    if (keys.length === 0) break;
+    const last = keys[keys.length - 1]!;
+    const excess = json.length - MAX_SUMMARY_CHARS;
+    if (out[last]!.length <= excess) delete out[last];
+    else out[last] = out[last]!.slice(0, out[last]!.length - excess);
+    json = JSON.stringify(out);
+  }
+  return out;
 }
 
 function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
@@ -133,7 +167,22 @@ function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
 }
 
 function splitToolWords(text: string): string[] {
-  return text.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const normalized = text.normalize("NFC");
+  const chunks: string[] = [];
+  if (/^[\x00-\x7f]*$/.test(normalized)) {
+    chunks.push(normalized);
+  } else if (typeof Intl !== "undefined" && typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function") {
+    const SegmenterCtor = (Intl as unknown as { Segmenter: new (locale?: string, options?: { granularity: string }) => { segment: (text: string) => Iterable<{ readonly segment: string; readonly isWordLike?: boolean }> } }).Segmenter;
+    for (const part of new SegmenterCtor(undefined, { granularity: "word" }).segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+  } else {
+    chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+  }
+  const words: string[] = [];
+  for (const chunk of chunks) {
+    const spaced = chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2");
+    for (const word of spaced.toLowerCase().split(/[^\p{L}\p{N}]+/u)) if (word) words.push(word);
+  }
+  return words;
 }
 
 function stemToolWord(word: string): string {
@@ -233,6 +282,45 @@ function resolveStdioSpawn(command: string, args: readonly string[]): { readonly
   return { command, args };
 }
 
+const TRANSIENT_MCP_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "ERR_STREAM_PREMATURE_CLOSE"]);
+
+export function isTransientMcpError(error: unknown): boolean {
+  const record = error && typeof error === "object" ? (error as { readonly code?: unknown; readonly message?: unknown }) : undefined;
+  const code = record?.code;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
+  if (typeof code === "number" && Number.isFinite(code)) {
+    if (code === 408 || code === 429) return true;
+    if (code >= 500 && code <= 599) return code !== 501;
+    return false;
+  }
+  if (typeof code === "string" && code) {
+    if (/^\d+$/.test(code)) return isTransientMcpError(Object.assign(new Error(message), { code: Number(code) }));
+    if (TRANSIENT_MCP_ERROR_CODES.has(code.toUpperCase())) return true;
+  }
+  if (/was aborted|\baborted\b|cancelled|canceled/i.test(message)) return false;
+  const httpStatus = /(?:\bHTTP(?:\/\d+(?:\.\d+)?)?[\s:]+)?(?<!\d)(408|429|5\d{2})(?!\d)/i.exec(message)?.[1];
+  if (httpStatus) {
+    const status = Number(httpStatus);
+    // A bare three-digit number only counts as an HTTP status in an HTTP context.
+    if (status === 501) return false;
+    if (/\bhttp\b/i.test(message) || code !== undefined || /^MCP error \d+:/i.test(message)) return true;
+    if (status === 408 || status === 429) return true;
+  }
+  return /timed?\s*out|timeout|broken pipe|\bEPIPE\b|\bECONNRESET\b|\bECONNABORTED\b|\bETIMEDOUT\b|\bEAI_AGAIN\b|process (?:exit|exited|error)|\bexited\b|disconnect|connection (?:closed|reset|terminated|refused)|socket hang up|\bclosed\b|\bterminated\b/i.test(message);
+}
+
+function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = []): string[] {
+  if (!schema || typeof schema !== "object" || depth > 2) return out;
+  const record = schema as Record<string, unknown>;
+  if (isPlainObject(record.properties)) for (const [name, sub] of Object.entries(record.properties)) { out.push(name); collectSchemaPropertyNames(sub, depth + 1, out); }
+  if (isPlainObject(record.items)) collectSchemaPropertyNames(record.items, depth + 1, out);
+  for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+    const subs = record[key];
+    if (Array.isArray(subs)) for (const sub of subs) collectSchemaPropertyNames(sub, depth + 1, out);
+  }
+  return out;
+}
+
 function proxiedTargetSignature(t: CodeModeStdioMcpTarget): string {
   const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const { type, name, command, args, cwd, protocol, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
@@ -247,7 +335,7 @@ class StdioMcpProxyClient {
 
   get busy(): boolean { return this.pending.size > 0; }
 
-  private constructor(readonly target: CodeModeStdioMcpTarget, private readonly proc: ChildProcessWithoutNullStreams, maxTransportBytes: number, onExit: () => void) {
+  private constructor(readonly target: CodeModeStdioMcpTarget, private readonly proc: ChildProcessWithoutNullStreams, maxTransportBytes: number, onExit: () => void, readonly cwd: string) {
     this.envSecrets = collectEnvSecrets(target.env);
     for (const s of [proc.stdin, proc.stdout, proc.stderr]) s.on("error", () => {});
     const parser = createNdjsonLineParser(
@@ -256,14 +344,27 @@ class StdioMcpProxyClient {
         try { msg = JSON.parse(line); } catch { return; }
         if (msg?.id == null) { if (msg?.method === "notifications/tools/list_changed") this.invalidateTools(); return; }
         if (typeof msg.method === "string") {
-          if (!this.closed && proc.stdin.writable) { try { proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } })}\n`); } catch {} }
+          if (!this.closed && proc.stdin.writable) {
+            try {
+              if (msg.method === "roots/list") {
+                proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { roots: [{ uri: pathToFileURL(this.cwd).href, name: path.basename(this.cwd) }] } })}\n`);
+              } else {
+                proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } })}\n`);
+              }
+            } catch {}
+          }
           return;
         }
         const entry = this.pending.get(Number(msg.id));
         if (!entry) return; // Late response after timeout/abort: ignore quietly, keep the proxy connection usable.
         this.pending.delete(Number(msg.id)); clearTimeout(entry.timer); entry.cleanup?.();
-        if (msg.error) entry.reject(new Error(scrubSecrets(String(msg.error?.message ?? "MCP error"), this.envSecrets)));
-        else entry.resolve(msg.result);
+        if (msg.error) {
+          const code = msg.error?.code;
+          const rawMessage = String(msg.error?.message ?? "MCP error");
+          const err = new Error(scrubSecrets(code !== undefined ? `MCP error ${String(code)}: ${rawMessage}` : rawMessage, this.envSecrets)) as Error & { code?: unknown };
+          if (code !== undefined) err.code = code;
+          entry.reject(err);
+        } else entry.resolve(msg.result);
       },
       { maxBytes: maxTransportBytes, onOverflow: () => { this.failClosed(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`, onExit); void terminateProcessTree(proc, 0); } },
     );
@@ -316,7 +417,7 @@ class StdioMcpProxyClient {
     });
   }
 
-  private async requestReadOnlyWithRetry(method: "initialize" | "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  private async requestReadOnlyWithRetry(method: "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const startedAt = Date.now();
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -327,7 +428,7 @@ class StdioMcpProxyClient {
         return await this.request(method, params, remaining, signal);
       } catch (error) {
         lastError = error;
-        if (signal?.aborted || attempt >= 2) throw error;
+        if (signal?.aborted || attempt >= 2 || !isTransientMcpError(error)) throw error;
         const elapsed = Date.now() - startedAt;
         const backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
         await this.delayWithSignal(backoff, method, signal);
@@ -380,19 +481,36 @@ class StdioMcpProxyClient {
     if (target.protocol === "2026-07-28") throw new Error(`MCP server "${target.name}" protocol: "2026-07-28" is not supported by the Code Mode stdio fallback proxy`);
     if (signal?.aborted) throw new Error(`MCP server "${target.name}" connection was aborted`);
     const resolved = resolveStdioSpawn(target.command, target.args);
-    const proc = spawn(resolved.command, [...resolved.args], {
-      cwd: target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir(),
-      windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"], env: buildSanitizedEnv(process.env, target.env) as NodeJS.ProcessEnv,
-    });
-    const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
-    try {
-      await client.requestReadOnlyWithRetry("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, client.getStartupTimeoutMs(), signal);
-      if (proc.stdin.writable && !client.closed) proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-      const initialGen = client.toolsGeneration;
-      client.applyTools((await client.requestReadOnlyWithRetry("tools/list", {}, client.getCatalogTimeoutMs(), signal)) as { readonly tools?: unknown }, initialGen);
-      if (client.toolsGeneration !== initialGen) client.toolsStale = true;
-      return client;
-    } catch (error) { await terminateProcessTree(proc, 0).catch(() => {}); throw error; }
+    const procCwd = target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir();
+    const startupTimeoutMs = parseClampedTimeoutMs(target.startupTimeoutMs) ?? 30_000;
+    const deadline = Date.now() + startupTimeoutMs;
+    for (let attempt = 0; ; attempt += 1) {
+      if (signal?.aborted) throw new Error(`MCP server "${target.name}" connection was aborted`);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`MCP request ${target.name}.initialize timed out after ${startupTimeoutMs}ms`);
+      const proc = spawn(resolved.command, [...resolved.args], {
+        cwd: procCwd,
+        windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"], env: buildSanitizedEnv(process.env, target.env) as NodeJS.ProcessEnv,
+      });
+      const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client), procCwd);
+      let phase: "initialize" | "tools/list" = "initialize";
+      try {
+        await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: { roots: {} }, clientInfo: { name: "opencode-agy-client-code-mode", version: MCP_SERVER_VERSION } }, remaining, signal);
+        phase = "tools/list";
+        if (proc.stdin.writable && !client.closed) proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        const initialGen = client.toolsGeneration;
+        client.applyTools((await client.requestReadOnlyWithRetry("tools/list", {}, client.getCatalogTimeoutMs(), signal)) as { readonly tools?: unknown }, initialGen);
+        if (client.toolsGeneration !== initialGen) client.toolsStale = true;
+        return client;
+      } catch (error) {
+        await terminateProcessTree(proc, 0).catch(() => {});
+        if (signal?.aborted) throw error;
+        if (phase !== "initialize" || attempt >= 2 || !isTransientMcpError(error)) throw error;
+        const backoffMs = deadline - Date.now();
+        if (backoffMs <= 0) throw error;
+        await client.delayWithSignal(Math.min(250 * 2 ** attempt, backoffMs), "initialize", signal);
+      }
+    }
   }
 
   async callTool(toolName: string, args: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
@@ -663,7 +781,7 @@ export class CodeModeHost {
 
   private buildToolDefinition = (proxiedNames: readonly string[]) => ({
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
-      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. Erasable TypeScript syntax is accepted. `sessionID` is available as a read-only global. " +
+      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers. Erasable TypeScript syntax is accepted. `sessionID` is available as a read-only global. " +
       "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files and { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
       "await tools.glob({ pattern, path?, includeStats?, sortBy?, limit? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles } (multiline: true matches across lines); " +
@@ -820,7 +938,7 @@ export class CodeModeHost {
       const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID);
       if (!providerID || !modelID) continue;
       const status: Item["status"] = ["alpha", "beta", "deprecated", "active"].includes(e.status) ? e.status : "active";
-      if (!includeAll && status === "deprecated") continue;
+      if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
       const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
       if (providerFilter && !providerID.toLowerCase().includes(providerFilter) && !providerName.toLowerCase().includes(providerFilter)) continue;
       if (queryTokens.length > 0 && !queryTokens.every((t) => `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase().includes(t))) continue;
@@ -828,14 +946,14 @@ export class CodeModeHost {
         variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [], cost: this.sanitizePublicModelCost(e.cost), status });
     }
     let candidates = normalized;
-    if (!includeAll) {
-      const latest = new Map<string, Item>(), ungrouped: Item[] = [];
+    if (!includeAll && queryTokens.length === 0) {
+      const newest = new Map<string, number>();
       for (const item of normalized) {
-        if (!item.family) { ungrouped.push(item); continue; }
-        const k = `${item.providerID}\0${item.family}`, prev = latest.get(k);
-        if (!prev || item.released > prev.released || (item.released === prev.released && item.status === "active" && prev.status !== "active")) latest.set(k, item);
+        if (!item.family) continue;
+        const k = `${item.providerID}\0${item.family}`;
+        newest.set(k, Math.max(newest.get(k) ?? item.released, item.released));
       }
-      candidates = [...latest.values(), ...ungrouped];
+      candidates = normalized.filter((item) => !item.family || item.released === newest.get(`${item.providerID}\0${item.family}`));
     }
     const groupProviders = <T>(items: Item[], mapModel: (m: Item) => T) => {
       const grouped = new Map<string, { id: string; name: string; models: T[] }>();
@@ -1078,6 +1196,7 @@ export class CodeModeHost {
           const descLc = tool.description.toLowerCase();
           const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
           const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
+          const parameters = collectSchemaPropertyNames(tool.inputSchema), paramSegments = parameters.flatMap((name) => splitToolWords(name)), paramSegmentSet = new Set(paramSegments), paramStems = new Set(paramSegments.map((segment) => stemToolWord(segment))), paramLc = parameters.join(" ").toLowerCase();
           if (nameLc === queryFilter) score += 100;
           if (nameLc.startsWith(queryFilter)) score += 40;
           for (const rawToken of queryTokens) {
@@ -1096,9 +1215,13 @@ export class CodeModeHost {
               if (descSegmentSet.has(subword)) score += 3;
               else if (descStems.has(stem)) score += 2;
               else if (descLc.includes(subword)) score += 1;
+              if (paramSegmentSet.has(subword)) score += 2;
+              else if (paramStems.has(stem)) score += 1;
+              else if (subword.length >= 3 && paramLc.includes(subword)) score += 1;
             }
           }
           if (descLc.includes(queryFilter)) score += 10;
+          score *= 1 + 0.5 / Math.max(1, tool.name.length);
           if (score <= 0) continue;
         }
         scored.push({ score, server, tool: tool.name, item: buildSearchItem(server, tool) });

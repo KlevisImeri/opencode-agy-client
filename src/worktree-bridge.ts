@@ -101,6 +101,23 @@ function extractWorktreeError(error: unknown, seen = new Set<unknown>()): { read
   return ownMsg && FORCE_REQUIRED_MESSAGE_RE.test(ownMsg) ? { message: ownMsg, forceRequired: true } : undefined;
 }
 
+function describeWorktreeRemoveFailure(message: string): string {
+  const lower = message.toLowerCase();
+  if (/does not exist|no such|not found|enoent|missing/.test(lower)) {
+    return "the worktree directory no longer exists. Call worktree_list to list recorded worktrees";
+  }
+  if (/not a recorded|not registered|not.*recorded|unknown worktree/.test(lower)) {
+    return "it is not a recorded OpenCode worktree for this project. Call worktree_list to list recorded worktrees";
+  }
+  if (/strategy/.test(lower)) {
+    return "the worktree removal strategy is unavailable. Call worktree_list to list recorded worktrees";
+  }
+  if (/modified|untracked|uncommitted|dirty|working tree/.test(lower)) {
+    return "the worktree has modified or untracked files";
+  }
+  return "removal failed. Call worktree_list to list recorded worktrees and verify the directory before retrying";
+}
+
 const fail = (error: string): McpTextToolResult => mcpTextResult(scrubSecrets(error), true);
 const scrubVal = (v: unknown): unknown =>
   typeof v === "string" ? scrubSecrets(v) : Array.isArray(v) ? v.map(scrubVal) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, scrubVal(e)])) : v;
@@ -353,7 +370,8 @@ export class WorktreeBridgeHost {
         if (!force && we?.forceRequired) {
           return fail(`Cannot remove worktree "${scrubSecrets(matchedDir)}" without force (forceRequired: true): ${we.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`);
         }
-        return fail(`Failed to remove worktree "${scrubSecrets(matchedDir)}": ${we?.message ?? (error instanceof Error && error.message.trim() ? error.message.trim() : String(error))}`);
+        const rawMessage = we?.message ?? (error instanceof Error && error.message.trim() ? error.message.trim() : String(error));
+        return fail(`Failed to remove worktree "${scrubSecrets(matchedDir)}": ${describeWorktreeRemoveFailure(rawMessage)}.`);
       }
       this.assertCapabilityActive(cap);
       return ok({ removed: true, directory: scrubSecrets(matchedDir), force });
@@ -375,6 +393,27 @@ export class WorktreeBridgeHost {
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
     const canonical = canonicalizePath(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
+    const session = await this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined);
+    this.assertCapabilityActive(cap);
+    if (session?.location?.workspaceID !== undefined) return fail("Cannot move a workspace-managed session to another directory.");
+    const resolvedDir = canonical;
+    if (!isPathInsideRoot(canonicalizePath(cap.cwd), resolvedDir)) {
+      let insideRecordedWorktree = false;
+      const wt = this.openCodeCtx.worktree, projectID = this.projectID();
+      if (typeof wt?.list === "function" && projectID) {
+        const recorded = await wt.list.call(wt, { projectID }).catch(() => undefined);
+        this.assertCapabilityActive(cap);
+        insideRecordedWorktree = normalizeRecordedWorktrees(recorded).some((entry) => isPathInsideRoot(canonicalizePath(entry.directory), resolvedDir));
+      }
+      if (!insideRecordedWorktree && typeof this.openCodeCtx.permission?.assert === "function") {
+        try {
+          await this.openCodeCtx.permission.assert({ sessionID: cap.sessionID, action: "external_directory", resources: [resolvedDir] });
+        } catch (error) {
+          return fail(`session_move to "${scrubSecrets(resolvedDir)}" was not approved (${error instanceof Error ? error.message : String(error)}).`);
+        }
+        this.assertCapabilityActive(cap);
+      }
+    }
     await move.call(this.openCodeCtx.session, { sessionID: cap.sessionID, directory: canonical, delivery: "queue" });
     this.assertCapabilityActive(cap);
     return ok({ sessionID: cap.sessionID, directory: scrubSecrets(canonical), applied: "after_turn", note: SESSION_MOVE_NOTE });

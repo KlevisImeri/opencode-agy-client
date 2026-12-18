@@ -144,7 +144,8 @@ async function readTextFile(root, absolute, maxFileBytes) {
   if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${rel}`);
   const buffer = await fs.readFile(absolute);
   if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${rel}`);
-  return buffer.toString("utf8");
+  const text = buffer.toString("utf8");
+  return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
@@ -167,14 +168,49 @@ function rankFileSuggestionNames(base, names) {
     else if (stemName && stemBase && stemName === stemBase) tier = 1;
     else if ((lowerBase && lowerName.includes(lowerBase)) || (lowerName && lowerBase.includes(lowerName)) || (stemBase && stemName.includes(stemBase)) || (stemName && stemBase.includes(stemName))) tier = 2;
     else {
-      const distance = editDistance(base, name);
-      if (distance >= 1 && distance <= 2) tier = 3;
+      const stemDistance = editDistance(stemBase, stemName);
+      const maxStemDistance = stemBase.length <= 3 ? 0 : stemBase.length <= 6 ? 1 : 2;
+      if (stemDistance >= 1 && stemDistance <= maxStemDistance) tier = 3;
       else continue;
     }
     scored.push({ name, tier, distance: editDistance(base, name) });
   }
   scored.sort((a, b) => a.tier - b.tier || a.distance - b.distance || a.name.localeCompare(b.name));
   return scored.slice(0, 3).map((entry) => entry.name);
+}
+
+function canonicalName(name) {
+  return String(name).normalize("NFC").replaceAll("\u00A0", " ").replaceAll("\u2018", "'").replaceAll("\u2019", "'").replaceAll("\u201C", '"').replaceAll("\u201D", '"');
+}
+
+async function recoverCanonicalPath(root, absoluteLexical) {
+  const base = path.basename(absoluteLexical);
+  const canonicalBase = canonicalName(base);
+  const parentAbsolute = path.dirname(absoluteLexical);
+  let parentReal;
+  try {
+    parentReal = await fs.realpath(parentAbsolute);
+  } catch { return undefined; }
+  if (!isPathInsideRoot(root, parentReal)) return undefined;
+  try {
+    if (!(await fs.stat(parentReal)).isDirectory()) return undefined;
+  } catch { return undefined; }
+  const matches = [];
+  let dirents;
+  try {
+    dirents = await fs.readdir(parentReal, { withFileTypes: true });
+  } catch { return undefined; }
+  for (const dirent of dirents) {
+    if (canonicalName(dirent.name) !== canonicalBase) continue;
+    const entryAbsolute = path.join(parentReal, dirent.name);
+    if (isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) continue;
+    matches.push(entryAbsolute);
+  }
+  if (matches.length !== 1) return undefined;
+  const real = await fs.realpath(matches[0]);
+  if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the workspace: ${path.relative(root, matches[0])}`);
+  assertReadablePath(root, real);
+  return real;
 }
 
 async function buildMissingReadError(root, requested, absoluteLexical) {
@@ -239,13 +275,16 @@ async function readTool(input, root, limits) {
   try {
     absolute = await fs.realpath(lexical);
   } catch (error) {
-    if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) throw await buildMissingReadError(root, requested, lexical);
-    throw error;
+    if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      const recovered = await recoverCanonicalPath(root, lexical);
+      if (!recovered) throw await buildMissingReadError(root, requested, lexical);
+      absolute = recovered;
+    } else throw error;
   }
   if (!isPathInsideRoot(root, absolute)) throw new Error(`Path resolves outside the workspace: ${requested}`);
   assertReadablePath(root, absolute);
   const stat = await fs.stat(absolute);
-  const offset = boundedNumber(input.offset, 1, 1, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
+  const offset = boundedNumber(input.offset, 1, -1_000_000, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
   const relativePosix = path.relative(root, absolute).split(path.sep).join("/");
   if (stat.isDirectory()) {
     const dirents = await fs.readdir(absolute, { withFileTypes: true });
@@ -262,16 +301,29 @@ async function readTool(input, root, limits) {
       return name;
     }));
     const names = kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
-    const selected = names.slice(offset - 1, offset - 1 + limit);
-    const truncated = offset - 1 + selected.length < names.length;
-    return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(truncated ? { next: offset + selected.length } : {}) };
+    let startOffset = offset, tail = false;
+    if (offset < 0) { startOffset = Math.max(1, names.length + offset + 1); tail = true; }
+    else if (offset > names.length && names.length > 0) { startOffset = Math.max(1, names.length - limit + 1); tail = true; }
+    const selected = names.slice(startOffset - 1, startOffset - 1 + limit);
+    const truncated = startOffset - 1 + selected.length < names.length;
+    return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${relativePosix}`);
   const lines = redactMultilineSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
-  const selected = lines.slice(offset - 1, offset - 1 + limit);
-  const content = (lineNumbers ? selected.map((line, idx) => `${offset + idx}: ${line}`) : selected).join("\n");
-  const truncated = offset - 1 + selected.length < lines.length;
-  return { path: relativePosix, content, totalLines: lines.length, truncated, ...(truncated ? { next: offset + selected.length } : {}) };
+  let startOffset = offset, tail = false;
+  if (offset < 0) { startOffset = Math.max(1, lines.length + offset + 1); tail = true; }
+  else if (offset > lines.length && lines.length > 0) { startOffset = Math.max(1, lines.length - limit + 1); tail = true; }
+  const selectedRaw = lines.slice(startOffset - 1, startOffset - 1 + limit);
+  const oversized = [];
+  const selected = selectedRaw.map((line, idx) => {
+    if (line.length <= 2_000) return line;
+    const excerpt = line.slice(0, 2_000);
+    oversized.push({ line: startOffset + idx, bytes: Buffer.byteLength(line, "utf8"), excerpt });
+    return `${excerpt}...[truncated: line exceeds 2000 chars]`;
+  });
+  const content = (lineNumbers ? selected.map((line, idx) => `${startOffset + idx}: ${line}`) : selected).join("\n");
+  const truncated = startOffset - 1 + selected.length < lines.length;
+  return { path: relativePosix, content, totalLines: lines.length, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
 }
 
 async function globTool(input, root) {
@@ -645,6 +697,15 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, re
   }
 }
 
+function isTextualContentType(contentType) {
+  const mime = String(contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (!mime) return true;
+  if (mime.startsWith("text/")) return true;
+  if (mime === "application/json" || mime === "application/xml" || mime === "application/javascript" || mime === "application/x-javascript") return true;
+  if (mime.endsWith("+json") || mime.endsWith("+xml")) return true;
+  return false;
+}
+
 export async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
@@ -657,6 +718,10 @@ export async function webfetchTool(input, limits) {
     readBody: readLimitedResponseBody,
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
+  if (!isTextualContentType(contentType)) {
+    const mime = contentType.split(";")[0].trim().toLowerCase();
+    throw new Error(`webfetch rejected non-textual content type "${mime}": binary content can be fetched via global fetch() and arrayBuffer()`);
+  }
   let content = scrubSecrets(body), truncated = initialTruncated;
   if (format === "json") {
     if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
@@ -705,6 +770,23 @@ export async function readLimitedResponseBody(response, maxFileBytes) {
   return { body: chunks.join(""), truncated };
 }
 
+export async function readLimitedResponseBytes(response, maxFileBytes) {
+  const chunks = [];
+  let received = 0, truncated = false;
+  for await (const chunk of response) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (received + buffer.byteLength > maxFileBytes) {
+      const remaining = maxFileBytes - received;
+      if (remaining > 0) { chunks.push(Buffer.from(buffer.subarray(0, remaining))); received += remaining; }
+      truncated = true;
+      break;
+    }
+    received += buffer.byteLength;
+    chunks.push(Buffer.from(buffer));
+  }
+  return { bytes: Buffer.concat(chunks, received), truncated };
+}
+
 export async function fetchTool(rawUrl, init, limits) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
@@ -718,16 +800,18 @@ export async function fetchTool(rawUrl, init, limits) {
   const redirect = options.redirect === undefined ? "follow" : options.redirect;
   if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
   const headers = sanitizeFetchHeaders(options.headers);
-  const { target, status, statusText, redirectCount, responseHeaders, body, truncated } = await fetchPinnedResponse({
+  const { target, status, statusText, redirectCount, responseHeaders, bytes, truncated } = await fetchPinnedResponse({
     url: rawUrl.trim(), method, headers, timeoutMs, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
-    readBody: method === "HEAD" ? undefined : readLimitedResponseBody,
+    readBody: method === "HEAD" ? undefined : readLimitedResponseBytes,
   });
+  const rawBytes = method === "HEAD" || !bytes ? Buffer.alloc(0) : Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   const scrubbedHeaders = {};
   for (const [name, value] of Object.entries(responseHeaders)) {
     if (value === undefined) continue;
     scrubbedHeaders[name.toLowerCase()] = scrubSecrets(Array.isArray(value) ? value.join(", ") : String(value));
   }
-  const bodyText = method === "HEAD" ? "" : scrubSecrets(body);
+  const rawText = method === "HEAD" ? "" : rawBytes.toString("utf8");
+  const bodyText = scrubSecrets(rawText);
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -737,8 +821,8 @@ export async function fetchTool(rawUrl, init, limits) {
     headers: scrubbedHeaders,
     truncated: truncated === true,
     text: Host.fn(async () => bodyText, { type: "async" }),
-    json: Host.fn(async () => scrubJsonValue(body ?? ""), { type: "async" }),
-    arrayBuffer: Host.fn(async () => { const buf = Buffer.from(bodyText, "utf8"); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }, { type: "async" }),
+    json: Host.fn(async () => scrubJsonValue(rawText), { type: "async" }),
+    arrayBuffer: Host.fn(async () => { const buf = Buffer.from(rawBytes); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }, { type: "async" }),
   };
 }
 
@@ -908,7 +992,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   });
 
   const runtime = Runtime.make({
-    limits: { timeoutMs: limits.timeoutMs, maxOutputBytes: limits.maxOutputBytes },
+    limits: { timeoutMs: limits.timeoutMs, maxOutputBytes: limits.maxOutputBytes, maxValueDepth: 256 },
     typescript: true,
     translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
     globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool }, ...(typeof options.sessionID === "string" && options.sessionID ? { sessionID: options.sessionID } : {}) }),

@@ -462,6 +462,55 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
     });
   });
 
+  test("sorts companion files across assets/ and references/ before slicing to 30 and marks truncated", async () => {
+    await withTempDir("agy-skill-sorted-", async (root) => {
+      const skillDir = path.join(root, ".opencode", "skills", "sorted-files");
+      const assetsDir = path.join(skillDir, "assets");
+      const refsDir = path.join(skillDir, "references");
+      fs.mkdirSync(assetsDir, { recursive: true });
+      fs.mkdirSync(refsDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# Sorted files\n", "utf8");
+      const allFiles: string[] = [];
+      for (let i = 1; i <= 20; i += 1) {
+        const name = `a-${String(i).padStart(2, "0")}.txt`;
+        fs.writeFileSync(path.join(assetsDir, name), `asset ${i}\n`, "utf8");
+        allFiles.push(`assets/${name}`);
+      }
+      for (let i = 1; i <= 20; i += 1) {
+        const name = `r-${String(i).padStart(2, "0")}.md`;
+        fs.writeFileSync(path.join(refsDir, name), `ref ${i}\n`, "utf8");
+        allFiles.push(`references/${name}`);
+      }
+      const expected = [...allFiles].sort((a, b) => a.localeCompare(b)).slice(0, 30);
+      expect(expected.length).toBe(30);
+      expect(expected[0]).toBe("assets/a-01.txt");
+      expect(expected.at(-1)).toBe("references/r-10.md");
+
+      const host = new SkillBridgeHost(() => [
+        { id: "sorted-files", description: "Sorted companion files", path: skillMd, content: "# Sorted files\n" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_sorted", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const parseFiles = (text: string) => [...text.matchAll(/<file>([^<]+)<\/file>/g)].map((m) => m[1]);
+
+        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "sorted-files" } });
+        const firstText: string = first.body.result.content[0].text;
+        expect(first.body.result.isError).toBeUndefined();
+        expect(firstText).toContain("Note: companion file list sampled (first 30 files).");
+        expect(parseFiles(firstText)).toEqual(expected);
+
+        const second = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "sorted-files" } });
+        const secondText: string = second.body.result.content[0].text;
+        expect(parseFiles(secondText)).toEqual(expected);
+        expect(secondText).toBe(firstText);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
   test("supports permission-gated explicit load for autoinvoke: false skills while keeping them hidden from instructions and list", async () => {
     await withTempDir("agy-skill-manual-", async (root) => {
       const manualDir = path.join(root, ".opencode", "skills", "deploy-prod");

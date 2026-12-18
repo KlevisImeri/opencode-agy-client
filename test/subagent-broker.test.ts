@@ -1218,5 +1218,108 @@ describe("SubagentBroker node tests", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("run rejects explicit non-chat and unknown models with MODEL_INVALID when the chat list is available", async () => {
+    const harness = createHarness();
+    try {
+      const ctx: any = (harness.broker as any).ctx;
+      ctx.model.list = async () => ({
+        data: [
+          { providerID: "openai", id: "gpt-5.4", type: "chat", variants: ["high", "low"] },
+          { providerID: "openai", id: "text-embedding-3-small", type: "embedding" },
+        ],
+      });
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+
+      const nonChat = await callTool(harness, "run", {
+        description: "non-chat model task",
+        prompt: "do work",
+        agent: "general",
+        model: "openai/text-embedding-3-small",
+      });
+      expect(nonChat.ok).toBe(false);
+      expect(nonChat.errorCode).toBe("MODEL_INVALID");
+      expect(nonChat.childSessionID).toBeNull();
+      expect((harness.broker as any).childRuns.size).toBe(0);
+
+      const unknown = await callTool(harness, "run", {
+        description: "unknown model task",
+        prompt: "do work",
+        agent: "general",
+        model: "anthropic/claude-nonexistent",
+      });
+      expect(unknown.ok).toBe(false);
+      expect(unknown.errorCode).toBe("MODEL_INVALID");
+      expect((harness.broker as any).childRuns.size).toBe(0);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("run rejects an unknown variant for a chat model that declares variants, and accepts a valid chat model with variant", async () => {
+    const harness = createHarness();
+    try {
+      const ctx: any = (harness.broker as any).ctx;
+      ctx.model.list = async () => ({
+        data: [{ providerID: "openai", id: "gpt-5.4", type: "chat", variants: ["high", "low"] }],
+      });
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+
+      const badVariant = await callTool(harness, "run", {
+        description: "bad variant task",
+        prompt: "do work",
+        agent: "general",
+        model: "openai/gpt-5.4#medium",
+      });
+      expect(badVariant.ok).toBe(false);
+      expect(badVariant.errorCode).toBe("MODEL_INVALID");
+      expect((harness.broker as any).childRuns.size).toBe(0);
+
+      const valid = await callTool(harness, "run", {
+        description: "valid variant task",
+        prompt: "do work",
+        agent: "general",
+        model: "openai/gpt-5.4#high",
+      });
+      expect(valid.ok).toBe(true);
+      expect(valid.errorCode).toBeNull();
+      expect(typeof valid.childSessionID).toBe("string");
+      const child = harness.sessions.get(valid.childSessionID!) as ChildState | undefined;
+      expect(child?.model).toEqual({ providerID: "openai", id: "gpt-5.4", variant: "high" });
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("run fails open for an explicit model when the chat model list is empty or unavailable", async () => {
+    for (const mode of ["empty", "fails"] as const) {
+      const harness = createHarness();
+      try {
+        const ctx: any = (harness.broker as any).ctx;
+        ctx.model.list = async () => {
+          if (mode === "fails") throw new Error("model list unavailable");
+          return { data: [] };
+        };
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const outcome = await callTool(harness, "run", {
+          description: `fail open ${mode} task`,
+          prompt: "do work",
+          agent: "general",
+          model: "anthropic/claude-nonexistent",
+        });
+        expect(outcome.ok).toBe(true);
+        expect(outcome.errorCode).toBeNull();
+        expect(typeof outcome.childSessionID).toBe("string");
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
 });
 
