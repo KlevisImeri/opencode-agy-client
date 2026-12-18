@@ -18,6 +18,8 @@
     "check-release": "node scripts/release-check.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs",
     "build:rune": "node scripts/build-rune-helpers.mjs",
+    "check:copy": "node scripts/check-copy.mjs",
+    "check:rune-visual": "node scripts/check-rune-visual.mjs",
     "check:tui": "bun build src/tui.tsx --no-bundle --target=bun",
     "typecheck": "tsc --noEmit",
     "test": "bun test",

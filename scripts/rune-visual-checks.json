@@ -1,0 +1,54 @@
+{
+  "model": "gemini-decision-2",
+  "questions": {
+    "no_overlap_or_clipping": {
+      "type": "noul",
+      "instructions": "Are all visible text labels, buttons, icons, and panels laid out cleanly without overlapping text, cut-off labels, or clipped UI elements?",
+      "criteria": {
+        "true_description": "All visible controls, labels, and containers appear cleanly separated without overlapping glyphs, truncated collisions, or clipped panels.",
+        "false_description": "Two or more UI elements or text strings overlap, collide, or appear visually clipped or cut off inside a visible panel or container."
+      }
+    },
+    "clean_layout_render": {
+      "type": "noul",
+      "instructions": "Does the desktop window render cleanly without broken image placeholders, missing-glyph tofu boxes, or corrupted layout geometry?",
+      "criteria": {
+        "true_description": "The visible interface renders coherent desktop UI panels, typography, and controls without broken artifacts or empty glitch regions.",
+        "false_description": "The screenshot shows missing-glyph boxes, broken images, unstyled raw text dumps, or corrupted layout rendering."
+      }
+    },
+    "contrast_and_legibility": {
+      "type": "score",
+      "instructions": "Rate the visual legibility and contrast of this desktop UI screenshot (standard dark-mode and light-mode muted secondary text is normal and expected).",
+      "criteria": [
+        "Broken: text or buttons are unreadable, invisible, or severely washed out against the background.",
+        "Degraded: some visible text or controls have abnormally poor contrast that makes them hard to read.",
+        "Legible: all visible headings, labels, controls, and secondary captions are clear and easy to read."
+      ]
+    },
+    "popover_visible": {
+      "type": "noul",
+      "instructions": "Is an Antigravity quota popover menu open and visible above the composer area?",
+      "criteria": {
+        "true_description": "A floating Antigravity quota popover menu with quota buckets or action rows is open on screen.",
+        "false_description": "No Antigravity quota popover menu is open on screen."
+      }
+    },
+    "popover_updated_timestamp": {
+      "type": "noul",
+      "instructions": "Does the open Antigravity quota popover display an 'Updated HH:MM' timestamp?",
+      "criteria": {
+        "true_description": "An open Antigravity quota popover is visible and clearly displays an 'Updated HH:MM' timestamp.",
+        "false_description": "No Antigravity quota popover is open, or the open popover is missing an 'Updated HH:MM' timestamp."
+      }
+    },
+    "popover_pace_footer_separation": {
+      "type": "noul",
+      "instructions": "Inside the open Antigravity quota popover, are the quota/pace rows clearly separated from the bottom action footer?",
+      "criteria": {
+        "true_description": "An open Antigravity quota popover is visible and shows a clear divider or spacing separating the quota/pace rows above from the bottom action rows.",
+        "false_description": "No Antigravity quota popover is open, or the quota/pace rows collide with or lack clear separation from the bottom action footer."
+      }
+    }
+  }
+}
