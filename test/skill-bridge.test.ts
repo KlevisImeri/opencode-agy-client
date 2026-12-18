@@ -1530,4 +1530,53 @@ describe("SkillBridgeHost regression hardening", () => {
       }
     });
   });
+
+  test("SkillBridgeHost caches ctx.skill.list() per cwd and invalidates on updateOptions", async () => {
+    await withTempDir("agy-skill-cache-", async (root) => {
+      let listCalls = 0;
+      let bodyText = "Manual body v1";
+      const host = new SkillBridgeHost(() => [], {
+        skillApi: {
+          list: async ({ location }) => {
+            listCalls += 1;
+            return {
+              location,
+              data: [
+                {
+                  id: "cached-manual",
+                  name: "Cached Manual",
+                  description: "Manual skill",
+                  autoinvoke: false,
+                  content: bodyText,
+                },
+              ],
+            };
+          },
+        },
+        permission: { assert: async () => {} },
+      });
+      try {
+        const server = await host.buildMcpServer("ses_cache", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+
+        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
+        expect(first.body.result.content[0].text).toContain("Manual body v1");
+        expect(listCalls).toBe(1);
+
+        // Second call within 30s hits the cwd cache without calling skillApi.list again.
+        bodyText = "Manual body v2";
+        const second = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
+        expect(second.body.result.content[0].text).toContain("Manual body v1");
+        expect(listCalls).toBe(1);
+
+        // updateOptions() invalidates the cache so the next call sees v2.
+        host.updateOptions();
+        const third = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
+        expect(third.body.result.content[0].text).toContain("Manual body v2");
+        expect(listCalls).toBe(2);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
 });

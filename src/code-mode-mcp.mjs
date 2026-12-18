@@ -309,11 +309,19 @@ async function readTool(input, root, limits) {
     return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${relativePosix}`);
-  const lines = redactMultilineSecrets(await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const rawLines = (await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
   let startOffset = offset, tail = false;
-  if (offset < 0) { startOffset = Math.max(1, lines.length + offset + 1); tail = true; }
-  else if (offset > lines.length && lines.length > 0) { startOffset = Math.max(1, lines.length - limit + 1); tail = true; }
-  const selectedRaw = lines.slice(startOffset - 1, startOffset - 1 + limit);
+  if (offset < 0) { startOffset = Math.max(1, rawLines.length + offset + 1); tail = true; }
+  else if (offset > rawLines.length && rawLines.length > 0) { startOffset = Math.max(1, rawLines.length - limit + 1); tail = true; }
+  const startIdx = startOffset - 1, endIdx = Math.min(rawLines.length, startIdx + limit);
+  let selectedRaw;
+  if (rawLines.length > limit + 128) {
+    const winStart = Math.max(0, startIdx - 64), winEnd = Math.min(rawLines.length, endIdx + 64);
+    const redactedWindow = redactMultilineSecrets(rawLines.slice(winStart, winEnd).join("\n")).split("\n");
+    selectedRaw = redactedWindow.slice(startIdx - winStart, endIdx - winStart);
+  } else {
+    selectedRaw = redactMultilineSecrets(rawLines.join("\n")).split("\n").slice(startIdx, endIdx);
+  }
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
     if (line.length <= 2_000) return line;
@@ -322,8 +330,8 @@ async function readTool(input, root, limits) {
     return `${excerpt}...[truncated: line exceeds 2000 chars]`;
   });
   const content = (lineNumbers ? selected.map((line, idx) => `${startOffset + idx}: ${line}`) : selected).join("\n");
-  const truncated = startOffset - 1 + selected.length < lines.length;
-  return { path: relativePosix, content, totalLines: lines.length, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
+  const truncated = startIdx + selected.length < rawLines.length;
+  return { path: relativePosix, content, totalLines: rawLines.length, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
 }
 
 async function globTool(input, root) {
@@ -399,56 +407,84 @@ async function grepTool(input, root, limits) {
     return lo + 1;
   };
 
-  const scanFileStreaming = (full, rel) => new Promise((resolve) => {
-    (async () => {
-      let handle;
-      try {
-        handle = await fs.open(full, "r");
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.size > limits.maxFileBytes) return { ok: false };
-        const probeLength = Math.min(8_192, stat.size);
-        if (probeLength > 0) {
-          const probe = Buffer.alloc(probeLength);
-          const { bytesRead } = await handle.read(probe, 0, probeLength, 0);
-          if (probe.subarray(0, bytesRead).includes(0)) return { ok: false };
+  const GREP_IN_MEMORY_LIMIT = 64 * 1024;
+
+  const createLineScanner = (rel) => {
+    const localMatches = [], beforeBuffer = [], pendingAfter = [];
+    let perFile = 0, count = 0, lineNumber = 0;
+    const feed = (line) => {
+      lineNumber += 1;
+      if (contextLines > 0 && pendingAfter.length > 0) {
+        for (let i = pendingAfter.length - 1; i >= 0; i -= 1) {
+          const pending = pendingAfter[i];
+          pending.entry.after.push(scrubbedGrepLine(line));
+          if (--pending.remaining <= 0) pendingAfter.splice(i, 1);
         }
-        return { ok: true };
-      } catch { return { ok: false }; } finally { if (handle) await handle.close().catch(() => {}); }
-    })().then((probed) => {
-      if (!probed.ok) return resolve({ ok: false });
-      const stream = createReadStream(full, { encoding: "utf8" }), rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-      const localMatches = [], beforeBuffer = [], pendingAfter = [];
-      let perFile = 0, count = 0, lineNumber = 0, settled = false;
-      const finish = (result) => { if (settled) return; settled = true; rl.close(); stream.destroy(); resolve(result); };
-      stream.on("error", () => finish({ ok: false }));
-      rl.on("error", () => finish({ ok: false }));
-      rl.on("line", (line) => {
-        if (settled) return;
-        lineNumber += 1;
-        if (contextLines > 0 && pendingAfter.length > 0) {
-          for (let i = pendingAfter.length - 1; i >= 0; i -= 1) {
-            const pending = pendingAfter[i];
-            pending.entry.after.push(scrubbedGrepLine(line));
-            if (--pending.remaining <= 0) pendingAfter.splice(i, 1);
-          }
+      }
+      if (expr.test(line)) {
+        if (filesOnly) count += 1;
+        else if (perFile < maxPerFile) {
+          perFile += 1;
+          const matchIndex = line.search(expr);
+          const entry = { path: rel, line: lineNumber, text: scrubbedGrepLine(line, matchIndex) };
+          if (line.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(line, expr); }
+          if (contextLines > 0) { entry.before = beforeBuffer.slice(-contextLines).map((l) => scrubbedGrepLine(l)); entry.after = []; pendingAfter.push({ entry, remaining: contextLines }); }
+          localMatches.push(entry);
         }
-        if (expr.test(line)) {
-          if (filesOnly) count += 1;
-          else if (perFile < maxPerFile) {
-            perFile += 1;
-            const matchIndex = line.search(expr);
-            const entry = { path: rel, line: lineNumber, text: scrubbedGrepLine(line, matchIndex) };
-            if (line.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(line, expr); }
-            if (contextLines > 0) { entry.before = beforeBuffer.slice(-contextLines).map((l) => scrubbedGrepLine(l)); entry.after = []; pendingAfter.push({ entry, remaining: contextLines }); }
-            localMatches.push(entry);
-          }
+      }
+      if (contextLines > 0 && !filesOnly) { beforeBuffer.push(line); if (beforeBuffer.length > contextLines) beforeBuffer.shift(); }
+      return !filesOnly && perFile >= maxPerFile && pendingAfter.length === 0;
+    };
+    const result = () => ({ ok: true, rel, ...(filesOnly ? { count } : { matches: localMatches }) });
+    return { feed, result };
+  };
+
+  const scanFileStreaming = async (full, rel) => {
+    let handle;
+    let streamCreated = false;
+    try {
+      handle = await fs.open(full, "r");
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > limits.maxFileBytes) return { ok: false };
+      if (stat.size <= GREP_IN_MEMORY_LIMIT) {
+        const buffer = await handle.readFile();
+        if (buffer.subarray(0, 8_192).includes(0)) return { ok: false };
+        const text = buffer.toString("utf8");
+        const scanner = createLineScanner(rel);
+        if (text.length > 0) {
+          const lines = text.split(/\r?\n/);
+          if (lines.length > 0 && lines[lines.length - 1] === "" && (text.endsWith("\n") || text.endsWith("\r"))) lines.pop();
+          for (const line of lines) if (scanner.feed(line)) break;
         }
-        if (contextLines > 0 && !filesOnly) { beforeBuffer.push(line); if (beforeBuffer.length > contextLines) beforeBuffer.shift(); }
-        if (!filesOnly && perFile >= maxPerFile && pendingAfter.length === 0) finish({ ok: true, rel, matches: localMatches });
+        return scanner.result();
+      }
+      const probeLength = Math.min(8_192, stat.size);
+      if (probeLength > 0) {
+        const probe = Buffer.alloc(probeLength);
+        const { bytesRead } = await handle.read(probe, 0, probeLength, 0);
+        if (probe.subarray(0, bytesRead).includes(0)) return { ok: false };
+      }
+      const stream = handle.createReadStream({ start: 0, autoClose: true, encoding: "utf8" });
+      streamCreated = true;
+      return await new Promise((resolve) => {
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        const scanner = createLineScanner(rel);
+        let settled = false;
+        const finish = (res) => { if (settled) return; settled = true; rl.close(); stream.destroy(); resolve(res); };
+        stream.on("error", () => finish({ ok: false }));
+        rl.on("error", () => finish({ ok: false }));
+        rl.on("line", (line) => {
+          if (settled) return;
+          if (scanner.feed(line)) finish(scanner.result());
+        });
+        rl.on("close", () => { if (!settled) { settled = true; resolve(scanner.result()); } });
       });
-      rl.on("close", () => { if (!settled) { settled = true; resolve({ ok: true, rel, ...(filesOnly ? { count } : { matches: localMatches }) }); } });
-    }).catch(() => resolve({ ok: false }));
-  });
+    } catch {
+      return { ok: false };
+    } finally {
+      if (handle && !streamCreated) await handle.close().catch(() => {});
+    }
+  };
 
   const processLineBatch = async (batch) => {
     const items = await Promise.all(batch.map(({ full, rel }) => scanFileStreaming(full, rel)));

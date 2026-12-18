@@ -2440,8 +2440,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(spawnedPids.length).toBe(2);
       const firstCallPid = spawnedPids[0];
 
-      const standbyEntry1 = [...hostAny.warmWorkers.values()][0];
-      expect(standbyEntry1).toBeDefined();
+      const standbyPool1 = [...hostAny.warmWorkers.values()][0];
+      expect(standbyPool1).toBeDefined();
+      expect(standbyPool1.slots.length).toBe(1);
+      const standbyEntry1 = standbyPool1.slots[0];
       const standbyPid1 = standbyEntry1.child.pid;
       expect(typeof standbyPid1).toBe("number");
       expect(standbyPid1).not.toBe(firstCallPid);
@@ -2463,7 +2465,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       // Fresh standby worker is scheduled afterward with a distinct process.
       expect(hostAny.warmWorkers.size).toBe(1);
-      const standbyEntry2 = [...hostAny.warmWorkers.values()][0];
+      const standbyEntry2 = [...hostAny.warmWorkers.values()][0].slots[0];
       expect(standbyEntry2.child).not.toBe(standbyEntry1.child);
       expect(standbyEntry2.child.pid).not.toBe(standbyPid1);
 
@@ -2489,11 +2491,119 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(res3.ok).toBe(true);
       expect(res3.result).toBe(42);
       expect(hostAny.warmWorkers.size).toBe(1);
-      const standbyEntry3 = [...hostAny.warmWorkers.values()][0];
+      const standbyEntry3 = [...hostAny.warmWorkers.values()][0].slots[0];
 
       await host.dispose();
       expect(hostAny.warmWorkers.size).toBe(0);
       expect(await waitForProcessExit(standbyEntry3.child)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("search() caches pre-tokenized catalog entries and invalidates on invalidateProxiedToolList and updateOptions", async () => {
+    const cwd = process.cwd();
+    let listCalls = 0;
+    let tools: any[] = [
+      {
+        name: "alpha_lookup",
+        description: "Alpha lookup tool",
+        options: { namespace: "reg" },
+        input: { type: "object", properties: { q: { type: "string" } } },
+        execute: async () => ({ output: { ok: true } }),
+      },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => { listCalls += 1; return tools; } } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const first = await hostAny.handleProxiedSearch({ query: "alpha", server: "reg" }, Date.now() + 10_000);
+      expect(first.map((item: any) => item.tool)).toEqual(["alpha_lookup"]);
+      expect(listCalls).toBe(1);
+      expect(hostAny.searchCatalogCache.size).toBe(1);
+
+      // Repeated search hits both the 30s tool list cache and the pre-tokenized search catalog cache.
+      const second = await hostAny.handleProxiedSearch({ query: "alpha", server: "reg" }, Date.now() + 10_000);
+      expect(second.map((item: any) => item.tool)).toEqual(["alpha_lookup"]);
+      expect(listCalls).toBe(1);
+
+      // Updating tools + invalidating clears the cached catalog and surfaces the new tool.
+      tools = [
+        ...tools,
+        {
+          name: "beta_lookup",
+          description: "Beta lookup tool",
+          options: { namespace: "reg" },
+          input: { type: "object", properties: { q: { type: "string" } } },
+          execute: async () => ({ output: { ok: true } }),
+        },
+      ];
+      host.invalidateProxiedToolList("reg");
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+      const third = await hostAny.handleProxiedSearch({ query: "beta", server: "reg" }, Date.now() + 10_000);
+      expect(third.map((item: any) => item.tool)).toEqual(["beta_lookup"]);
+      expect(listCalls).toBe(2);
+
+      // updateOptions clears the search catalog cache.
+      host.updateOptions({ enabled: true, mcpAllow: ["reg"] });
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("burst-adaptive standby pool scales depth from 1 to 2 on concurrent burst and terminates all standby workers on dispose", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    try {
+      const server = await host.buildMcpServer("burst-s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+
+      // First sequential execute sets up depth 1.
+      const first = await runExecute(target, "return 1;");
+      expect(first.ok).toBe(true);
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool).toBeDefined();
+      expect(pool.targetDepth).toBe(1);
+      expect(pool.slots.length).toBe(1);
+
+      // Two concurrent same-tick executions cause the second to miss the standby pool while the first is active, bumping targetDepth to 2.
+      const cap = hostAny.server.capabilities.get("burst-s1");
+      const ac = new AbortController();
+      const [r1, r2] = await Promise.all([
+        hostAny.runInWorker(cap, "return 'a';", ac.signal),
+        hostAny.runInWorker(cap, "return 'b';", ac.signal),
+      ]);
+      expect(r1).toEqual({ result: "a" });
+      expect(r2).toEqual({ result: "b" });
+      const burstPool = [...hostAny.warmWorkers.values()][0];
+      expect(burstPool).toBeDefined();
+      expect(burstPool.targetDepth).toBe(2);
+      expect(burstPool.slots.length).toBe(2);
+      const standbyChildren = burstPool.slots.map((s: any) => s.child);
+      expect(standbyChildren[0].pid).not.toBe(standbyChildren[1].pid);
+
+      const waitForProcessExit = async (child: any) => {
+        if (child.exitCode !== null || child.signalCode !== null) return true;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+        return child.exitCode !== null || child.signalCode !== null;
+      };
+
+      await host.dispose();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      for (const child of standbyChildren) {
+        expect(await waitForProcessExit(child)).toBe(true);
+      }
     } finally {
       await host.dispose().catch(() => {});
     }

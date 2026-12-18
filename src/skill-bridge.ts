@@ -449,6 +449,8 @@ function readSkillBody(skill: ResolvedOpenCodeSkill): { readonly content: string
   return { content: capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed), ...(baseDir ? { baseDir } : {}) };
 }
 
+const SKILL_LIST_CACHE_TTL_MS = 30_000;
+
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
 
 export class SkillBridgeHost {
@@ -457,6 +459,7 @@ export class SkillBridgeHost {
   private readonly skillApi?: OpenCodeSkillApi;
   private readonly permission?: OpenCodeSkillPermissionApi;
   private readonly getSessionAgent?: (sessionID: string) => string | undefined;
+  private readonly skillListCache = new Map<string, { readonly expiresAt: number; readonly skills: readonly ResolvedOpenCodeSkill[] }>();
 
   constructor(
     private readonly getSessionSkills: (sessionID: string, cwd: string) => Promise<readonly ResolvedOpenCodeSkill[]> | readonly ResolvedOpenCodeSkill[],
@@ -501,8 +504,28 @@ export class SkillBridgeHost {
     return { enabled: this.enabled, activeSessions: this.httpServer.capabilities.size };
   }
 
+  invalidateSkillCache(): void {
+    this.skillListCache.clear();
+  }
+
+  updateOptions(): void {
+    this.invalidateSkillCache();
+  }
+
+  private async listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
+    if (!this.skillApi) return [];
+    const key = normalizePathKey(path.resolve(cwd));
+    const now = Date.now();
+    const cached = this.skillListCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.skills;
+    const skills = await listCatalogSkills(cwd, this.skillApi);
+    this.skillListCache.set(key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills });
+    return skills;
+  }
+
   async dispose(): Promise<void> {
     this.enabled = false;
+    this.invalidateSkillCache();
     await this.httpServer.dispose();
   }
 
@@ -513,7 +536,7 @@ export class SkillBridgeHost {
     const notAvailable = `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`;
     if (!isValidSkillId(rawId) || !this.skillApi) return { error: notAvailable };
     let items: readonly ResolvedOpenCodeSkill[];
-    try { items = await listCatalogSkills(cap.cwd, this.skillApi); } catch { return { error: notAvailable }; }
+    try { items = await this.listCatalogSkillsCached(cap.cwd); } catch { return { error: notAvailable }; }
     this.assertCapabilityActive(cap);
       const targetNorm = normalizeSkillId(rawId);
       let candidate = items.find((p) => p.autoinvoke === false && normalizeSkillId(p.id) === targetNorm);

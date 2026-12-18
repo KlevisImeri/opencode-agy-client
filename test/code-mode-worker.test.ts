@@ -1650,4 +1650,90 @@ describe("code-mode-mcp polish2: depth, fetch bytes, read paging, canonical reco
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "grep handles small (<= 64 KB), large (> 64 KB), binary, and multiline files without double-open regressions",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          fs.writeFileSync(path.join(root, "small-grep.txt"), "first\ntarget small\nthird\n", "utf8");
+          const largeLines = Array.from({ length: 1_200 }, (_, i) =>
+            i === 1_100 ? "target large line" : `padding-line-${String(i).padStart(4, "0")}-${"a".repeat(60)}`,
+          );
+          fs.writeFileSync(path.join(root, "large-grep.txt"), largeLines.join("\n") + "\n", "utf8");
+          const bigBinary = Buffer.alloc(70_000, 0x61);
+          bigBinary[100] = 0;
+          fs.writeFileSync(path.join(root, "large-binary.dat"), bigBinary);
+          const code = [
+            'const small = await tools.grep({ pattern: "target small", path: "small-grep.txt", contextLines: 1 });',
+            'const large = await tools.grep({ pattern: "target large", path: "large-grep.txt", contextLines: 1 });',
+            'const bin = await tools.grep({ pattern: "aaaa", path: "large-binary.dat" });',
+            'const multi = await tools.grep({ pattern: "foo\\\\s+bar", path: "multi.txt", multiline: true });',
+            "return { small, large, bin, multi };",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const res = done.output.result;
+          expect(res.small.matches).toHaveLength(1);
+          expect(res.small.matches[0]).toMatchObject({ path: "small-grep.txt", line: 2, text: "target small", before: ["first"], after: ["third"] });
+          expect(res.large.matches).toHaveLength(1);
+          expect(res.large.matches[0].path).toBe("large-grep.txt");
+          expect(res.large.matches[0].line).toBe(1_101);
+          expect(res.large.matches[0].text).toBe("target large line");
+          expect(res.large.matches[0].before).toHaveLength(1);
+          expect(res.large.matches[0].after).toHaveLength(1);
+          expect(res.bin.matches).toEqual([]);
+          expect(res.bin.skippedFiles).toBe(1);
+          expect(res.multi.matches).toHaveLength(1);
+          expect(res.multi.matches[0].line).toBe(2);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read windowed redaction redacts multiline PEM secrets spanning into the requested slice on large files",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const lines: string[] = [];
+          for (let i = 1; i <= 300; i += 1) {
+            if (i === 148) lines.push("-----BEGIN RSA PRIVATE KEY-----");
+            else if (i === 149) lines.push("MIIEowIBAAKCAQEA_SECRET_LINE_149");
+            else if (i === 150) lines.push("MIIEowIBAAKCAQEA_SECRET_LINE_150");
+            else if (i === 151) lines.push("-----END RSA PRIVATE KEY-----");
+            else lines.push(`plain-line-${i}`);
+          }
+          fs.writeFileSync(path.join(root, "windowed-pem.txt"), lines.join("\n"), "utf8");
+          const code = 'return await tools.read({ path: "windowed-pem.txt", offset: 150, limit: 5, lineNumbers: true });';
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const res = done.output.result;
+          expect(res.totalLines).toBe(300);
+          expect(res.truncated).toBe(true);
+          expect(res.next).toBe(155);
+          expect(res.content).toBe("150: [REDACTED]\n151: [REDACTED]\n152: plain-line-152\n153: plain-line-153\n154: plain-line-154");
+          expect(res.content).not.toContain("MIIEowIBAAKCAQEA");
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });

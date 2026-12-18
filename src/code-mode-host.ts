@@ -24,9 +24,42 @@ import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
-const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4;
+const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2;
 const BUILTIN_NAMESPACE = "builtin";
-const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
+const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
+const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
+
+interface WarmWorkerSlot {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly nodeBinary: string;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly detach: () => void;
+}
+
+interface WarmWorkspacePool {
+  readonly slots: WarmWorkerSlot[];
+  targetDepth: number;
+}
+
+interface IndexedSearchTool {
+  readonly server: string;
+  readonly serverLc: string;
+  readonly serverSegments: ReadonlySet<string>;
+  readonly serverStems: ReadonlySet<string>;
+  readonly tool: McpToolRecord;
+  readonly nameLc: string;
+  readonly nameSegments: readonly string[];
+  readonly nameSegmentSet: ReadonlySet<string>;
+  readonly nameStems: ReadonlySet<string>;
+  readonly descLc: string;
+  readonly descSegmentSet: ReadonlySet<string>;
+  readonly descStems: ReadonlySet<string>;
+  readonly paramSegmentSet: ReadonlySet<string>;
+  readonly paramStems: ReadonlySet<string>;
+  readonly paramLc: string;
+  readonly compactItem: Record<string, unknown>;
+  readonly fullItem: Record<string, unknown>;
+}
 export const CODE_MODE_WAIT_TOOL_NAME = "wait";
 export const CODE_MODE_MAX_WAIT_MS = 270_000;
 export const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
@@ -678,7 +711,8 @@ export class CodeModeHost {
   private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
-  private readonly warmWorkers = new Map<string, { readonly child: ChildProcessWithoutNullStreams; readonly nodeBinary: string; readonly timer: ReturnType<typeof setTimeout>; readonly detach: () => void }>();
+  private readonly warmWorkers = new Map<string, WarmWorkspacePool>();
+  private readonly activeWorkspaceExecutions = new Map<string, number>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
   private readonly jobWaiters = new Set<JobWaiter>();
@@ -687,6 +721,8 @@ export class CodeModeHost {
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
   private readonly proxiedCatalogCache = new Map<string, readonly McpToolRecord[]>();
+  private readonly searchCatalogCache = new Map<string, readonly IndexedSearchTool[]>();
+  private searchCatalogOptionsVersion = 0;
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
@@ -709,6 +745,8 @@ export class CodeModeHost {
   getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
+    this.searchCatalogOptionsVersion += 1;
+    this.searchCatalogCache.clear();
     if (!this.limits.enabled) {
       for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
     }
@@ -848,8 +886,8 @@ export class CodeModeHost {
     const workers = this.activeWorkers.get(sessionID);
     const toTerminate: ChildProcess[] = [];
     if (workers) { this.activeWorkers.delete(sessionID); toTerminate.push(...workers); }
-    const warmWorker = revokedWorkspaceKey && !this.hasActiveCapabilityForWorkspace(revokedWorkspaceKey) ? this.evictWarmWorker(revokedWorkspaceKey) : undefined;
-    if (warmWorker) toTerminate.push(warmWorker);
+    const warmWorkers = revokedWorkspaceKey && !this.hasActiveCapabilityForWorkspace(revokedWorkspaceKey) ? this.evictWarmWorker(revokedWorkspaceKey) : [];
+    if (warmWorkers.length > 0) toTerminate.push(...warmWorkers);
     if (toTerminate.length > 0) await Promise.allSettled(toTerminate.map((w) => terminateProcessTree(w, 0)));
     if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
   }
@@ -864,7 +902,7 @@ export class CodeModeHost {
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), warmChildren = this.evictAllWarmWorkers(), clients = [...this.proxiedClients.values()];
     const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
-    this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
+    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...warmChildren.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -971,12 +1009,13 @@ export class CodeModeHost {
 
   invalidateProxiedToolList(serverName?: string): void {
     this.invalidateOpenCodeToolListCache();
+    this.searchCatalogCache.clear();
     const trimmed = nonEmptyStr(serverName);
     if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools(); return; }
     for (const c of this.proxiedClients.values()) c.invalidateTools();
   }
 
-  private invalidateOpenCodeToolListCache(): void { this.openCodeToolListCache = undefined; this.openCodeToolListVersion += 1; }
+  private invalidateOpenCodeToolListCache(): void { this.openCodeToolListCache = undefined; this.openCodeToolListVersion += 1; this.searchCatalogCache.clear(); }
 
   private async getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
     const toolDomain = this.openCodeCtx?.tool;
@@ -985,7 +1024,11 @@ export class CodeModeHost {
     if (cached && cached.expiresAt > Date.now()) return cached.tools;
     const version = this.openCodeToolListVersion;
     const tools = (await toolDomain.list()) as readonly RegisteredOpenCodeTool[];
-    if (this.openCodeToolListVersion === version) this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
+    if (this.openCodeToolListVersion === version) {
+      this.openCodeToolListVersion += 1;
+      this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
+      this.searchCatalogCache.clear();
+    }
     return tools;
   }
 
@@ -1307,65 +1350,86 @@ export class CodeModeHost {
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
     settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, this.collectProxiedEnvSecrets()) }));
     if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
-    const buildSearchItem = (server: string, tool: McpToolRecord): Record<string, unknown> => wantFullSchema ? { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema } : { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) };
+    const catalogSignature = [
+      serverFilter,
+      String(this.openCodeToolListVersion),
+      String(this.isWebsearchEnabledNow()),
+      this.websearchProviders.map((p) => p.id).join(","),
+      String(this.searchCatalogOptionsVersion),
+      ...resolved.map(({ server, tools }) => `${server}:${tools.length}:${tools.map((t) => `${t.name}\0${t.description.length}`).join(",")}`),
+    ].join("|");
+    let indexedCatalog = this.searchCatalogCache.get(catalogSignature);
+    if (!indexedCatalog) {
+      const built: IndexedSearchTool[] = [];
+      for (const { server, tools } of resolved) {
+        const serverLc = server.toLowerCase(), serverSegments = new Set(splitToolWords(server)), serverStems = new Set([...serverSegments].map((segment) => stemToolWord(segment)));
+        for (const tool of tools) {
+          const nameLc = tool.name.toLowerCase(), descLc = tool.description.toLowerCase();
+          const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
+          const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
+          const parameters = collectSchemaPropertyNames(tool.inputSchema), paramSegments = parameters.flatMap((name) => splitToolWords(name)), paramSegmentSet = new Set(paramSegments), paramStems = new Set(paramSegments.map((segment) => stemToolWord(segment))), paramLc = parameters.join(" ").toLowerCase();
+          built.push({
+            server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
+            descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
+            compactItem: { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) },
+            fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
+          });
+        }
+      }
+      if (this.searchCatalogCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
+        const oldest = this.searchCatalogCache.keys().next().value as string | undefined;
+        if (oldest !== undefined) this.searchCatalogCache.delete(oldest);
+      }
+      this.searchCatalogCache.set(catalogSignature, built);
+      indexedCatalog = built;
+    }
     if (rawQuery && !/\s/.test(rawQuery)) {
       const rawSegments = rawQuery.split(".").filter(Boolean).map((segment) => segment.toLowerCase());
       const hasToolsPrefix = rawSegments[0] === "tools";
       const pathSegments = hasToolsPrefix ? rawSegments.slice(1) : rawSegments;
       if (hasToolsPrefix && pathSegments.length === 1) {
-        for (const { server, tools } of resolved) {
-          const exactTool = tools.find((tool) => tool.name.toLowerCase() === pathSegments[0]);
-          if (exactTool && (!toolFilter || exactTool.name.toLowerCase().includes(toolFilter))) return [buildSearchItem(server, exactTool)];
+        for (const entry of indexedCatalog) {
+          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : entry.compactItem];
         }
       } else if (pathSegments.length === 2) {
-        for (const { server, tools } of resolved) {
-          if (server.toLowerCase() !== pathSegments[0]) continue;
-          const exactTool = tools.find((tool) => tool.name.toLowerCase() === pathSegments[1]);
-          if (exactTool && (!toolFilter || exactTool.name.toLowerCase().includes(toolFilter))) return [buildSearchItem(server, exactTool)];
+        for (const entry of indexedCatalog) {
+          if (entry.serverLc === pathSegments[0] && entry.nameLc === pathSegments[1] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : entry.compactItem];
         }
       }
     }
     const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly item: Record<string, unknown> }> = [];
-    for (const { server, tools } of resolved) {
-      const serverLc = server.toLowerCase(), serverSegments = new Set(splitToolWords(server)), serverStems = new Set([...serverSegments].map((segment) => stemToolWord(segment)));
-      for (const tool of tools) {
-        const nameLc = tool.name.toLowerCase();
-        if (toolFilter && !nameLc.includes(toolFilter)) continue;
-        let score = 0;
-        if (queryFilter) {
-          const descLc = tool.description.toLowerCase();
-          const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
-          const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
-          const parameters = collectSchemaPropertyNames(tool.inputSchema), paramSegments = parameters.flatMap((name) => splitToolWords(name)), paramSegmentSet = new Set(paramSegments), paramStems = new Set(paramSegments.map((segment) => stemToolWord(segment))), paramLc = parameters.join(" ").toLowerCase();
-          if (nameLc === queryFilter) score += 100;
-          if (nameLc.startsWith(queryFilter)) score += 40;
-          for (const rawToken of queryTokens) {
-            const tokenLc = rawToken.toLowerCase();
-            const subwords = splitToolWords(rawToken);
-            for (const subword of subwords.length > 0 ? subwords : [tokenLc]) {
-              const stem = stemToolWord(subword);
-              if (nameSegmentSet.has(subword)) score += 25;
-              else if (nameStems.has(stem)) score += 20;
-              else if (subword.length >= 4 && nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
-              else if (nameLc.includes(subword)) score += 8;
-              if (serverSegments.has(subword)) score += 12;
-              else if (serverStems.has(stem)) score += 9;
-              else if (serverLc === subword) score += 12;
-              else if (serverLc.includes(subword)) score += 8;
-              if (descSegmentSet.has(subword)) score += 3;
-              else if (descStems.has(stem)) score += 2;
-              else if (descLc.includes(subword)) score += 1;
-              if (paramSegmentSet.has(subword)) score += 2;
-              else if (paramStems.has(stem)) score += 1;
-              else if (subword.length >= 3 && paramLc.includes(subword)) score += 1;
-            }
+    for (const entry of indexedCatalog) {
+      if (toolFilter && !entry.nameLc.includes(toolFilter)) continue;
+      let score = 0;
+      if (queryFilter) {
+        if (entry.nameLc === queryFilter) score += 100;
+        if (entry.nameLc.startsWith(queryFilter)) score += 40;
+        for (const rawToken of queryTokens) {
+          const tokenLc = rawToken.toLowerCase();
+          const subwords = splitToolWords(rawToken);
+          for (const subword of subwords.length > 0 ? subwords : [tokenLc]) {
+            const stem = stemToolWord(subword);
+            if (entry.nameSegmentSet.has(subword)) score += 25;
+            else if (entry.nameStems.has(stem)) score += 20;
+            else if (subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
+            else if (entry.nameLc.includes(subword)) score += 8;
+            if (entry.serverSegments.has(subword)) score += 12;
+            else if (entry.serverStems.has(stem)) score += 9;
+            else if (entry.serverLc === subword) score += 12;
+            else if (entry.serverLc.includes(subword)) score += 8;
+            if (entry.descSegmentSet.has(subword)) score += 3;
+            else if (entry.descStems.has(stem)) score += 2;
+            else if (entry.descLc.includes(subword)) score += 1;
+            if (entry.paramSegmentSet.has(subword)) score += 2;
+            else if (entry.paramStems.has(stem)) score += 1;
+            else if (subword.length >= 3 && entry.paramLc.includes(subword)) score += 1;
           }
-          if (descLc.includes(queryFilter)) score += 10;
-          score *= 1 + 0.5 / Math.max(1, tool.name.length);
-          if (score <= 0) continue;
         }
-        scored.push({ score, server, tool: tool.name, item: buildSearchItem(server, tool) });
+        if (entry.descLc.includes(queryFilter)) score += 10;
+        score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);
+        if (score <= 0) continue;
       }
+      scored.push({ score, server: entry.server, tool: entry.tool.name, item: wantFullSchema ? entry.fullItem : entry.compactItem });
     }
     if (queryFilter) scored.sort((a, b) => b.score - a.score || a.server.localeCompare(b.server) || a.tool.localeCompare(b.tool));
     const results = scored.slice(offset, offset + maxResults).map((e) => e.item);
@@ -1556,21 +1620,35 @@ export class CodeModeHost {
     });
   }
 
-  private evictWarmWorker(key: string): ChildProcessWithoutNullStreams | undefined {
-    const entry = this.warmWorkers.get(key);
-    if (!entry) return undefined;
+  private removeWarmSlot(key: string, slot: WarmWorkerSlot): void {
+    const pool = this.warmWorkers.get(key);
+    if (!pool) return;
+    const idx = pool.slots.indexOf(slot);
+    if (idx !== -1) pool.slots.splice(idx, 1);
+    clearTimeout(slot.timer);
+    slot.detach();
+    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) {
+      pool.targetDepth = 1;
+      this.warmWorkers.delete(key);
+    }
+  }
+
+  private evictWarmWorker(key: string): ChildProcessWithoutNullStreams[] {
+    const pool = this.warmWorkers.get(key);
+    if (!pool) return [];
     this.warmWorkers.delete(key);
-    clearTimeout(entry.timer);
-    entry.detach();
-    return entry.child;
+    const children: ChildProcessWithoutNullStreams[] = [];
+    for (const slot of pool.slots.splice(0)) {
+      clearTimeout(slot.timer);
+      slot.detach();
+      children.push(slot.child);
+    }
+    return children;
   }
 
   private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] {
     const children: ChildProcessWithoutNullStreams[] = [];
-    for (const key of [...this.warmWorkers.keys()]) {
-      const child = this.evictWarmWorker(key);
-      if (child) children.push(child);
-    }
+    for (const key of [...this.warmWorkers.keys()]) children.push(...this.evictWarmWorker(key));
     return children;
   }
 
@@ -1580,53 +1658,72 @@ export class CodeModeHost {
 
   private takeWarmWorker(workspaceRoot: string, nodeBinary: string): ChildProcessWithoutNullStreams | undefined {
     const key = normalizePathKey(workspaceRoot);
-    const entry = this.warmWorkers.get(key);
-    if (!entry) return undefined;
-    this.evictWarmWorker(key);
-    if (entry.nodeBinary === nodeBinary && !entry.child.killed && entry.child.exitCode === null && entry.child.signalCode === null && !entry.child.stdin.destroyed) {
-      return entry.child;
+    const pool = this.warmWorkers.get(key);
+    if (pool) {
+      while (pool.slots.length > 0) {
+        const slot = pool.slots.shift()!;
+        clearTimeout(slot.timer);
+        slot.detach();
+        if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) {
+          return slot.child;
+        }
+        void this.trackTermination(terminateProcessTree(slot.child, 0));
+      }
     }
-    void this.trackTermination(terminateProcessTree(entry.child, 0));
+    if ((this.activeWorkspaceExecutions.get(key) ?? 0) > 0) {
+      if (pool) {
+        pool.targetDepth = MAX_WARM_DEPTH;
+      } else if (this.hasActiveCapabilityForWorkspace(key)) {
+        if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+          const oldest = this.warmWorkers.keys().next().value as string | undefined;
+          if (oldest !== undefined) {
+            for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+          }
+        }
+        this.warmWorkers.set(key, { slots: [], targetDepth: MAX_WARM_DEPTH });
+      }
+    }
     return undefined;
   }
 
   private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string): void {
     if (this.server.disposed || !this.limits.enabled) return;
     const key = normalizePathKey(workspaceRoot);
-    if (this.warmWorkers.has(key) || !this.hasActiveCapabilityForWorkspace(key)) return;
-    if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-      const oldest = this.warmWorkers.keys().next().value as string | undefined;
-      if (oldest !== undefined) {
-        const evicted = this.evictWarmWorker(oldest);
-        if (evicted) void this.trackTermination(terminateProcessTree(evicted, 0));
+    if (!this.hasActiveCapabilityForWorkspace(key)) return;
+    let pool = this.warmWorkers.get(key);
+    if (!pool) {
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+        const oldest = this.warmWorkers.keys().next().value as string | undefined;
+        if (oldest !== undefined) {
+          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+        }
       }
+      pool = { slots: [], targetDepth: 1 };
+      this.warmWorkers.set(key, pool);
     }
-    let child: ChildProcessWithoutNullStreams;
-    try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { return; }
-    const onStdinError = () => {};
-    child.stdin.on("error", onStdinError);
-    const onIdleExit = () => {
-      if (this.warmWorkers.get(key) === entry) {
-        this.warmWorkers.delete(key);
-        clearTimeout(entry.timer);
-        entry.detach();
-      }
-    };
-    child.on("exit", onIdleExit);
-    child.on("error", onIdleExit);
-    const detach = () => {
-      child.off("exit", onIdleExit);
-      child.off("error", onIdleExit);
-      child.stdin.off("error", onStdinError);
-    };
-    const timer = setTimeout(() => {
-      if (this.warmWorkers.get(key) !== entry) return;
-      this.evictWarmWorker(key);
-      void this.trackTermination(terminateProcessTree(child, 0));
-    }, WARM_WORKER_IDLE_MS);
-    timer.unref?.();
-    const entry = { child, nodeBinary, timer, detach };
-    this.warmWorkers.set(key, entry);
+    while (pool.slots.length < pool.targetDepth) {
+      let child: ChildProcessWithoutNullStreams;
+      try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
+      const onStdinError = () => {};
+      child.stdin.on("error", onStdinError);
+      const onIdleExit = () => { this.removeWarmSlot(key, slot); };
+      child.on("exit", onIdleExit);
+      child.on("error", onIdleExit);
+      const detach = () => {
+        child.off("exit", onIdleExit);
+        child.off("error", onIdleExit);
+        child.stdin.off("error", onStdinError);
+      };
+      const timer = setTimeout(() => {
+        const currentPool = this.warmWorkers.get(key);
+        if (!currentPool || !currentPool.slots.includes(slot)) return;
+        this.removeWarmSlot(key, slot);
+        void this.trackTermination(terminateProcessTree(child, 0));
+      }, WARM_WORKER_IDLE_MS);
+      timer.unref?.();
+      const slot: WarmWorkerSlot = { child, nodeBinary, timer, detach };
+      pool.slots.push(slot);
+    }
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
@@ -1636,12 +1733,13 @@ export class CodeModeHost {
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
     const mcpServerNames = this.getAllNamespaceNames(), deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
-    const workspaceRoot = path.resolve(cap.cwd);
+    const workspaceRoot = path.resolve(cap.cwd), workspaceKey = normalizePathKey(workspaceRoot);
     const child = (() => {
       try {
         return this.takeWarmWorker(workspaceRoot, nodeBinary) ?? this.spawnWorkerProcess(nodeBinary, workspaceRoot);
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
+    this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
     queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary));
     child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
@@ -1678,6 +1776,14 @@ export class CodeModeHost {
         workerSettled = true; clearTimers(); abortSignal.removeEventListener("abort", onAbort); jobAbort.abort();
         const set = this.activeWorkers.get(cap.sessionID);
         if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
+        const remainingWs = (this.activeWorkspaceExecutions.get(workspaceKey) ?? 1) - 1;
+        if (remainingWs <= 0) {
+          this.activeWorkspaceExecutions.delete(workspaceKey);
+          const pool = this.warmWorkers.get(workspaceKey);
+          if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }
+        } else {
+          this.activeWorkspaceExecutions.set(workspaceKey, remainingWs);
+        }
         if (this.activeJobs.get(jobId) === job) this.activeJobs.delete(jobId);
         const finishedAt = Date.now(), secrets = this.collectProxiedEnvSecrets(), fallbackCalls = this.sanitizeToolCalls([...executionCalls.values()], secrets);
         const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, secrets) : fallbackCalls, errorText = err ? formatError(err, secrets) : undefined;
