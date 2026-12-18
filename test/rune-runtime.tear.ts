@@ -467,6 +467,10 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
       const api = storeApis.get(name);
       return api ? api.Get() : undefined;
     },
+    memoryValue(name: string) {
+      const api = storeMemories.get(name);
+      return api ? api.Get() : undefined;
+    },
   };
 }
 
@@ -500,6 +504,7 @@ interface RuneSnap {
   readonly prefsAutoCheck: boolean;
   readonly settingsSwitchChecked: boolean | null;
   readonly lastCheckedAt: number;
+  readonly quotaUpdatedAt: number;
   readonly pendingQuotaCount: number;
   readonly quotaRpcCalls: number;
   readonly getSettingsCalls: number;
@@ -606,6 +611,7 @@ function snap(app: RuneApp): RuneSnap {
     prefsAutoCheck: prefs.autoCheck !== false,
     settingsSwitchChecked: settingsSwitchChecked(h),
     lastCheckedAt: typeof prefs.lastCheckedAt === "number" ? prefs.lastCheckedAt : 0,
+    quotaUpdatedAt: typeof h.memoryValue("agy-quota-state-v1")?.quotaUpdatedAt === "number" ? h.memoryValue("agy-quota-state-v1").quotaUpdatedAt : 0,
     pendingQuotaCount: app.pendingQuota.length,
     quotaRpcCalls: counts.quota,
     getSettingsCalls: counts.getSettings,
@@ -828,7 +834,8 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
 
       if (action.op === "routedChanged") {
-        app.quotaInvalidations += 1;
+        const quotaFresh = before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000;
+        if (!quotaFresh) app.quotaInvalidations += 1;
         app.h.emitRoutedChanged();
         await flushMicrotasks(140);
         return { op, before, after: snap(app) };
@@ -1091,6 +1098,8 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (action.op === "routedChanged") {
       if (before.pillBlocked !== "none") {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "block-state-pauses-polling", "routedChanged polled quota while blocked");
+      } else if (before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000) {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-skips-fresh-quota", "routedChanged polled fresh quota");
       } else {
         assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "routed-changed-refreshes-quota", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
         assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "routed-changed-quota-pending", "pending quota count mismatch");

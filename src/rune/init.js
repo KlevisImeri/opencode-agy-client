@@ -1094,6 +1094,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
         if (disposed) return;
+        const prevProvider = lastRoutedKey.split("|")[1] || "";
         const s = routedSession();
         lastRoutedKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
         const nextServerKey = currentServerKey();
@@ -1101,9 +1102,17 @@ module.exports = plugin.defineWindow((ctx) => {
             handleServerSwitch(nextServerKey);
             return;
         }
-        quotaSeq.invalidate();
-        fire();
-        void refreshQuota(false);
+        const quotaFresh = state.quotaUpdatedAt > 0 && (System.Now() - state.quotaUpdatedAt) < 30_000;
+        const enteredProviderWithoutFreshQuota = Boolean(
+            s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!quotaFresh || state.quotaEntries.length === 0),
+        );
+        if (!quotaFresh || enteredProviderWithoutFreshQuota) {
+            quotaSeq.invalidate();
+            fire();
+            void refreshQuota(false);
+        } else {
+            fire();
+        }
     });
     const stopSessionChanged = Sessions.Changed && typeof Sessions.Changed.Connect === "function" ? Sessions.Changed.Connect((updated) => {
         if (disposed || !updated) return;
@@ -1159,7 +1168,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed) return;
         const wasVisible = windowVisible;
         windowVisible = visible !== false;
-        if (windowVisible && !wasVisible) void refreshQuota(false);
+        if (windowVisible && !wasVisible && (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 30_000)) void refreshQuota(false);
     }) : null;
     const stopPickerChanged = Composer && Composer.PickerChanged && typeof Composer.PickerChanged.Connect === "function" ? Composer.PickerChanged.Connect((kind) => {
         if (disposed || kind !== "model") return;

@@ -232,7 +232,10 @@ export default Plugin.define({
       }
     }
 
+    let settingsVersion = 0;
+
     function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean }): void {
+      settingsVersion += 1;
       setSettingsSnapshot(snapshot);
       const nextTui = applySettingsToTuiOptions(tuiOpts(), snapshot.effective.tui);
       setTuiOpts(nextTui);
@@ -848,7 +851,12 @@ export default Plugin.define({
 
     async function hydrateInitialState(): Promise<void> {
       const seq = ++hydrationSeq;
-      const status: any = await rpc.status({}).catch(() => undefined);
+      const startSettingsVersion = settingsVersion;
+      const quotaPluginPromise = tuiOpts().quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve();
+      const [status, settingsRaw] = await Promise.all([
+        rpc.status({}).catch(() => undefined) as Promise<any>,
+        rpc.getSettings({}).catch(() => undefined),
+      ]);
       if (disposed || seq !== hydrationSeq) return;
       const opts = resolveTuiOptions({ tui: status?.tui });
       setTuiOpts(opts);
@@ -860,13 +868,9 @@ export default Plugin.define({
           updateQuotaState((d) => { d.block = { kind: "none" }; d.alert = undefined; });
         }
       }
-      const [settingsRaw] = await Promise.all([
-        rpc.getSettings({}).catch(() => undefined),
-        opts.quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve(),
-      ]);
-      if (disposed || seq !== hydrationSeq) return;
       const settings = parseSettingsSnapshot(settingsRaw);
-      if (settings) applySettingsSnapshot(settings);
+      if (settings && settingsVersion === startSettingsVersion) applySettingsSnapshot(settings);
+      await quotaPluginPromise;
       if (disposed || seq !== hydrationSeq) return;
       if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
     }

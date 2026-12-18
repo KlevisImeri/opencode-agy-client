@@ -50,7 +50,7 @@ describe("Rune plugin manifest", () => {
   test("keeps plugin.toml metadata in sync with package.json", () => {
     expect(readTomlString(manifest, "id")).toBe("opencode-agy-client");
     expect(readTomlString(manifest, "version")).toBe(packageJson.version);
-    expect(readTomlString(manifest, "contract")).toBe("1.20");
+    expect(readTomlString(manifest, "contract")).toBe("1.22");
     expect(readTomlString(manifest, "entry")).toBe("init.js");
     expect(readTomlString(manifest, "name")).toBe("Antigravity");
   });
@@ -3797,6 +3797,7 @@ describe("Rune host runtime", () => {
     await harness.advancePoll();
     expect(quotaCalls()).toBe(baseline);
 
+    harness.setNow(NOW + 30_000);
     harness.emitVisibility(true);
     await flushMicrotasks();
     expect(quotaCalls()).toBe(baseline + 1);
@@ -3808,6 +3809,7 @@ describe("Rune host runtime", () => {
     await harness.advancePoll();
     expect(quotaCalls()).toBe(baseline + 2);
 
+    harness.setNow(NOW + 60_000);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
@@ -3818,6 +3820,7 @@ describe("Rune host runtime", () => {
     expect(quotaCalls()).toBe(baseline + 3);
 
     harness.setServerLive(true);
+    harness.setNow(NOW + 90_000);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
@@ -4156,5 +4159,54 @@ describe("Rune host runtime", () => {
     expect(harness.confirmCalls).toHaveLength(1);
     expect(item.show()).toBeUndefined();
     expect(contribution.refreshCount).toBeGreaterThan(refreshesBeforeRun);
+  });
+
+  test("same-server RoutedChanged and VisibilityChanged skip redundant quota RPCs within 30 s and refresh when stale or on server switch", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-1" });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-4-neon", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [{ name: "gemini-4-neon", label: "Gemini 4 Neon", percentRemaining: 80 }],
+        text: "",
+      });
+    });
+    harness.boot();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+
+    // Within 30 s on the same server, RoutedChanged and VisibilityChanged skip redundant quota RPCs.
+    harness.setNow(NOW + 10_000);
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+
+    // At >= 30 s, VisibilityChanged triggers a refresh.
+    harness.setNow(NOW + 30_000);
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+
+    // At >= 30 s after the previous refresh, RoutedChanged triggers a refresh.
+    harness.setNow(NOW + 60_000);
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(3);
+
+    // Server switch always refreshes even within 30 s.
+    harness.setNow(NOW + 65_000);
+    harness.setServerKeyWithoutChanged("server-2");
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(4);
   });
 });

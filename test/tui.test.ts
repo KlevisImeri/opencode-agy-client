@@ -1333,4 +1333,29 @@ describe("src/tui.tsx", () => {
       expect(typeof claim.render({ sessionID: "sess-1" })?.props?.children).toBe("function");
     } finally { cleanup(); await flushMicrotasks(10); }
   });
+
+  test("startup dispatches rpc.status and rpc.getSettings concurrently", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    let resolveStatus!: (value: any) => void;
+    let statusResolved = false;
+    let getSettingsCalledBeforeStatusResolved = false;
+    h.rpc.status = () => new Promise((resolve) => {
+      resolveStatus = (value) => {
+        statusResolved = true;
+        resolve(value);
+      };
+    });
+    const originalGetSettings = h.rpc.getSettings;
+    h.rpc.getSettings = async (input: any) => {
+      if (!statusResolved) getSettingsCalledBeforeStatusResolved = true;
+      return originalGetSettings(input);
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(10);
+      expect(getSettingsCalledBeforeStatusResolved).toBe(true);
+      resolveStatus({ tui: {} });
+      await flushMicrotasks(20);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
 });
