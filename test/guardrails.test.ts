@@ -81,7 +81,7 @@ import {
   shouldFallbackToPlainAgyUsage,
   type AgyQuotaBucket,
 } from "../src/binary.js";
-import { startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
+import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 import { AgyRpc } from "../src/rpc.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 import {
@@ -11070,6 +11070,205 @@ describe("orphan storage sweep", () => {
         expect(storage.data.has("opencode-agy-client:history:ses_orphan_noscan")).toBe(true);
       } finally {
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
+
+describe("server polish shell and push hooks", () => {
+  function createPolishPluginCtx(root: string, storage: ReturnType<typeof createReloadTestStorage>) {
+    let shellHook: ((input: any) => Promise<void> | void) | undefined;
+    let pushHook: ((input: any) => Promise<void> | void) | undefined;
+    const sessionHooks = new Map<string, Array<(input: any) => Promise<void> | void>>();
+    const ctx: any = {
+      location: { directory: root, project: { id: "proj_polish_hooks" } },
+      options: {},
+      storage,
+      provider: {
+        transform: async (fn: (editor: any) => void) => {
+          fn({ get: () => undefined, remove: () => {}, add: () => {} });
+        },
+        reload: async () => {},
+      },
+      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      session: {
+        get: async () => ({}),
+        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+          const existing = sessionHooks.get(name) ?? [];
+          existing.push(fn);
+          sessionHooks.set(name, existing);
+          return { dispose: async () => {} };
+        },
+      },
+      shell: {
+        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+          if (name === "create.before") shellHook = fn;
+          return { dispose: async () => {} };
+        },
+      },
+      experimental: {
+        push: {
+          hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
+            if (name === "send") pushHook = fn;
+            return { dispose: async () => {} };
+          },
+        },
+      },
+      agent: { get: async () => undefined },
+      rpc: {
+        register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }),
+      },
+      event: {
+        subscribe: ({ signal }: { signal?: AbortSignal } = {}) => ({
+          async *[Symbol.asyncIterator]() {
+            await new Promise<void>((resolve) => {
+              if (signal?.aborted) return resolve();
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          },
+        }),
+      },
+    };
+    return {
+      ctx,
+      getShellHook: () => shellHook,
+      getPushHook: () => pushHook,
+      getSessionHook: (name: string) => sessionHooks.get(name)?.[0],
+    };
+  }
+
+  function restoreEnvValue(key: string, value: string | undefined): void {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  test("shell create.before strips the plugin-generated quota token while preserving user-supplied values and process.env", async () => {
+    await withTempDir("agy-shell-token-", async (root) => {
+      const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
+      delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      delete process.env[QUOTA_BRIDGE_PORT_ENV];
+      const storage = createReloadTestStorage();
+      const harness = createPolishPluginCtx(root, storage);
+      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
+      try {
+        const shellHook = harness.getShellHook();
+        expect(shellHook).toBeDefined();
+        const generated = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+        expect(generated).toBeTruthy();
+
+        const env: Record<string, string | undefined> = { [QUOTA_BRIDGE_TOKEN_ENV]: generated, OTHER: "keep" };
+        await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env });
+        expect(env[QUOTA_BRIDGE_TOKEN_ENV]).toBeUndefined();
+        expect(env.OTHER).toBe("keep");
+        expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(generated);
+
+        const userEnv: Record<string, string | undefined> = { [QUOTA_BRIDGE_TOKEN_ENV]: "user-supplied-token-value-1234567890ab" };
+        await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env: userEnv });
+        expect(userEnv[QUOTA_BRIDGE_TOKEN_ENV]).toBe("user-supplied-token-value-1234567890ab");
+
+        const lowerKey = QUOTA_BRIDGE_TOKEN_ENV.toLowerCase();
+        const lowerEnv: Record<string, string | undefined> = { [lowerKey]: generated };
+        await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env: lowerEnv });
+        if (process.platform === "win32") expect(lowerEnv[lowerKey]).toBeUndefined();
+        else expect(lowerEnv[lowerKey]).toBe(generated);
+      } finally {
+        await cleanup?.().catch(() => {});
+        restoreEnvValue(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
+        restoreEnvValue(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
+      }
+    });
+  });
+
+  test("shell create.before leaves env untouched when the quota token is user-supplied (wroteEnvToken false)", async () => {
+    await withTempDir("agy-shell-token-user-", async (root) => {
+      const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
+      const userToken = "user-fixed-token-0123456789abcdef012345";
+      process.env[QUOTA_BRIDGE_TOKEN_ENV] = userToken;
+      delete process.env[QUOTA_BRIDGE_PORT_ENV];
+      const storage = createReloadTestStorage();
+      const harness = createPolishPluginCtx(root, storage);
+      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
+      try {
+        const shellHook = harness.getShellHook();
+        expect(shellHook).toBeDefined();
+        const env: Record<string, string | undefined> = { [QUOTA_BRIDGE_TOKEN_ENV]: userToken };
+        await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env });
+        expect(env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(userToken);
+        expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(userToken);
+      } finally {
+        await cleanup?.().catch(() => {});
+        restoreEnvValue(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
+        restoreEnvValue(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
+      }
+    });
+  });
+
+  test("push send elevates attention only for failed agy-client turns with 401 or 403", async () => {
+    await withTempDir("agy-push-attention-", async (root) => {
+      const storage = createReloadTestStorage();
+      storage.data.set(SETTINGS_STORAGE_KEY, {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        quotaBridge: { enabled: false },
+      });
+      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+      const harness = createPolishPluginCtx(root, storage);
+      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
+      try {
+        const pushHook = harness.getPushHook();
+        expect(pushHook).toBeDefined();
+        const contextHook = harness.getSessionHook("context");
+        expect(contextHook).toBeDefined();
+        await contextHook!({
+          sessionID: "ses_push_agy",
+          agent: "build",
+          model: { providerID: "agy-client" },
+          messages: [],
+          system: [],
+          options: {},
+          tools: {},
+        });
+
+        const makePayload = (overrides: Record<string, unknown> = {}) => ({
+          id: "push-1",
+          type: "turn",
+          sessionID: "ses_push_agy",
+          directory: root,
+          time: Date.now(),
+          attention: false,
+          data: { outcome: "failed", error: { type: "api", status: 401 } },
+          title: "Turn failed",
+          body: "body",
+          skip: false,
+          ...overrides,
+        });
+
+        const unauthorized = makePayload();
+        await pushHook!(unauthorized);
+        expect(unauthorized.attention).toBe(true);
+
+        const forbidden = makePayload({ data: { outcome: "failed", error: { type: "api", status: 403 } } });
+        await pushHook!(forbidden);
+        expect(forbidden.attention).toBe(true);
+
+        for (const status of [429, 503]) {
+          const payload = makePayload({ data: { outcome: "failed", error: { type: "api", status } } });
+          await pushHook!(payload);
+          expect(payload.attention).toBe(false);
+        }
+
+        const succeeded = makePayload({ data: { outcome: "succeeded", error: { type: "api", status: 401 } } });
+        await pushHook!(succeeded);
+        expect(succeeded.attention).toBe(false);
+
+        const foreign = makePayload({ sessionID: "ses_not_agy_client" });
+        await pushHook!(foreign);
+        expect(foreign.attention).toBe(false);
+      } finally {
+        await cleanup?.();
       }
     });
   });

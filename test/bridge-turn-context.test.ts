@@ -1643,3 +1643,24 @@ describe("needs_auth connection status on auth failures", () => {
     });
   });
 });
+
+describe("session reset permission-wait storage lifecycle", () => {
+  test("deleteSession clears permission waits immediately while reset without clearTitle preserves them", async () => {
+    await withTempDir("agy-permwait-lifecycle-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      const permWaitKey = (sessionID: string) => `opencode-agy-client:permission-waits:${sessionID}`;
+      try {
+        storage.data.set(permWaitKey("ses_keep"), [{ waitedMs: 5_000 }]);
+        await bridge.resetSession("ses_keep", { reason: "Refreshed by /agy-refresh" });
+        expect(storage.data.has(permWaitKey("ses_keep"))).toBe(true);
+
+        storage.data.set(permWaitKey("ses_drop"), [{ waitedMs: 5_000 }]);
+        await bridge.deleteSession("ses_drop");
+        expect(storage.data.has(permWaitKey("ses_drop"))).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

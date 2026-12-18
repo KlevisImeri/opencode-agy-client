@@ -215,6 +215,22 @@ export default Plugin.define({
     };
     await reconcileQuotaBridge({ recordStartupWarning: true });
 
+    try {
+      if (typeof (ctx as any)?.shell?.hook === "function") {
+        trackRegistration(await ctx.shell.hook("create.before", (invocation) => {
+          const quotaBridge = quotaBridgeHandle;
+          if (quotaBridge?.wroteEnvToken !== true || !quotaBridge.token) return;
+          const env = invocation?.env;
+          if (!env || typeof env !== "object") return;
+          const caseInsensitive = process.platform === "win32";
+          for (const key of Object.keys(env)) {
+            const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
+            if (matches && env[key] === quotaBridge.token) delete env[key];
+          }
+        }));
+      }
+    } catch {}
+
     trackRegistration(await ctx.integration.transform((ed) => {
       ed.update(ACP_PROVIDER_ID, (intg) => { intg.name = "Antigravity Client (ACP)"; });
       for (const method of AUTH_METHODS) {
@@ -325,6 +341,18 @@ export default Plugin.define({
         const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
         await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
       }).catch(() => {}));
+    } catch {}
+    try {
+      if (typeof (ctx as any)?.experimental?.push?.hook === "function") {
+        trackRegistration(await ctx.experimental.push.hook("send", (input) => {
+          if (input?.type !== "turn" || input?.data?.outcome !== "failed") return;
+          const status = input.data?.error?.status;
+          if (status !== 401 && status !== 403) return;
+          const sessionID = input?.sessionID;
+          if (typeof sessionID !== "string" || !sessionID || !bridge.hasSession(sessionID)) return;
+          input.attention = true;
+        }).catch(() => {}));
+      }
     } catch {}
 
     const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) => {
