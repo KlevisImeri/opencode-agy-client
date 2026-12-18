@@ -4,7 +4,14 @@
 
 Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. The plugin registers the `agy-client` provider through the unmodified `agy` CLI and connects Antigravity sessions to OpenCode permissions, quota tracking, Code Mode, skills, Git worktrees, and subagents.
 
+https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
+
+<details>
+<summary>GIF preview (for viewers without inline video)</summary>
+
 ![Antigravity Client in OpenCode Desktop (Rune): composer quota pill, live quota popover, and in-place refresh](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
+
+</details>
 
 ### Included
 
