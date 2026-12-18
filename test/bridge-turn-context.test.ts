@@ -1856,11 +1856,16 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
               registerCancel(() => resolve({ stopReason: "cancelled" }));
             });
           }
+          if (callIndex === 3) {
+            handlers.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: 24_100, size: 200_000 });
+          }
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "Completed" },
           });
-          return { stopReason: "end_turn" };
+          return callIndex === 2
+            ? { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30, thoughtTokens: 10 } }
+            : { stopReason: "end_turn" };
         },
       });
       const { bridge } = harness;
@@ -1888,22 +1893,28 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
         bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
         await settleMs();
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn1?.steerPivotFired).toBe(true);
+        expect(turn1?.cancelled).toBe(true);
+        expect(turn1?.cancelReason).toBe("Steered by user");
         expect(s.pendingSteerInboxIds?.has("inbox-q1")).toBe(true);
         expect(s.queuedPromptInboxIds?.has("inbox-q1") ?? false).toBe(false);
 
         bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
         await settleMs(5);
-        expect(harness.interruptCalls).toHaveLength(1);
+        expect(harness.interruptCalls).toHaveLength(0);
 
-        const pivot = bridge.consumeSteerPivotInterrupt(sid);
-        expect(pivot.matched).toBe(true);
-        expect(pivot.turn).toBe(turn1);
-        expect(bridge.consumeSteerPivotInterrupt(sid).matched).toBe(false);
-
-        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
         const parts1 = await drainFirst;
-        expect(parts1.some((part) => part.type === "finish" && part.finishReason?.raw === "cancelled")).toBe(true);
+        const finish1 = parts1.find((part) => part.type === "finish");
+        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts1.filter((part) => part.type === "error")).toEqual([]);
+        expect(finish1?.usage?.inputTokens?.total).toBe(0);
+        expect(finish1?.usage?.inputTokens?.noCache).toBe(0);
+        expect(finish1?.usage?.inputTokens?.cacheRead).toBeUndefined();
+        expect(finish1?.usage?.inputTokens?.cacheWrite).toBeUndefined();
+        expect(finish1?.usage?.outputTokens?.total).toBe(0);
+        expect(finish1?.usage?.outputTokens?.text).toBe(0);
+        expect(finish1?.usage?.outputTokens?.reasoning).toBeUndefined();
         expect(harness.newSessionCalls).toHaveLength(1);
 
         bridge.handleInboxEvent(inboxRemoved(sid, "inbox-q1", "session.inbox.delivered"));
@@ -1915,10 +1926,26 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           { role: "user", content: [{ type: "text", text: "Continue after steer" }] },
         ];
         const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(second.stream);
+        const parts2 = await drainStream(second.stream);
+        const finish2 = parts2.find((part) => part.type === "finish");
+        expect(finish2?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+        expect(finish2?.usage?.inputTokens?.total).toBe(120);
+        expect(finish2?.usage?.inputTokens?.noCache).toBe(120);
+        expect(finish2?.usage?.outputTokens?.total).toBe(30);
+        expect(finish2?.usage?.outputTokens?.text).toBe(20);
+        expect(finish2?.usage?.outputTokens?.reasoning).toBe(10);
         expect(harness.newSessionCalls).toHaveLength(1);
         expect(harness.promptCalls[1]?.sessionId).toBe(harness.promptCalls[0]?.sessionId);
-        expect(harness.interruptCalls).toHaveLength(1);
+        expect(harness.interruptCalls).toEqual([]);
+
+        const third = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const parts3 = await drainStream(third.stream);
+        const finish3 = parts3.find((part) => part.type === "finish");
+        expect(finish3?.usage?.inputTokens?.total).toBe(24_100);
+        expect(finish3?.usage?.inputTokens?.noCache).toBe(24_100);
+        expect(finish3?.usage?.outputTokens?.total).toBeUndefined();
+        expect(harness.promptCalls).toHaveLength(3);
+        expect(harness.interruptCalls).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -1936,10 +1963,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         s.activeTurn = turn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-p1", "prompt", "steer"));
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
-        const pivot = bridge.consumeSteerPivotInterrupt(sid);
-        expect(pivot.matched).toBe(true);
-        expect(pivot.turn).toBe(turn);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn.steerPivotFired).toBe(true);
+        expect(turn.cancelled).toBe(true);
+        expect(turn.cancelReason).toBe("Steered by user");
+        expect(s.activeTurn).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2065,12 +2093,16 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const turn1 = s.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "M1", "user", "steer"));
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
-        const pivot = bridge.consumeSteerPivotInterrupt(sid);
-        expect(pivot.matched).toBe(true);
-        expect(pivot.turn).toBe(turn1);
-        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
-        await drainFirst;
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn1?.steerPivotFired).toBe(true);
+        expect(turn1?.cancelled).toBe(true);
+        expect(turn1?.cancelReason).toBe("Steered by user");
+        const parts1 = await drainFirst;
+        const finish1 = parts1.find((part) => part.type === "finish");
+        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts1.filter((part) => part.type === "error")).toEqual([]);
+        expect(finish1?.usage?.inputTokens?.total).toBe(0);
+        expect(finish1?.usage?.outputTokens?.total).toBe(0);
         const secondPrompt = [
           userPrompt[0],
           { role: "assistant", content: [{ type: "text", text: "working" }] },
@@ -2081,17 +2113,19 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         await secondStarted;
         await settleMs();
         expect(s.activeTurn?.promptInFlight).toBe(true);
-        expect(harness.interruptCalls).toHaveLength(1);
+        expect(harness.interruptCalls).toEqual([]);
         expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
         expect(s.ignoredInboxIds?.has("M1")).toBe(true);
+        const turn2 = s.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "M3", "user", "steer"));
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }, { sessionID: sid, resume: true }]);
-        const pivot2 = bridge.consumeSteerPivotInterrupt(sid);
-        expect(pivot2.matched).toBe(true);
-        expect(pivot2.turn).toBe(s.activeTurn);
-        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot2.turn });
-        await drainSecond;
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn2?.steerPivotFired).toBe(true);
+        expect(turn2?.cancelled).toBe(true);
+        expect(turn2?.cancelReason).toBe("Steered by user");
+        const parts2 = await drainSecond;
+        expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts2.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2125,20 +2159,22 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         await promptStarted;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.promptInFlight).toBe(true);
+        const turn = s.activeTurn;
         bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M-hook", delivery: "steer" });
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn?.steerPivotFired).toBe(true);
+        expect(turn?.cancelled).toBe(true);
+        expect(turn?.cancelReason).toBe("Steered by user");
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
         expect(s.ignoredInboxIds?.has("M-hook") ?? false).toBe(false);
         bridge.handleInboxEvent(enqueued(sid, "M-hook", "user", "steer"));
         await settleMs(5);
-        expect(harness.interruptCalls).toHaveLength(1);
+        expect(harness.interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
-        const pivot = bridge.consumeSteerPivotInterrupt(sid);
-        expect(pivot.matched).toBe(true);
-        expect(pivot.turn).toBe(s.activeTurn);
-        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
-        await drainFirst;
+        const parts = await drainFirst;
+        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2184,13 +2220,19 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         await toolStarted;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.activeNativeTools.has("tc_steer")).toBe(true);
+        const turn = s.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-tool-steer", "user", "steer"));
         await settleMs();
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
         releaseTool();
         const parts = await drainFirst;
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn?.steerPivotFired).toBe(true);
+        expect(turn?.cancelled).toBe(true);
+        expect(turn?.cancelReason).toBe("Steered by user");
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_steer")).toBe(true);
         expect(JSON.stringify(parts)).toContain("readme contents");
         expect(parts.some((part) => part.type === "finish" && part.finishReason?.raw === "end_turn")).toBe(true);
@@ -2237,14 +2279,18 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
         await toolStarted;
+        const turn = (bridge as any).getOrCreateSession(sid)?.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-cancelled-steer", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(turn?.steerPivotFired).toBeUndefined();
         bridge.handleInboxEvent(inboxRemoved(sid, "inbox-cancelled-steer", "session.inbox.cancelled"));
         releaseTool();
         await drainFirst;
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2265,7 +2311,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const s = (bridge as any).getOrCreateSession(sid);
         s.cwd = directory;
         s.agent = "build";
-        s.activeTurn = fakeTurn({ promptInFlight: true });
+        const turn = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn;
         const pending = (bridge as any).handlePermissionRequest(s, {
           sessionId: "acp_perm_steer",
           options: [
@@ -2279,11 +2326,16 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "inbox-perm-steer", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(turn.cancelled).toBeUndefined();
         releaseAssert();
         const outcome = await pending;
         expect(outcome.outcome).toBe("selected");
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn.steerPivotFired).toBe(true);
+        expect(turn.cancelled).toBe(true);
+        expect(turn.cancelReason).toBe("Steered by user");
+        expect(s.activeTurn).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2297,7 +2349,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const sid = "ses_steer_form_settle";
       try {
         const s = (bridge as any).getOrCreateSession(sid);
-        s.activeTurn = fakeTurn({ promptInFlight: true });
+        const turn = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn;
         const pending = (bridge as any).handleElicitationRequest(s, {
           sessionId: "acp_form_steer",
           mode: "form",
@@ -2315,11 +2368,16 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "inbox-form-steer", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(turn.cancelled).toBeUndefined();
         bridge.handleFormEvent({ type: "form.replied", data: { id: formID, answer: { choice: "a" } } });
         const outcome = await pending;
         expect(outcome.action).toBe("accept");
         await settleMs(5);
-        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(harness.interruptCalls).toEqual([]);
+        expect(turn.steerPivotFired).toBe(true);
+        expect(turn.cancelled).toBe(true);
+        expect(turn.cancelReason).toBe("Steered by user");
+        expect(s.activeTurn).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

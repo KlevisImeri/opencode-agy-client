@@ -40,6 +40,7 @@ interface LifecycleApp {
   reapKilledPrompt: string | null;
   forkResurrected: boolean;
   readonly steerInterrupts: string[];
+  steerInboxSeq: number;
   notifyCancelCount: number;
   steerPivotFailures: number;
   steerFailureDetail: string;
@@ -364,6 +365,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       reapKilledPrompt: null,
       forkResurrected: false,
       steerInterrupts: [],
+      steerInboxSeq: 0,
       notifyCancelCount: 0,
       steerPivotFailures: 0,
       steerFailureDetail: "",
@@ -441,40 +443,42 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
           resolvedQuestionQueue: [],
           hasStreamedContent: false,
           promptInFlight: true,
+          promptPromise: Promise.resolve({ stopReason: "cancelled" }),
         };
         const interruptsBefore = app.steerInterrupts.length;
-        const inboxID = `inbox-steer-${interruptsBefore}`;
+        const inboxID = `inbox-steer-${++app.steerInboxSeq}`;
         s.activeTurn = fakeTurn;
         app.bridge.handleInboxEvent({
           type: "session.inbox.enqueued",
           data: { sessionID: action.sessionID, inboxID, item: { type: "user", delivery: "steer" } },
         });
-        const pivot = app.bridge.consumeSteerPivotInterrupt(action.sessionID);
         app.bridge.handleInboxEvent({
           type: "session.inbox.delivered",
           data: { sessionID: action.sessionID, inboxID },
         });
         const pendingAfterDelivered = s.pendingSteerInboxIds?.size ?? 0;
-        if (!pivot.matched || pivot.turn !== fakeTurn || pendingAfterDelivered !== 0) {
+        await yieldTick();
+        if (
+          app.steerInterrupts.length !== interruptsBefore ||
+          fakeTurn.steerPivotFired !== true ||
+          fakeTurn.cancelled !== true ||
+          typeof fakeTurn.cancelReason !== "string" ||
+          pendingAfterDelivered !== 0
+        ) {
           app.steerPivotFailures += 1;
-          app.steerFailureDetail = `pivot matched=${pivot.matched} turnEq=${pivot.turn === fakeTurn} pendingAfterDelivered=${pendingAfterDelivered} fired=${fakeTurn.steerPivotFired === true}`;
+          app.steerFailureDetail = `interrupts=${interruptsBefore}->${app.steerInterrupts.length} fired=${fakeTurn.steerPivotFired === true} cancelled=${fakeTurn.cancelled === true} reason=${String(fakeTurn.cancelReason)} pendingAfterDelivered=${pendingAfterDelivered}`;
         }
         s.activeTurn = undefined;
-        s.pendingSteerPivots = undefined;
         await yieldTick();
-        if (app.steerInterrupts.length !== interruptsBefore + 1 || app.steerInterrupts.at(-1) !== action.sessionID) {
-          app.steerPivotFailures += 1;
-          app.steerFailureDetail = `interrupt interrupts=${interruptsBefore}->${app.steerInterrupts.length} last=${String(app.steerInterrupts.at(-1))}`;
-        }
 
         delete fakeTurn.steerPivotFired;
         fakeTurn.cancelled = undefined;
         fakeTurn.cancelReason = undefined;
         fakeTurn.promptPromise = Promise.resolve({ stopReason: "cancelled" });
         s.activeTurn = fakeTurn;
-        const cancelPromise = app.bridge.handleInterrupt(action.sessionID, "test steer cancel", { onlyTurn: fakeTurn });
+        const cancelPromise = app.bridge.handleInterrupt(action.sessionID, "Steered by user", { onlyTurn: fakeTurn });
         await cancelPromise;
-        if (fakeTurn.cancelled !== true) {
+        if (fakeTurn.cancelled !== true || fakeTurn.cancelReason !== "Steered by user") {
           app.steerPivotFailures += 1;
           app.steerFailureDetail = `cancel cancelled=${fakeTurn.cancelled === true} reason=${String(fakeTurn.cancelReason)} activeEq=${s.activeTurn === fakeTurn}`;
         }
@@ -807,7 +811,7 @@ export default test<Action>({
     assert(
       snap.steerPivotFailures === 0,
       "steer-pivot-fires-once-at-idle-boundary",
-      `steer inbox on an idle in-flight turn did not fire exactly one resume interrupt with a consumable pivot (${snap.steerPivotFailures} failure(s)): ${snap.steerFailureDetail}`,
+      `steer inbox on an idle in-flight turn did not cancel ACP directly without an OpenCode interrupt (${snap.steerPivotFailures} failure(s)): ${snap.steerFailureDetail}`,
     );
     assert(
       !snap.staleCancelWaitLock,

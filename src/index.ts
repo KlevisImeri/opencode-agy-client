@@ -583,13 +583,8 @@ export default Plugin.define({
               try {
                 const t = evt.type;
                 if (t === "session.execution.interrupted") {
-                  const steerPivot = bridge.hasSession(sid) ? bridge.consumeSteerPivotInterrupt(sid) : { matched: false };
-                  if (steerPivot.matched) {
-                    await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: steerPivot.turn });
-                  } else {
-                    await subagentBroker?.handleEvent(evt);
-                    if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
-                  }
+                  await subagentBroker?.handleEvent(evt);
+                  if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
                 } else {
                 await subagentBroker?.handleEvent(evt);
                 if (t === "session.deleted") await bridge.deleteSession(sid);

@@ -2782,13 +2782,17 @@ describe("synchronous session fork hook", () => {
     });
   });
 
-  test("inbox events route to the bridge and steer pivots skip broker cancellation while manual interrupts still cancel broker runs", async () => {
+  test("inbox events route to the bridge and mid-turn steer cancels ACP directly without broker or OpenCode interrupt while manual interrupts still cancel broker runs", async () => {
     await withTempDir("agy-steer-index-routing-", async (root) => {
       const storage = createReloadTestStorage();
       const eventQueue = createMockEventQueue();
       const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
       ctx.agent ??= { list: async () => ({ data: [] }) };
       ctx.model ??= { default: async () => undefined, list: async () => ({ data: [] }) };
+      const interruptCalls: any[] = [];
+      ctx.session.interrupt = async (input: any) => {
+        interruptCalls.push(input);
+      };
 
       let capturedBridge: AgySessionBridge | undefined;
       const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
@@ -2843,31 +2847,20 @@ describe("synchronous session fork hook", () => {
         await new Promise((r) => setTimeout(r, 25));
         expect(s.pendingSteerInboxIds?.has("inbox-idx-1")).toBe(true);
         expect(brokerEvents).toEqual([]);
-        expect(turn1.cancelled).toBeUndefined();
-
-        s.pendingSteerPivots = [{ turn: turn1, expiresAt: Date.now() + 10_000 }];
-        eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
-        await new Promise((r) => setTimeout(r, 25));
-        expect(brokerEvents).toEqual([]);
+        expect(turn1.steerPivotFired).toBe(true);
         expect(turn1.cancelled).toBe(true);
         expect(turn1.cancelReason).toBe("Steered by user");
-        expect(s.pendingSteerPivots).toEqual([]);
+        expect(interruptCalls).toEqual([]);
+        expect(notifyCalls.length).toBeGreaterThanOrEqual(1);
 
         const turn2 = makeTurn();
         s.activeTurn = turn2;
-        s.pendingSteerPivots = [{ turn: turn1, expiresAt: Date.now() + 10_000 }];
-        eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
-        await new Promise((r) => setTimeout(r, 25));
-        expect(brokerEvents).toEqual([]);
-        expect(turn2.cancelled).toBeUndefined();
-        expect(turn2.cancelReason).toBeUndefined();
-
-        s.pendingSteerPivots = [];
         eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
         await new Promise((r) => setTimeout(r, 50));
         expect(brokerEvents).toEqual(["session.execution.interrupted"]);
         expect(turn2.cancelled).toBe(true);
         expect(turn2.cancelReason).toBe("Interrupted by user");
+        expect(interruptCalls).toEqual([]);
         expect(notifyCalls.length).toBeGreaterThanOrEqual(2);
       } finally {
         hydrateSpy.mockRestore();
@@ -2912,6 +2905,10 @@ describe("synchronous session fork hook", () => {
         expect(s.ignoredInboxIds?.has("M2")).toBe(true);
         expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
 
+        let resolveTurnPrompt: (value: any) => void = () => {};
+        const turnPromptPromise = new Promise<any>((resolve) => {
+          resolveTurnPrompt = resolve;
+        });
         const turn = {
           modelID: "gemini-4-neon",
           partSeq: 0,
@@ -2922,8 +2919,13 @@ describe("synchronous session fork hook", () => {
           resolvedQuestionQueue: [],
           hasStreamedContent: false,
           promptInFlight: true,
-          promptPromise: new Promise(() => {}),
+          promptPromise: turnPromptPromise,
         } as any;
+        s.proc = {
+          isClosed: false,
+          notifyCancel: () => resolveTurnPrompt({ stopReason: "cancelled" }),
+        };
+        s.acpSessionId = "acp_prompt_hook_guard";
         s.activeTurn = turn;
 
         eventQueue.push({
@@ -2939,7 +2941,10 @@ describe("synchronous session fork hook", () => {
         await promptHook(midInput);
         expect(midInput).toEqual(midSnapshot);
         await new Promise((r) => setTimeout(r, 25));
-        expect(interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(interruptCalls).toEqual([]);
+        expect(turn.steerPivotFired).toBe(true);
+        expect(turn.cancelled).toBe(true);
+        expect(turn.cancelReason).toBe("Steered by user");
         expect(s.pendingSteerInboxIds?.has("M3")).toBe(true);
         expect(s.ignoredInboxIds?.has("M3") ?? false).toBe(false);
 
@@ -2948,13 +2953,13 @@ describe("synchronous session fork hook", () => {
           data: { sessionID: sid, inboxID: "M3", item: { type: "user", delivery: "steer" } },
         });
         await new Promise((r) => setTimeout(r, 25));
-        expect(interruptCalls).toHaveLength(1);
+        expect(interruptCalls).toHaveLength(0);
 
         await promptHook({ sessionID: "ses_unknown_prompt", messageID: "MX", delivery: "steer" });
         await promptHook({ sessionID: sid, delivery: "steer" });
         await promptHook({ messageID: "MY", delivery: "steer" });
         await new Promise((r) => setTimeout(r, 10));
-        expect(interruptCalls).toHaveLength(1);
+        expect(interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("MX") ?? false).toBe(false);
         expect(s.ignoredInboxIds?.has("MX") ?? false).toBe(false);
       } finally {

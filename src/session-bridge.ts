@@ -117,7 +117,7 @@ interface BridgeSession {
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn; startLock?: Promise<void>; cancelWaitLock?: Promise<void>;
   pendingSteerInboxIds?: Set<string>; queuedPromptInboxIds?: Set<string>; ignoredInboxIds?: Set<string>;
-  pendingSteerPivots?: Array<{ readonly turn: ActiveTurn; readonly expiresAt: number }>; sessionOpLock?: Promise<void>;
+  sessionOpLock?: Promise<void>;
   deleted?: boolean; lastContextUsed?: number; lastContextSize?: number; lastSteps?: readonly NormalizedStep[];
   lastStepsSignature?: string; permissionWaits?: PermissionWaitLogEntry[]; permissionAutoContinuesInUserTurn?: number;
 }
@@ -2090,26 +2090,8 @@ export class AgySessionBridge {
     if (turn.activeNativeTools.size !== 0) return;
     for (const e of this.pendingPermissions.values()) if (e.sessionID === sessionID) return;
     for (const e of this.pendingForms.values()) if (e.sessionID === sessionID) return;
-    if (typeof this.ctx.session?.interrupt !== "function") return;
     turn.steerPivotFired = true;
-    const now = Date.now();
-    const pivots = (s.pendingSteerPivots ??= []).filter((e) => e.expiresAt > now);
-    s.pendingSteerPivots = pivots;
-    const entry = { turn, expiresAt: now + 10_000 };
-    pivots.push(entry);
-    void Promise.resolve().then(() => this.ctx.session.interrupt({ sessionID, resume: true }, { signal: this.disposeAbort.signal })).catch(() => {
-      const idx = pivots.indexOf(entry);
-      if (idx !== -1) pivots.splice(idx, 1);
-    });
-  }
-
-  consumeSteerPivotInterrupt(sessionID: string): { readonly matched: boolean; readonly turn?: ActiveTurn } {
-    const s = typeof sessionID === "string" && sessionID ? this.sessions.get(sessionID) : undefined;
-    if (!s?.pendingSteerPivots?.length) return { matched: false };
-    const now = Date.now();
-    s.pendingSteerPivots = s.pendingSteerPivots.filter((e) => e.expiresAt > now);
-    const oldest = s.pendingSteerPivots.shift();
-    return oldest ? { matched: true, turn: oldest.turn } : { matched: false };
+    void Promise.resolve().then(() => this.handleInterrupt(sessionID, "Steered by user", { onlyTurn: turn })).catch(() => {});
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled", options?: { readonly onlyTurn?: ActiveTurn }): Promise<void> {
@@ -2285,7 +2267,7 @@ export class AgySessionBridge {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
-        lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null, pendingSteerPivots: undefined,
+        lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
@@ -2525,7 +2507,7 @@ export class AgySessionBridge {
     this.deletedSessionIds.delete(sessionID); this.deletedSessionIds.add(sessionID);
     while (this.deletedSessionIds.size > 512) this.deletedSessionIds.delete(this.deletedSessionIds.values().next().value!);
     const s = this.sessions.get(sessionID);
-    if (s) { s.deleted = true; s.pendingSteerInboxIds = undefined; s.queuedPromptInboxIds = undefined; s.ignoredInboxIds = undefined; s.pendingSteerPivots = undefined; }
+    if (s) { s.deleted = true; s.pendingSteerInboxIds = undefined; s.queuedPromptInboxIds = undefined; s.ignoredInboxIds = undefined; }
     await this.pendingForks.get(sessionID)?.catch(() => {});
     await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
     await this.pendingForks.get(sessionID)?.catch(() => {});
@@ -2727,7 +2709,10 @@ export class AgySessionBridge {
     this.closePendingToolsOnAbort(t, () => t.cancelled ? { status: "cancelled", message: "Tool call cancelled before completion." } : { status: "unknown", message: "ACP did not report a final status for this tool call." });
     const meta = local ? LOCAL_META : { providerMetadata: ACP_META };
     if (text !== undefined) this.emitTextBlock(t, text, meta);
-    this.emitPart(t, { type: "finish", finishReason: { unified, raw: rawFinish }, usage: buildUsage(t.promptResult?.usage, t.contextUsed ?? s.lastContextUsed), ...meta });
+    const rawUsage = buildUsage(t.promptResult?.usage, t.contextUsed ?? s.lastContextUsed);
+    const hasUsage = rawUsage.inputTokens.total !== undefined || rawUsage.inputTokens.noCache !== undefined || rawUsage.inputTokens.cacheRead !== undefined || rawUsage.inputTokens.cacheWrite !== undefined || rawUsage.outputTokens.total !== undefined || rawUsage.outputTokens.text !== undefined || rawUsage.outputTokens.reasoning !== undefined;
+    const usage = !hasUsage && unified !== "error" ? { inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 0, text: 0, reasoning: undefined } } : rawUsage;
+    this.emitPart(t, { type: "finish", finishReason: { unified, raw: rawFinish }, usage, ...meta });
     try { this.detachController(t)?.close(); } catch {}
     if (s.activeTurn === t) s.activeTurn = undefined;
   }
@@ -3230,8 +3215,9 @@ export class AgySessionBridge {
                     }
                   }
                   turn.promptInFlight = true;
+                  const promptCall = liveProc.prompt(liveAcpSid, promptBlocks);
                   bridge.maybeTriggerSteerPivot(sessionID);
-                  const res = await liveProc.prompt(liveAcpSid, promptBlocks), cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
+                  const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
                   await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
                   turn.promptResult = res; s.lastError = null;
