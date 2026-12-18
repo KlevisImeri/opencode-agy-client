@@ -141,6 +141,7 @@ const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], 
 const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 5_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
+export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000] as const;
@@ -719,8 +720,9 @@ function mergeDiscoveredCatalog(live: readonly AcpDiscoveredModel[], saved: read
 
 function parseStoredCatalog(raw: unknown) {
   const models: AcpDiscoveredModel[] = [], probed = new Map<string, readonly string[]>(), contextLimits = new Map<string, number>();
-  if (!raw || typeof raw !== "object") return { models, probed, contextLimits };
+  if (!raw || typeof raw !== "object") return { models, probed, contextLimits, updatedAt: undefined as number | undefined };
   const isArr = Array.isArray(raw), rec = raw as Record<string, unknown>;
+  const updatedAt = !isArr && typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0 ? Math.trunc(rec.updatedAt) : undefined;
   if (!isArr && rec.contextLimits && typeof rec.contextLimits === "object") {
     for (const [id, v] of Object.entries(rec.contextLimits as Record<string, unknown>)) if (posInt(v) > 0) contextLimits.set(id, posInt(v));
   }
@@ -739,7 +741,7 @@ function parseStoredCatalog(raw: unknown) {
   if (!isArr && rec.probed && typeof rec.probed === "object") {
     for (const [id, levels] of Object.entries(rec.probed as Record<string, unknown>)) if (Array.isArray(levels)) probed.set(id, levels.filter((l): l is string => typeof l === "string" && Boolean(l.trim())));
   }
-  return { models, probed, contextLimits };
+  return { models, probed, contextLimits, updatedAt };
 }
 
 const hasLiveModelSource = (src: { readonly models?: unknown; readonly configOptions?: unknown } | undefined) =>
@@ -872,6 +874,7 @@ export class AgySessionBridge {
   private readonly probedDefaultThoughtLevels = new Map<string, string>();
   private contextLimitsByModel = new Map<string, number>();
   private catalogHydratedFromSource = false;
+  private catalogUpdatedAt?: number;
   private catalogWriteChain: Promise<void> = Promise.resolve();
   private catalogProbePromise?: Promise<AgyProbeOutcome>;
   private catalogProbeAbort?: AbortController;
@@ -1243,11 +1246,11 @@ export class AgySessionBridge {
     return parsed.models;
   }
 
-  private rememberConnectionCatalog(key: string, models: readonly AcpDiscoveredModel[]): void {
+  private rememberConnectionCatalog(key: string, models: readonly AcpDiscoveredModel[], updatedAt?: number): void {
     if (!key || models.length === 0) return;
     const prev = this.connectionCatalogCache.get(key);
     this.connectionCatalogCache.set(key, models);
-    if (!prev || canonicalJson(prev) !== canonicalJson(models)) this.queueCatalogSync(() => this.ctx.storage.set(catalogConnStorageKey(key), { version: 1, models }));
+    if (!prev || canonicalJson(prev) !== canonicalJson(models)) this.queueCatalogSync(() => this.ctx.storage.set(catalogConnStorageKey(key), { version: 1, models, ...(updatedAt !== undefined ? { updatedAt } : {}) }));
   }
 
   private abortCatalogProbe(reason: string): void {
@@ -1269,16 +1272,17 @@ export class AgySessionBridge {
     this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity ? "auth-changed" : this.activeConnectionKey() !== probeConnKey ? "connection-changed" : undefined;
 
   hasHydratedCatalog = () => this.catalogHydratedFromSource;
-  canStartEmptyCatalogProbe = () => !this.disposed && !this.catalogHydratedFromSource && !isTempDirectory(this.defaultCwd) && Boolean(this.activeSourceConnection) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
+  isCatalogStale = (now = Date.now()) => !this.catalogHydratedFromSource || this.catalogUpdatedAt === undefined || (now - this.catalogUpdatedAt) >= CATALOG_REFRESH_TTL_MS;
+  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || this.isCatalogStale()) && !isTempDirectory(this.defaultCwd) && Boolean(this.activeSourceConnection) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
 
   async maybeStartEmptyCatalogProbe(): Promise<AgyProbeOutcome> {
     if (this.disposed) return { status: "skipped", reason: "disposed" };
-    if (this.catalogHydratedFromSource) return { status: "skipped", reason: "catalog-hydrated" };
+    if (this.catalogHydratedFromSource && !this.isCatalogStale()) return { status: "skipped", reason: "catalog-hydrated" };
     if (isTempDirectory(this.defaultCwd)) return { status: "skipped", reason: "temp-directory" };
     const diag = this.resolveBinaryDiagnosticFn();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
     const activeConn = this.activeSourceConnection ?? (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
-    return activeConn ? this.probeCatalogAndHealth({ force: false }) : { status: "skipped", reason: "no-active-connection" };
+    return activeConn ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
   }
 
   probeCatalogAndHealth(options?: { readonly force?: boolean }): Promise<AgyProbeOutcome> {
@@ -1378,7 +1382,7 @@ export class AgySessionBridge {
     const parsed = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
     for (const [id, l] of parsed.contextLimits) this.contextLimitsByModel.set(id, l);
     for (const [id, lv] of parsed.probed) this.probedThoughtLevels.set(id, lv);
-    if (parsed.models.length > 0) { this.catalog = parsed.models; this.catalogHydratedFromSource = true; }
+    if (parsed.models.length > 0) { this.catalog = parsed.models; this.catalogHydratedFromSource = true; this.catalogUpdatedAt = parsed.updatedAt; }
     if (!this.disposeAbort.signal.aborted && !this.orphanSweepPromise && !this.orphanSweepTimer) {
       const timer = setTimeout(() => {
         if (this.orphanSweepTimer === timer) this.orphanSweepTimer = undefined;
@@ -1490,14 +1494,17 @@ export class AgySessionBridge {
     } catch {}
   }
 
-  private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean } | undefined): void {
+  private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean; readonly updatedAt?: number } | undefined): void {
     this.queueCatalogSync(async () => {
       const stored = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
       for (const [id, l] of stored.contextLimits) if (!this.contextLimitsByModel.has(id)) this.contextLimitsByModel.set(id, l);
       for (const [id, lv] of stored.probed) if (!this.probedThoughtLevels.has(id)) this.probedThoughtLevels.set(id, lv);
       const next = computeNext(stored);
       if (!next) return;
-      if (next.shouldWrite) await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed: Object.fromEntries(this.probedThoughtLevels), contextLimits: Object.fromEntries(this.contextLimitsByModel) });
+      if (next.shouldWrite) {
+        const nextUpdatedAt = next.updatedAt ?? stored.updatedAt;
+        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed: Object.fromEntries(this.probedThoughtLevels), contextLimits: Object.fromEntries(this.contextLimitsByModel), ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}) });
+      }
       if (next.reload) await this.reloadIfChanged();
     });
   }
@@ -1525,17 +1532,19 @@ export class AgySessionBridge {
     const source = this.lastSessionCatalogSource;
     if (!source || !hasLiveModelSource(source)) return;
     const connKey = this.activeConnectionKey();
+    const now = Date.now();
     this.syncCatalogToStorage((stored) => {
       if (expectedConnKey !== undefined && this.activeConnectionKey() !== expectedConnKey) return undefined;
       const live = buildModelCatalog(source, this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined, this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined, this.probedDefaultThoughtLevels.size > 0 ? this.probedDefaultThoughtLevels : undefined);
       if (live.length === 0) return undefined;
       const merged = mergeDiscoveredCatalog(live, this.catalogHydratedFromSource ? [...this.catalog, ...stored.models] : stored.models, this.contextLimitsByModel);
       this.catalogHydratedFromSource = true;
+      this.catalogUpdatedAt = now;
       const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
       this.catalog = merged;
-      this.rememberConnectionCatalog(connKey, mergeDiscoveredCatalog(live, this.connectionCatalogCache.get(connKey) ?? [], this.contextLimitsByModel));
-      const shouldWrite = probedUpdated || catalogChanged || JSON.stringify(merged) !== JSON.stringify(stored.models) || this.probedThoughtLevels.size !== stored.probed.size || this.contextLimitsByModel.size !== stored.contextLimits.size;
-      return { models: merged, shouldWrite, reload: catalogChanged };
+      this.rememberConnectionCatalog(connKey, mergeDiscoveredCatalog(live, this.connectionCatalogCache.get(connKey) ?? [], this.contextLimitsByModel), now);
+      const shouldWrite = probedUpdated || catalogChanged || JSON.stringify(merged) !== JSON.stringify(stored.models) || this.probedThoughtLevels.size !== stored.probed.size || this.contextLimitsByModel.size !== stored.contextLimits.size || stored.updatedAt === undefined || (now - stored.updatedAt) >= CATALOG_REFRESH_TTL_MS;
+      return { models: merged, shouldWrite, reload: catalogChanged, updatedAt: now };
     });
   }
 

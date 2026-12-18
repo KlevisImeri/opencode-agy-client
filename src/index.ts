@@ -452,6 +452,7 @@ export default Plugin.define({
       addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
         bridge.invalidateAuthCache();
         if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
+        if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
       });
       for (const { name, acpCommand, description } of commandTargets) {
@@ -556,7 +557,9 @@ export default Plugin.define({
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
           if (!sessionID) return { reset: false, sessionID };
+          bridge.invalidateAuthCache();
           await bridge.resetSession(sessionID, { reason: "RPC reset" });
+          if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
           await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
           return { reset: true, sessionID };
         },

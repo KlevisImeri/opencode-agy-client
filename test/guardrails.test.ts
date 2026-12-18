@@ -45,6 +45,7 @@ import {
 } from "../src/session-tools.js";
 import {
   AgySessionBridge,
+  CATALOG_REFRESH_TTL_MS,
   COOLDOWN_MAX_MS,
   COOLDOWN_MIN_MS,
   buildCodeModeInstructionBlock,
@@ -5123,6 +5124,7 @@ describe("catalog and health probe", () => {
         ],
         probed: {},
         contextLimits: {},
+        updatedAt: Date.now(),
       },
       probeRunner: async () => {
         probeCalls += 1;
@@ -5139,6 +5141,234 @@ describe("catalog and health probe", () => {
       expect(probeCalls).toBe(0);
     } finally {
       await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("probes legacy stored catalog without updatedAt and persists updatedAt", async () => {
+    let probeCalls = 0;
+    const h = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [
+          {
+            id: "gemini-cached",
+            name: "Gemini Cached",
+            family: "gemini-cached",
+            defaultAcpModelId: "gemini-cached",
+            variants: [],
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+      },
+      probeRunner: async () => {
+        probeCalls += 1;
+        return sampleSessionModels("gemini-fresh", "Gemini Fresh");
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+      expect(h.bridge.isCatalogStale()).toBe(true);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(true);
+
+      const outcome = await h.bridge.maybeStartEmptyCatalogProbe();
+      expect(outcome.status).toBe("ok");
+      expect(probeCalls).toBe(1);
+
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-fresh")).toBe(true);
+      const stored = await h.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
+      expect(typeof stored?.updatedAt).toBe("number");
+      expect((stored.updatedAt as number) > 0).toBe(true);
+
+      expect(h.bridge.isCatalogStale()).toBe(false);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+      expect(probeCalls).toBe(1);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("probes stale stored catalog for new models and refreshes updatedAt even when models are unchanged", async () => {
+    const staleTimestamp = Date.now() - CATALOG_REFRESH_TTL_MS - 1_000;
+    let probeCallsNew = 0;
+    const hNew = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [
+          {
+            id: "gemini-cached",
+            name: "Gemini Cached",
+            family: "gemini-cached",
+            defaultAcpModelId: "gemini-cached",
+            variants: [],
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+        updatedAt: staleTimestamp,
+      },
+      probeRunner: async () => {
+        probeCallsNew += 1;
+        return sampleSessionModels("gemini-helium", "Gemini Helium");
+      },
+    });
+    try {
+      await hNew.bridge.hydrateCatalog();
+      await hNew.bridge.resolveAuth();
+      expect(hNew.bridge.isCatalogStale()).toBe(true);
+      const outcome = await hNew.bridge.maybeStartEmptyCatalogProbe();
+      expect(outcome.status).toBe("ok");
+      expect(probeCallsNew).toBe(1);
+
+      expect(hNew.bridge.getModels().some((m) => m.id === "gemini-helium")).toBe(true);
+      const storedNew = await hNew.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
+      expect(typeof storedNew?.updatedAt).toBe("number");
+      expect(storedNew.updatedAt as number).toBeGreaterThan(staleTimestamp);
+    } finally {
+      await hNew.bridge.disposeAll({ allowHandover: false });
+    }
+
+    let probeCallsSame = 0;
+    const hSame = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [
+          {
+            id: "gemini-cached",
+            name: "Gemini Cached",
+            family: "gemini-cached",
+            defaultAcpModelId: "gemini-cached",
+            variants: [],
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+        updatedAt: staleTimestamp,
+      },
+      probeRunner: async () => {
+        probeCallsSame += 1;
+        return sampleSessionModels("gemini-cached", "Gemini Cached");
+      },
+    });
+    try {
+      await hSame.bridge.hydrateCatalog();
+      await hSame.bridge.resolveAuth();
+      expect(hSame.bridge.isCatalogStale()).toBe(true);
+      const outcome = await hSame.bridge.maybeStartEmptyCatalogProbe();
+      expect(outcome.status).toBe("ok");
+      expect(probeCallsSame).toBe(1);
+
+      const storedSame = await hSame.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
+      expect(typeof storedSame?.updatedAt).toBe("number");
+      expect(storedSame.updatedAt as number).toBeGreaterThan(staleTimestamp);
+      expect(await hSame.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+      expect(probeCallsSame).toBe(1);
+    } finally {
+      await hSame.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("/agy-refresh and AgyRpc.reset invalidate auth cache, reset the session, and force a background catalog probe", async () => {
+    const commands = new Map<string, (input: any) => Promise<void>>();
+    let rpcHandlers: Record<string, (input: any, rpcCtx: any) => Promise<any>> | undefined;
+    const emittedEvents: Array<{ name: string; payload: unknown }> = [];
+    const storage = createReloadTestStorage();
+
+    const ctx: any = {
+      location: { directory: process.cwd(), project: { id: "proj_refresh_rpc" } },
+      storage,
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      command: {
+        transform: async (fn: any) => {
+          await fn({
+            add: (cmd: any) => {
+              if (cmd && typeof cmd === "object" && typeof cmd.name === "string") commands.set(cmd.name, cmd.execute ?? cmd.handler ?? cmd.run);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          rpcHandlers = handlers;
+          return {
+            events: {
+              emit: async (name: string, payload: unknown) => {
+                emittedEvents.push({ name, payload });
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+      provider: {
+        transform: async () => ({ dispose: async () => {} }),
+        reload: async () => {},
+      },
+      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => ({}),
+        synthetic: async () => {},
+        prompt: async () => {},
+        message: { create: async () => {} },
+      },
+    };
+
+    const probeCalls: Array<{ readonly force?: boolean } | undefined> = [];
+    const resetCalls: Array<{ readonly sessionID: string; readonly reason?: string }> = [];
+    let invalidateCalls = 0;
+
+    const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async () => {});
+    const probeSpy = spyOn(AgySessionBridge.prototype, "probeCatalogAndHealth").mockImplementation(async (opts?: { readonly force?: boolean }) => {
+      probeCalls.push(opts);
+      return { status: "skipped", reason: "stubbed" };
+    });
+    const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
+    const invalidateSpy = spyOn(AgySessionBridge.prototype, "invalidateAuthCache").mockImplementation(() => {
+      invalidateCalls += 1;
+    });
+    const resetSpy = spyOn(AgySessionBridge.prototype, "resetSession").mockImplementation(async (sessionID: string, opts?: { readonly reason?: string }) => {
+      resetCalls.push({ sessionID, reason: opts?.reason });
+    });
+
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      const refreshHandler = commands.get("agy-refresh");
+      expect(refreshHandler).toBeDefined();
+      expect(rpcHandlers?.reset).toBeDefined();
+
+      probeCalls.length = 0;
+      resetCalls.length = 0;
+      invalidateCalls = 0;
+
+      await refreshHandler!({ sessionID: "ses_cmd_1" });
+      expect(invalidateCalls).toBe(1);
+      expect(resetCalls).toEqual([{ sessionID: "ses_cmd_1", reason: "Refreshed by /agy-refresh" }]);
+      expect(probeCalls).toEqual([{ force: true }]);
+
+      probeCalls.length = 0;
+      resetCalls.length = 0;
+      invalidateCalls = 0;
+
+      const rpcResult = await rpcHandlers!.reset({ sessionID: "ses_rpc_1" }, {});
+      expect(rpcResult).toEqual({ reset: true, sessionID: "ses_rpc_1" });
+      expect(invalidateCalls).toBe(1);
+      expect(resetCalls).toEqual([{ sessionID: "ses_rpc_1", reason: "RPC reset" }]);
+      expect(probeCalls).toEqual([{ force: true }]);
+      expect(emittedEvents).toContainEqual({ name: "session_reset", payload: { sessionID: "ses_rpc_1" } });
+    } finally {
+      await dispose?.();
+      hydrateSpy.mockRestore();
+      probeSpy.mockRestore();
+      maybeProbeSpy.mockRestore();
+      invalidateSpy.mockRestore();
+      resetSpy.mockRestore();
     }
   });
 
