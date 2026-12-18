@@ -26,7 +26,7 @@ interface ToolOutcome {
   readonly errorCode: string | null;
 }
 
-type HookSlot = "evaluate" | "context" | "beforeTool";
+type HookSlot = "evaluate" | "context" | "experimental.idle" | "beforeTool";
 
 interface BrokerHarness {
   broker: SubagentBroker;
@@ -46,6 +46,10 @@ interface BrokerHarness {
 
 function yieldTick(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 function flushWaiters(child: ChildState): void {
@@ -204,7 +208,7 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): Broker
         if (child) flushWaiters(child);
         await yieldTick();
       },
-      hook: async (_name?: string, cb?: (event: any) => any) => registerHook("context", cb),
+      hook: async (name?: string, cb?: (event: any) => any) => registerHook((name === "experimental.idle" ? "experimental.idle" : "context") as HookSlot, cb),
     },
     permission: {
       async assert(): Promise<void> {
@@ -1319,6 +1323,289 @@ describe("SubagentBroker node tests", () => {
         await harness.broker.dispose();
         expect(harness.activeHooks).toBe(0);
       }
+    }
+  });
+
+  test("keeps run, security hooks, and cancel active while child waits on a background shell, without stalling siblings", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    let promptCount = 0;
+    ctx.session.prompt = async ({ sessionID }: { readonly sessionID: string }) => {
+      promptCount += 1;
+      const child = harness.sessions.get(sessionID) as ChildState;
+      child.inFlightPrompts += 1;
+      await yieldTick();
+      if (promptCount === 1) {
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "round 1 interim" }] });
+      } else {
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "round 2 final" }] });
+      }
+      child.inFlightPrompts -= 1;
+      for (const resolve of child.waiters.splice(0)) resolve();
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const first = await callTool(harness, "run", {
+        description: "explore with bg shell",
+        prompt: "inspect",
+        agent: "explore",
+      });
+      expect(first.ok).toBe(true);
+      const childID = first.childSessionID!;
+      await yieldTick();
+      await yieldTick();
+
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_1", command: "gh api ..." }],
+      });
+      await harness.broker.handleEvent({
+        type: "experimental.job.updated",
+        data: { info: { id: "job_sh_1", sessionID: childID, kind: "shell", status: "running", shellID: "sh_1", command: "gh api ..." } },
+      });
+      await delay(25);
+
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(harness.broker.listActiveRuns("p1").map((r) => r.sessionID)).toEqual([childID]);
+      expect(harness.broker.hasOtherActiveRuns("p1", ["other-child"])).toBe(false);
+
+      const permEvent: any = { sessionID: childID, action: "edit", resources: ["foo.ts"] };
+      harness.hookRefs.evaluate?.(permEvent);
+      expect(permEvent.effect).toBe("deny");
+      expect(() => harness.hookRefs.beforeTool?.({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).toThrow("cannot invoke agy");
+
+      const second = await callTool(harness, "run", {
+        description: "parallel sibling",
+        prompt: "other work",
+        agent: "explore",
+      });
+      expect(second.ok).toBe(true);
+      const siblingID = second.childSessionID!;
+      await delay(50);
+      expect(harness.broker.hasOtherActiveRuns("p1", [siblingID])).toBe(false);
+
+      await harness.broker.handleEvent({
+        type: "experimental.job.updated",
+        data: { info: { id: "job_sh_1", sessionID: childID, kind: "shell", status: "completed", shellID: "sh_1", command: "gh api ..." } },
+      });
+      const child = harness.sessions.get(childID) as ChildState;
+      child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "round 2 final" }] });
+      harness.hookRefs["experimental.idle"]?.({ sessionID: childID, background: [] });
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && harness.broker.hasActiveRuns("p1")) await delay(20);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("cancel succeeds with detached-shell warning when child is awaiting background shell", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callTool(harness, "run", {
+        description: "child with shell",
+        prompt: "run shell",
+        agent: "explore",
+      });
+      const childID = started.childSessionID!;
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_2", command: "sleep 60" }],
+      });
+      await delay(25);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+      const res = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "tools/call", params: { name: "cancel", arguments: { sessionID: childID } } },
+        new AbortController().signal,
+      )) as { content: Array<{ text: string }>; isError?: boolean };
+      expect(res.isError).toBe(false);
+      expect(res.content[0]!.text).toContain(`Cancelled OpenCode subagent child session "${childID}"`);
+      expect(res.content[0]!.text).toContain("detached background shell job");
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("resolves cleanly when child background job is cancelled without a second turn or is marked persistent", async () => {
+    for (const mode of ["cancelled", "persistent"] as const) {
+      const harness = createHarness();
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const started = await callTool(harness, "run", {
+          description: `child ${mode} job`,
+          prompt: "work",
+          agent: "explore",
+        });
+        const childID = started.childSessionID!;
+        harness.hookRefs["experimental.idle"]?.({
+          sessionID: childID,
+          background: [{ kind: "shell", sessionID: childID, shellID: `sh_${mode}`, command: "task" }],
+        });
+        await delay(25);
+        expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+        await harness.broker.handleEvent({
+          type: "experimental.job.updated",
+          data: {
+            info: {
+              id: `job_${mode}`,
+              sessionID: childID,
+              kind: "shell",
+              status: mode === "cancelled" ? "cancelled" : "running",
+              shellID: `sh_${mode}`,
+              ...(mode === "persistent" ? { persistent: true } : {}),
+            },
+          },
+        });
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && harness.broker.hasActiveRuns("p1")) await delay(20);
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+        expect((harness.broker as any).completedRuns.get(childID)?.status).toBe("completed");
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("reload restoreInterruptedRuns keeps awaitingBackground child hooked without interrupting or injecting resume prompt", async () => {
+    const harness = createHarness();
+    let resumedSyntheticCount = 0;
+    const ctx: any = (harness.broker as any).ctx;
+    ctx.session.synthetic = async () => {
+      resumedSyntheticCount += 1;
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callTool(harness, "run", {
+        description: "reload bg shell",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = started.childSessionID!;
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_reload", command: "sleep" }],
+      });
+      await delay(25);
+
+      await harness.broker.dispose();
+      const childBeforeRestore = harness.sessions.get(childID) as ChildState;
+      expect(childBeforeRestore.outcome).toBeUndefined();
+
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        await reloaded.restoreInterruptedRuns();
+        await delay(25);
+        expect(resumedSyntheticCount).toBe(0);
+        expect(reloaded.hasActiveRuns("p1")).toBe(true);
+        expect(reloaded.hasOtherActiveRuns("p1", ["other"])).toBe(false);
+        const permEvent: any = { sessionID: childID, action: "edit", resources: ["foo.ts"] };
+        harness.hookRefs.evaluate?.(permEvent);
+        expect(permEvent.effect).toBe("deny");
+
+        await reloaded.handleEvent({
+          type: "experimental.job.updated",
+          data: {
+            info: {
+              id: "job_reload",
+              sessionID: childID,
+              kind: "shell",
+              status: "completed",
+              shellID: "sh_reload",
+              command: "sleep",
+            },
+          },
+        });
+        const child = harness.sessions.get(childID) as ChildState;
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "round 2 after reload" }] });
+        harness.hookRefs["experimental.idle"]?.({ sessionID: childID, background: [] });
+
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && reloaded.hasActiveRuns("p1")) await delay(20);
+        expect(reloaded.hasActiveRuns("p1")).toBe(false);
+        expect(reloaded.shouldSuppressCancelledNotice(childID)).toBe(false);
+        expect((reloaded as any).completedRuns.get(childID)?.status).toBe("completed");
+      } finally {
+        await reloaded.dispose();
+      }
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("ignores parent session.execution.interrupted with reason=shutdown while user or omitted reason still cancels active runs", async () => {
+    for (const reason of [undefined, "user"] as const) {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callTool(harness, "run", {
+          description: `parent interrupt ${reason ?? "omitted"}`,
+          prompt: "do work",
+          agent: "explore",
+        });
+        const childID = await activeChildID(harness);
+
+        await harness.broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: { sessionID: "p1", reason: "shutdown" },
+        });
+        expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+        expect(harness.sessions.get(childID)?.outcome).toBeUndefined();
+
+        const eventP = harness.broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: reason ? { sessionID: "p1", reason } : { sessionID: "p1" },
+        });
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const [outcome] = await Promise.all([activeRun, eventP]);
+        expect(outcome.errorCode).toBe("PARENT_INTERRUPTED");
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+        expect(harness.sessions.get(childID)?.outcome).toBe("interrupted");
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("subagent instructions document state=running interim reports", async () => {
+    const harness = createHarness();
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const res = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "initialize", params: {} },
+        new AbortController().signal,
+      )) as { instructions?: string };
+      expect(res.instructions).toContain('state="running"');
+      expect(res.instructions).toContain('wait for state="completed"');
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
     }
   });
 });

@@ -521,13 +521,23 @@ export default Plugin.define({
     const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? (process.platform === "win32" ? path.resolve(d.trim()).toLowerCase() : path.resolve(d.trim())) : undefined;
     const normWsId = (loc: any) => typeof (loc?.workspaceID ?? loc?.workspace) === "string" && (loc?.workspaceID ?? loc?.workspace).trim() ? (loc.workspaceID ?? loc.workspace).trim() : undefined;
     const curDir = normLocDir(ctx.location?.directory), curWs = normWsId(ctx.location);
-    const disposePlugin = (opts?: { readonly allowHandover?: boolean }): Promise<void> => {
+    const disposePlugin = (opts?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> => {
       const allowHandover = opts?.allowHandover === true && !isTempDirectory(ctx.location?.directory);
-      if (disposePromise) return opts?.allowHandover === false && typeof ctx.location?.directory === "string" ? disposePromise.then(() => clearReloadHandoverForLocation(ctx.location.directory).catch(() => {})) : disposePromise;
+      const reason = opts?.reason ?? (allowHandover ? "reload" : "shutdown");
+      if (disposePromise) {
+        const extra: Promise<unknown>[] = [];
+        if (reason === "shutdown") extra.push(bridge.persistInterruptedTurns({ reason: "shutdown" }).catch(() => {}));
+        if (opts?.allowHandover === false && typeof ctx.location?.directory === "string") extra.push(clearReloadHandoverForLocation(ctx.location.directory).catch(() => {}));
+        return extra.length > 0 ? disposePromise.then(() => Promise.allSettled(extra)).then(() => undefined) : disposePromise;
+      }
       stopped = true;
       clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
+        await Promise.allSettled([
+          bridge.persistInterruptedTurns({ reason }).catch(() => {}),
+          subagentBroker?.persistInterruptedRuns({ reason }).catch(() => {}),
+        ]);
         try {
           await settingsMutationQueue.drain();
         } finally {
@@ -535,8 +545,8 @@ export default Plugin.define({
         }
         for (const reg of registrations) await reg.dispose().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
-        await subagentBroker?.dispose().catch(() => {});
-        await bridge.disposeAll({ allowHandover }).catch(() => {});
+        await subagentBroker?.dispose({ reason }).catch(() => {});
+        await bridge.disposeAll({ allowHandover, reason }).catch(() => {});
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
       })();
       return disposePromise;
@@ -554,7 +564,7 @@ export default Plugin.define({
               "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
               "session.inbox.enqueued", "session.inbox.delivery.changed", "session.inbox.delivered", "session.inbox.cancelled",
               "session.revert.staged", "session.revert.cleared", "session.revert.committed", "session.forked", "session.moved",
-              "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
+              "form.replied", "form.cancelled", "mcp.status.changed", "experimental.job.updated", "location.shutdown",
             ],
             signal: lifecycleAbort.signal,
           });
@@ -562,9 +572,11 @@ export default Plugin.define({
             if (stopped || lifecycleAbort.signal.aborted) break;
             received = true;
             if (evt.type === "location.shutdown") {
-              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false }).catch(() => {}); break; }
+              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false, reason: "shutdown" }).catch(() => {}); break; }
             } else if (evt.type === "websearch.updated") {
               await bridge.refreshCodeModeWebsearchState().catch(() => {});
+            } else if (evt.type === "experimental.job.updated") {
+              await subagentBroker?.handleEvent(evt).catch(() => {});
             } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
               await subagentBroker?.handleEvent(evt).catch(() => {});
               if (evt.type === "config.updated") await bridge.refreshCodeModeWebsearchState().catch(() => {});
@@ -619,6 +631,6 @@ export default Plugin.define({
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.resumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
     if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
-    return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory) });
+    return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });
   },
 });

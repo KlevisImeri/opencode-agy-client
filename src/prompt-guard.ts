@@ -196,19 +196,80 @@ export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
   return nonSystem.slice(idx);
 }
 
-/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers. */
+const STILL_RUNNING_MARKER = "\n\nBackground work still running:\n";
+const BACKGROUND_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g;
+
+function trimUtf8(str: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let trimmed = Buffer.from(str, "utf8").subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/u, "");
+  while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(0, -1).replace(/\uFFFD+$/u, "");
+  return trimmed;
+}
+
+function readBackgroundAttr(attrs: string, name: string): string {
+  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  return (m?.[1] ?? m?.[2] ?? "").trim();
+}
+
+/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers and any still-running list. */
 export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string {
   if (!text.includes("<background-result")) return text;
-  return text.replace(/<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g, (full, attrs: string, body: string) => {
-    const kind = (/\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)?.[1] ?? /\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)?.[2] ?? "").trim();
+  return text.replace(BACKGROUND_RESULT_RE, (full, attrs: string, body: string) => {
+    const kind = readBackgroundAttr(attrs, "kind");
     if (kind !== "subagent" || Buffer.byteLength(body, "utf8") <= maxBytes) return full;
-    const sidMatch = /\bsessionID\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
-    const sid = (sidMatch?.[1] ?? sidMatch?.[2] ?? "").trim();
+    const sid = readBackgroundAttr(attrs, "sessionID");
     const footer = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
-    const budget = Math.max(0, maxBytes - Buffer.byteLength(footer, "utf8"));
-    let trimmed = Buffer.from(body, "utf8").subarray(0, budget).toString("utf8");
-    while (Buffer.byteLength(trimmed, "utf8") > budget) trimmed = trimmed.slice(0, -1);
-    return `<background-result${attrs}>${trimmed.replace(/\uFFFD+$/u, "")}${footer}</background-result>`;
+    const availAfterFooter = Math.max(0, maxBytes - Buffer.byteLength(footer, "utf8"));
+    const markerIdx = body.lastIndexOf(STILL_RUNNING_MARKER);
+    if (markerIdx >= 0) {
+      const mainBody = body.slice(0, markerIdx);
+      const stillRunning = body.slice(markerIdx);
+      const maxStillBudget = Math.min(availAfterFooter, Math.max(Math.floor(availAfterFooter / 3), 2048));
+      const stillSuffix = "\n... [truncated]";
+      let preservedStill = "";
+      if (Buffer.byteLength(stillRunning, "utf8") <= maxStillBudget) {
+        preservedStill = stillRunning;
+      } else if (
+        maxStillBudget >= Buffer.byteLength(STILL_RUNNING_MARKER, "utf8") + Buffer.byteLength(stillSuffix, "utf8") + 16
+      ) {
+        const clipped = trimUtf8(stillRunning, maxStillBudget - Buffer.byteLength(stillSuffix, "utf8")).replace(/\n+$/, "");
+        preservedStill = `${clipped}${stillSuffix}`;
+      }
+      const mainBudget = Math.max(0, availAfterFooter - Buffer.byteLength(preservedStill, "utf8"));
+      return `<background-result${attrs}>${trimUtf8(mainBody, mainBudget)}${footer}${preservedStill}</background-result>`;
+    }
+    return `<background-result${attrs}>${trimUtf8(body, availAfterFooter)}${footer}</background-result>`;
+  });
+}
+
+/** Prepends a top-of-block banner on `state="running"` subagent notifications so active child background work is immediately visible. */
+export function annotateRunningSubagentResults(text: string): string {
+  if (!text.includes("<background-result")) return text;
+  return text.replace(BACKGROUND_RESULT_RE, (full, attrs: string, body: string) => {
+    const kind = readBackgroundAttr(attrs, "kind");
+    const state = readBackgroundAttr(attrs, "state");
+    if (kind !== "subagent" || state !== "running") return full;
+    if (body.includes("[STATUS: STILL RUNNING:")) return full;
+    const sidLabel = readBackgroundAttr(attrs, "sessionID") || "unknown";
+    const markerIdx = body.lastIndexOf(STILL_RUNNING_MARKER);
+    const items: string[] = [];
+    if (markerIdx >= 0) {
+      const lines = body
+        .slice(markerIdx + STILL_RUNNING_MARKER.length)
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && line !== "... [truncated]");
+      for (const line of lines.slice(0, 3)) {
+        items.push(line.length > 180 ? `${line.slice(0, 177)}...` : line);
+      }
+      if (lines.length > 3) items.push(`- ... (+${lines.length - 3} more)`);
+    }
+    const summaryBlock = items.length > 0 ? `\n${items.join("\n")}` : "";
+    const banner =
+      `[STATUS: STILL RUNNING: Subagent ${sidLabel} has not finished; background work is still active.${summaryBlock}\n` +
+      `Wait for a later <background-result kind="subagent" sessionID="${sidLabel}" state="completed"> message before treating this subagent as finished, ` +
+      `or call cancel with sessionID "${sidLabel}" if this interim output is already sufficient.]\n\n`;
+    return `<background-result${attrs}>\n${banner}${body.replace(/^\n+/, "")}</background-result>`;
   });
 }
 
@@ -220,7 +281,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
     if (!Array.isArray(userMsg?.content)) continue;
     for (const part of userMsg.content) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        blocks.push({ type: "text", text: capSubagentBackgroundResults(part.text) });
+        blocks.push({ type: "text", text: annotateRunningSubagentResults(capSubagentBackgroundResults(part.text)) });
         continue;
       }
       if (part?.type !== "file") continue;

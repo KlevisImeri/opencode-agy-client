@@ -1152,6 +1152,209 @@ describe("AgySessionBridge reload auto-resume", () => {
       await reloading.disposeAll({ allowHandover: false });
     });
   });
+
+  test("shutdown disposal persists reason=shutdown without emitting finish=stop and honors 10m TTL", async () => {
+    await withTempDir("agy-shutdown-resume-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const enqueued: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_shutdown");
+      (owner as any).getOrCreateSession("ses_shutdown").activeTurn.controller = {
+        enqueue(chunk: any) {
+          enqueued.push(chunk);
+        },
+        close() {},
+      };
+      await owner.disposeAll({ allowHandover: false, reason: "shutdown" });
+      expect(enqueued).toHaveLength(0);
+
+      const key = (owner as any).interruptedTurnsStorageKey() as string;
+      const stored = storage.data.get(key) as { savedAt: number; reason?: string; sessions: string[] };
+      expect(stored.reason).toBe("shutdown");
+      storage.data.set(key, { ...stored, savedAt: Date.now() - 5 * 60_000 });
+
+      const rebooted = createReloadTestBridge({ directory, storage, session });
+      await rebooted.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_shutdown"]);
+      expect(storage.data.size).toBe(0);
+      await rebooted.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("skips duplicate resume when session context already recorded activity after savedAt", async () => {
+    await withTempDir("agy-reload-dedup-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      let msgTime = 0;
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        context: async () => [{ type: "synthetic", time: { created: msgTime } }],
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_already_resumed");
+      await owner.disposeAll({ allowHandover: false });
+      const key = (owner as any).interruptedTurnsStorageKey() as string;
+      const savedAt = (storage.data.get(key) as any).savedAt as number;
+      msgTime = savedAt + 100;
+
+      const reloaded = createReloadTestBridge({ directory, storage, session });
+      await reloaded.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic).toHaveLength(0);
+      expect(storage.data.size).toBe(0);
+      await reloaded.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("retries transient session.get failures and warns if lookup exhausts", async () => {
+    await withTempDir("agy-reload-lookup-retry-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      let getAttempts = 0;
+      const session = {
+        get: async ({ sessionID }: any) => {
+          getAttempts += 1;
+          if (getAttempts === 1) throw new Error("SQLITE_BUSY: database locked");
+          return { id: sessionID, model: { providerID: "agy-client" } };
+        },
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_transient_get");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloaded = createReloadTestBridge({ directory, storage, session });
+      await reloaded.resumeInterruptedTurns({ retryDelaysMs: [1], jitterMaxMs: 0 });
+      expect(getAttempts).toBe(2);
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_transient_get"]);
+      expect(storage.data.size).toBe(0);
+      await reloaded.disposeAll({ allowHandover: false });
+
+      getAttempts = 0;
+      const alwaysFailingSession = {
+        get: async () => {
+          getAttempts += 1;
+          throw new Error("DB unavailable");
+        },
+        wait: async () => {},
+        synthetic: async () => {},
+      };
+      const owner2 = createReloadTestBridge({ directory, storage, session: alwaysFailingSession });
+      markInterruptedTurn(owner2, "ses_fail_get");
+      await owner2.disposeAll({ allowHandover: false });
+
+      const reloaded2 = createReloadTestBridge({ directory, storage, session: alwaysFailingSession });
+      await reloaded2.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
+      expect(getAttempts).toBe(3);
+      expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message.includes("ses_fail_get"))).toBe(true);
+      await reloaded2.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("persistInterruptedTurns saves active turns early and src/index.ts wires experimental.job.updated and early persistence", async () => {
+    await withTempDir("agy-persist-early-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory, storage, session: {} });
+      try {
+        markInterruptedTurn(bridge, "ses_early");
+        await bridge.persistInterruptedTurns({ reason: "reload" });
+        const key = (bridge as any).interruptedTurnsStorageKey() as string;
+        expect((storage.data.get(key) as any)?.sessions).toEqual(["ses_early"]);
+        const src = fs.readFileSync(path.join(process.cwd(), "src", "index.ts"), "utf8");
+        expect(src).toContain('"experimental.job.updated"');
+        const brokerDisposeIdx = src.indexOf("subagentBroker?.dispose(");
+        expect(brokerDisposeIdx).toBeGreaterThan(-1);
+        expect(src.lastIndexOf("bridge.persistInterruptedTurns")).toBeLessThan(brokerDisposeIdx);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("user-cancelled turns are excluded from reload auto-resume while steer pivots remain eligible", async () => {
+    await withTempDir("agy-stop-no-resume-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const enqueuedStopped: any[] = [];
+      const enqueuedSteered: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const ownerStopped = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(ownerStopped, "ses_user_stopped");
+      const stoppedTurn = (ownerStopped as any).getOrCreateSession("ses_user_stopped").activeTurn;
+      stoppedTurn.cancelled = true;
+      stoppedTurn.controller = {
+        enqueue(chunk: any) {
+          enqueuedStopped.push(chunk);
+        },
+        close() {},
+      };
+      await ownerStopped.persistInterruptedTurns({ reason: "reload" });
+      expect(storage.data.size).toBe(0);
+      await ownerStopped.disposeAll({ allowHandover: false, reason: "reload" });
+      expect(storage.data.size).toBe(0);
+      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "Plugin unloaded; Antigravity session stopped.")).toBe(true);
+      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && String(c.delta).includes("will resume automatically"))).toBe(false);
+
+      const reloadedStopped = createReloadTestBridge({ directory, storage, session });
+      await reloadedStopped.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic).toHaveLength(0);
+      await reloadedStopped.disposeAll({ allowHandover: false });
+
+      const ownerSteered = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(ownerSteered, "ses_steered_pivot");
+      const steeredTurn = (ownerSteered as any).getOrCreateSession("ses_steered_pivot").activeTurn;
+      steeredTurn.cancelled = true;
+      steeredTurn.steerPivotFired = true;
+      steeredTurn.controller = {
+        enqueue(chunk: any) {
+          enqueuedSteered.push(chunk);
+        },
+        close() {},
+      };
+      await ownerSteered.disposeAll({ allowHandover: false, reason: "reload" });
+      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+
+      const reloadedSteered = createReloadTestBridge({ directory, storage, session });
+      await reloadedSteered.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_steered_pivot"]);
+      expect(storage.data.size).toBe(0);
+      await reloadedSteered.disposeAll({ allowHandover: false });
+    });
+  });
 });
 
 describe("ACP MCP server hash-suffix normalization and reload handover", () => {

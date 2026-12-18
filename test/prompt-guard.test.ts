@@ -4,6 +4,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
 import {
+  annotateRunningSubagentResults,
   buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
@@ -2539,3 +2540,59 @@ propTest(
     },
   ),
 );
+
+describe("subagent background-result capping and state=running banner", () => {
+  test("capSubagentBackgroundResults preserves trailing Background work still running list within budget", () => {
+    const mainBody = "Report line\n".repeat(4_000);
+    const tail = "\n\nBackground work still running:\n- shell (sh_123): gh api repos/anomalyco/opencode/git/trees/dev\n- codemode (cm-1)\n";
+    const block = `<background-result kind="subagent" sessionID="ses_child_run" state="running">${mainBody}${tail}</background-result>`;
+    const out = capSubagentBackgroundResults(block, 6_000);
+    const inner = /<background-result\b[^>]*>([\s\S]*?)<\/background-result>/.exec(out)?.[1] ?? "";
+    expect(Buffer.byteLength(inner, "utf8")).toBeLessThanOrEqual(6_000);
+    expect(out).not.toContain("\uFFFD");
+    expect(out).toContain("Background work still running:");
+    expect(out).toContain("shell (sh_123): gh api repos/anomalyco/opencode/git/trees/dev");
+    expect(out).toContain("full output remains in OpenCode child session ses_child_run");
+  });
+
+  test("annotateRunningSubagentResults prepends top-of-block status banner only for running subagent notices and is idempotent", () => {
+    const running =
+      '<background-result kind="subagent" sessionID="ses_abc" state="running" description="Audit">\n' +
+      "Interim findings.\n\nBackground work still running:\n" +
+      "- shell (sh_1): job one\n" +
+      "- shell (sh_2): job two\n" +
+      "- shell (sh_3): job three\n" +
+      "- shell (sh_4): job four\n" +
+      "</background-result>";
+    const annotated = annotateRunningSubagentResults(running);
+    expect(annotated.indexOf("[STATUS: STILL RUNNING: Subagent ses_abc has not finished; background work is still active.")).toBeLessThan(annotated.indexOf("Interim findings."));
+    expect(annotated).toContain("- shell (sh_1): job one");
+    expect(annotated).toContain("- shell (sh_3): job three");
+    expect(annotated).toContain("- ... (+1 more)");
+    expect(annotated).toContain('Wait for a later <background-result kind="subagent" sessionID="ses_abc" state="completed">');
+    expect(annotateRunningSubagentResults(annotated)).toBe(annotated);
+
+    for (const unchanged of [
+      '<background-result kind="subagent" sessionID="ses_abc" state="completed">Final answer.</background-result>',
+      '<background-result kind="subagent" sessionID="ses_abc" state="cancelled">Subagent cancelled</background-result>',
+      '<background-result kind="subagent" sessionID="ses_abc" state="error">Failed</background-result>',
+      '<background-result kind="shell" id="sh_1" state="running">out</background-result>',
+    ]) {
+      expect(annotateRunningSubagentResults(unchanged)).toBe(unchanged);
+    }
+  });
+
+  test("buildThinPromptBlocks caps oversized state=running notice first while keeping the running banner and list", () => {
+    const mainBody = "Long interim line\n".repeat(4_000);
+    const tail = "\n\nBackground work still running:\n- shell (sh_slow): long-running script\n";
+    const text = `<background-result kind="subagent" sessionID="ses_long" state="running">${mainBody}${tail}</background-result>`;
+    const blocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text }] }]);
+    expect(blocks).toHaveLength(1);
+    const out = (blocks[0] as { type: "text"; text: string }).text;
+    expect(out).toContain("[STATUS: STILL RUNNING: Subagent ses_long has not finished; background work is still active.");
+    expect(out).toContain("- shell (sh_slow): long-running script");
+    expect(out).toContain("Background work still running:");
+    expect(out).toContain("full output remains in OpenCode child session ses_long");
+    expect(out.length).toBeLessThan(35_000);
+  });
+});

@@ -35,11 +35,16 @@ interface AgentPermissionRule { readonly action?: string; readonly resource?: st
 interface PrimaryAgentPolicy { readonly permissions: ReadonlyArray<AgentPermissionRule>; readonly hasExplicitSubagentPolicy: boolean; }
 interface SubagentTarget { readonly id: string; readonly model?: SubagentModel; readonly readOnly: boolean; readonly description: string; }
 interface ResolvedSubagentTarget extends SubagentTarget { readonly model: SubagentModel; }
+interface BackgroundJobEntry { readonly kind: string; readonly label: string; readonly shellID?: string; }
 interface SubagentRun {
   readonly runID: string; readonly parentSessionID: string; readonly parentAgent: string; readonly parentCwd: string;
   readonly description: string; readonly agent: string; readonly model: SubagentModel; readonly readOnly: boolean;
   readonly autoAllowedByParentAgent: boolean; readonly continueSessionID?: string; readonly controller: AbortController;
-  childSessionID?: string; detached: boolean; succeeded: boolean; childSettled: boolean;
+  readonly backgroundJobs: Map<string, BackgroundJobEntry>;
+  readonly activeJobs: Map<string, BackgroundJobEntry>;
+  readonly persistentShellIds: Set<string>;
+  awaitingBackground: boolean; idleHasBackground?: boolean; wakeBackgroundWait?: () => void; wokenByJobEnd?: boolean;
+  lastAssistantCount?: number; childSessionID?: string; detached: boolean; succeeded: boolean; childSettled: boolean;
   abortCode?: string; abortMessage?: string; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
 }
 type ValidatedSubagentInput =
@@ -246,6 +251,7 @@ function buildSubagentInstructions(subagents: readonly SubagentTarget[], options
     'Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind="subagent"> when idle; ' +
     "pass sessionID to continue a previous subagent session. DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
     "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt. " +
+    'A <background-result kind="subagent" state="running"> message is an interim update while background work (such as a shell command) is still running inside that child session; wait for state="completed" before reporting the subagent as finished, or call cancel with its sessionID if the interim result is already sufficient. ' +
     "Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads, so wait for <background-result kind=\"subagent\"> and do not launch duplicate runs. " +
     `OpenCode subagent runs cannot access credential or secret paths, including .gemini (such as Antigravity brain/<id>/scratch); assign any temporary files to a task-specific directory under ${path.join(os.tmpdir(), "opencode")} or inside the workspace.\n\n` +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
@@ -301,6 +307,8 @@ export class SubagentBroker {
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
+  private persistedInterruptedRunChildIds = new Set<string>();
+  private persistedInterruptedRunsReason: "reload" | "shutdown" = "reload";
   private startPromise?: Promise<void>;
   private disposePromise?: Promise<void>;
   private started = false;
@@ -328,6 +336,12 @@ export class SubagentBroker {
       try {
         this.registrations.push(await this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e)));
         this.registrations.push(await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)));
+        if (typeof (this.ctx.session as any)?.hook === "function") {
+          try {
+            const idleReg = await (this.ctx.session as any).hook("experimental.idle", (e: any) => this.handleChildIdle(e));
+            if (idleReg && typeof idleReg.dispose === "function") this.registrations.push(idleReg);
+          } catch {}
+        }
         this.registrations.push(await this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e)));
         await this.mcpServer.ensureStarted();
         if (this.disposed) throw new Error("Subagent broker has been shut down during startup");
@@ -442,7 +456,7 @@ export class SubagentBroker {
         if (!isRecord(item) || (wsOnly && !this.runMatchesWorkspace(item))) continue;
         const childID = nonEmpty(item.childSessionID);
         if (childID) {
-          this.reloadCancelledChildren.set(childID, now);
+          if (item.awaitingBackground !== true) this.reloadCancelledChildren.set(childID, now);
           const parentID = nonEmpty(item.parentSessionID), agent = nonEmpty(item.agent);
           if (parentID && agent) {
             this.pendingReloadRuns.set(childID, {
@@ -464,7 +478,10 @@ export class SubagentBroker {
     const ids = this.parentRuns.get(parentSessionID);
     if (!ids?.size) return false;
     const completed = new Set(completedChildIds);
-    return [...ids].some((id) => { const r = this.runs.get(id); return Boolean(r && !r.childSettled && (!r.childSessionID || !completed.has(r.childSessionID))); });
+    return [...ids].some((id) => {
+      const r = this.runs.get(id);
+      return Boolean(r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID)));
+    });
   }
 
   listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
@@ -561,11 +578,106 @@ export class SubagentBroker {
     if (runs.length > 0) await Promise.allSettled(runs.map((r) => this.cancelRun(r, "REVOKED", "Subagent session access was revoked")));
   }
 
-  async handleEvent(event: { readonly type: string; readonly data?: Record<string, unknown> }): Promise<void> {
+  private hasRunningBackgroundWork(run: SubagentRun): boolean {
+    return run.idleHasBackground === true || run.backgroundJobs.size > 0 || run.activeJobs.size > 0;
+  }
+
+  private handleChildIdle(event: any): void {
+    const sessionID = nonEmpty(event?.sessionID);
+    const run = sessionID ? this.childRuns.get(sessionID) : undefined;
+    if (!run || run.controller.signal.aborted || run.childSettled) return;
+    run.backgroundJobs.clear();
+    const list = Array.isArray(event?.background) ? event.background : [];
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const kind = nonEmpty(item.kind);
+      if (kind === "shell") {
+        const shellID = nonEmpty(item.shellID);
+        if (!shellID || run.persistentShellIds.has(shellID)) continue;
+        run.backgroundJobs.set(`shell:${shellID}`, { kind, label: nonEmpty(item.command) || shellID, shellID });
+      } else if (kind === "codemode") {
+        const jobID = nonEmpty(item.jobID);
+        if (jobID) run.backgroundJobs.set(`codemode:${jobID}`, { kind, label: jobID });
+      } else if (kind === "subagent") {
+        const childSessionID = nonEmpty(item.childSessionID);
+        if (childSessionID) run.backgroundJobs.set(`subagent:${childSessionID}`, { kind, label: nonEmpty(item.description) || nonEmpty(item.agent) || childSessionID });
+      } else if (kind === "image" || kind === "video") {
+        const p = nonEmpty(item.path);
+        if (p) run.backgroundJobs.set(`${kind}:${p}`, { kind, label: p });
+      }
+    }
+    if (run.backgroundJobs.size > 0) {
+      run.idleHasBackground = true;
+      run.awaitingBackground = true;
+      return;
+    }
+    run.idleHasBackground = false;
+    run.awaitingBackground = false;
+    run.activeJobs.clear();
+    run.wokenByJobEnd = false;
+    const wake = run.wakeBackgroundWait;
+    run.wakeBackgroundWait = undefined;
+    wake?.();
+  }
+
+  private handleJobUpdated(data: Record<string, unknown> | undefined): void {
+    const info = isRecord(data?.info) ? data.info : undefined;
+    const sid = nonEmpty(info?.sessionID);
+    const jobId = nonEmpty(info?.id);
+    const kind = nonEmpty(info?.kind);
+    const status = nonEmpty(info?.status);
+    const run = sid ? this.childRuns.get(sid) : undefined;
+    if (!run || !jobId || run.controller.signal.aborted || run.childSettled) return;
+    const shellID = kind === "shell" ? nonEmpty(info?.shellID) : "";
+    if (kind === "shell" && info?.persistent === true) {
+      if (shellID) {
+        run.persistentShellIds.add(shellID);
+        run.backgroundJobs.delete(`shell:${shellID}`);
+      }
+      run.activeJobs.delete(jobId);
+      if (run.awaitingBackground && run.activeJobs.size === 0 && run.backgroundJobs.size === 0) {
+        run.idleHasBackground = false;
+        run.awaitingBackground = false;
+        const wake = run.wakeBackgroundWait;
+        run.wakeBackgroundWait = undefined;
+        wake?.();
+      }
+      return;
+    }
+    if (status === "running") {
+      run.activeJobs.set(jobId, {
+        kind: kind || "job",
+        label: nonEmpty(info?.command) || nonEmpty(info?.description) || nonEmpty(info?.path) || jobId,
+        ...(shellID ? { shellID } : {}),
+      });
+      return;
+    }
+    run.activeJobs.delete(jobId);
+    if (kind === "shell" && shellID) run.backgroundJobs.delete(`shell:${shellID}`);
+    else if (kind === "codemode") run.backgroundJobs.delete(`codemode:${jobId}`);
+    else if (kind === "subagent") {
+      const childSessionID = nonEmpty(info?.childSessionID);
+      if (childSessionID) run.backgroundJobs.delete(`subagent:${childSessionID}`);
+    } else if (kind === "image" || kind === "video") {
+      const p = nonEmpty(info?.path);
+      if (p) run.backgroundJobs.delete(`${kind}:${p}`);
+    }
+    if (run.awaitingBackground && run.activeJobs.size === 0 && run.backgroundJobs.size === 0) {
+      run.idleHasBackground = false;
+      run.wokenByJobEnd = true;
+      const wake = run.wakeBackgroundWait;
+      run.wakeBackgroundWait = undefined;
+      wake?.();
+    }
+  }
+
+  async handleEvent(event: { readonly type: string; readonly data?: unknown }): Promise<void> {
     if (this.disposed || typeof event?.type !== "string") return;
-    const { type, data } = event;
+    const { type } = event;
+    const data = isRecord(event?.data) ? event.data : undefined;
     if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(type)) { this.agentCatalogCache.clear(); return; }
-    if (!isRecord(data) || typeof data.sessionID !== "string" || !data.sessionID) return;
+    if (type === "experimental.job.updated") { this.handleJobUpdated(data); return; }
+    if (!data || typeof data.sessionID !== "string" || !data.sessionID) return;
     const sessionID = data.sessionID;
 
     if (type === "session.forked") {
@@ -594,6 +706,7 @@ export class SubagentBroker {
 
     if (!this.mcpServer.capabilities.has(sessionID)) return;
     if (type === "session.execution.interrupted" || type === "session.execution.failed") {
+      if (type === "session.execution.interrupted" && data.reason === "shutdown") return;
       const inter = type === "session.execution.interrupted";
       await Promise.allSettled(this.activeParentRuns(sessionID).map((r) => this.cancelRun(r, inter ? "PARENT_INTERRUPTED" : "PARENT_FAILED", inter ? "Parent session was interrupted" : "Parent session failed")));
     } else if (type === "session.deleted" || type === "session.archived" || type === "session.moved" || (type === "session.model.selected" && (!isRecord(data.model) || data.model.providerID !== ACP_PROVIDER_ID))) {
@@ -609,19 +722,82 @@ export class SubagentBroker {
     };
   }
 
-  dispose(): Promise<void> {
+  async persistInterruptedRuns(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
+    if (!this.ctx.storage) return;
+    const now = Date.now();
+    const reason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedRunsReason === "shutdown" ? "shutdown" : "reload";
+    const activeRuns = [...this.runs.values()].filter((r) => r.childSessionID && !r.childSettled && !r.controller.signal.aborted && (reason !== "shutdown" || !r.awaitingBackground));
+    if (activeRuns.length === 0) {
+      if (reason === "shutdown" && this.persistedInterruptedRunChildIds.size > 0) {
+        this.persistedInterruptedRunChildIds.clear();
+        this.persistedInterruptedRunsReason = reason;
+        await this.ctx.storage.remove(this.interruptedRunsStorageKey()).catch(() => {});
+        return;
+      }
+      this.persistedInterruptedRunsReason = reason;
+      return;
+    }
+    const nextIds = new Set(activeRuns.map((r) => r.childSessionID!));
+    if (reason === this.persistedInterruptedRunsReason && nextIds.size === this.persistedInterruptedRunChildIds.size && [...nextIds].every((id) => this.persistedInterruptedRunChildIds.has(id))) return;
+    const persisted = activeRuns.map((r) => {
+      if (!r.awaitingBackground) this.reloadCancelledChildren.set(r.childSessionID!, now);
+      let serializedBgJobs: Array<readonly [string, BackgroundJobEntry]> | undefined;
+      if (r.awaitingBackground) {
+        const entries: Array<readonly [string, BackgroundJobEntry]> = [];
+        const seenKeys = new Set<string>();
+        for (const [k, entry] of r.backgroundJobs.entries()) {
+          if (entries.length >= 20) break;
+          seenKeys.add(k);
+          entries.push([k, entry]);
+        }
+        if (entries.length === 0) {
+          for (const [jobId, entry] of r.activeJobs.entries()) {
+            if (entries.length >= 20) break;
+            const synthKey = entry.kind === "shell" && entry.shellID ? `shell:${entry.shellID}` : `${entry.kind}:${jobId}`;
+            if (seenKeys.has(synthKey)) continue;
+            seenKeys.add(synthKey);
+            entries.push([synthKey, entry]);
+          }
+        }
+        serializedBgJobs = entries;
+      }
+      return {
+        runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!,
+        parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly,
+        ...(r.awaitingBackground
+          ? {
+              awaitingBackground: true,
+              backgroundJobs: serializedBgJobs,
+              ...(typeof r.lastAssistantCount === "number" ? { priorAssistantCount: r.lastAssistantCount } : {}),
+            }
+          : {}),
+      };
+    });
+    this.persistedInterruptedRunChildIds = nextIds;
+    this.persistedInterruptedRunsReason = reason;
+    await this.ctx.storage.set(this.interruptedRunsStorageKey(), { savedAt: now, runs: persisted }).catch(() => {});
+  }
+
+  dispose(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true; this.started = false;
     this.mcpServer.capabilities.clear();
     this.disposePromise = (async () => {
       if (this.startPromise) await this.startPromise.catch(() => {});
-      const now = Date.now();
-      const persisted = [...this.runs.values()].filter((r) => r.childSessionID && !r.childSettled && !r.controller.signal.aborted).map((r) => {
-        this.reloadCancelledChildren.set(r.childSessionID!, now);
-        return { runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!, parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly };
-      });
-      if (persisted.length > 0 && this.ctx.storage) await this.ctx.storage.set(this.interruptedRunsStorageKey(), { savedAt: now, runs: persisted }).catch(() => {});
-      await Promise.allSettled([...this.runs.values()].map((r) => this.cancelRun(r, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false })));
+      await this.persistInterruptedRuns(options);
+      const jobs: Promise<unknown>[] = [];
+      for (const r of this.runs.values()) {
+        if (r.awaitingBackground) {
+          r.childSettled = true;
+          if (!r.abortCode) { r.abortCode = "DISPOSED"; r.abortMessage = "Subagent broker has been shut down"; }
+          if (!r.controller.signal.aborted) r.controller.abort();
+          if (r.completionPromise) jobs.push(this.withTimeout(r.completionPromise, 500).catch(() => {}));
+          this.finishRun(r);
+          continue;
+        }
+        jobs.push(this.cancelRun(r, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false }));
+      }
+      await Promise.allSettled(jobs);
       await this.mcpServer.dispose();
       await this.disposeHooks();
       for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.agentCatalogCache]) m.clear();
@@ -669,8 +845,43 @@ export class SubagentBroker {
 
         await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
         if (this.disposed) return;
-        const priorCount = ((await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[]).filter((m) => m?.type === "assistant").length;
-        const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true });
+        const awaitingBackground = item.awaitingBackground === true;
+        const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
+        const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
+        const priorCount = assistantMessages.length;
+        const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground });
+        if (awaitingBackground) {
+          const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
+          if (Array.isArray(item.backgroundJobs)) {
+            for (const pair of item.backgroundJobs) {
+              if (!Array.isArray(pair) || pair.length < 2) continue;
+              const [k, rawEntry] = pair;
+              if (typeof k !== "string" || !k.trim() || !isRecord(rawEntry)) continue;
+              const kind = nonEmpty(rawEntry.kind), label = nonEmpty(rawEntry.label), shellID = nonEmpty(rawEntry.shellID);
+              if (!kind || !label) continue;
+              restoredJobs.push([k.trim(), { kind, label, ...(shellID ? { shellID } : {}) }]);
+            }
+          }
+          const savedPriorCount = typeof item.priorAssistantCount === "number" && Number.isFinite(item.priorAssistantCount) ? item.priorAssistantCount : undefined;
+          const lastAssistant = assistantMessages.at(-1);
+          const priorText = (Array.isArray(lastAssistant?.content) ? lastAssistant.content : [])
+            .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text)
+            .map((p: any) => p.text)
+            .join("\n")
+            .trim();
+          const priorLastText = priorText || "Resumed subagent completed.";
+          if (restoredJobs.length > 0 && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
+            for (const [k, entry] of restoredJobs) run.backgroundJobs.set(k, entry);
+            run.idleHasBackground = true;
+            run.awaitingBackground = true;
+            run.lastAssistantCount = priorCount;
+          } else {
+            run.awaitingBackground = false;
+          }
+          await dropItem(item);
+          run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", priorLastText);
+          continue;
+        }
         this.reloadCancelledChildren.set(childSessionID, Date.now());
         const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
         try {
@@ -717,7 +928,7 @@ export class SubagentBroker {
             run.detached = launched = true;
             run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability.token);
             return this.formatMcpSuccessResult(
-              `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.`,
+              `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.\nIf a <background-result> arrives with state="running", background work inside the subagent is still active; wait for state="completed" or call cancel with this sessionID.`,
               { childSessionID: started.childSessionID, agent: run.agent, status: "running" },
             );
           } finally { abortSignal.removeEventListener("abort", onDisconnect); if (!launched) this.finishRun(run); }
@@ -759,7 +970,7 @@ export class SubagentBroker {
     return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
 
-  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean }): SubagentRun {
+  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean }): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     const claimed = options?.childSessionID ?? options?.continueSessionID;
     if (claimed && this.childRuns.has(claimed)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimed}" already has an active run`);
@@ -767,6 +978,8 @@ export class SubagentBroker {
       runID: options?.runID || crypto.randomUUID(), parentSessionID: cap.parentSessionID, parentAgent: cap.parentAgent, parentCwd: cap.cwd,
       description, agent: target.id, model: target.model, readOnly: target.readOnly, autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID, controller: new AbortController(), ...(options?.childSessionID ? { childSessionID: options.childSessionID } : {}),
+      backgroundJobs: new Map(), activeJobs: new Map(), persistentShellIds: new Set(),
+      awaitingBackground: options?.awaitingBackground ?? false,
       detached: options?.detached ?? false, succeeded: false, childSettled: false,
     };
     if (claimed) this.childRuns.set(claimed, run);
@@ -871,16 +1084,18 @@ export class SubagentBroker {
     return { ...target, model: expectedModel };
   }
 
-  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string): Promise<void> {
+  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string, initialLastText = ""): Promise<void> {
     let status: "completed" | "failed" | "cancelled" = "failed";
     try {
-      const text = await this.waitForChild(run, childSessionID, priorAssistantCount);
+      const text = await this.waitForChild(run, childSessionID, priorAssistantCount, initialLastText);
       if (!sanitizeText(text, token ? [token] : [], 1_000_000).trim()) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
       this.throwIfAborted(run);
       run.childSettled = run.succeeded = true;
       status = "completed";
     } catch (error) {
-      if (run.childSessionID && !run.childSettled) await this.settleChild(run, { removeIfUnsettled: run.abortCode !== "DISPOSED" }).catch(() => {});
+      if (run.childSessionID && !run.childSettled && !(run.abortCode === "DISPOSED" && run.awaitingBackground)) {
+        await this.settleChild(run, { removeIfUnsettled: run.abortCode !== "DISPOSED" }).catch(() => {});
+      }
       const code = run.abortCode ?? (error instanceof SubagentFailure ? error.code : "SUBAGENT_FAILED");
       if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED", "CHILD_DELETED", "CHILD_FORKED", "CHILD_MOVED", "CHILD_REVERTED"].includes(code)) status = "cancelled";
     } finally {
@@ -902,9 +1117,12 @@ export class SubagentBroker {
         : `No active subagent found for child session "${sessionID}".`;
     }
     if (run.parentSessionID !== capability.parentSessionID) throw new SubagentFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
+    const hadBackgroundWork = run.awaitingBackground || run.backgroundJobs.size > 0 || run.activeJobs.size > 0;
     this.markSettledChild(sessionID);
     await this.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
-    return `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`;
+    return hadBackgroundWork
+      ? `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}). If a detached background shell job was already running in that child session, verify it has exited if needed.`
+      : `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`;
   }
 
   private async revalidateParent(
@@ -959,35 +1177,80 @@ export class SubagentBroker {
     }
   }
 
-  private async waitForChild(run: SubagentRun, childSessionID: string, priorAssistantCount = 0): Promise<string> {
-    for (let attempt = 0; attempt < 12; attempt += 1) {
+  private async waitForChild(run: SubagentRun, childSessionID: string, priorAssistantCount = 0, initialLastText = ""): Promise<string> {
+    let lastText = initialLastText;
+    let turnPriorCount = priorAssistantCount;
+    for (;;) {
       this.throwIfAborted(run);
-      await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
-      this.throwIfAborted(run);
-      const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
-      if (!info) throw new SubagentFailure("CHILD_FAILED", "OpenCode subagent child session was not found");
-      this.checkChildModel(run, info);
-      if (info.outcome === "failed" || info.outcome === "interrupted") {
-        const outcomeMessages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
-        const lastAssistant = Array.isArray(outcomeMessages) ? outcomeMessages.filter((m) => m?.type === "assistant").at(-1) : undefined;
-        const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
-        const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
-        const detail = contextError || infoError;
-        throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
-      }
-      const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => { throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context"); });
-      const assistant = messages.filter((m) => m?.type === "assistant").slice(priorAssistantCount).at(-1);
-      if (assistant) {
-        if (assistant.error !== undefined) throw new SubagentFailure("CHILD_FAILED", sanitizeText(errorText(assistant.error)) || "OpenCode subagent child failed");
-        if (assistant.finish !== "tool-calls") {
-          const text = (Array.isArray(assistant.content) ? assistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n");
-          if (text.trim()) { this.throwIfAborted(run); return text; }
-          if (assistant.time?.completed !== undefined || assistant.finish !== undefined) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+      if (run.awaitingBackground && this.hasRunningBackgroundWork(run)) {
+        await this.waitWithAbort(
+          new Promise<void>((resolve) => {
+            if (!this.hasRunningBackgroundWork(run)) { resolve(); return; }
+            run.wakeBackgroundWait = resolve;
+          }),
+          run,
+        );
+        run.wakeBackgroundWait = undefined;
+        run.awaitingBackground = false;
+        this.throwIfAborted(run);
+        if (run.wokenByJobEnd) {
+          run.wokenByJobEnd = false;
+          await this.waitWithAbort(delay(250), run);
         }
       }
-      await delay(150);
+      let roundText = "";
+      let roundEmpty = false;
+      const hadPriorResult = lastText.trim().length > 0;
+      const maxAttempts = hadPriorResult ? 3 : 12;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        this.throwIfAborted(run);
+        await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
+        this.throwIfAborted(run);
+        const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
+        if (!info) throw new SubagentFailure("CHILD_FAILED", "OpenCode subagent child session was not found");
+        this.checkChildModel(run, info);
+        if (info.outcome === "failed" || info.outcome === "interrupted") {
+          const outcomeMessages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
+          const lastAssistant = Array.isArray(outcomeMessages) ? outcomeMessages.filter((m) => m?.type === "assistant").at(-1) : undefined;
+          const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
+          const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
+          const detail = contextError || infoError;
+          throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
+        }
+        const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => { throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context"); });
+        const allAssistant = messages.filter((m) => m?.type === "assistant");
+        const assistant = allAssistant.slice(turnPriorCount).at(-1);
+        if (assistant) {
+          if (assistant.error !== undefined) throw new SubagentFailure("CHILD_FAILED", sanitizeText(errorText(assistant.error)) || "OpenCode subagent child failed");
+          if (assistant.finish !== "tool-calls") {
+            const text = (Array.isArray(assistant.content) ? assistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n");
+            if (text.trim()) {
+              this.throwIfAborted(run);
+              roundText = text;
+              lastText = text;
+              turnPriorCount = allAssistant.length;
+              run.lastAssistantCount = allAssistant.length;
+              break;
+            }
+            if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
+              roundEmpty = true;
+              break;
+            }
+          }
+        }
+        if (attempt < maxAttempts - 1) await delay(150);
+      }
+      if (!roundText && !roundEmpty && !this.hasRunningBackgroundWork(run)) {
+        if (lastText.trim()) return lastText;
+        throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+      }
+      if (!this.hasRunningBackgroundWork(run)) {
+        if (roundEmpty && !lastText.trim()) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+        if (lastText.trim()) return lastText;
+        throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+      }
+      run.awaitingBackground = true;
     }
-    throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
   }
 
   private detectChildDrift(expected: { readonly agent: string; readonly model: SubagentModel }, info: SessionInfo): { readonly code: "AGENT_DRIFT" | "MODEL_DRIFT"; readonly message: string } | undefined {
@@ -1116,6 +1379,15 @@ export class SubagentBroker {
   }
 
   private finishRun(run: SubagentRun): void {
+    const wake = run.wakeBackgroundWait;
+    run.wakeBackgroundWait = undefined;
+    wake?.();
+    run.backgroundJobs.clear();
+    run.activeJobs.clear();
+    run.persistentShellIds.clear();
+    run.awaitingBackground = false;
+    run.idleHasBackground = false;
+    run.wokenByJobEnd = false;
     this.runs.delete(run.runID);
     const parentSet = this.parentRuns.get(run.parentSessionID);
     if (parentSet) { parentSet.delete(run.runID); if (parentSet.size === 0) this.parentRuns.delete(run.parentSessionID); }
