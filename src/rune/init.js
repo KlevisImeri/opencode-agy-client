@@ -32,6 +32,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const App = (() => { try { return ctx.GetService("App"); } catch { return null; } })();
     const Notifications = (() => { try { return ctx.GetService("Notifications"); } catch { return null; } })();
     const I18n = (() => { try { return ctx.GetService("I18n"); } catch { return null; } })();
+    const Composer = (() => { try { return ctx.GetService("Composer"); } catch { return null; } })();
+    const Theme = (() => { try { return ctx.GetService("Theme"); } catch { return null; } })();
     const currentServerKey = () => {
         if (!Servers || typeof Servers.Current !== "function") return "";
         try { return String(Servers.Current() || ""); } catch { return ""; }
@@ -66,6 +68,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastLoadedPort = -1;
     let manualRefreshSeq = 0;
     let quotaRefreshedHandle = null;
+    let titlebarContribution = null;
     const retryHandles = { settings: null, quota: null };
     const tasks = [];
 
@@ -83,6 +86,11 @@ module.exports = plugin.defineWindow((ctx) => {
     const quotaSeq = helpers.createQuotaSequenceGuard();
 
     const fire = () => { if (!disposed) changed.Fire(); };
+    const refreshTitlebarItem = () => {
+        if (titlebarContribution && typeof titlebarContribution.Refresh === "function") {
+            try { titlebarContribution.Refresh(); } catch {}
+        }
+    };
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
     const cancelRetry = (kind) => {
         const h = retryHandles[kind];
@@ -496,8 +504,8 @@ module.exports = plugin.defineWindow((ctx) => {
         return {
             isAborted: () => disposed,
             getStatus: () => state.updateStatus,
-            setStatus: (s) => { state.updateStatus = s; fire(); },
-            setUpdateAvailable: (a) => { state.updateAvailable = a === true; fire(); },
+            setStatus: (s) => { state.updateStatus = s; fire(); refreshTitlebarItem(); },
+            setUpdateAvailable: (a) => { state.updateAvailable = a === true; fire(); refreshTitlebarItem(); },
             listPlugins: () => requestPlugin("/api/plugin", undefined, "Could not load the plugin list.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
             checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "Could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
             updatePlugin: (target) => requestPlugin("/api/plugin/update", { targets: [target] }, "Update failed. Check your plugin list and try again.", reqOpts(PLUGIN_UPDATE_TIMEOUT_SECONDS)),
@@ -719,6 +727,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const pillDetailColor = (t) => (t === "danger" ? "status-danger" : t === "warning" ? "status-warning" : t === "success" ? "status-success" : "text-weak");
     const utcOffset = (ms) => (typeof System.UtcOffset === "function" ? System.UtcOffset(ms) : -new Date(ms).getTimezoneOffset() * 60);
 
+    const localeThemeKey = () => {
+        try {
+            const localeId = I18n && typeof I18n.Locale === "function" ? I18n.Locale()?.id || "" : "";
+            const themeKey = Theme && typeof Theme.Current === "function" ? `${Theme.Current()?.id || ""}:${typeof Theme.IsDark === "function" ? Theme.IsDark() : ""}` : "";
+            return `${localeId}|${themeKey}`;
+        } catch { return ""; }
+    };
+
     function buildPillViewForSession(sessionId) {
         const s = providerModel(sessionId);
         if (!s) return undefined;
@@ -741,7 +757,7 @@ module.exports = plugin.defineWindow((ctx) => {
         show: (props) => (!isQuotaPillEnabled() ? null : buildPillViewForSession(props.sessionId) ?? null),
         renderMenu: (view, props) => {
             const session = providerModel(props.sessionId);
-            const version = [changed.Version(), props.sessionId, session ? session.modelId || "" : "", currentServerKey()].join("|");
+            const version = [changed.Version(), props.sessionId, session ? session.modelId || "" : "", currentServerKey(), localeThemeKey()].join("|");
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 const pillView = buildPillViewForSession(props.sessionId);
                 if (!pillView) return null;
@@ -807,6 +823,18 @@ module.exports = plugin.defineWindow((ctx) => {
             });
         },
     });
+
+    if (typeof ctx.AddTitlebarItem === "function") {
+        titlebarContribution = ctx.AddTitlebarItem({
+            id: "update",
+            show: () => {
+                if (state.updateStatus === "updating") return { label: "Updating Antigravity...", title: "Updating opencode-agy-client", busy: true };
+                if (state.updateAvailable === true) return { label: "Update Antigravity", title: "Install available opencode-agy-client update", busy: false };
+                return undefined;
+            },
+            run: () => { void runCheckForUpdates(true); },
+        });
+    }
 
     const COMMAND_RUNNERS = {
         status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
@@ -981,6 +1009,11 @@ module.exports = plugin.defineWindow((ctx) => {
         windowVisible = visible !== false;
         if (windowVisible && !wasVisible) void refreshQuota(false);
     }) : null;
+    const stopPickerChanged = Composer && Composer.PickerChanged && typeof Composer.PickerChanged.Connect === "function" ? Composer.PickerChanged.Connect((kind) => {
+        if (disposed || kind !== "model") return;
+        publishModelBadges();
+        if (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000) void refreshQuota(false);
+    }) : null;
     publishModelBadges();
     void loadSettings();
     void refreshQuota(false);
@@ -1018,6 +1051,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (stopServersChanged && typeof stopServersChanged.Disconnect === "function") stopServersChanged.Disconnect();
         if (stopModelsChanged && typeof stopModelsChanged.Disconnect === "function") stopModelsChanged.Disconnect();
         if (stopVisibilityChanged && typeof stopVisibilityChanged.Disconnect === "function") stopVisibilityChanged.Disconnect();
+        if (stopPickerChanged && typeof stopPickerChanged.Disconnect === "function") stopPickerChanged.Disconnect();
         for (const t of tasks) {
             if (t && typeof t.cancel === "function") { try { t.cancel(); } catch {} }
         }

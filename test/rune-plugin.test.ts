@@ -888,6 +888,9 @@ function createRuneHarness(
     isLive?: boolean;
     i18nDate?: (ms: number, style: string) => string;
     i18nNumber?: (value: number, format?: any) => string;
+    localeId?: string;
+    themeId?: string;
+    themeDark?: boolean;
   } = {},
 ) {
   const confirmResult = options.confirmResult !== false;
@@ -902,6 +905,8 @@ function createRuneHarness(
   const disconnected: string[] = [];
   const settingsPages: any[] = [];
   const composerPills: any[] = [];
+  const titlebarItems: any[] = [];
+  const titlebarContributions: { refreshCount: number; Refresh(): void }[] = [];
   const popoverCloses: string[] = [];
   const commands: any[] = [];
   const dialogs: any[] = [];
@@ -927,12 +932,17 @@ function createRuneHarness(
   const i18nNumberCalls: { value: number; format: any }[] = [];
   const waitResolvers: Array<() => void> = [];
   let serverLive = options.isLive !== false;
+  let nowMs = NOW;
   let modelList: any[] = options.models ?? [
     { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro", free: false, paid: false },
     { providerId: "opencode", modelId: "gpt-5", name: "GPT-5", free: false, paid: false },
   ];
   let modelsChangedHandler: (() => void) | undefined;
   let visibilityHandler: ((visible: boolean) => void) | undefined;
+  let composerPickerHandler: ((kind: string) => void) | undefined;
+  let localeId = options.localeId ?? "en";
+  let themeId = options.themeId ?? "default";
+  let themeDark = options.themeDark === true;
 
   function createSignal() {
     const signal = {
@@ -1163,7 +1173,7 @@ function createRuneHarness(
     },
     System: {
       Now() {
-        return NOW;
+        return nowMs;
       },
       UtcOffset() {
         return 0;
@@ -1241,7 +1251,34 @@ function createRuneHarness(
         notifications.push(spec);
       },
     };
+    services.Composer = {
+      PickerChanged: {
+        Connect(handler: (kind: string) => void) {
+          composerPickerHandler = handler;
+          let active = true;
+          const disconnect = () => {
+            if (!active) return;
+            active = false;
+            if (composerPickerHandler === handler) composerPickerHandler = undefined;
+            disconnected.push("composer-picker");
+          };
+          hostDisconnects.push(disconnect);
+          return { Disconnect: disconnect };
+        },
+      },
+    };
+    services.Theme = {
+      Current() {
+        return { id: themeId, name: themeId, scheme: themeDark ? "dark" : "light" };
+      },
+      IsDark() {
+        return themeDark;
+      },
+    };
     services.I18n = {
+      Locale() {
+        return { id: localeId, tag: localeId, name: localeId, direction: "ltr" };
+      },
       Date(ms: number, style: string) {
         i18nDateCalls.push({ ms, style });
         return options.i18nDate ? options.i18nDate(ms, style) : `DATE[${style}]${ms}`;
@@ -1294,6 +1331,17 @@ function createRuneHarness(
     AddComposerPill(pill: any) {
       composerPills.push(pill);
     },
+    AddTitlebarItem(spec: any) {
+      titlebarItems.push(spec);
+      const contribution = {
+        refreshCount: 0,
+        Refresh() {
+          contribution.refreshCount += 1;
+        },
+      };
+      titlebarContributions.push(contribution);
+      return contribution;
+    },
     AddCommand(command: any) {
       commands.push(command);
     },
@@ -1340,6 +1388,8 @@ function createRuneHarness(
     disconnected,
     settingsPages,
     composerPills,
+    titlebarItems,
+    titlebarContributions,
     popoverCloses,
     commands,
     dialogs,
@@ -1382,6 +1432,19 @@ function createRuneHarness(
     },
     emitVisibility(visible: boolean) {
       if (visibilityHandler) visibilityHandler(visible);
+    },
+    emitPickerChanged(kind: string) {
+      if (composerPickerHandler) composerPickerHandler(kind);
+    },
+    setNow(next: number) {
+      nowMs = next;
+    },
+    setLocale(next: string) {
+      localeId = next;
+    },
+    setTheme(next: { id?: string; dark?: boolean }) {
+      if (next.id !== undefined) themeId = next.id;
+      if (next.dark !== undefined) themeDark = next.dark;
     },
     async advancePoll() {
       const resolve = waitResolvers.shift();
@@ -3913,5 +3976,185 @@ describe("Rune host runtime", () => {
     expect(fallbackBucket.detail).toBe("82% · 2d0h");
     expect(fallbackBucket.resetBrief).toBe("16 Nov 22:13");
     expect(fallbackView.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
+  });
+
+  test("Composer.PickerChanged republishes badges on model picker open and refreshes quota only when stale", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({
+        entries: [
+          { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 },
+          { name: "claude-sonnet", label: "Claude Sonnet", percentRemaining: 70 },
+        ],
+        text: "",
+      }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(1);
+    expect(harness.modelBadgesCalls).toEqual([
+      [{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }],
+    ]);
+
+    harness.setModels([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro", free: false, paid: false },
+      { providerId: PROVIDER_ID, modelId: "claude-sonnet-4", name: "Claude Sonnet 4", free: false, paid: false },
+      { providerId: "opencode", modelId: "gpt-5", name: "GPT-5", free: false, paid: false },
+    ]);
+
+    harness.emitPickerChanged("agent");
+    await flushMicrotasks();
+    expect(harness.modelBadgesCalls).toHaveLength(1);
+    expect(quotaCalls()).toBe(1);
+
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(harness.modelBadgesCalls).toHaveLength(2);
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false },
+      { providerId: PROVIDER_ID, modelId: "claude-sonnet-4", label: "70%", critical: false },
+    ]);
+    expect(quotaCalls()).toBe(1);
+
+    harness.setNow(NOW + 59_999);
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+
+    harness.setNow(NOW + 60_000);
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(2);
+
+    harness.setNow(NOW + 60_000 + 61_000);
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(3);
+
+    harness.dispose();
+    expect(harness.disconnected).toContain("composer-picker");
+
+    harness.setNow(NOW + 600_000);
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(3);
+  });
+
+  test("ComposerPill menu memo key tracks I18n locale and Theme current and dark changes", async () => {
+    const harness = createRuneHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      localeId: "en",
+      themeId: "default",
+      themeDark: false,
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const versions = () =>
+      harness.memoCalls.filter((call) => call.key === "agy-quota-pill-menu-s2").map((call) => call.version);
+
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(versions()).toHaveLength(2);
+    expect(versions()[1]).toBe(versions()[0]);
+    expect(versions()[0]).toContain("en|default:false");
+
+    harness.setLocale("de");
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(versions()).toHaveLength(3);
+    expect(versions()[2]).not.toBe(versions()[1]);
+    expect(versions()[2]).toContain("de|default:false");
+
+    harness.setTheme({ dark: true });
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(versions()).toHaveLength(4);
+    expect(versions()[3]).not.toBe(versions()[2]);
+    expect(versions()[3]).toContain("de|default:true");
+
+    harness.setTheme({ id: "midnight" });
+    pill.renderMenu(harness.view, { sessionId: "s2" });
+    expect(versions()).toHaveLength(5);
+    expect(versions()[4]).not.toBe(versions()[3]);
+    expect(versions()[4]).toContain("de|midnight:true");
+  });
+
+  test("titlebar update item hides when up to date, shows busy states, and runs the update flow", async () => {
+    const harness = createRuneHarness({
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        {
+          id: "opencode-agy-client",
+          source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true },
+        },
+      ],
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    expect(harness.titlebarItems).toHaveLength(1);
+    const item = harness.titlebarItems[0];
+    expect(item.id).toBe("update");
+    expect(item.show()).toBeUndefined();
+    expect(harness.titlebarContributions).toHaveLength(1);
+    const contribution = harness.titlebarContributions[0];
+    expect(contribution.refreshCount).toBe(0);
+
+    const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
+    expect(autoCheck.seconds).toBe(1.5);
+    const firesBefore = harness.signalFires();
+    autoCheck.run();
+    await flushMicrotasks();
+
+    expect(item.show()).toEqual({
+      label: "Update Antigravity",
+      title: "Install available opencode-agy-client update",
+      busy: false,
+    });
+    expect(contribution.refreshCount).toBe(3);
+    expect(harness.signalFires() - firesBefore).toBe(3);
+
+    expect(harness.toastShows).toHaveLength(1);
+    harness.toastShows[0].spec.actions[0].run();
+    expect(item.show()).toEqual({
+      label: "Updating Antigravity...",
+      title: "Updating opencode-agy-client",
+      busy: true,
+    });
+    await flushMicrotasks();
+    expect(item.show()).toBeUndefined();
+    expect(harness.requestCalls.map((call) => call.path)).toEqual([
+      "/api/plugin",
+      "/api/plugin/check",
+      "/api/plugin/update",
+    ]);
+
+    const refreshesBeforeRun = contribution.refreshCount;
+    item.run();
+    await flushMicrotasks();
+    expect(harness.requestCalls.map((call) => call.path)).toEqual([
+      "/api/plugin",
+      "/api/plugin/check",
+      "/api/plugin/update",
+      "/api/plugin",
+      "/api/plugin/check",
+      "/api/plugin/update",
+    ]);
+    expect(harness.confirmCalls).toHaveLength(1);
+    expect(item.show()).toBeUndefined();
+    expect(contribution.refreshCount).toBeGreaterThan(refreshesBeforeRun);
   });
 });
