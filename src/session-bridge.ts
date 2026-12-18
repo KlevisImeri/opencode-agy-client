@@ -93,7 +93,7 @@ interface ActiveTurn {
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
   hasStreamedContent: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean; queueAbortController?: AbortController;
-  releaseTurnSlot?: () => void; cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean;
+  releaseTurnSlot?: () => void; cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
   submittedCheckpoints?: readonly HistoryCheckpoint[]; submittedHistory?: PersistedHistoryWindow;
   historySaved?: boolean; skipHistorySave?: boolean; promptResult?: AcpPromptResult; contextUsed?: number;
   lastPermissionDenial?: RecordedPermissionDenial; hasTextAfterLastPermissionDenial?: boolean;
@@ -116,6 +116,8 @@ interface BridgeSession {
   historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn; startLock?: Promise<void>; cancelWaitLock?: Promise<void>;
+  pendingSteerInboxIds?: Set<string>; queuedPromptInboxIds?: Set<string>; ignoredInboxIds?: Set<string>;
+  pendingSteerPivots?: Array<{ readonly turn: ActiveTurn; readonly expiresAt: number }>; sessionOpLock?: Promise<void>;
   deleted?: boolean; lastContextUsed?: number; lastContextSize?: number; lastSteps?: readonly NormalizedStep[];
   lastStepsSignature?: string; permissionWaits?: PermissionWaitLogEntry[]; permissionAutoContinuesInUserTurn?: number;
 }
@@ -1845,6 +1847,7 @@ export class AgySessionBridge {
         requestedSchema: { type: "object", required: ["choice"], properties: { choice: { type: "string", title: baseTitle, oneOf: opts.map((o) => ({ const: o.optionId, title: typeof o.name === "string" && o.name.trim() ? o.name.trim() : o.optionId })) } } },
       }, { recordForQuestionTool: false });
       const choice = res.action === "accept" && typeof res.content?.choice === "string" ? res.content.choice : "";
+      if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
       return choice && opts.some((o) => o.optionId === choice) ? { outcome: "selected", optionId: choice } : { outcome: "cancelled" };
     }
 
@@ -1901,6 +1904,7 @@ export class AgySessionBridge {
         settled = true; this.pendingPermissions.delete(token); clearTimeout(timer);
         this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, outcome.outcome === "cancelled" ? "cancelled" : denyOpt && outcome.optionId === denyOpt.optionId ? "denied" : "allowed");
         resolve(outcome);
+        if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
       };
       this.pendingPermissions.set(token, { sessionID: s.sessionID, cancel: () => finish({ outcome: "cancelled" }) });
       timer = setTimeout(() => {
@@ -1929,13 +1933,13 @@ export class AgySessionBridge {
   private cancelPendingPermissions(sid?: string) { for (const e of [...this.pendingPermissions.values()]) if (!sid || e.sessionID === sid) e.cancel(); }
 
   private async handleElicitationRequest(s: BridgeSession, params: AcpElicitationRequestParams, options?: { readonly recordForQuestionTool?: boolean }): Promise<AcpElicitationOutcome> {
-    if (this.disposed || (params.mode && params.mode !== "form")) return { action: "cancel" };
+    if (this.disposed || (params.mode && params.mode !== "form")) { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
     const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params), isQ = fields.length > 0 && fields.every((f) => f.type === "string" || f.type === "multiselect"), recQ = options?.recordForQuestionTool !== false && isQ;
     let created: any;
-    try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { return { action: "cancel" }; }
+    try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
     const formID = String(created?.id ?? "");
-    if (!formID) return { action: "cancel" };
-    if (this.disposed) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: "Session disposed" }).catch(() => {}); return { action: "cancel" }; }
+    if (!formID) { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
+    if (this.disposed) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: "Session disposed" }).catch(() => {}); if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
     return new Promise<AcpElicitationOutcome>((resolve) => {
       let settled = false, pollTimer: ReturnType<typeof setInterval> | undefined, timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => { clearInterval(pollTimer); clearTimeout(timeoutTimer); pollTimer = timeoutTimer = undefined; };
@@ -1945,7 +1949,7 @@ export class AgySessionBridge {
         if (callId) s.activeTurn.resolvedQuestionsByCallId.set(callId, r);
         s.activeTurn.resolvedQuestionQueue.push({ callId, resolved: r });
       };
-      const settle = (outcome: AcpElicitationOutcome) => { if (!settled) { settled = true; this.pendingForms.delete(formID); cleanup(); resolve(outcome); } };
+      const settle = (outcome: AcpElicitationOutcome) => { if (!settled) { settled = true; this.pendingForms.delete(formID); cleanup(); resolve(outcome); if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); } };
       const settleAccept = (raw: Record<string, unknown>) => { if (!settled) { recordQ({ action: "accept", items: extractQuestionAnswersFromForm(fields, raw) }); settle({ action: "accept", content: mapFormAnswerToElicitationContent(raw, foldedOtherKeys) }); } };
       const settleCancel = () => { if (!settled) { recordQ({ action: "cancel", items: [] }); settle({ action: "cancel" }); } };
       this.pendingForms.set(formID, { sessionID: s.sessionID, formID, resolveAccept: settleAccept, resolveCancel: settleCancel, cleanup });
@@ -1992,10 +1996,126 @@ export class AgySessionBridge {
     } catch {}
   }
 
-  async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
+  private rememberIgnoredInboxId(s: BridgeSession, inboxID: string): void {
+    const ignored = (s.ignoredInboxIds ??= new Set());
+    ignored.add(inboxID);
+    while (ignored.size > 64) {
+      const oldest = ignored.values().next().value;
+      if (oldest === undefined) break;
+      ignored.delete(oldest);
+    }
+  }
+
+  handlePromptAdmitted(input: { readonly sessionID?: string; readonly messageID?: string; readonly delivery?: string }): void {
+    if (!input.sessionID || !input.messageID || !this.hasSession(input.sessionID)) return;
+    const s = this.sessions.get(input.sessionID);
+    if (!s) return;
+    if (!s.activeTurn) {
+      s.pendingSteerInboxIds?.delete(input.messageID);
+      s.queuedPromptInboxIds?.delete(input.messageID);
+      this.rememberIgnoredInboxId(s, input.messageID);
+      return;
+    }
+    if (input.delivery === "steer") {
+      (s.pendingSteerInboxIds ??= new Set()).add(input.messageID);
+      s.queuedPromptInboxIds?.delete(input.messageID);
+      s.ignoredInboxIds?.delete(input.messageID);
+      this.maybeTriggerSteerPivot(input.sessionID);
+    } else if (input.delivery === "queue") {
+      (s.queuedPromptInboxIds ??= new Set()).add(input.messageID);
+      s.pendingSteerInboxIds?.delete(input.messageID);
+      s.ignoredInboxIds?.delete(input.messageID);
+    }
+  }
+
+  handleInboxEvent(evt: any): void {
+    const sid = evt?.data?.sessionID;
+    if (typeof sid !== "string" || !sid || !this.hasSession(sid)) return;
+    const s = this.sessions.get(sid);
+    if (!s) return;
+    const inboxID = typeof evt?.data?.inboxID === "string" && evt.data.inboxID ? evt.data.inboxID : undefined;
+    if (evt.type === "session.inbox.enqueued") {
+      const itemType = evt?.data?.item?.type;
+      if (!inboxID || (itemType !== "user" && itemType !== "prompt")) return;
+      if (s.ignoredInboxIds?.has(inboxID)) return;
+      const delivery = evt?.data?.item?.delivery;
+      if (delivery === "steer") {
+        (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
+        s.queuedPromptInboxIds?.delete(inboxID);
+        this.maybeTriggerSteerPivot(sid);
+      } else if (delivery === "queue") {
+        (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
+        s.pendingSteerInboxIds?.delete(inboxID);
+      }
+      return;
+    }
+    if (evt.type === "session.inbox.delivery.changed") {
+      if (!inboxID) return;
+      const delivery = evt?.data?.delivery;
+      if (delivery === "steer" && (s.queuedPromptInboxIds?.has(inboxID) || s.pendingSteerInboxIds?.has(inboxID))) {
+        (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
+        s.queuedPromptInboxIds?.delete(inboxID);
+        this.maybeTriggerSteerPivot(sid);
+      } else if (delivery === "queue" && s.pendingSteerInboxIds?.has(inboxID)) {
+        (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
+        s.pendingSteerInboxIds?.delete(inboxID);
+      }
+      return;
+    }
+    if (evt.type === "session.inbox.delivered" || evt.type === "session.inbox.cancelled") {
+      if (!inboxID) return;
+      s.pendingSteerInboxIds?.delete(inboxID);
+      s.queuedPromptInboxIds?.delete(inboxID);
+      this.rememberIgnoredInboxId(s, inboxID);
+    }
+  }
+
+  private maybeTriggerSteerPivot(sessionID: string): void {
+    if (this.disposed) return;
+    const s = this.sessions.get(sessionID), turn = s?.activeTurn;
+    if (!s || !turn) return;
+    if (turn.promptInFlight !== true || turn.cancelled || turn.abortedOnApiError || turn.steerPivotFired) return;
+    if ((s.pendingSteerInboxIds?.size ?? 0) === 0) return;
+    if (turn.activeNativeTools.size !== 0) return;
+    for (const e of this.pendingPermissions.values()) if (e.sessionID === sessionID) return;
+    for (const e of this.pendingForms.values()) if (e.sessionID === sessionID) return;
+    if (typeof this.ctx.session?.interrupt !== "function") return;
+    turn.steerPivotFired = true;
+    const now = Date.now();
+    const pivots = (s.pendingSteerPivots ??= []).filter((e) => e.expiresAt > now);
+    s.pendingSteerPivots = pivots;
+    const entry = { turn, expiresAt: now + 10_000 };
+    pivots.push(entry);
+    void Promise.resolve().then(() => this.ctx.session.interrupt({ sessionID, resume: true }, { signal: this.disposeAbort.signal })).catch(() => {
+      const idx = pivots.indexOf(entry);
+      if (idx !== -1) pivots.splice(idx, 1);
+    });
+  }
+
+  consumeSteerPivotInterrupt(sessionID: string): { readonly matched: boolean; readonly turn?: ActiveTurn } {
+    const s = typeof sessionID === "string" && sessionID ? this.sessions.get(sessionID) : undefined;
+    if (!s?.pendingSteerPivots?.length) return { matched: false };
+    const now = Date.now();
+    s.pendingSteerPivots = s.pendingSteerPivots.filter((e) => e.expiresAt > now);
+    const oldest = s.pendingSteerPivots.shift();
+    return oldest ? { matched: true, turn: oldest.turn } : { matched: false };
+  }
+
+  async handleInterrupt(sessionID: string, reason = "Cancelled", options?: { readonly onlyTurn?: ActiveTurn }): Promise<void> {
     const s = this.sessions.get(sessionID);
-    await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
-    if (!s?.activeTurn || s.activeTurn.cancelled) { if (s?.cancelWaitLock) await s.cancelWaitLock; return; }
+    if (options?.onlyTurn && s?.activeTurn !== options.onlyTurn) {
+      if (options.onlyTurn.cancelled && s?.cancelWaitLock) await s.cancelWaitLock;
+      return;
+    }
+    if (!s?.activeTurn) {
+      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      if (s?.cancelWaitLock) await s.cancelWaitLock;
+      return;
+    }
+    if (s.activeTurn.cancelled) {
+      if (s.cancelWaitLock) await s.cancelWaitLock;
+      return;
+    }
     const turn = s.activeTurn, activeProc = s.proc, promptPromise = turn.promptPromise;
     turn.cancelled = true; turn.cancelReason = reason;
     if (!turn.promptInFlight) turn.queueAbortController?.abort(); else if (s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
@@ -2004,8 +2124,9 @@ export class AgySessionBridge {
       else this.emitFinishTurn(s, turn, "cancelled", "stop", false);
       if (s.activeTurn === turn) s.activeTurn = undefined;
     };
-    if (!promptPromise) { if (s.activeTurn === turn) finishCancelled(); return; }
     const waitPromise = (async () => {
+      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      if (!promptPromise) { if (s.activeTurn === turn) finishCancelled(); return; }
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([promptPromise.then(() => { settled = true; }, () => { settled = true; }), new Promise<void>((r) => { timer = setTimeout(r, 3_000); })]);
       clearTimeout(timer);
@@ -2023,10 +2144,15 @@ export class AgySessionBridge {
     const existing = this.sessions.get(sessionID);
     if (!existing?.acpSessionId && typeof (await this.storeGet(`${KEY_PREFIX.session}${sessionID}`)) !== "string") return { compacted: false, summary: "" };
     const s = this.getOrCreateSession(sessionID);
-    if (s.activeTurn) return { compacted: false, summary: "" };
+    if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
     if (s.cancelWaitLock) await s.cancelWaitLock;
+    if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
     const prevUsed = s.lastContextUsed, modelId = s.lastModelId;
     if (modelId && this.cooldownForModel(modelId)) return { compacted: false, summary: "" };
+    let releaseSessionOpLock!: () => void;
+    const sessionOpLock = new Promise<void>((resolve) => { releaseSessionOpLock = resolve; });
+    s.sessionOpLock = sessionOpLock;
+    try {
     try {
       const { proc, acpSessionId } = await this.ensureAcpSession(s);
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
@@ -2073,6 +2199,10 @@ export class AgySessionBridge {
       this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: modelId ?? s.lastModelId });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       return { compacted: false, summary: "" };
+    }
+    } finally {
+      if (s.sessionOpLock === sessionOpLock) s.sessionOpLock = undefined;
+      releaseSessionOpLock();
     }
   }
 
@@ -2144,7 +2274,7 @@ export class AgySessionBridge {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
-        lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
+        lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null, pendingSteerPivots: undefined,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
@@ -2289,21 +2419,30 @@ export class AgySessionBridge {
     const task = (async () => {
       if (typeof (await this.storeGet(`${KEY_PREFIX.session}${sessionID}`)) === "string") return;
       if (parent.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
+      if (parent.sessionOpLock) await parent.sessionOpLock.catch(() => {});
       const cur = this.sessions.get(sessionID);
       if (this.disposed || this.deletedSessionIds.has(sessionID) || !parent.proc || parent.proc.isClosed || !parent.acpSessionId || !parent.proc.supportsForkSession() || cur?.deleted || cur?.acpSessionId || cur?.proc || cur?.startLock) return;
-      let cwd = typeof data?.cwd === "string" && data.cwd.trim() ? data.cwd.trim() : parent.cwd || this.defaultCwd;
-      if (!data?.cwd) { try { const info = await this.ctx.session.get({ sessionID }, { signal: this.disposeAbort.signal }); if (info?.location?.directory) cwd = info.location.directory; } catch {} }
+      let releaseSessionOpLock!: () => void;
+      const sessionOpLock = new Promise<void>((resolve) => { releaseSessionOpLock = resolve; });
+      parent.sessionOpLock = sessionOpLock;
       try {
-        const eager = parent.eagerMcpServers ?? [];
-        const forkMeta = eager.length > 0 ? { antigravity: { eagerMcpServers: [...eager] } } : undefined;
-        const forked = await parent.proc.forkSession(parent.acpSessionId, cwd, forkMeta);
-        if (this.deletedSessionIds.has(sessionID) || typeof forked?.sessionId !== "string" || !forked.sessionId) return;
-        if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId && !this.sessions.get(sessionID)?.deleted) {
-          await this.storeSet(`${KEY_PREFIX.session}${sessionID}`, forked.sessionId);
-          await this.inheritForkedSessionState(sessionID, parentID);
-        }
-        if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
-      } catch {}
+        let cwd = typeof data?.cwd === "string" && data.cwd.trim() ? data.cwd.trim() : parent.cwd || this.defaultCwd;
+        if (!data?.cwd) { try { const info = await this.ctx.session.get({ sessionID }, { signal: this.disposeAbort.signal }); if (info?.location?.directory) cwd = info.location.directory; } catch {} }
+        try {
+          const eager = parent.eagerMcpServers ?? [];
+          const forkMeta = eager.length > 0 ? { antigravity: { eagerMcpServers: [...eager] } } : undefined;
+          const forked = await parent.proc.forkSession(parent.acpSessionId, cwd, forkMeta);
+          if (this.deletedSessionIds.has(sessionID) || typeof forked?.sessionId !== "string" || !forked.sessionId) return;
+          if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId && !this.sessions.get(sessionID)?.deleted) {
+            await this.storeSet(`${KEY_PREFIX.session}${sessionID}`, forked.sessionId);
+            await this.inheritForkedSessionState(sessionID, parentID);
+          }
+          if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
+        } catch {}
+      } finally {
+        if (parent.sessionOpLock === sessionOpLock) parent.sessionOpLock = undefined;
+        releaseSessionOpLock();
+      }
     })();
     this.pendingForks.set(sessionID, task);
     void task.finally(() => { if (this.pendingForks.get(sessionID) === task) this.pendingForks.delete(sessionID); });
@@ -2375,7 +2514,7 @@ export class AgySessionBridge {
     this.deletedSessionIds.delete(sessionID); this.deletedSessionIds.add(sessionID);
     while (this.deletedSessionIds.size > 512) this.deletedSessionIds.delete(this.deletedSessionIds.values().next().value!);
     const s = this.sessions.get(sessionID);
-    if (s) s.deleted = true;
+    if (s) { s.deleted = true; s.pendingSteerInboxIds = undefined; s.queuedPromptInboxIds = undefined; s.ignoredInboxIds = undefined; s.pendingSteerPivots = undefined; }
     await this.pendingForks.get(sessionID)?.catch(() => {});
     await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
     await this.pendingForks.get(sessionID)?.catch(() => {});
@@ -2646,6 +2785,7 @@ export class AgySessionBridge {
     }
     const turn = s.activeTurn;
     if (!turn || turn.abortedOnApiError) return;
+    if (turn.cancelled && kind !== "tool_call" && kind !== "tool_call_update") return;
     if (kind === "plan") { const steps = extractStepsFromPayload(update); if (steps !== undefined) this.emitStepsUpdate(s, turn, steps); return; }
 
     if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
@@ -2677,6 +2817,7 @@ export class AgySessionBridge {
     if (!callId) return;
     const status = String(update.status ?? ""), terminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled";
     if (String(update.name ?? "").trim().toLowerCase() === "update_steps" || turn.emittedStepCallIds.has(callId) || turn.pendingStepCallIds.has(callId)) {
+      if (turn.cancelled) return;
       if (turn.emittedStepCallIds.has(callId)) return;
       const steps = extractStepsFromPayload(update.rawInput ?? update.args);
       if (steps !== undefined) { turn.pendingStepCallIds.delete(callId); turn.emittedStepCallIds.add(callId); this.emitStepsUpdate(s, turn, steps, callId); }
@@ -2686,6 +2827,7 @@ export class AgySessionBridge {
     }
 
     let toolState = turn.activeNativeTools.get(callId);
+    if (turn.cancelled && !toolState) return;
     if (!toolState) {
       if (kind !== "tool_call") return;
       const rawName = String(update.name ?? "");
@@ -2721,7 +2863,7 @@ export class AgySessionBridge {
         const shifted = turn.resolvedQuestionQueue.shift();
         if (shifted) { resolved = shifted.resolved; if (shifted.callId) turn.resolvedQuestionsByCallId.delete(shifted.callId); }
       }
-      if (resolved?.action === "cancel" || status === "cancelled") { this.emitToolResult(turn, callId, toolState.displayName, "The user dismissed this question", true); return; }
+      if (resolved?.action === "cancel" || status === "cancelled") { this.emitToolResult(turn, callId, toolState.displayName, "The user dismissed this question", true); if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID); return; }
       if (resolved?.action === "accept" && resolved.items.length > 0) {
         const mergedItems: ResolvedQuestionItem[] = resolved.items.map((item, idx) => ({
           question: toolState.rawQuestions && toolState.rawQuestions.length === resolved.items.length && toolState.rawQuestions[idx] ? toolState.rawQuestions[idx] : item.question,
@@ -2730,6 +2872,7 @@ export class AgySessionBridge {
         this.emitToolResult(turn, callId, toolState.displayName, formatQuestionToolOutput(mergedItems), false);
         const qaMd = formatQuestionAnswersMarkdown(mergedItems);
         if (qaMd) { this.closeOpenBlocks(turn); this.emitTextBlock(turn, qaMd); turn.trimNextTextLeadingNewlines = true; }
+        if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
         return;
       }
     }
@@ -2747,6 +2890,7 @@ export class AgySessionBridge {
       else { try { resultPayload = JSON.parse(serialized); } catch { resultPayload = truncateToolOutput(serialized); } }
     }
     this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);
+    if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
   }
 
   private immediateStream(rawFinish: string, text?: string, contextUsed?: number): ReadableStream<any> {
@@ -2996,6 +3140,7 @@ export class AgySessionBridge {
         let ensured: { proc: AcpProcess; acpSessionId: string; sessionState: "live" | "resumed" | "fresh" }, promptBlocks: any[];
         try {
           while (s.cancelWaitLock) await raceAbort(s.cancelWaitLock);
+          while (s.sessionOpLock) await raceAbort(s.sessionOpLock);
           if (abortSignal?.aborted) throw new Error("Aborted");
           try { ensured = await raceAbort(bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx)); }
           catch (err) {
@@ -3029,7 +3174,12 @@ export class AgySessionBridge {
         while (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
         if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin was disposed.", prevCtx) };
         if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-        s.lastActivityAt = Date.now(); s.activeTurn = turn;
+        s.lastActivityAt = Date.now();
+        if (s.pendingSteerInboxIds?.size) {
+          for (const id of s.pendingSteerInboxIds) bridge.rememberIgnoredInboxId(s, id);
+          s.pendingSteerInboxIds.clear();
+        }
+        s.activeTurn = turn;
 
         return {
           stream: new ReadableStream<any>({
@@ -3069,6 +3219,7 @@ export class AgySessionBridge {
                     }
                   }
                   turn.promptInFlight = true;
+                  bridge.maybeTriggerSteerPivot(sessionID);
                   const res = await liveProc.prompt(liveAcpSid, promptBlocks), cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
                   await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);

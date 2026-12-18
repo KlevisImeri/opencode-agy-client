@@ -39,6 +39,11 @@ interface LifecycleApp {
   promptDuringCrashFinish: string | null;
   reapKilledPrompt: string | null;
   forkResurrected: boolean;
+  readonly steerInterrupts: string[];
+  notifyCancelCount: number;
+  steerPivotFailures: number;
+  steerFailureDetail: string;
+  steerChain: Promise<void>;
 }
 
 interface LifecycleSnapshot {
@@ -56,12 +61,16 @@ interface LifecycleSnapshot {
   readonly reapKilledPrompt: string | null;
   readonly forkResurrected: boolean;
   readonly disposed: boolean;
+  readonly steerPivotFailures: number;
+  readonly staleCancelWaitLock: boolean;
+  readonly steerFailureDetail: string;
 }
 
 type Action =
   | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "reset"; readonly sessionID: SessionID }
   | { readonly op: "interrupt"; readonly sessionID: SessionID }
+  | { readonly op: "steerInbox"; readonly sessionID: SessionID }
   | { readonly op: "crashProc"; readonly sessionID: SessionID }
   | { readonly op: "forkSession"; readonly parentID: "s1"; readonly childID: "s3" }
   | { readonly op: "renameSession"; readonly sessionID: SessionID; readonly title: string }
@@ -78,6 +87,7 @@ type Reply =
   | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "reset"; readonly sessionID: SessionID }
   | { readonly op: "interrupt"; readonly sessionID: SessionID }
+  | { readonly op: "steerInbox"; readonly sessionID: SessionID }
   | { readonly op: "crashProc"; readonly sessionID: SessionID; readonly crashed: boolean }
   | { readonly op: "forkSession"; readonly parentID: "s1"; readonly childID: "s3" }
   | { readonly op: "renameSession"; readonly sessionID: SessionID; readonly title: string }
@@ -137,6 +147,9 @@ function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp): Brid
     session: {
       async get(): Promise<unknown> {
         return undefined;
+      },
+      async interrupt(input: any): Promise<void> {
+        app.steerInterrupts.push(String(input?.sessionID ?? ""));
       },
     },
     agent: {
@@ -279,7 +292,9 @@ function fakeCreateProc(app: LifecycleApp) {
         });
         return { stopReason: "end_turn" };
       },
-      notifyCancel(): void {},
+      notifyCancel(): void {
+        app.notifyCancelCount += 1;
+      },
       cancel(): void {},
       async closeSession(): Promise<any> {
         return {};
@@ -348,6 +363,11 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       promptDuringCrashFinish: null,
       reapKilledPrompt: null,
       forkResurrected: false,
+      steerInterrupts: [],
+      notifyCancelCount: 0,
+      steerPivotFailures: 0,
+      steerFailureDetail: "",
+      steerChain: Promise.resolve(),
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -398,6 +418,72 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
     if (action.op === "interrupt") {
       await app.bridge.handleInterrupt(action.sessionID, "test interrupt");
       return { op: "interrupt", sessionID: action.sessionID };
+    }
+
+    if (action.op === "steerInbox") {
+      const priorSteer = app.steerChain;
+      let releaseSteer!: () => void;
+      app.steerChain = new Promise<void>((resolve) => {
+        releaseSteer = resolve;
+      });
+      await priorSteer;
+      try {
+      const sessions = (app.bridge as any).sessions as Map<string, any>;
+      const s = sessions.get(action.sessionID);
+      if (!app.disposed && s && !s.activeTurn && !s.deleted) {
+        const fakeTurn: any = {
+          modelID: "gemini-4-neon",
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+          promptInFlight: true,
+        };
+        const interruptsBefore = app.steerInterrupts.length;
+        const inboxID = `inbox-steer-${interruptsBefore}`;
+        s.activeTurn = fakeTurn;
+        app.bridge.handleInboxEvent({
+          type: "session.inbox.enqueued",
+          data: { sessionID: action.sessionID, inboxID, item: { type: "user", delivery: "steer" } },
+        });
+        const pivot = app.bridge.consumeSteerPivotInterrupt(action.sessionID);
+        app.bridge.handleInboxEvent({
+          type: "session.inbox.delivered",
+          data: { sessionID: action.sessionID, inboxID },
+        });
+        const pendingAfterDelivered = s.pendingSteerInboxIds?.size ?? 0;
+        if (!pivot.matched || pivot.turn !== fakeTurn || pendingAfterDelivered !== 0) {
+          app.steerPivotFailures += 1;
+          app.steerFailureDetail = `pivot matched=${pivot.matched} turnEq=${pivot.turn === fakeTurn} pendingAfterDelivered=${pendingAfterDelivered} fired=${fakeTurn.steerPivotFired === true}`;
+        }
+        s.activeTurn = undefined;
+        s.pendingSteerPivots = undefined;
+        await yieldTick();
+        if (app.steerInterrupts.length !== interruptsBefore + 1 || app.steerInterrupts.at(-1) !== action.sessionID) {
+          app.steerPivotFailures += 1;
+          app.steerFailureDetail = `interrupt interrupts=${interruptsBefore}->${app.steerInterrupts.length} last=${String(app.steerInterrupts.at(-1))}`;
+        }
+
+        delete fakeTurn.steerPivotFired;
+        fakeTurn.cancelled = undefined;
+        fakeTurn.cancelReason = undefined;
+        fakeTurn.promptPromise = Promise.resolve({ stopReason: "cancelled" });
+        s.activeTurn = fakeTurn;
+        const cancelPromise = app.bridge.handleInterrupt(action.sessionID, "test steer cancel", { onlyTurn: fakeTurn });
+        await cancelPromise;
+        if (fakeTurn.cancelled !== true) {
+          app.steerPivotFailures += 1;
+          app.steerFailureDetail = `cancel cancelled=${fakeTurn.cancelled === true} reason=${String(fakeTurn.cancelReason)} activeEq=${s.activeTurn === fakeTurn}`;
+        }
+        if (s.activeTurn === fakeTurn) s.activeTurn = undefined;
+      }
+      return { op: "steerInbox", sessionID: action.sessionID };
+      } finally {
+        releaseSteer();
+      }
     }
 
     if (action.op === "crashProc") {
@@ -585,11 +671,13 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
     const sessionsMap = (app.bridge as any).sessions as Map<string, any>;
+    let staleCancelWaitLock = false;
     for (const s of sessionsMap.values()) {
       const buf = s?.bufferedBackgroundResults;
       if (Array.isArray(buf) && new Set(buf).size !== buf.length) {
         app.hasDuplicateBatchBuffer = true;
       }
+      if (s?.cancelWaitLock) staleCancelWaitLock = true;
     }
     return {
       liveCount: app.liveProcs.size,
@@ -606,6 +694,9 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       reapKilledPrompt: app.reapKilledPrompt,
       forkResurrected: app.forkResurrected,
       disposed: app.disposed,
+      steerPivotFailures: app.steerPivotFailures,
+      staleCancelWaitLock,
+      steerFailureDetail: app.steerFailureDetail,
     };
   },
   async close(app) {
@@ -631,6 +722,9 @@ export default test<Action>({
     }
     for (const sessionID of ["s1", "s2"] as const) {
       options.push(choice({ op: "interrupt", sessionID }, 1));
+    }
+    for (const sessionID of ["s1", "s2", "s3"] as const) {
+      options.push(choice({ op: "steerInbox", sessionID }, 1));
     }
     for (const sessionID of ["s1", "s2", "s3"] as const) {
       if (snap.liveBySession[sessionID] > 0) {
@@ -709,6 +803,16 @@ export default test<Action>({
       !snap.forkResurrected,
       "fork-tombstone-blocks-resurrection",
       "handleSessionForked wrote ACP session state for a session deleted by deleteSession",
+    );
+    assert(
+      snap.steerPivotFailures === 0,
+      "steer-pivot-fires-once-at-idle-boundary",
+      `steer inbox on an idle in-flight turn did not fire exactly one resume interrupt with a consumable pivot (${snap.steerPivotFailures} failure(s)): ${snap.steerFailureDetail}`,
+    );
+    assert(
+      !snap.staleCancelWaitLock,
+      "cancel-wait-lock-clears-after-interrupt",
+      "a session still held cancelWaitLock after its actions settled",
     );
   },
 });

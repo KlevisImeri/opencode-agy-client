@@ -303,6 +303,9 @@ export default Plugin.define({
       }
     }, { providerID: ACP_PROVIDER_ID }));
 
+    trackRegistration(await ctx.session.hook("prompt", (input) => {
+      bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
+    }));
     for (const h of ["compaction", "generate"] as const) trackRegistration(await ctx.session.hook(h, (input) => { stripLocalReports(input); }));
     trackRegistration(await ctx.session.hook("title", (input) => {
       if (!stripLocalReports(input) || input.result !== undefined) return;
@@ -549,6 +552,7 @@ export default Plugin.define({
               "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
               "credential.switched", "credential.updated", "session.execution.interrupted", "session.execution.failed",
               "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
+              "session.inbox.enqueued", "session.inbox.delivery.changed", "session.inbox.delivered", "session.inbox.cancelled",
               "session.revert.staged", "session.revert.cleared", "session.revert.committed", "session.forked", "session.moved",
               "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
             ],
@@ -571,12 +575,23 @@ export default Plugin.define({
               try { bridge.handleFormEvent(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
               await reconcileProviderAuthActivation({ refreshCredentials: true, emitNoticeChange: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
+            } else if (evt.type === "session.inbox.enqueued" || evt.type === "session.inbox.delivery.changed" || evt.type === "session.inbox.delivered" || evt.type === "session.inbox.cancelled") {
+              try { bridge.handleInboxEvent(evt); } catch {}
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;
               try {
-                await subagentBroker?.handleEvent(evt);
                 const t = evt.type;
+                if (t === "session.execution.interrupted") {
+                  const steerPivot = bridge.hasSession(sid) ? bridge.consumeSteerPivotInterrupt(sid) : { matched: false };
+                  if (steerPivot.matched) {
+                    await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: steerPivot.turn });
+                  } else {
+                    await subagentBroker?.handleEvent(evt);
+                    if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
+                  }
+                } else {
+                await subagentBroker?.handleEvent(evt);
                 if (t === "session.deleted") await bridge.deleteSession(sid);
                 else if (t === "session.archived" || (t === "session.model.selected" && data?.model?.providerID !== ACP_PROVIDER_ID)) await bridge.disposeSessionProcess(sid);
                 else if (t === "session.renamed") bridge.handleSessionRenamed(sid, data?.title);
@@ -584,8 +599,9 @@ export default Plugin.define({
                 else if (t === "session.revert.committed") await bridge.handleRevertCommitted(sid);
                 else if (t === "session.forked") await bridge.handleSessionForked(sid, data);
                 else if (t === "session.moved") await bridge.handleSessionMoved(sid, data?.location?.directory);
-                else if ((t === "session.execution.interrupted" || t === "session.execution.failed") && bridge.hasSession(sid)) {
-                  await bridge.handleInterrupt(sid, t === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
+                else if (t === "session.execution.failed" && bridge.hasSession(sid)) {
+                  await bridge.handleInterrupt(sid, "Session execution failed");
+                }
                 }
               } catch {}
             }

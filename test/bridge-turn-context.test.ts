@@ -72,6 +72,13 @@ interface HarnessOptions {
   readonly beforeNewSession?: () => Promise<void>;
   readonly promptUsage?: Record<string, unknown>;
   readonly withAuthStatus?: boolean;
+  readonly onPrompt?: (args: {
+    readonly callIndex: number;
+    readonly sessionId: string;
+    readonly blocks: readonly any[];
+    readonly handlers: { onUpdate?: (...args: any[]) => void };
+    readonly registerCancel: (fn: () => void) => void;
+  }) => Promise<any>;
 }
 
 interface PromptCall {
@@ -84,10 +91,27 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
   const promptCalls: PromptCall[] = [];
   const publishedStatuses: Array<any> = [];
   const promptControl: { nextError?: Error } = {};
+  const interruptCalls: any[] = [];
+  const order: string[] = [];
+  const permissionControl: { listCalls: number; replyCalls: any[]; listResult: any[]; listGate?: Promise<void>; assertImpl?: () => Promise<void> } = {
+    listCalls: 0,
+    replyCalls: [],
+    listResult: [],
+  };
+  const newSessionCalls: any[] = [];
+  const resumeSessionCalls: any[] = [];
+  const createdForms: string[] = [];
+  const forms = new Map<string, { sessionID: string; id: string; status: string; answer?: Record<string, unknown> }>();
+  let formSeq = 0;
   let nextSessionNum = 0;
 
   const createProc = (procOptions: any): any => {
-    const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
+    const handlers = {
+      onUpdate: procOptions?.onUpdate,
+      onExit: procOptions?.onExit,
+      onPermissionRequest: procOptions?.onPermissionRequest,
+      onElicitationRequest: procOptions?.onElicitationRequest,
+    };
     let cancelCallback: (() => void) | undefined;
     const currentModelId = "gemini-4-neon";
     return {
@@ -105,9 +129,13 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
       newSession: async () => {
         await options.beforeNewSession?.();
+        newSessionCalls.push(nextSessionNum + 1);
         return { sessionId: `acp-${++nextSessionNum}`, models: { currentModelId } };
       },
-      resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId } }),
+      resumeSession: async (sessionId: string) => {
+        resumeSessionCalls.push(sessionId);
+        return { sessionId, models: { currentModelId } };
+      },
       forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId } }),
       setConfigOption: async () => ({ configOptions: [] }),
       setModel: async () => ({}),
@@ -118,13 +146,28 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
           promptControl.nextError = undefined;
           throw err;
         }
+        if (options.onPrompt) {
+          cancelCallback = undefined;
+          return await options.onPrompt({
+            callIndex: promptCalls.length,
+            sessionId,
+            blocks,
+            handlers,
+            registerCancel: (fn) => {
+              cancelCallback = fn;
+            },
+          });
+        }
         handlers.onUpdate?.(sessionId, {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Completed" },
         });
         return { stopReason: "end_turn", ...(options.promptUsage ? { usage: options.promptUsage } : {}) };
       },
-      notifyCancel: () => cancelCallback?.(),
+      notifyCancel: () => {
+        order.push("notifyCancel");
+        cancelCallback?.();
+      },
       closeSession: async () => {},
       rebindHandlers: (next: any) => Object.assign(handlers, next),
       setMcpServers: () => {},
@@ -141,11 +184,47 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     {
       location: { directory, project: { id: "proj_turn_context" } },
       storage,
-      permission: { assert: async () => {} },
+      permission: {
+        assert: async () => {
+          if (permissionControl.assertImpl) await permissionControl.assertImpl();
+        },
+        list: async () => {
+          order.push("permission.list");
+          permissionControl.listCalls += 1;
+          if (permissionControl.listGate) await permissionControl.listGate;
+          return permissionControl.listResult;
+        },
+        reply: async (input: any) => {
+          order.push("permission.reply");
+          permissionControl.replyCalls.push(input);
+        },
+      },
       provider: { reload: async () => {} },
       session: {
         get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
         context: async () => [],
+        interrupt: async (input: any) => {
+          order.push("session.interrupt");
+          interruptCalls.push(input);
+        },
+        form: {
+          create: async (input: any) => {
+            const id = `form-${++formSeq}`;
+            createdForms.push(id);
+            forms.set(id, { sessionID: String(input.sessionID), id, status: "pending" });
+            return { id };
+          },
+          get: async (input: any) => {
+            const form = forms.get(String(input.formID));
+            if (!form) return undefined;
+            return { state: { status: form.status, ...(form.answer ? { answer: form.answer } : {}) } };
+          },
+          cancel: async (input: any) => {
+            const form = forms.get(String(input.formID));
+            if (form) form.status = "cancelled";
+            return {};
+          },
+        },
       },
       skill: {
         list: async () => ({ location: { directory }, data: listSkillCatalog(directory) }),
@@ -184,7 +263,20 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     dispose: async () => {},
   };
 
-  return { bridge, storage, promptCalls, publishedStatuses, promptControl };
+  return {
+    bridge,
+    storage,
+    promptCalls,
+    publishedStatuses,
+    promptControl,
+    interruptCalls,
+    order,
+    permissionControl,
+    newSessionCalls,
+    resumeSessionCalls,
+    createdForms,
+    forms,
+  };
 };
 
 const drainStream = async (stream: ReadableStream<any>): Promise<any[]> => {
@@ -1639,6 +1731,764 @@ describe("needs_auth connection status on auth failures", () => {
         expect((bridge as any).authStatusReported).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
+
+describe("steer pivot, cancel-first teardown, and compaction serialization", () => {
+  const settleMs = (ms = 15) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const enqueued = (sessionID: string, inboxID: string, itemType: string, delivery: string) => ({
+    type: "session.inbox.enqueued",
+    data: { sessionID, inboxID, item: { type: itemType, delivery } },
+  });
+  const deliveryChanged = (sessionID: string, inboxID: string, delivery: string) => ({
+    type: "session.inbox.delivery.changed",
+    data: { sessionID, inboxID, delivery },
+  });
+  const inboxRemoved = (sessionID: string, inboxID: string, type: string) => ({
+    type,
+    data: { sessionID, inboxID },
+  });
+  const fakeTurn = (overrides: Record<string, unknown> = {}) => ({
+    modelID: "gemini-4-neon",
+    partSeq: 0,
+    activeNativeTools: new Map(),
+    emittedStepCallIds: new Set(),
+    pendingStepCallIds: new Set(),
+    resolvedQuestionsByCallId: new Map(),
+    resolvedQuestionQueue: [],
+    hasStreamedContent: false,
+    ...overrides,
+  });
+
+  test("safe-boundary steer fires once on queue-to-steer promotion during streaming, preserves the live ACP session, and ignores queue and non-user items", async () => {
+    await withTempDir("agy-steer-streaming-", async (directory) => {
+      let markPromptStarted: () => void = () => {};
+      const promptStarted = new Promise<void>((resolve) => {
+        markPromptStarted = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          if (callIndex === 1) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "working" },
+            });
+            markPromptStarted();
+            return await new Promise((resolve) => {
+              registerCancel(() => resolve({ stopReason: "cancelled" }));
+            });
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Completed" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_streaming";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await promptStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn1 = s.activeTurn;
+        expect(turn1?.promptInFlight).toBe(true);
+
+        bridge.handleInboxEvent(enqueued(sid, "inbox-q1", "user", "queue"));
+        await settleMs();
+        expect(harness.interruptCalls).toHaveLength(0);
+        expect(s.queuedPromptInboxIds?.has("inbox-q1")).toBe(true);
+
+        for (const itemType of ["synthetic", "compaction", "move"] as const) {
+          bridge.handleInboxEvent(enqueued(sid, `inbox-${itemType}`, itemType, "steer"));
+        }
+        await settleMs();
+        expect(harness.interruptCalls).toHaveLength(0);
+        expect(s.pendingSteerInboxIds).toBeUndefined();
+
+        bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
+        await settleMs();
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(s.pendingSteerInboxIds?.has("inbox-q1")).toBe(true);
+        expect(s.queuedPromptInboxIds?.has("inbox-q1") ?? false).toBe(false);
+
+        bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(1);
+
+        const pivot = bridge.consumeSteerPivotInterrupt(sid);
+        expect(pivot.matched).toBe(true);
+        expect(pivot.turn).toBe(turn1);
+        expect(bridge.consumeSteerPivotInterrupt(sid).matched).toBe(false);
+
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
+        const parts1 = await drainFirst;
+        expect(parts1.some((part) => part.type === "finish" && part.finishReason?.raw === "cancelled")).toBe(true);
+        expect(harness.newSessionCalls).toHaveLength(1);
+
+        bridge.handleInboxEvent(inboxRemoved(sid, "inbox-q1", "session.inbox.delivered"));
+        expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
+
+        const secondPrompt = [
+          userPrompt[0],
+          { role: "assistant", content: [{ type: "text", text: "working" }] },
+          { role: "user", content: [{ type: "text", text: "Continue after steer" }] },
+        ];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(second.stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        expect(harness.promptCalls[1]?.sessionId).toBe(harness.promptCalls[0]?.sessionId);
+        expect(harness.interruptCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer with item type prompt fires at an idle text boundary on a fake in-flight turn", async () => {
+    await withTempDir("agy-steer-prompt-type-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_steer_prompt_type";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn;
+        bridge.handleInboxEvent(enqueued(sid, "inbox-p1", "prompt", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        const pivot = bridge.consumeSteerPivotInterrupt(sid);
+        expect(pivot.matched).toBe(true);
+        expect(pivot.turn).toBe(turn);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer arriving before the turn starts is consumed into the starting turn and never self-interrupts", async () => {
+    await withTempDir("agy-steer-before-prompt-", async (directory) => {
+      let releaseNewSession: () => void = () => {};
+      let markNewSessionStarted: () => void = () => {};
+      const newSessionStarted = new Promise<void>((resolve) => {
+        markNewSessionStarted = resolve;
+      });
+      const newSessionGate = new Promise<void>((resolve) => {
+        releaseNewSession = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        beforeNewSession: async () => {
+          markNewSessionStarted();
+          await newSessionGate;
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_before_prompt";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const pending = model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await newSessionStarted;
+        bridge.handleInboxEvent(enqueued(sid, "inbox-early", "user", "steer"));
+        await settleMs();
+        expect(harness.interruptCalls).toHaveLength(0);
+        releaseNewSession();
+        const { stream } = await pending;
+        await drainStream(stream);
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+        const s = (bridge as any).getOrCreateSession(sid);
+        expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
+        expect(s.ignoredInboxIds?.has("inbox-early")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("idle-admitted prompt with delayed steer enqueued after promptInFlight never self-interrupts", async () => {
+    await withTempDir("agy-steer-idle-admitted-", async (directory) => {
+      let markPromptStarted: () => void = () => {};
+      const promptStarted = new Promise<void>((resolve) => {
+        markPromptStarted = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "working" },
+          });
+          markPromptStarted();
+          return await new Promise((resolve) => {
+            registerCancel(() => resolve({ stopReason: "cancelled" }));
+          });
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_idle_admitted";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M2", delivery: "steer" });
+        expect(s.ignoredInboxIds?.has("M2")).toBe(true);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await promptStarted;
+        expect(s.activeTurn?.promptInFlight).toBe(true);
+        bridge.handleInboxEvent(enqueued(sid, "M2", "user", "steer"));
+        await settleMs();
+        expect(harness.interruptCalls).toHaveLength(0);
+        expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
+        bridge.handleInboxEvent(inboxRemoved(sid, "M2", "session.inbox.delivered"));
+        bridge.handleInboxEvent(enqueued(sid, "M2", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+        expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
+        await bridge.handleInterrupt(sid, "cleanup");
+        await drainFirst;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer pivot Turn 1 to Turn 2 with no delivered event never self-interrupts Turn 2, and a new steer pivots Turn 2", async () => {
+    await withTempDir("agy-steer-pivot-no-delivered-", async (directory) => {
+      let markFirstStarted: () => void = () => {};
+      let markSecondStarted: () => void = () => {};
+      const firstStarted = new Promise<void>((resolve) => {
+        markFirstStarted = resolve;
+      });
+      const secondStarted = new Promise<void>((resolve) => {
+        markSecondStarted = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: callIndex === 1 ? "working" : "working second" },
+          });
+          if (callIndex === 1) markFirstStarted();
+          if (callIndex === 2) markSecondStarted();
+          return await new Promise((resolve) => {
+            registerCancel(() => resolve({ stopReason: "cancelled" }));
+          });
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_pivot_no_delivered";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await firstStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn1 = s.activeTurn;
+        bridge.handleInboxEvent(enqueued(sid, "M1", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        const pivot = bridge.consumeSteerPivotInterrupt(sid);
+        expect(pivot.matched).toBe(true);
+        expect(pivot.turn).toBe(turn1);
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
+        await drainFirst;
+        const secondPrompt = [
+          userPrompt[0],
+          { role: "assistant", content: [{ type: "text", text: "working" }] },
+          { role: "user", content: [{ type: "text", text: "Steered prompt M1" }] },
+        ];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainSecond = drainStream(second.stream);
+        await secondStarted;
+        await settleMs();
+        expect(s.activeTurn?.promptInFlight).toBe(true);
+        expect(harness.interruptCalls).toHaveLength(1);
+        expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
+        expect(s.ignoredInboxIds?.has("M1")).toBe(true);
+        bridge.handleInboxEvent(enqueued(sid, "M3", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }, { sessionID: sid, resume: true }]);
+        const pivot2 = bridge.consumeSteerPivotInterrupt(sid);
+        expect(pivot2.matched).toBe(true);
+        expect(pivot2.turn).toBe(s.activeTurn);
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot2.turn });
+        await drainSecond;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("mid-turn prompt admission with steer delivery pivots immediately and delayed enqueued for the same ID is idempotent", async () => {
+    await withTempDir("agy-steer-admitted-midturn-", async (directory) => {
+      let markPromptStarted: () => void = () => {};
+      const promptStarted = new Promise<void>((resolve) => {
+        markPromptStarted = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "working" },
+          });
+          markPromptStarted();
+          return await new Promise((resolve) => {
+            registerCancel(() => resolve({ stopReason: "cancelled" }));
+          });
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_admitted_midturn";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await promptStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        expect(s.activeTurn?.promptInFlight).toBe(true);
+        bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M-hook", delivery: "steer" });
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
+        expect(s.ignoredInboxIds?.has("M-hook") ?? false).toBe(false);
+        bridge.handleInboxEvent(enqueued(sid, "M-hook", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(1);
+        expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
+        const pivot = bridge.consumeSteerPivotInterrupt(sid);
+        expect(pivot.matched).toBe(true);
+        expect(pivot.turn).toBe(s.activeTurn);
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: pivot.turn });
+        await drainFirst;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer waits for a running native tool and fires after its terminal update", async () => {
+    await withTempDir("agy-steer-tool-boundary-", async (directory) => {
+      let markToolStarted: () => void = () => {};
+      const toolStarted = new Promise<void>((resolve) => {
+        markToolStarted = resolve;
+      });
+      let releaseTool: () => void = () => {};
+      const toolGate = new Promise<void>((resolve) => {
+        releaseTool = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_steer",
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          markToolStarted();
+          await toolGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_steer",
+            status: "completed",
+            rawOutput: "readme contents",
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_tool_boundary";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await toolStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        expect(s.activeTurn?.activeNativeTools.has("tc_steer")).toBe(true);
+        bridge.handleInboxEvent(enqueued(sid, "inbox-tool-steer", "user", "steer"));
+        await settleMs();
+        expect(harness.interruptCalls).toHaveLength(0);
+        releaseTool();
+        const parts = await drainFirst;
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_steer")).toBe(true);
+        expect(JSON.stringify(parts)).toContain("readme contents");
+        expect(parts.some((part) => part.type === "finish" && part.finishReason?.raw === "end_turn")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer cancelled before the running tool finishes never fires", async () => {
+    await withTempDir("agy-steer-tool-cancelled-", async (directory) => {
+      let markToolStarted: () => void = () => {};
+      const toolStarted = new Promise<void>((resolve) => {
+        markToolStarted = resolve;
+      });
+      let releaseTool: () => void = () => {};
+      const toolGate = new Promise<void>((resolve) => {
+        releaseTool = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_cancelled_steer",
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          markToolStarted();
+          await toolGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_cancelled_steer",
+            status: "completed",
+            rawOutput: "readme contents",
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_tool_cancelled";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await toolStarted;
+        bridge.handleInboxEvent(enqueued(sid, "inbox-cancelled-steer", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+        bridge.handleInboxEvent(inboxRemoved(sid, "inbox-cancelled-steer", "session.inbox.cancelled"));
+        releaseTool();
+        await drainFirst;
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("pending steer fires after a pending permission settles at an idle boundary", async () => {
+    await withTempDir("agy-steer-permission-settle-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_steer_permission_settle";
+      try {
+        let releaseAssert: () => void = () => {};
+        harness.permissionControl.assertImpl = () =>
+          new Promise<void>((resolve) => {
+            releaseAssert = resolve;
+          });
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.cwd = directory;
+        s.agent = "build";
+        s.activeTurn = fakeTurn({ promptInFlight: true });
+        const pending = (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp_perm_steer",
+          options: [
+            { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+          ],
+          toolCall: { toolCallId: "tc_perm", kind: "edit", name: "edit", title: "Edit src/app.ts", rawInput: {} },
+        });
+        await settleMs(5);
+        expect((bridge as any).pendingPermissions.size).toBe(1);
+        bridge.handleInboxEvent(enqueued(sid, "inbox-perm-steer", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+        releaseAssert();
+        const outcome = await pending;
+        expect(outcome.outcome).toBe("selected");
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("pending steer fires after a pending form settles at an idle boundary", async () => {
+    await withTempDir("agy-steer-form-settle-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_steer_form_settle";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.activeTurn = fakeTurn({ promptInFlight: true });
+        const pending = (bridge as any).handleElicitationRequest(s, {
+          sessionId: "acp_form_steer",
+          mode: "form",
+          message: "Pick one",
+          requestedSchema: {
+            type: "object",
+            required: ["choice"],
+            properties: { choice: { type: "string", title: "Choice", oneOf: [{ const: "a", title: "A" }] } },
+          },
+        });
+        await settleMs(10);
+        expect((bridge as any).pendingForms.size).toBe(1);
+        const formID = harness.createdForms[0];
+        expect(formID).toBeTruthy();
+        bridge.handleInboxEvent(enqueued(sid, "inbox-form-steer", "user", "steer"));
+        await settleMs(5);
+        expect(harness.interruptCalls).toHaveLength(0);
+        bridge.handleFormEvent({ type: "form.replied", data: { id: formID, answer: { choice: "a" } } });
+        const outcome = await pending;
+        expect(outcome.action).toBe("accept");
+        await settleMs(5);
+        expect(harness.interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("cancel-first interrupt notifies cancel synchronously before permission replies, shares one lock, and suppresses post-cancel updates except active tool completion", async () => {
+    await withTempDir("agy-cancel-first-", async (directory) => {
+      let markPromptStarted: () => void = () => {};
+      const promptStarted = new Promise<void>((resolve) => {
+        markPromptStarted = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_active",
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          markPromptStarted();
+          return await new Promise((resolve) => {
+            registerCancel(() => {
+              handlers.onUpdate?.(sessionId, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "POST-CANCEL TEXT" },
+              });
+              handlers.onUpdate?.(sessionId, {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: "POST-CANCEL THOUGHT" },
+              });
+              handlers.onUpdate?.(sessionId, {
+                sessionUpdate: "tool_call",
+                toolCallId: "tc_new",
+                name: "read",
+                title: "Read new file",
+                rawInput: { path: "new.txt" },
+              });
+              handlers.onUpdate?.(sessionId, {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc_active",
+                status: "completed",
+                rawOutput: "real result",
+              });
+              resolve({ stopReason: "cancelled" });
+            });
+          });
+        },
+      });
+      const { bridge, permissionControl } = harness;
+      const sid = "ses_cancel_first";
+      try {
+        let releaseList: () => void = () => {};
+        permissionControl.listGate = new Promise<void>((resolve) => {
+          releaseList = resolve;
+        });
+        permissionControl.listResult = [{ id: "perm-1" }];
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await promptStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        expect(s.activeTurn?.activeNativeTools.has("tc_active")).toBe(true);
+        harness.order.length = 0;
+
+        const firstInterrupt = bridge.handleInterrupt(sid, "Interrupted by user");
+        expect(harness.order).toEqual(["notifyCancel", "permission.list"]);
+        expect(permissionControl.replyCalls).toHaveLength(0);
+        const lock = s.cancelWaitLock;
+        expect(lock).toBeDefined();
+        const secondInterrupt = bridge.handleInterrupt(sid, "Interrupted by user");
+        expect(s.cancelWaitLock).toBe(lock);
+
+        releaseList();
+        await Promise.all([firstInterrupt, secondInterrupt]);
+        const parts = await drainFirst;
+
+        expect(permissionControl.listCalls).toBe(1);
+        expect(permissionControl.replyCalls).toEqual([
+          { sessionID: sid, requestID: "perm-1", decision: "reject", message: "Interrupted by user" },
+        ]);
+        const serialized = JSON.stringify(parts);
+        expect(serialized).not.toContain("POST-CANCEL TEXT");
+        expect(serialized).not.toContain("POST-CANCEL THOUGHT");
+        expect(parts.some((part) => part.toolCallId === "tc_new")).toBe(false);
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_active")).toBe(true);
+        expect(serialized).toContain("real result");
+        expect(parts.some((part) => part.type === "finish" && part.finishReason?.raw === "cancelled")).toBe(true);
+        expect(s.cancelWaitLock).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("cancelled turn drops plan, update_steps, text, thought, and new tools while allowing active tool completion", async () => {
+    await withTempDir("agy-cancelled-updates-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_cancelled_updates";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const parts: any[] = [];
+        const turn = fakeTurn({
+          promptInFlight: true,
+          cancelled: true,
+          controller: {
+            enqueue: (part: any) => parts.push(part),
+            close: () => {},
+          },
+        });
+        turn.activeNativeTools.set("tc_active", {
+          displayName: "read",
+          isCodeMode: false,
+          chunks: [],
+          chunkChars: 0,
+          startedAt: Date.now(),
+        });
+        s.activeTurn = turn;
+        const update = (payload: any) => (bridge as any).handleAcpUpdate(s, payload);
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "POST TEXT" } });
+        update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "POST THOUGHT" } });
+        update({ sessionUpdate: "plan", entries: [{ title: "Post plan step", status: "pending" }] });
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_steps",
+          name: "update_steps",
+          rawInput: { steps: [{ title: "Post steps", status: "pending" }] },
+        });
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_new",
+          name: "read",
+          title: "Read new file",
+          rawInput: { path: "new.txt" },
+        });
+        expect(parts).toEqual([]);
+        expect(turn.activeNativeTools.has("tc_new")).toBe(false);
+        update({ sessionUpdate: "tool_call_update", toolCallId: "tc_active", status: "completed", rawOutput: "real result" });
+        expect(turn.activeNativeTools.has("tc_active")).toBe(false);
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_active")).toBe(true);
+        expect(JSON.stringify(parts)).toContain("real result");
+        expect(JSON.stringify(parts)).not.toContain("POST TEXT");
+        expect(JSON.stringify(parts)).not.toContain("POST THOUGHT");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("delayed steer interrupt with onlyTurn does not touch a newer active turn", async () => {
+    await withTempDir("agy-delayed-steer-guard-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_delayed_steer_guard";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn2 = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn2;
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: fakeTurn({ promptInFlight: true }) as any });
+        expect(turn2.cancelled).toBeUndefined();
+        await bridge.handleInterrupt(sid, "Steered by user", {
+          onlyTurn: fakeTurn({ promptInFlight: true, cancelled: true }) as any,
+        });
+        expect(turn2.cancelled).toBeUndefined();
+        expect(turn2.cancelReason).toBeUndefined();
+        expect(s.activeTurn).toBe(turn2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("doStream arriving during /compact waits for sessionOpLock before prompting", async () => {
+    await withTempDir("agy-compact-serialization-", async (directory) => {
+      let markCompactStarted: () => void = () => {};
+      const compactStarted = new Promise<void>((resolve) => {
+        markCompactStarted = resolve;
+      });
+      let releaseCompact: () => void = () => {};
+      const compactGate = new Promise<void>((resolve) => {
+        releaseCompact = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, blocks, handlers }) => {
+          const text = blocks.map((block: any) => String(block?.text ?? "")).join("\n");
+          if (text.includes("/compact")) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "compact summary" },
+            });
+            markCompactStarted();
+            await compactGate;
+            return { stopReason: "end_turn" };
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Completed" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_compact_serialization";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(warm.stream);
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.availableCommands = new Set(["compact"]);
+
+        const compactPromise = bridge.compactSession(sid);
+        await compactStarted;
+        expect(s.sessionOpLock).toBeDefined();
+        expect(harness.promptCalls).toHaveLength(2);
+
+        let secondResolved = false;
+        const secondPrompt = [
+          userPrompt[0],
+          { role: "assistant", content: [{ type: "text", text: "Completed" }] },
+          { role: "user", content: [{ type: "text", text: "After compact" }] },
+        ];
+        const secondPromise = model
+          .doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any)
+          .then((result) => {
+            secondResolved = true;
+            return result;
+          });
+        await settleMs(30);
+        expect(secondResolved).toBe(false);
+        expect(harness.promptCalls).toHaveLength(2);
+
+        releaseCompact();
+        const compactResult = await compactPromise;
+        expect(compactResult.compacted).toBe(true);
+        const second = await secondPromise;
+        await drainStream(second.stream);
+        expect(harness.promptCalls).toHaveLength(3);
+        expect(harness.promptCalls[2]?.sessionId).toBe(harness.promptCalls[0]?.sessionId);
+        const thirdText = harness.promptCalls[2]?.blocks.map((block: any) => String(block?.text ?? "")).join("\n") ?? "";
+        expect(thirdText).not.toContain("/compact");
+        expect(s.sessionOpLock).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

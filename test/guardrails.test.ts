@@ -2781,6 +2781,189 @@ describe("synchronous session fork hook", () => {
       }
     });
   });
+
+  test("inbox events route to the bridge and steer pivots skip broker cancellation while manual interrupts still cancel broker runs", async () => {
+    await withTempDir("agy-steer-index-routing-", async (root) => {
+      const storage = createReloadTestStorage();
+      const eventQueue = createMockEventQueue();
+      const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
+      ctx.agent ??= { list: async () => ({ data: [] }) };
+      ctx.model ??= { default: async () => undefined, list: async () => ({ data: [] }) };
+
+      let capturedBridge: AgySessionBridge | undefined;
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+        capturedBridge = this;
+      });
+      const brokerEvents: string[] = [];
+      const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent").mockImplementation(async function (this: unknown, evt: any) {
+        brokerEvents.push(String(evt?.type ?? ""));
+      });
+      let dispose: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+        expect(capturedBridge).toBeDefined();
+        const bridge = capturedBridge!;
+        const sid = "ses_steer_index";
+        let resolveCurrentPrompt: (value: any) => void = () => {};
+        const notifyCalls: string[] = [];
+        const proc: any = {
+          isClosed: false,
+          notifyCancel: () => {
+            notifyCalls.push("notifyCancel");
+            resolveCurrentPrompt({ stopReason: "cancelled" });
+          },
+        };
+        const makeTurn = () => {
+          const promptPromise = new Promise<any>((resolve) => {
+            resolveCurrentPrompt = resolve;
+          });
+          return {
+            modelID: "gemini-4-neon",
+            partSeq: 0,
+            activeNativeTools: new Map(),
+            emittedStepCallIds: new Set(),
+            pendingStepCallIds: new Set(),
+            resolvedQuestionsByCallId: new Map(),
+            resolvedQuestionQueue: [],
+            hasStreamedContent: false,
+            promptInFlight: true,
+            promptPromise,
+          } as any;
+        };
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.proc = proc;
+        s.acpSessionId = "acp_steer_index";
+        const turn1 = makeTurn();
+        s.activeTurn = turn1;
+
+        eventQueue.push({
+          type: "session.inbox.enqueued",
+          data: { sessionID: sid, inboxID: "inbox-idx-1", item: { type: "user", delivery: "steer" } },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(s.pendingSteerInboxIds?.has("inbox-idx-1")).toBe(true);
+        expect(brokerEvents).toEqual([]);
+        expect(turn1.cancelled).toBeUndefined();
+
+        s.pendingSteerPivots = [{ turn: turn1, expiresAt: Date.now() + 10_000 }];
+        eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(brokerEvents).toEqual([]);
+        expect(turn1.cancelled).toBe(true);
+        expect(turn1.cancelReason).toBe("Steered by user");
+        expect(s.pendingSteerPivots).toEqual([]);
+
+        const turn2 = makeTurn();
+        s.activeTurn = turn2;
+        s.pendingSteerPivots = [{ turn: turn1, expiresAt: Date.now() + 10_000 }];
+        eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(brokerEvents).toEqual([]);
+        expect(turn2.cancelled).toBeUndefined();
+        expect(turn2.cancelReason).toBeUndefined();
+
+        s.pendingSteerPivots = [];
+        eventQueue.push({ type: "session.execution.interrupted", data: { sessionID: sid } });
+        await new Promise((r) => setTimeout(r, 50));
+        expect(brokerEvents).toEqual(["session.execution.interrupted"]);
+        expect(turn2.cancelled).toBe(true);
+        expect(turn2.cancelReason).toBe("Interrupted by user");
+        expect(notifyCalls.length).toBeGreaterThanOrEqual(2);
+      } finally {
+        hydrateSpy.mockRestore();
+        brokerSpy.mockRestore();
+        eventQueue.close();
+        await dispose?.();
+      }
+    });
+  });
+
+  test("session.hook('prompt') admits idle prompts as ignored and mid-turn steers as pivots without mutating input", async () => {
+    await withTempDir("agy-prompt-hook-guard-", async (root) => {
+      const storage = createReloadTestStorage();
+      const eventQueue = createMockEventQueue();
+      const { ctx, sessionHooks } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
+      ctx.agent ??= { list: async () => ({ data: [] }) };
+      ctx.model ??= { default: async () => undefined, list: async () => ({ data: [] }) };
+      const interruptCalls: any[] = [];
+      ctx.session.interrupt = async (input: any) => {
+        interruptCalls.push(input);
+      };
+
+      let capturedBridge: AgySessionBridge | undefined;
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+        capturedBridge = this;
+      });
+      let dispose: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+        expect(capturedBridge).toBeDefined();
+        const bridge = capturedBridge!;
+        const promptHooks = sessionHooks.get("prompt") ?? [];
+        expect(promptHooks).toHaveLength(1);
+        const promptHook = promptHooks[0];
+        const sid = "ses_prompt_hook_guard";
+        const s = (bridge as any).getOrCreateSession(sid);
+
+        const idleInput = { sessionID: sid, messageID: "M2", delivery: "steer", prompt: { text: "hello" } };
+        const idleSnapshot = JSON.parse(JSON.stringify(idleInput));
+        await promptHook(idleInput);
+        expect(idleInput).toEqual(idleSnapshot);
+        expect(s.ignoredInboxIds?.has("M2")).toBe(true);
+        expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
+
+        const turn = {
+          modelID: "gemini-4-neon",
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+          promptInFlight: true,
+          promptPromise: new Promise(() => {}),
+        } as any;
+        s.activeTurn = turn;
+
+        eventQueue.push({
+          type: "session.inbox.enqueued",
+          data: { sessionID: sid, inboxID: "M2", item: { type: "user", delivery: "steer" } },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(interruptCalls).toHaveLength(0);
+        expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
+
+        const midInput = { sessionID: sid, messageID: "M3", delivery: "steer", prompt: { text: "steer now" } };
+        const midSnapshot = JSON.parse(JSON.stringify(midInput));
+        await promptHook(midInput);
+        expect(midInput).toEqual(midSnapshot);
+        await new Promise((r) => setTimeout(r, 25));
+        expect(interruptCalls).toEqual([{ sessionID: sid, resume: true }]);
+        expect(s.pendingSteerInboxIds?.has("M3")).toBe(true);
+        expect(s.ignoredInboxIds?.has("M3") ?? false).toBe(false);
+
+        eventQueue.push({
+          type: "session.inbox.enqueued",
+          data: { sessionID: sid, inboxID: "M3", item: { type: "user", delivery: "steer" } },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(interruptCalls).toHaveLength(1);
+
+        await promptHook({ sessionID: "ses_unknown_prompt", messageID: "MX", delivery: "steer" });
+        await promptHook({ sessionID: sid, delivery: "steer" });
+        await promptHook({ messageID: "MY", delivery: "steer" });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(interruptCalls).toHaveLength(1);
+        expect(s.pendingSteerInboxIds?.has("MX") ?? false).toBe(false);
+        expect(s.ignoredInboxIds?.has("MX") ?? false).toBe(false);
+      } finally {
+        hydrateSpy.mockRestore();
+        eventQueue.close();
+        await dispose?.();
+      }
+    });
+  });
 });
 
 describe("Provider model limits and pricing lookup", () => {
