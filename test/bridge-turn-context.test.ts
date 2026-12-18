@@ -260,6 +260,7 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     isEnabled: true,
     revokeSession: async () => {},
     buildMcpServer: async () => undefined,
+    getStatusInfo: () => ({ enabled: true, activeSessions: 0 }),
     dispose: async () => {},
   };
 
@@ -2643,6 +2644,245 @@ describe("session reset permission-wait storage lifecycle", () => {
         await bridge.deleteSession("ses_drop");
         expect(storage.data.has(permWaitKey("ses_drop"))).toBe(false);
       } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("agy-client subagent isolation, reload deduplication, and uncapped concurrency", () => {
+  test("child agy-client session omits subagents and worktrees, sets child session reason, and read-only child omits forwarded MCP without clearing root list", async () => {
+    await withTempDir("agy-child-bridge-isolation-", async (directory) => {
+      const storage = createStorage();
+      const mcpSnapshots = new Map<string, string[]>();
+      let currentSessionId = "";
+      const createProc = () => {
+        let onUpdate: ((sid: string, u: any) => void) | undefined;
+        return {
+          isClosed: false,
+          agentVersion: "1.6.0",
+          supportsEmbeddedContext: () => true,
+          supportsImage: () => true,
+          supportsAudio: () => false,
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => true,
+          supportsCloseSession: () => true,
+          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+          authenticateIfConfigured: async () => false,
+          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+          newSession: async () => ({ sessionId: `acp-${currentSessionId}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+          setConfigOption: async () => ({ configOptions: [] }),
+          setModel: async () => ({}),
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+            return { stopReason: "end_turn" };
+          },
+          notifyCancel: () => {},
+          closeSession: async () => {},
+          rebindHandlers: () => {},
+          setMcpServers: () => {},
+          dispose: async () => {},
+        };
+      };
+
+      const sessionsById = new Map<string, any>([
+        ["ses_root", { id: "ses_root", location: { directory } }],
+        ["ses_child_ro", { id: "ses_child_ro", parentID: "ses_root", metadata: { opencodeAgyClientSubagent: { parentSessionID: "ses_root", agent: "explore" } }, location: { directory } }],
+        ["ses_child_rw", { id: "ses_child_rw", parentID: "ses_root", location: { directory } }],
+      ]);
+      const fakeBroker: any = {
+        isEnabled: true,
+        hasActiveRuns: () => false,
+        isChildSession: (sid: string) => sid === "ses_child_ro" || sid === "ses_child_rw",
+        isReadOnlyChildSession: (sid: string) => sid === "ses_child_ro",
+        buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/subagent", headers: [] }),
+        getStatusInfo: () => ({ state: "ready", serverName: "opencode-subagent", activeRuns: 0, maxOutputBytes: 32_768, modelResolution: "override > agent.model > OpenCode default (non-orchestrator)" }),
+        revokeSession: async () => {},
+      };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_child_iso" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => sessionsById.get(sessionID), context: async () => [] },
+          skill: { list: async () => ({ location: { directory }, data: [] }) },
+        } as any,
+        directory,
+        {
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: true,
+          disableHandover: true,
+          subagentBroker: fakeBroker,
+          getOpenCodeMcpServers: () => [["forwarded", { type: "remote", url: "https://mcp.example.com/rpc" }]] as ReadonlyArray<readonly [string, any]>,
+          mcpForward: { enabled: true, allow: ["forwarded"] },
+          createProc: ((opts: any) => {
+            const p = createProc();
+            const rawPrompt = p.prompt;
+            const origInit = p.initialize;
+            p.initialize = async () => origInit();
+            const sidMatch = opts?.env?.OPENCODE_SESSION_ID || currentSessionId;
+            mcpSnapshots.set(sidMatch, (opts?.mcpServers ?? []).map((s: any) => s.name));
+            p.prompt = async (sid: string) => {
+              opts?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+              return { stopReason: "end_turn" };
+            };
+            void rawPrompt;
+            return p;
+          }) as any,
+        },
+      );
+      (bridge as any).worktreesEnabled = true;
+      (bridge as any).worktreeBridgeHost = {
+        isEnabled: true,
+        buildMcpServer: async () => ({ type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/worktree", headers: [] }),
+        revokeSession: async () => {},
+        getAvailableToolNames: () => ["worktree_list"],
+        getStatusInfo: () => ({ enabled: true, tools: ["worktree_list"], activeSessions: 1 }),
+        dispose: async () => {},
+      };
+
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+        for (const sid of ["ses_root", "ses_child_ro", "ses_child_rw"]) {
+          currentSessionId = sid;
+          const { stream } = await model.doStream({ prompt, headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-agent": "build" } } as any);
+          await drainStream(stream);
+        }
+
+        expect(mcpSnapshots.get("ses_root")).toEqual(["opencode-worktree", "opencode-subagent", "forwarded"]);
+        expect(mcpSnapshots.get("ses_child_ro")).toEqual([]);
+        expect(mcpSnapshots.get("ses_child_rw")).toEqual(["forwarded"]);
+
+        expect(bridge.getStatusSnapshot("ses_child_ro").session?.subagentsOmittedReason).toBe("child session");
+        expect(bridge.getStatusSnapshot("ses_child_ro").bridges.forwardedMcp).toEqual(["forwarded"]);
+        expect(bridge.getStatusSnapshot("ses_root").bridges.forwardedMcp).toEqual(["forwarded"]);
+        expect(await bridge.retireIdleChildSession("ses_child_ro", 0)).toBe(true);
+        expect(bridge.getStatusSnapshot("ses_child_ro").session?.subagentsOmittedReason).toBe("child session");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("persistInterruptedTurns and resumeInterruptedTurns skip broker-owned child sessions", async () => {
+    await withTempDir("agy-child-no-double-resume-", async (directory) => {
+      const storage = createStorage();
+      const syntheticCalls: string[] = [];
+      const sessionsById = new Map<string, any>([
+        ["ses_root", { id: "ses_root", model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }],
+        ["ses_child_broker", { id: "ses_child_broker", parentID: "ses_root", model: { providerID: "agy-client", id: "gemini-4-neon" }, metadata: { opencodeAgyClientSubagent: { parentSessionID: "ses_root", agent: "explore" } }, location: { directory } }],
+      ]);
+      const fakeBroker: any = {
+        isEnabled: true,
+        isChildSession: (sid: string) => sid === "ses_child_broker",
+        revokeSession: async () => {},
+      };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_double_resume" } },
+          storage,
+          session: {
+            get: async ({ sessionID }: any) => sessionsById.get(sessionID),
+            synthetic: async ({ sessionID }: any) => { syntheticCalls.push(sessionID); },
+            wait: async () => {},
+            context: async () => [],
+          },
+        } as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+      );
+
+      try {
+        const rootSess = (bridge as any).getOrCreateSession("ses_root");
+        rootSess.activeTurn = { modelID: "gemini-4-neon", partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(), resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false };
+        const childSess = (bridge as any).getOrCreateSession("ses_child_broker");
+        childSess.activeTurn = { modelID: "gemini-4-neon", partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(), resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false };
+
+        await bridge.persistInterruptedTurns({ reason: "reload" });
+        const key = (bridge as any).interruptedTurnsStorageKey();
+        const stored = await storage.get(key) as { sessions?: string[] };
+        expect(stored.sessions).toEqual(["ses_root"]);
+
+        // Also seed a broker child ID directly to verify resumeInterruptedTurnsFrom drops it too.
+        await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_root", "ses_child_broker"] });
+        await bridge.disposeAll({ allowHandover: false });
+
+        const bridge2 = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_double_resume" } },
+            storage,
+            session: {
+              get: async ({ sessionID }: any) => sessionsById.get(sessionID),
+              synthetic: async ({ sessionID }: any) => { syntheticCalls.push(sessionID); },
+              wait: async () => {},
+              context: async () => [],
+            },
+          } as any,
+          directory,
+          { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+        );
+        try {
+          await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 50, retryDelaysMs: [], jitterMaxMs: 0 });
+          expect(syntheticCalls).toEqual(["ses_root"]);
+        } finally {
+          await bridge2.disposeAll({ allowHandover: false });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("4 parallel agy-client turns execute concurrently with no 3-turn cap and accurate activeTurns", async () => {
+    await withTempDir("agy-uncapped-concurrency-", async (directory) => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let markFourStarted = () => {};
+      const fourStarted = new Promise<void>((resolve) => {
+        markFourStarted = resolve;
+      });
+      let releaseAll = () => {};
+      const gate = new Promise<void>((resolve) => {
+        releaseAll = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (inFlight === 4) markFourStarted();
+          await gate;
+          inFlight -= 1;
+          handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const prompt = [{ role: "user", content: [{ type: "text", text: "parallel" }] }];
+        const runs = [1, 2, 3, 4].map(async (n) => {
+          const { stream } = await model.doStream({
+            prompt,
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": `ses_par_${n}`, "x-opencode-agent": "build" },
+          } as any);
+          return drainStream(stream);
+        });
+        await fourStarted;
+        expect(maxInFlight).toBe(4);
+        expect(bridge.getStatusSnapshot().sessions.activeTurns).toBe(4);
+        releaseAll();
+        const finishes = await Promise.all(runs);
+        for (const chunks of finishes) {
+          expect(chunks.find((part: any) => part?.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+        }
+        expect(bridge.getStatusSnapshot().sessions.activeTurns).toBe(0);
+      } finally {
+        releaseAll();
         await bridge.disposeAll({ allowHandover: false });
       }
     });

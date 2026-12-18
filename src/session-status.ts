@@ -13,7 +13,7 @@ export interface AgyStatusSnapshot {
   readonly agyBinaryError?: string;
   readonly nativeCommandCount?: number;
   readonly auth: { readonly method?: string; readonly source: BridgeAuthSource; readonly connectionLabel?: string; readonly tier?: string; readonly warning?: string };
-  readonly sessions: { readonly tracked: number; readonly liveProcesses: number; readonly activeTurns: number; readonly maxConcurrentTurns: number; readonly queuedTurns: number };
+  readonly sessions: { readonly tracked: number; readonly liveProcesses: number; readonly activeTurns: number };
   readonly catalog: { readonly total: number; readonly deprecated: number };
   readonly cachedQuota?: { readonly buckets: readonly AgyQuotaBucket[]; readonly ageMs: number };
   readonly bridges: {
@@ -38,7 +38,7 @@ export interface AgyStatusSnapshot {
     readonly liveProcess: boolean; readonly acpSessionId?: string; readonly idleMs?: number; readonly cwd: string;
     readonly revertStaged: boolean; readonly lastError?: string;
     readonly skills?: { readonly state: "attached" | "detached" | "none"; readonly count: number };
-    readonly subagentsOmittedReason?: "orchestrator" | "no eligible non-agy-client subagents";
+    readonly subagentsOmittedReason?: "orchestrator" | "child session" | "no eligible subagents";
     readonly contextUsed?: number; readonly contextSize?: number; readonly stepsSummary?: string;
     readonly permissionWaits: readonly { readonly tool: string; readonly durationText: string; readonly outcome: string }[];
   };
@@ -116,13 +116,13 @@ function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string
 
 function buildRuntimeRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   const authSource = `${snap.auth.source}${snap.auth.connectionLabel ? `: ${snap.auth.connectionLabel}` : ""}`;
-  const authMethod = snap.auth.method ?? "cached agy login", authTier = snap.auth.tier?.trim() || undefined, queued = snap.sessions.queuedTurns > 0 ? `, ${snap.sessions.queuedTurns} queued` : "";
+  const authMethod = snap.auth.method ?? "cached agy login", authTier = snap.auth.tier?.trim() || undefined;
   const models = plural(snap.catalog.total, "model") + (snap.catalog.deprecated > 0 ? ` (${snap.catalog.deprecated} deprecated)` : "");
   const quota = formatCachedQuotaSummary(snap.cachedQuota);
   const cli = snap.agyBinaryError ? `error (${snap.agyBinaryError})` : snap.agyVersion ? code(`v${snap.agyVersion}`, md) : snap.agyBinaryPath ? "found" : "not found";
   const sessions = md
-    ? `${snap.sessions.tracked} tracked, ${plural(snap.sessions.liveProcesses, "live ACP process", "live ACP processes")}, ${snap.sessions.activeTurns}/${snap.sessions.maxConcurrentTurns} active turns${queued}`
-    : `${snap.sessions.tracked} tracked, ${snap.sessions.liveProcesses} live ACP, ${snap.sessions.activeTurns}/${snap.sessions.maxConcurrentTurns} turns${queued}`;
+    ? `${snap.sessions.tracked} tracked, ${plural(snap.sessions.liveProcesses, "live ACP process", "live ACP processes")}, ${plural(snap.sessions.activeTurns, "active turn")}`
+    : `${snap.sessions.tracked} tracked, ${snap.sessions.liveProcesses} live ACP, ${plural(snap.sessions.activeTurns, "turn")}`;
   return [
     ["Plugin", code(snap.pluginVersion, md)],
     ["agy CLI", cli],
@@ -143,7 +143,7 @@ function buildSessionRows(s: NonNullable<AgyStatusSnapshot["session"]>, verbose:
   ];
   if (s.contextUsed !== undefined) rows.push(["Context", typeof s.contextSize === "number" && s.contextSize > 0 ? `${s.contextUsed.toLocaleString("en-US")} / ${s.contextSize.toLocaleString("en-US")} (${Math.round((s.contextUsed / s.contextSize) * 100)}%)` : `${s.contextUsed.toLocaleString("en-US")} tokens`]);
   if (s.skills) rows.push(["Skills", s.skills.state === "none" ? "none" : `${s.skills.state} (${s.skills.count})`]);
-  if (s.subagentsOmittedReason) rows.push(["Subagents", `omitted (${s.subagentsOmittedReason === "no eligible non-agy-client subagents" ? "no non-agy-client subagents configured" : s.subagentsOmittedReason})`]);
+  if (s.subagentsOmittedReason) rows.push(["Subagents", `omitted (${s.subagentsOmittedReason === "no eligible subagents" ? "no eligible subagents configured" : s.subagentsOmittedReason})`]);
   if (s.stepsSummary) rows.push(["Steps", s.stepsSummary]);
   if (verbose) {
     rows.push(["Workspace", code(s.cwd, md)]);

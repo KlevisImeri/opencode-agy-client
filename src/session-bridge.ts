@@ -92,8 +92,8 @@ interface ActiveTurn {
   readonly resolvedQuestionsByCallId: Map<string, ResolvedQuestionResult>;
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
   hasStreamedContent: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
-  heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean; queueAbortController?: AbortController;
-  releaseTurnSlot?: () => void; cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
+  heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
+  cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
   submittedCheckpoints?: readonly HistoryCheckpoint[]; submittedHistory?: PersistedHistoryWindow;
   historySaved?: boolean; skipHistorySave?: boolean; promptResult?: AcpPromptResult; contextUsed?: number;
   lastPermissionDenial?: RecordedPermissionDenial; hasTextAfterLastPermissionDenial?: boolean;
@@ -101,7 +101,8 @@ interface ActiveTurn {
 interface BridgeSession {
   readonly sessionID: string; cwd: string; agent: string; agentExplicit?: boolean; lastActivityAt: number;
   acpSessionId?: string; proc?: AcpProcess; authIdentity?: string; lastModelId?: string; pendingModelId?: string; lastAppliedThoughtLevel?: string;
-  hasConfigModelOption?: boolean; subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
+  hasConfigModelOption?: boolean; isChildSession?: boolean; isReadOnlySubagentChild?: boolean;
+  subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string;
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[];
@@ -140,7 +141,7 @@ const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TUR
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000] as const;
 const BATCH_COALESCE_MAX_WAIT_MS = 120_000, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
-const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, MAX_CONCURRENT_ACP_TURNS = 3, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
+const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
 const TOOL_HEARTBEAT_CHECK_MS = 15_000, PERMISSION_WAIT_LOG_MAX = 50, RELOAD_HANDOVER_MS = 10_000, SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 const FORM_FALLBACK_POLL_MS = 15_000, COMPACT_TIMEOUT_MS = 90_000;
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
@@ -809,8 +810,6 @@ export class AgySessionBridge {
   private readonly deletedSessionIds = new Set<string>();
   private persistedInterruptedIds = new Set<string>();
   private persistedInterruptedReason: "reload" | "shutdown" = "reload";
-  private activeTurnSlots = 0;
-  private turnSlotWaiters: Array<{ readonly resolve: (release: () => void) => void; readonly reject: (err: Error) => void; readonly cleanup: () => void }> = [];
   private bridgeOptions: AgyBridgeOptions;
   private codeModeEnabled: boolean;
   private skillsEnabled: boolean;
@@ -1439,29 +1438,6 @@ export class AgySessionBridge {
     if (match && limit !== prevEff) void this.reloadIfChanged();
   }
 
-  acquireTurnSlot(abortSignal?: AbortSignal): Promise<() => void> {
-    if (this.disposed) return Promise.reject(new Error("opencode-agy-client plugin was disposed"));
-    if (abortSignal?.aborted) return Promise.reject(new Error("Aborted"));
-    const makeRelease = () => {
-      let done = false;
-      return () => {
-        if (done) return;
-        done = true; this.activeTurnSlots = Math.max(0, this.activeTurnSlots - 1);
-        while (this.activeTurnSlots < MAX_CONCURRENT_ACP_TURNS && this.turnSlotWaiters.length > 0) {
-          const next = this.turnSlotWaiters.shift()!;
-          next.cleanup(); this.activeTurnSlots += 1; next.resolve(makeRelease());
-        }
-      };
-    };
-    if (this.activeTurnSlots < MAX_CONCURRENT_ACP_TURNS) { this.activeTurnSlots += 1; return Promise.resolve(makeRelease()); }
-    return new Promise<() => void>((resolve, reject) => {
-      const entry = { resolve, reject, cleanup: () => { try { abortSignal?.removeEventListener("abort", onAbort); } catch {} } };
-      const onAbort = () => { const idx = this.turnSlotWaiters.indexOf(entry); if (idx !== -1) this.turnSlotWaiters.splice(idx, 1); entry.cleanup(); reject(new Error("Aborted")); };
-      this.turnSlotWaiters.push(entry);
-      try { abortSignal?.addEventListener("abort", onAbort, { once: true }); } catch {}
-    });
-  }
-
   getAgyVersion = () => this.lastKnownAgyVersion;
   setQuotaBridgeInfo = (info: QuotaBridgeStatusInfo) => { this.quotaBridgeInfo = { ...info }; };
   addStartupWarning(category: string, message: string): void {
@@ -1531,7 +1507,7 @@ export class AgySessionBridge {
     if (opts?.disposeProc !== false) await proc.dispose(opts?.graceMs).catch(() => {});
   }
 
-  private async buildMcpServers(sessionID: string, cwd: string, includeSubagents = true, parentAgent?: string, includeSkills = false) {
+  private async buildMcpServers(sessionID: string, cwd: string, includeSubagents = true, parentAgent?: string, includeSkills = false, includeWorktrees = true, includeMcpForward = true) {
     const servers: AcpMcpServer[] = [], eagerServerNames: string[] = [];
     let subagentWarning = this.bridgeOptions.subagentWarning, subagentServerAttached = false, skillServerAttached = false, worktreeServerAttached = false, hasPluginHostedMcp = false;
     const attach = async (host: { readonly revokeSession: (id: string) => Promise<void> }, include: boolean, build: () => Promise<AcpMcpServer | undefined>, setW: (w: string | undefined) => void) => {
@@ -1544,12 +1520,12 @@ export class AgySessionBridge {
     };
     if (this.codeModeEnabled && this.codeModeHost) await attach(this.codeModeHost, true, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; });
     if (this.skillsEnabled && this.skillBridgeHost) skillServerAttached = await attach(this.skillBridgeHost, includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; });
-    if (this.worktreesEnabled && this.worktreeBridgeHost) worktreeServerAttached = await attach(this.worktreeBridgeHost, true, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; });
+    if (this.worktreesEnabled && this.worktreeBridgeHost) worktreeServerAttached = await attach(this.worktreeBridgeHost, includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; });
     if (this.bridgeOptions.subagentBroker) subagentServerAttached = await attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w; });
-    if (this.bridgeOptions.getOpenCodeMcpServers) {
+    if (includeMcpForward && this.bridgeOptions.getOpenCodeMcpServers) {
       const fwd = buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward);
       servers.push(...fwd.servers); this.forwardedMcpNames = fwd.names;
-    } else this.forwardedMcpNames = [];
+    } else if (includeMcpForward) this.forwardedMcpNames = [];
     return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
   }
 
@@ -1588,7 +1564,13 @@ export class AgySessionBridge {
       const skCount = target.resolvedOpenCodeSkills?.length ?? target.openCodeSkills?.length ?? 0;
       const sessionSkills = !this.isSkillBridgeEnabled() ? undefined : target.skillBridgeAttached ? { state: "attached" as const, count: skCount } : skCount > 0 ? { state: "detached" as const, count: skCount } : target.skillBridgeDesired === false ? { state: "none" as const, count: 0 } : undefined;
       const busy = Boolean(target.activeTurn), idleMs = !busy && target.lastActivityAt > 0 ? Math.max(0, now - target.lastActivityAt) : undefined;
-      const subagentsOmittedReason = target.subagentAttached === false && this.isSubagentBrokerEnabled() ? "orchestrator" as const : target.subagentOmittedForCatalog ? "no eligible non-agy-client subagents" as const : undefined;
+      const subagentsOmittedReason = this.isSubagentBrokerEnabled() && target.isChildSession
+        ? ("child session" as const)
+        : target.subagentAttached === false && this.isSubagentBrokerEnabled()
+          ? ("orchestrator" as const)
+          : target.subagentOmittedForCatalog
+            ? ("no eligible subagents" as const)
+            : undefined;
       session = {
         sessionID: target.sessionID, agent: target.agent, ...(target.lastModelId ? { modelId: target.lastModelId } : {}),
         busy, liveProcess: Boolean(target.proc && !target.proc.isClosed), ...(target.acpSessionId ? { acpSessionId: target.acpSessionId } : {}), ...(idleMs !== undefined ? { idleMs } : {}),
@@ -1605,12 +1587,13 @@ export class AgySessionBridge {
       return c && c.until > now ? [{ bucket, remainingSec: Math.ceil((c.until - now) / 1000), reason: scrubSecrets(c.reason), ...(c.kind ? { kind: c.kind } : {}) }] : [];
     });
     const tosDisabled = this.getTosDisabledState();
+    const activeTurns = [...this.sessions.values()].filter((sess) => Boolean(sess.activeTurn)).length;
     return {
       pluginVersion: PLUGIN_VERSION, ...(this.lastKnownAgyVersion ? { agyVersion: this.lastKnownAgyVersion } : {}),
       ...(agyBinaryPath ? { agyBinaryPath } : {}), ...(agyBinaryError ? { agyBinaryError } : {}),
       ...(typeof this.lastKnownCommandCount === "number" ? { nativeCommandCount: this.lastKnownCommandCount } : {}),
       auth: { ...(authSummary.method ? { method: authSummary.method } : {}), source: authSummary.source, ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}), ...(this.lastKnownAccountTier ? { tier: this.lastKnownAccountTier } : {}), ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning) } : {}) },
-      sessions: { tracked: this.sessions.size, liveProcesses: this.activeProcs.size, activeTurns: this.activeTurnSlots, maxConcurrentTurns: MAX_CONCURRENT_ACP_TURNS, queuedTurns: this.turnSlotWaiters.length },
+      sessions: { tracked: this.sessions.size, liveProcesses: this.activeProcs.size, activeTurns },
       catalog: { total: this.catalog.length, deprecated: this.catalog.filter((m) => m.deprecated).length },
       ...(cachedQuota ? { cachedQuota } : {}),
       bridges: { codeMode, skills, worktrees, subagents, forwardedMcp, quotaBridge: { enabled: qInfo.enabled, active: qInfo.active, ...(qInfo.url ? { url: qInfo.url } : {}), fallback: Boolean(qInfo.fallback || (qInfo.requestedPort !== undefined && qInfo.port !== undefined && qInfo.requestedPort !== qInfo.port)) } },
@@ -1711,6 +1694,13 @@ export class AgySessionBridge {
     return b && b.until > now ? { ...b, bucket } : undefined;
   }
 
+  getModelBlockReason(modelID: string): string | undefined {
+    const tos = this.getTosDisabledState(this.getLastAuthIdentity());
+    if (tos) return `Google disabled Antigravity on this account for a Terms of Service violation (${tos.reason}). Switch accounts or API keys with /connect, or reload after appeal.`;
+    const cooldown = this.cooldownForModel(modelID);
+    return cooldown ? formatCircuitOpenMessage(cooldown) : undefined;
+  }
+
   private isPromptTargetStale = (s: BridgeSession, proc: AcpProcess, sid: string) =>
     this.disposed || s.deleted === true || proc.isClosed || s.proc !== proc || s.acpSessionId !== sid;
 
@@ -1724,7 +1714,8 @@ export class AgySessionBridge {
       assertActive();
       if (s.startLock) continue;
       const knownModelId = targetModelId ?? s.lastModelId;
-      const wantSub = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
+      const knownChild = s.isChildSession === true || Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID));
+      const wantSub = knownChild ? false : knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
       const wantSk = this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill)));
       assertActive();
       if (s.startLock) continue;
@@ -1734,19 +1725,26 @@ export class AgySessionBridge {
 
       let sessionState: "resumed" | "fresh" = "fresh";
       await this.withSessionLock(s, async () => {
-        let infoModelId: string | undefined, forkParentId: string | undefined;
+        let infoModelId: string | undefined, forkParentId: string | undefined, infoIsChild = false;
         try {
           const info = await this.ctx.session.get({ sessionID: s.sessionID }, { signal: this.disposeAbort.signal });
           if (!s.agentExplicit && typeof info?.agent === "string" && info.agent.trim()) s.agent = info.agent.trim();
           if (typeof info?.location?.directory === "string" && info.location.directory) s.cwd = info.location.directory;
           if (typeof info?.model?.id === "string" && info.model.id.trim()) infoModelId = info.model.id.trim();
           if (info?.fork?.boundary?.type === "through" && typeof info?.fork?.sessionID === "string" && info.fork.sessionID.trim()) forkParentId = info.fork.sessionID.trim();
+          const hasSubMeta = Boolean(info?.metadata && typeof info.metadata === "object" && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"));
+          infoIsChild = Boolean((typeof info?.parentID === "string" && info.parentID.trim()) || hasSubMeta);
           const rawTitle = typeof info?.title === "string" ? info.title : undefined;
           await Promise.all([this.hydrateTitleState(s, rawTitle), this.hydratePermissionWaits(s)]);
           if (!s.userRenamedTitle && s.lastAcpTitle && rawTitle?.trim() !== s.lastAcpTitle) this.pushAcpTitle(s, s.lastAcpTitle, true);
         } catch { await Promise.allSettled([this.hydrateTitleState(s, undefined), this.hydratePermissionWaits(s)]); }
 
-        const includeSub = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? infoModelId);
+        const isBrokerChild = Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID));
+        s.isChildSession = Boolean(s.isChildSession || infoIsChild || isBrokerChild);
+        s.isReadOnlySubagentChild = Boolean(this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(s.sessionID));
+        const includeSub = !s.isChildSession && this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? infoModelId);
+        const includeWorktrees = !s.isChildSession;
+        const includeMcpForward = !s.isReadOnlySubagentChild;
         const includeSk = this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill)));
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) await this.disposeSessionProcess(s.sessionID).catch(() => {});
@@ -1754,7 +1752,7 @@ export class AgySessionBridge {
         let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess, eagerServerNames: readonly string[] = [];
         try {
           assertActive();
-          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk);
+          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward);
           assertActive();
           s.subagentOmittedForCatalog = includeSub && !mcp.subagentServerAttached && !mcp.subagentWarning;
           skillAttached = mcp.skillServerAttached; worktreeAttached = mcp.worktreeServerAttached; hasPluginMcp = mcp.hasPluginHostedMcp;
@@ -1846,7 +1844,8 @@ export class AgySessionBridge {
       });
       if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
-      if (wantSub !== undefined && (s.subagentAttached !== wantSub || (wantSub && s.subagentAgent !== s.agent))) continue;
+      const effectiveWantSub = s.isChildSession ? false : wantSub;
+      if (effectiveWantSub !== undefined && (s.subagentAttached !== effectiveWantSub || (effectiveWantSub && s.subagentAgent !== s.agent))) continue;
       if (s.skillBridgeDesired !== wantSk) continue;
       return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState };
     }
@@ -2134,7 +2133,7 @@ export class AgySessionBridge {
     }
     const turn = s.activeTurn, activeProc = s.proc, promptPromise = turn.promptPromise;
     turn.cancelled = true; turn.cancelReason = reason;
-    if (!turn.promptInFlight) turn.queueAbortController?.abort(); else if (s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
+    if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
     const finishCancelled = () => {
       if (reason === "Session execution failed") this.finishControllerWithError(turn, new Error(reason));
       else this.emitFinishTurn(s, turn, "cancelled", "stop", false);
@@ -2540,7 +2539,9 @@ export class AgySessionBridge {
   }
 
   async persistInterruptedTurns(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
-    const activeIds = [...this.sessions.values()].filter((s) => s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired)).map((s) => s.sessionID);
+    const activeIds = [...this.sessions.values()]
+      .filter((s) => s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired) && !s.isChildSession && !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID))
+      .map((s) => s.sessionID);
     const nextReason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedReason === "shutdown" ? "shutdown" : "reload";
     let changed = nextReason !== this.persistedInterruptedReason;
     for (const id of activeIds) {
@@ -2561,7 +2562,6 @@ export class AgySessionBridge {
     this.disposed = true; this.pendingCatalogReprobe = false;
     this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed")); this.disposeAbort.abort();
     for (const m of [this.pendingForks, this.deletedSessionIds, this.pendingCommandReplies, this.recentAutoTitles, this.recentUserRenames] as const) m.clear();
-    for (const w of this.turnSlotWaiters.splice(0)) { w.cleanup(); w.reject(new Error("opencode-agy-client plugin was disposed")); }
     const pendingPermissionSessionIds = new Set<string>();
     for (const e of this.pendingPermissions.values()) pendingPermissionSessionIds.add(e.sessionID);
     this.cancelPendingPermissions(); clearInterval(this.reaperTimer); this.reaperTimer = undefined;
@@ -2581,8 +2581,6 @@ export class AgySessionBridge {
           if (isShutdown) {
             turn.controllerCleanup?.();
             turn.controllerCleanup = undefined;
-            turn.releaseTurnSlot?.();
-            turn.releaseTurnSlot = undefined;
             turn.controller = undefined;
             if (s.activeTurn === turn) s.activeTurn = undefined;
           } else {
@@ -2677,7 +2675,8 @@ export class AgySessionBridge {
         const dir = session?.location?.directory ?? (session as any)?.directory;
         if (typeof dir !== "string" || !dir.trim() || handoverLocationKey(dir) !== opts.claimLocationKey) continue;
       }
-      if (notFound || !session || session.time?.archived || prov !== ACP_PROVIDER_ID) { remaining.delete(sessionID); await persist(); continue; }
+      const isBrokerChild = Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(sessionID) || (session?.metadata && typeof session.metadata === "object" && Object.prototype.hasOwnProperty.call(session.metadata, "opencodeAgyClientSubagent")));
+      if (notFound || !session || session.time?.archived || prov !== ACP_PROVIDER_ID || isBrokerChild) { remaining.delete(sessionID); await persist(); continue; }
       const live = this.sessions.get(sessionID);
       if (live?.activeTurn || (live && live.lastActivityAt > savedAt)) { remaining.delete(sessionID); await persist(); continue; }
       if (typeof this.ctx.session.wait === "function") await this.waitAbortable(opts.settleTimeoutMs, () => this.ctx.session.wait({ sessionID }, { signal: this.disposeAbort.signal }));
@@ -2770,7 +2769,7 @@ export class AgySessionBridge {
   private closePendingToolsOnAbort(t: ActiveTurn, makeResult: () => unknown): void {
     this.clearToolHeartbeatTimer(t); this.closeOpenBlocks(t);
     for (const [toolCallId, st] of t.activeNativeTools) this.emitToolResult(t, toolCallId, st.displayName, makeResult(), true);
-    t.activeNativeTools.clear(); t.releaseTurnSlot?.(); t.releaseTurnSlot = undefined;
+    t.activeNativeTools.clear();
   }
 
   private finishControllerWithError(t: ActiveTurn, error: Error, opts?: { readonly rawFinish?: string; readonly local?: boolean; readonly contextUsed?: number }): void {
@@ -3242,10 +3241,9 @@ export class AgySessionBridge {
         let liveProc = ensured.proc, liveAcpSid = ensured.acpSessionId;
         const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints, rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved }) : rebuilt;
-        const queueAbort = new AbortController();
         const turn: ActiveTurn = {
           modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false, queueAbortController: queueAbort,
+          resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false,
           submittedCheckpoints: submittedHistory?.checkpoints, submittedHistory,
         };
         while (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
@@ -3272,50 +3270,47 @@ export class AgySessionBridge {
               s.resumeFallbackWarning = undefined;
               controller.enqueue({ type: "stream-start", warnings });
               turn.promptPromise = (async () => {
-                turn.releaseTurnSlot = await bridge.acquireTurnSlot(queueAbort.signal);
-                try {
-                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
-                  if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
-                    const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx).catch(() => undefined);
-                    if (!revived || revived.proc.isClosed) {
-                      const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
-                      bridge.finishControllerWithError(turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
-                      if (s.activeTurn === turn) s.activeTurn = undefined;
-                      return;
-                    }
-                    liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
-                    if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }); if (h) promptBlocks = [h, ...promptBlocks]; }
-                    try {
-                      await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
-                    } catch (err) {
-                      if (!(turn.cancelled || abortSignal?.aborted)) throw err;
-                    }
-                    if (turn.cancelled || abortSignal?.aborted) {
-                      if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
-                      return;
-                    }
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
+                if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
+                  const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx).catch(() => undefined);
+                  if (!revived || revived.proc.isClosed) {
+                    const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
+                    bridge.finishControllerWithError(turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
+                    if (s.activeTurn === turn) s.activeTurn = undefined;
+                    return;
                   }
-                  turn.promptInFlight = true;
-                  const promptCall = liveProc.prompt(liveAcpSid, promptBlocks);
-                  bridge.maybeTriggerSteerPivot(sessionID);
-                  const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
-                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
-                  await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
-                  turn.promptResult = res; s.lastError = null;
-                  if (!cancelled) bridge.clearAuthConnectionStatus();
-                  const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn"), mapped = mapAcpStopReason(rawFinish), denial = turn.lastPermissionDenial;
-                  if (denial && (denial.kind === "blocked" || denial.kind === "corrected") && !turn.hasTextAfterLastPermissionDenial && !turn.cancelled && !turn.abortedOnApiError && !bridge.disposed && (mapped.unified === "stop" || rawFinish === "end_turn")) {
-                    if (!bridge.getGlobalBlockReason() && !bridge.cooldownForModel(modelID) && (s.permissionAutoContinuesInUserTurn ?? 0) < 1) {
-                      s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
-                      bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
-                      void Promise.resolve().then(() => bridge.ctx.session.synthetic({
-                        sessionID, text: buildPermissionContinuationPrompt(denial),
-                        description: denial.kind === "corrected" ? "opencode-agy-client permission feedback" : "opencode-agy-client permission policy recovery",
-                        delivery: "queue", resume: true,
-                      }, { signal: bridge.disposeAbort.signal })).catch(() => {});
-                    } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
-                  } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
-                } finally { turn.releaseTurnSlot?.(); turn.releaseTurnSlot = undefined; }
+                  liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
+                  if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }); if (h) promptBlocks = [h, ...promptBlocks]; }
+                  try {
+                    await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
+                  } catch (err) {
+                    if (!(turn.cancelled || abortSignal?.aborted)) throw err;
+                  }
+                  if (turn.cancelled || abortSignal?.aborted) {
+                    if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                    return;
+                  }
+                }
+                turn.promptInFlight = true;
+                const promptCall = liveProc.prompt(liveAcpSid, promptBlocks);
+                bridge.maybeTriggerSteerPivot(sessionID);
+                const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
+                await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
+                turn.promptResult = res; s.lastError = null;
+                if (!cancelled) bridge.clearAuthConnectionStatus();
+                const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn"), mapped = mapAcpStopReason(rawFinish), denial = turn.lastPermissionDenial;
+                if (denial && (denial.kind === "blocked" || denial.kind === "corrected") && !turn.hasTextAfterLastPermissionDenial && !turn.cancelled && !turn.abortedOnApiError && !bridge.disposed && (mapped.unified === "stop" || rawFinish === "end_turn")) {
+                  if (!bridge.getGlobalBlockReason() && !bridge.cooldownForModel(modelID) && (s.permissionAutoContinuesInUserTurn ?? 0) < 1) {
+                    s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
+                    bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
+                    void Promise.resolve().then(() => bridge.ctx.session.synthetic({
+                      sessionID, text: buildPermissionContinuationPrompt(denial),
+                      description: denial.kind === "corrected" ? "opencode-agy-client permission feedback" : "opencode-agy-client permission policy recovery",
+                      delivery: "queue", resume: true,
+                    }, { signal: bridge.disposeAbort.signal })).catch(() => {});
+                  } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
+                } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
               })().catch(async (err) => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
                 const error = err instanceof Error ? err : new Error(String(err));

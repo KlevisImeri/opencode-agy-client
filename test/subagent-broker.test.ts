@@ -88,7 +88,16 @@ async function callTool(harness: BrokerHarness, name: "run" | "cancel", args: Re
   }
 }
 
-function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): BrokerContext {
+interface HarnessOptions {
+  readonly root?: string;
+  readonly agents?: readonly any[];
+  readonly models?: readonly any[];
+  readonly defaultModel?: any;
+  readonly checkAgyModelBlocked?: (modelID: string) => string | undefined;
+  readonly onPermissionAssert?: () => void;
+}
+
+function makeBrokerContext(harness: BrokerHarness, root = process.cwd(), options: HarnessOptions = {}): BrokerContext {
   harness.sessions.set("p1", {
     id: "p1",
     agent: "build",
@@ -116,7 +125,9 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): Broker
     const child = harness.sessions.get(sessionID) as ChildState | undefined;
     if (!child) throw new Error(`session ${sessionID} not found`);
     if (harness.seededResumeChildIDs.has(sessionID)) harness.promptedSeededChildIDs.add(sessionID);
-    if (child.model.providerID === "agy-client") {
+    const recorded = (child.metadata as any)?.opencodeAgyClientSubagent?.model;
+    const live = `${child.model.providerID}/${child.model.id}${(child.model as any).variant ? `#${(child.model as any).variant}` : ""}`;
+    if ((child.model.providerID === "agy-client" && /orchestrator/i.test(child.model.id)) || (typeof recorded === "string" && recorded !== live)) {
       harness.driftedChildPrompted = true;
     }
     child.inFlightPrompts += 1;
@@ -212,6 +223,7 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): Broker
     },
     permission: {
       async assert(): Promise<void> {
+        options.onPermissionAssert?.();
         await yieldTick();
       },
       async list(): Promise<any[]> {
@@ -230,33 +242,43 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd()): Broker
       async list(): Promise<{ data: any[] }> {
         await yieldTick();
         return {
-          data: [
-            {
-              id: "explore",
-              mode: "subagent",
-              model: { providerID: "openai", id: "gpt-5.4" },
-              permissions: [{ action: "edit", resource: "*", effect: "deny" }],
-            },
-            { id: "general", mode: "subagent", permissions: [] },
-            { id: "build", mode: "primary", permissions: [] },
-          ],
+          data: options.agents
+            ? [...options.agents]
+            : [
+                {
+                  id: "explore",
+                  mode: "subagent",
+                  model: { providerID: "openai", id: "gpt-5.4" },
+                  permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+                },
+                { id: "general", mode: "subagent", permissions: [] },
+                { id: "build", mode: "primary", permissions: [] },
+              ],
         };
       },
     },
     model: {
       async list(): Promise<{ data: any[] }> {
         await yieldTick();
-        return { data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] };
+        return {
+          data: options.models
+            ? [...options.models]
+            : [{ providerID: "openai", id: "gpt-5.4", type: "chat" }],
+        };
       },
       async default(): Promise<{ data: any }> {
         await yieldTick();
-        return { data: { providerID: "openai", id: "gpt-5.4" } };
+        return {
+          data: "defaultModel" in options ? options.defaultModel : { providerID: "openai", id: "gpt-5.4" },
+        };
       },
     },
   } as unknown as BrokerContext;
 }
 
-function createHarness(root = process.cwd()): BrokerHarness {
+function createHarness(rootOrOpts: string | HarnessOptions = process.cwd()): BrokerHarness {
+  const options: HarnessOptions = typeof rootOrOpts === "string" ? { root: rootOrOpts } : rootOrOpts;
+  const root = options.root ?? process.cwd();
   const harness: BrokerHarness = {
     broker: undefined as unknown as SubagentBroker,
     cap: undefined as unknown as SubagentCapability,
@@ -271,7 +293,9 @@ function createHarness(root = process.cwd()): BrokerHarness {
     hookRefs: {},
     activeHooks: 0,
   };
-  harness.broker = new SubagentBroker(makeBrokerContext(harness, root), root);
+  harness.broker = new SubagentBroker(makeBrokerContext(harness, root, options), root, {
+    ...(options.checkAgyModelBlocked ? { checkAgyModelBlocked: options.checkAgyModelBlocked } : {}),
+  });
   return harness;
 }
 
@@ -1604,6 +1628,310 @@ describe("SubagentBroker node tests", () => {
       expect(res.instructions).toContain('state="running"');
       expect(res.instructions).toContain('wait for state="completed"');
     } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("summons agy-client configured, default, and explicit-override subagents while rejecting orchestrator models", async () => {
+    const harness = createHarness({
+      agents: [
+        { id: "build", mode: "primary", permissions: [] },
+        { id: "agy-reader", mode: "subagent", model: { providerID: "agy-client", id: "gemini-4-neon", variant: "high" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+        { id: "agy-orch", mode: "subagent", model: { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" }, permissions: [] },
+        { id: "general", mode: "subagent", permissions: [] },
+      ],
+      models: [
+        { providerID: "agy-client", id: "gemini-4-neon", type: "chat", variants: ["low", "high"] },
+        { providerID: "agy-client", id: "gemini-4-hydrogen", type: "chat", variants: ["low", "medium"] },
+        { providerID: "agy-client", id: "gemini-pro-orchestrator-neon", type: "chat", variants: ["high"] },
+      ],
+      defaultModel: { providerID: "agy-client", id: "gemini-4-hydrogen" },
+    });
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+
+      const listRes = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "tools/list", params: {} },
+        new AbortController().signal,
+      )) as { tools: Array<{ inputSchema: { properties: { agent: { enum?: string[] } } } }> };
+      const agentEnum = listRes.tools[0].inputSchema.properties.agent.enum ?? [];
+      expect(agentEnum).toContain("agy-reader");
+      expect(agentEnum).toContain("general");
+      expect(agentEnum).not.toContain("agy-orch");
+
+      const configuredRun = await callTool(harness, "run", { description: "configured agy child", prompt: "inspect", agent: "agy-reader" });
+      expect(configuredRun.ok).toBe(true);
+      const deadline1 = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline1) await yieldTick();
+      expect(harness.sessions.get(configuredRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-neon", variant: "high" });
+
+      const defaultRun = await callTool(harness, "run", { description: "default agy child", prompt: "inspect", agent: "general" });
+      expect(defaultRun.ok).toBe(true);
+      const deadline2 = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline2) await yieldTick();
+      expect(harness.sessions.get(defaultRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-hydrogen" });
+
+      const overrideRun = await callTool(harness, "run", { description: "override agy child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon#low" });
+      expect(overrideRun.ok).toBe(true);
+      const deadline3 = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline3) await yieldTick();
+      expect(harness.sessions.get(overrideRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-neon", variant: "low" });
+
+      const orchReject = await callTool(harness, "run", { description: "orch child", prompt: "inspect", agent: "general", model: "agy-client/gemini-pro-orchestrator-neon" });
+      expect(orchReject).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_INVALID" });
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("treats orchestrator default model as unset and blocks orchestrator drift and restore", async () => {
+    const harness = createHarness({
+      agents: [
+        { id: "build", mode: "primary", permissions: [] },
+        { id: "general", mode: "subagent", permissions: [] },
+      ],
+      models: [
+        { providerID: "agy-client", id: "gemini-4-neon", type: "chat" },
+        { providerID: "agy-client", id: "gemini-pro-orchestrator", type: "chat" },
+      ],
+      defaultModel: { providerID: "agy-client", id: "gemini-pro-orchestrator" },
+    });
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+
+      const initRes = (await (harness.broker as any).handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "initialize", params: {} },
+        new AbortController().signal,
+      )) as { instructions?: string };
+      expect(initRes.instructions).toContain("- general [requires model]");
+
+      const missingModel = await callTool(harness, "run", { description: "missing", prompt: "inspect", agent: "general" });
+      expect(missingModel).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_REQUIRED" });
+
+      const persistedOrchId = "resume-orch-blocked";
+      harness.sessions.set(persistedOrchId, {
+        id: persistedOrchId,
+        parentID: "p1",
+        agent: "general",
+        model: { providerID: "agy-client", id: "gemini-pro-orchestrator" },
+        location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "general", runID: "r-orch" } },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      harness.seededResumeChildIDs.add(persistedOrchId);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [{
+          runID: "r-orch",
+          parentSessionID: "p1",
+          childSessionID: persistedOrchId,
+          parentCwd: process.cwd(),
+          description: "orch resume",
+          agent: "general",
+          model: { providerID: "agy-client", id: "gemini-pro-orchestrator" },
+          readOnly: false,
+        }],
+      });
+      await harness.broker.restoreInterruptedRuns();
+      expect(harness.promptedSeededChildIDs.has(persistedOrchId)).toBe(false);
+      expect(harness.store.has(storageKey)).toBe(false);
+
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "valid child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
+      const cid = await activeChildID(harness);
+      const eventP = harness.broker.handleEvent({
+        type: "session.model.selected",
+        data: { sessionID: cid, model: { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" } },
+      });
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const [outcome] = await Promise.all([activeRun, eventP]);
+      expect(outcome.ok).toBe(false);
+      expect(outcome.errorCode).toBe("MODEL_DRIFT");
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("checkAgyModelBlocked fails fast with MODEL_BLOCKED before approval while leaving non-agy children untouched", async () => {
+    let approvalAssertCalls = 0;
+    const harness = createHarness({
+      agents: [
+        { id: "build", mode: "primary", permissions: [] },
+        { id: "general", mode: "subagent", permissions: [] },
+      ],
+      models: [
+        { providerID: "agy-client", id: "gemini-4-neon", type: "chat" },
+        { providerID: "openai", id: "gpt-5.4", type: "chat" },
+      ],
+      checkAgyModelBlocked: (modelID) => (modelID.includes("gemini") ? "cooldown active" : undefined),
+      onPermissionAssert: () => {
+        approvalAssertCalls += 1;
+      },
+    });
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+
+      const blocked = await callTool(harness, "run", { description: "blocked agy", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
+      expect(blocked).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_BLOCKED" });
+      expect(approvalAssertCalls).toBe(0);
+      expect(harness.sessions.size).toBe(1);
+
+      const nonAgy = await callTool(harness, "run", { description: "allowed openai", prompt: "inspect", agent: "general", model: "openai/gpt-5.4" });
+      expect(nonAgy.ok).toBe(true);
+      expect(approvalAssertCalls).toBe(1);
+      const deadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("evaluatePermission narrows antigravity.* blocking for agy-client children and exposes child helpers + reload restore", async () => {
+    const harness = createHarness({
+      agents: [
+        { id: "build", mode: "primary", permissions: [] },
+        { id: "explore", mode: "subagent", model: { providerID: "agy-client", id: "gemini-4-neon" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+        { id: "non-agy", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+      ],
+      models: [
+        { providerID: "agy-client", id: "gemini-4-neon", type: "chat" },
+        { providerID: "openai", id: "gpt-5.4", type: "chat" },
+      ],
+    });
+    let releaseGate = () => {};
+    let agyRun: Promise<ToolOutcome> | undefined;
+    let nonAgyRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      agyRun = callTool(harness, "run", { description: "agy ro child", prompt: "inspect", agent: "explore" });
+      const agyChildId = await activeChildID(harness);
+      expect(harness.broker.isChildSession(agyChildId)).toBe(true);
+      expect(harness.broker.isReadOnlyChildSession(agyChildId)).toBe(true);
+
+      const evaluate = harness.hookRefs.evaluate!;
+      const allowCodeMode: any = { sessionID: agyChildId, action: "antigravity.opencode_execute", effect: undefined };
+      evaluate(allowCodeMode);
+      expect(allowCodeMode.effect).toBeUndefined();
+
+      for (const blockedAction of [
+        "antigravity.opencode_worktree",
+        "antigravity.opencode_session_move",
+        "antigravity.invoke_subagent",
+        "antigravity.define_subagent",
+        "antigravity.manage_subagents",
+        "antigravity.swarm",
+        "antigravity.subagent",
+        "antigravity.run_workflow",
+        "antigravity.mcp_opencode-subagent_deadbeef_run",
+        "opencode_agy_client.subagent",
+      ]) {
+        const evt: any = { sessionID: agyChildId, action: blockedAction, effect: undefined };
+        evaluate(evt);
+        expect(evt.effect).toBe("deny");
+      }
+
+      const metaBlocked: any = { sessionID: agyChildId, action: "antigravity.other", metadata: { tool: "invoke_subagent" }, effect: undefined };
+      evaluate(metaBlocked);
+      expect(metaBlocked.effect).toBe("deny");
+
+      const metaRoEdit: any = { sessionID: agyChildId, action: "antigravity.other", metadata: { tool: "write_file" }, effect: undefined };
+      evaluate(metaRoEdit);
+      expect(metaRoEdit.effect).toBe("deny");
+
+      const roEdit: any = { sessionID: agyChildId, action: "edit", resources: ["src/index.ts"], effect: undefined };
+      evaluate(roEdit);
+      expect(roEdit.effect).toBe("deny");
+
+      const agyShell: any = { sessionID: agyChildId, action: "shell", resources: ["agy status"], effect: undefined };
+      evaluate(agyShell);
+      expect(agyShell.effect).toBe("deny");
+
+      const sensRead: any = { sessionID: agyChildId, action: "read", resources: [".env"], effect: undefined };
+      evaluate(sensRead);
+      expect(sensRead.effect).toBe("deny");
+
+      nonAgyRun = callTool(harness, "run", { description: "non-agy child", prompt: "inspect", agent: "non-agy" });
+      const deadlineNonAgy = Date.now() + 2000;
+      while ((harness.broker as any).childRuns.size < 2 && Date.now() < deadlineNonAgy) await yieldTick();
+      const nonAgyId = [...((harness.broker as any).childRuns.keys() as Iterable<string>)].find((id) => id !== agyChildId)!;
+      expect(harness.broker.isChildSession(nonAgyId)).toBe(true);
+      expect(harness.broker.isReadOnlyChildSession(nonAgyId)).toBe(false);
+      const nonAgyAntigravity: any = { sessionID: nonAgyId, action: "antigravity.opencode_execute", effect: undefined };
+      evaluate(nonAgyAntigravity);
+      expect(nonAgyAntigravity.effect).toBe("deny");
+
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await Promise.all([agyRun, nonAgyRun]);
+      const settleDeadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < settleDeadline) await yieldTick();
+
+      const persistedAgyId = "resume-agy-ok";
+      harness.sessions.set(persistedAgyId, {
+        id: persistedAgyId,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "agy-client", id: "gemini-4-neon" },
+        location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "r-agy-ok", model: "agy-client/gemini-4-neon" } },
+        permissions: [],
+        messages: [],
+        waiters: [],
+        inFlightPrompts: 0,
+      });
+      harness.seededResumeChildIDs.add(persistedAgyId);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [{
+          runID: "r-agy-ok",
+          parentSessionID: "p1",
+          childSessionID: persistedAgyId,
+          parentCwd: process.cwd(),
+          description: "resumed agy child",
+          agent: "explore",
+          model: { providerID: "agy-client", id: "gemini-4-neon" },
+          readOnly: true,
+        }],
+      });
+      await harness.broker.hydrateReloadCancelledChildren();
+      expect(harness.broker.isChildSession(persistedAgyId)).toBe(true);
+      await harness.broker.restoreInterruptedRuns();
+      const restoreDeadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < restoreDeadline) await yieldTick();
+      expect(harness.promptedSeededChildIDs.has(persistedAgyId)).toBe(true);
+      expect(harness.driftedChildPrompted).toBe(false);
+      expect(harness.store.has(storageKey)).toBe(false);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await Promise.allSettled([agyRun ?? Promise.resolve(), nonAgyRun ?? Promise.resolve()]);
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
     }

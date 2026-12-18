@@ -143,7 +143,13 @@ export default Plugin.define({
     };
 
     let subagentBroker: SubagentBroker | undefined, subagentWarning: string | undefined;
-    try { subagentBroker = new SubagentBroker(ctx, ctx.location.directory, { resolveSessionProviderID }); await subagentBroker.hydrateReloadCancelledChildren().catch(() => {}); }
+    try {
+      subagentBroker = new SubagentBroker(ctx, ctx.location.directory, {
+        resolveSessionProviderID,
+        checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
+      });
+      await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
+    }
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;

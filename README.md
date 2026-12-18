@@ -133,7 +133,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
 
 ### Subagents
 
-- **From Antigravity to OpenCode**: Works automatically whenever you have non-`agy-client` OpenCode subagents configured.
+- **From Antigravity to OpenCode**: Works automatically at depth 1 whenever you have eligible OpenCode subagents configured with non-`agy-client` or non-Orchestrator `agy-client/*` models. Antigravity Orchestrator models cannot invoke or run as OpenCode subagents, and built-in `explore` and `general` stay callable even when configured with non-Orchestrator `agy-client/*` models.
 
 ![Antigravity delegating a task to the OpenCode @explore subagent on a non-agy-client model](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/subagents.gif)
 
@@ -151,7 +151,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
 }
 ```
 
-Use a new agent name for `agy-client/*` subagents so built-in `explore` and `general` stay available for Antigravity-to-OpenCode delegation. Avoid running the `orchestrator` agent on Antigravity Orchestrator models because OpenCode subagents are disabled on those models.
+You can also configure `explore`, `general`, or custom subagents with non-Orchestrator `agy-client/*` models; child Antigravity sessions omit nested subagents and worktrees to keep delegation at depth 1. Avoid running the `orchestrator` agent on Antigravity Orchestrator models because OpenCode subagents are disabled on those models.
 
 ### OpenCode skills
 
@@ -241,7 +241,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 - **Unknown authentication method warning**: Use `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
 - **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off **Code Mode bridge** in Antigravity Settings.
 - **Quota port collision (`(auto port fallback)` in `/agy-status verbose`)**: Change **Quota Bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
-- **Subagent model access errors**: Configure a non-`agy-client` model included in your OpenCode provider plan.
+- **Subagent model access errors**: Configure an eligible model (a non-Orchestrator `agy-client/*` model or another provider model included in your OpenCode provider plan).
 - **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens (auto-compacting near `367k`) to reduce long-context quota burn. Opt out by adding `"-opencode.provider.claude-context-caps"` to `plugins` or setting `limit.context` per model in `opencode.json`.
 
 </details>

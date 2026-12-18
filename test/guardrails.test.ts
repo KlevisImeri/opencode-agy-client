@@ -1985,8 +1985,6 @@ describe("status formatting and diagnostics", () => {
       tracked: 2,
       liveProcesses: 1,
       activeTurns: 1,
-      maxConcurrentTurns: 3,
-      queuedTurns: 1,
     },
     catalog: {
       total: 8,
@@ -2017,7 +2015,7 @@ describe("status formatting and diagnostics", () => {
         serverName: "opencode-subagent",
         activeRuns: 0,
         maxOutputBytes: 65536,
-        modelResolution: "override > agent.model > OpenCode default (non-agy-client)",
+        modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
       },
       forwardedMcp: [],
       quotaBridge: { enabled: true, active: true, url: "http://127.0.0.1:47921/quota", fallback: true },
@@ -2053,7 +2051,7 @@ describe("status formatting and diagnostics", () => {
     expect(md).toContain("| Plugin | `0.6.1` |");
     expect(md).toContain("| agy CLI | `v1.5.29` |");
     expect(md).toContain("| Quota (cached) | Gemini 92%, Claude/GPT 80% (2m ago) |");
-    expect(md).toContain("2 tracked, 1 live ACP process, 1/3 active turns, 1 queued");
+    expect(md).toContain("2 tracked, 1 live ACP process, 1 active turn");
     expect(md).toContain("`acp_123456789...`");
     expect(md).toContain("last active 3m ago");
     expect(md).toContain("| Subagents | ready | 0 active runs |");
@@ -2070,7 +2068,7 @@ describe("status formatting and diagnostics", () => {
     expect(md).toContain("| ACP commands | 9 discovered |");
     expect(md).toContain("| Quota bridge | active http://127.0.0.1:47921/quota (auto port fallback) |");
     expect(md).toContain("`C:\\Program Files\\nodejs\\node.exe` · `C:\\plugin\\src\\code-mode-mcp.mjs`");
-    expect(md).toContain("override > agent.model > OpenCode default (non-agy-client)");
+    expect(md).toContain("override > agent.model > OpenCode default (non-orchestrator)");
     expect(md).toContain("- **Workspace**: `D:\\work\\repo`");
     expect(md).toContain("- **Revert**: staged");
     expect(md).toContain("- **Last error**: transient network error");
@@ -7429,6 +7427,7 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
               { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
               { id: "reviewer", mode: "all", description: "Code reviewer", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
               { id: "agy-only", mode: "all", model: { providerID: "agy-client", id: "gemini-3-pro" }, permissions: [] },
+              { id: "agy-orchestrator-only", mode: "all", model: { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" }, permissions: [] },
               { id: "hidden-all", mode: "all", hidden: true, model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
               {
                 id: "restricted-all",
@@ -7464,7 +7463,8 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
         expect(buildAgentEnum).toContain("reviewer");
         expect(buildAgentEnum).toContain("restricted-all");
         expect(buildAgentEnum).not.toContain("build");
-        expect(buildAgentEnum).not.toContain("agy-only");
+        expect(buildAgentEnum).toContain("agy-only");
+        expect(buildAgentEnum).not.toContain("agy-orchestrator-only");
         expect(buildAgentEnum).not.toContain("hidden-all");
 
         const restrictedServer = await broker.buildMcpServer("p-restricted", root, "restricted-all");
@@ -7714,7 +7714,7 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
         expect(unknownRes.body.result.isError).toBe(true);
         const unknownError = JSON.parse(unknownRes.body.result.content[0].text).error;
         expect(unknownError.code).toBe("AGENT_NOT_ALLOWED");
-        expect(unknownError.message).toContain('Subagent agent "ghost" is not an allowed non-agy-client subagent');
+        expect(unknownError.message).toContain('Subagent agent "ghost" is not an allowed subagent');
         expect(unknownError.message).toContain("(available: explore, reviewer)");
         expect(unknownError.message).toContain('Retry with one of the available agents, or start a fresh subagent session if "ghost" was renamed.');
 

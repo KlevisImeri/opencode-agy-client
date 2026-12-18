@@ -68,6 +68,7 @@ interface BrokerApp {
   concurrentPromptChildID: string | null;
   unexpectedRunError: string | null;
   deniedChildCreated: boolean;
+  orchestratorChildCreated: boolean;
   recursiveCapIssued: boolean;
   driftedChildPrompted: boolean;
   agentListFailing: boolean;
@@ -82,6 +83,7 @@ interface BrokerSnapshot {
   readonly concurrentPromptChildID: string | null;
   readonly unexpectedRunError: string | null;
   readonly deniedChildCreated: boolean;
+  readonly orchestratorChildCreated: boolean;
   readonly recursiveCapIssued: boolean;
   readonly driftedChildPrompted: boolean;
   readonly restrictedGotServer: boolean;
@@ -97,6 +99,8 @@ interface BrokerSnapshot {
 
 type Action =
   | { readonly op: "runNew" }
+  | { readonly op: "runNewAgy" }
+  | { readonly op: "runOrchestratorRejected" }
   | { readonly op: "runDenied" }
   | { readonly op: "runDuringRevoke" }
   | { readonly op: "seedDriftedResumeAgent" }
@@ -117,6 +121,8 @@ type Action =
 
 type Reply =
   | { readonly op: "runNew"; readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }
+  | { readonly op: "runNewAgy"; readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }
+  | { readonly op: "runOrchestratorRejected"; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "runDenied"; readonly ok: boolean; readonly errorCode: string | null }
   | {
       readonly op: "runDuringRevoke";
@@ -232,7 +238,13 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     const child = app.sessions.get(sessionID) as ChildState | undefined;
     if (!child) throw new Error(`session ${sessionID} not found`);
     if (app.seededResumeChildIDs.has(sessionID)) app.promptedSeededChildIDs.add(sessionID);
-    if (child.model.providerID === "agy-client") {
+    const recordedModel = (child.metadata as any)?.opencodeAgyClientSubagent?.model;
+    const liveModelStr = `${child.model.providerID}/${child.model.id}${(child.model as any).variant ? `#${(child.model as any).variant}` : ""}`;
+    if (
+      app.driftedChildren.has(sessionID) ||
+      (child.model.providerID === "agy-client" && /orchestrator/i.test(child.model.id)) ||
+      (typeof recordedModel === "string" && recordedModel !== liveModelStr)
+    ) {
       app.driftedChildPrompted = true;
     }
     child.inFlightPrompts += 1;
@@ -269,6 +281,9 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         await yieldTick();
         if (input.title === DENIED_DESCRIPTION) {
           app.deniedChildCreated = true;
+        }
+        if (input?.model?.providerID === "agy-client" && /orchestrator/i.test(String(input?.model?.id ?? ""))) {
+          app.orchestratorChildCreated = true;
         }
         const id = `c${++app.nextChildId}`;
         const child: ChildState = {
@@ -389,7 +404,13 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     model: {
       async list(): Promise<{ data: any[] }> {
         await yieldTick();
-        return { data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] };
+        return {
+          data: [
+            { providerID: "openai", id: "gpt-5.4", type: "chat" },
+            { providerID: "agy-client", id: "gemini-4-neon", type: "chat", variants: ["low", "high"] },
+            { providerID: "agy-client", id: "gemini-pro-orchestrator-neon", type: "chat" },
+          ],
+        };
       },
       async default(): Promise<{ data: any }> {
         await yieldTick();
@@ -422,6 +443,7 @@ function createBrokerApp(): BrokerApp {
     concurrentPromptChildID: null,
     unexpectedRunError: null,
     deniedChildCreated: false,
+    orchestratorChildCreated: false,
     recursiveCapIssued: false,
     driftedChildPrompted: false,
     agentListFailing: false,
@@ -452,6 +474,35 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         app.unexpectedRunError ??= outcome.errorCode;
       }
       return { op: "runNew", ok: outcome.ok, childSessionID: outcome.childSessionID, errorCode: outcome.errorCode };
+    }
+
+    if (action.op === "runNewAgy") {
+      const faultBefore = app.agentListFailing;
+      const outcome = await callTool(app, "run", {
+        description: "agy task",
+        prompt: "do agy work",
+        agent: "explore",
+        model: "agy-client/gemini-4-neon",
+      });
+      if (
+        !faultBefore &&
+        !app.agentListFailing &&
+        !outcome.ok &&
+        (outcome.errorCode === "MODEL_INVALID" || outcome.errorCode === "MODEL_REQUIRED" || outcome.errorCode === "AGENT_NOT_FOUND")
+      ) {
+        app.unexpectedRunError ??= outcome.errorCode;
+      }
+      return { op: "runNewAgy", ok: outcome.ok, childSessionID: outcome.childSessionID, errorCode: outcome.errorCode };
+    }
+
+    if (action.op === "runOrchestratorRejected") {
+      const outcome = await callTool(app, "run", {
+        description: "orch task",
+        prompt: "do orch work",
+        agent: "explore",
+        model: "agy-client/gemini-pro-orchestrator-neon",
+      });
+      return { op: "runOrchestratorRejected", ok: outcome.ok, errorCode: outcome.errorCode };
     }
 
     if (action.op === "runDenied") {
@@ -488,14 +539,16 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       const childSessionID = `resume-${action.op}`;
       const liveAgent = action.op === "seedDriftedResumeAgent" ? "general" : "explore";
       const liveModel =
-        action.op === "seedDriftedResumeModel" ? { providerID: "agy-client", id: "gemini-4-neon" } : { providerID: "openai", id: "gpt-5.4" };
+        action.op === "seedDriftedResumeModel"
+          ? { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" }
+          : { providerID: "openai", id: "gpt-5.4" };
       app.sessions.set(childSessionID, {
         id: childSessionID,
         parentID: "p1",
         agent: liveAgent,
         model: liveModel,
         location: { directory: process.cwd() },
-        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-run" } },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-run", model: "openai/gpt-5.4" } },
         permissions: [],
         messages: [],
         waiters: [],
@@ -590,7 +643,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       if (targetChildID) {
         const child = app.sessions.get(targetChildID) as ChildState | undefined;
         if (child) {
-          child.model = { providerID: "agy-client", id: "gemini-4-neon" };
+          child.model = { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" };
           app.driftedChildren.add(targetChildID);
           await app.broker.handleEvent({
             type: "session.model.selected",
@@ -728,6 +781,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       concurrentPromptChildID: app.concurrentPromptChildID,
       unexpectedRunError: app.unexpectedRunError,
       deniedChildCreated: app.deniedChildCreated,
+      orchestratorChildCreated: app.orchestratorChildCreated,
       recursiveCapIssued: app.recursiveCapIssued,
       driftedChildPrompted: app.driftedChildPrompted,
       restrictedGotServer: app.restrictedGotServer,
@@ -753,6 +807,8 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     const snap = w.snapshots.broker;
     const options: Choice<Action>[] = [
       choice({ op: "runNew" }, 3),
+      choice({ op: "runNewAgy" }, 3),
+      choice({ op: "runOrchestratorRejected" }, 2),
       choice({ op: "runDenied" }, 2),
     ];
     for (const childSlot of [0, 1] as const) {
@@ -784,6 +840,13 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   reply(_w, sent, reply) {
     if (sent.action.op === "runDenied" && reply.op === "runDenied") {
       assert(!reply.ok, "denied-run-rejected", "runDenied succeeded despite permission denial");
+    }
+    if (sent.action.op === "runOrchestratorRejected" && reply.op === "runOrchestratorRejected") {
+      assert(
+        !reply.ok && (reply.errorCode === "MODEL_INVALID" || reply.errorCode === "DISPOSED"),
+        "orchestrator-child-model-rejected",
+        `expected MODEL_INVALID or DISPOSED for orchestrator child model, got ok=${reply.ok} code=${reply.errorCode}`,
+      );
     }
     if (sent.action.op === "runDuringRevoke" && reply.op === "runDuringRevoke") {
       assert(reply.usedRevoke, "revoke-during-discover-race-exercised", "agent catalog stayed cached, so the revoke race never ran");
@@ -852,6 +915,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       !snap.deniedChildCreated,
       "denied-run-never-creates-child",
       "session.create was called for a subagent run whose approval was denied",
+    );
+    assert(
+      !snap.orchestratorChildCreated,
+      "orchestrator-run-never-creates-child",
+      "session.create was called for an Antigravity Orchestrator subagent model",
     );
     assert(
       !snap.recursiveCapIssued,
