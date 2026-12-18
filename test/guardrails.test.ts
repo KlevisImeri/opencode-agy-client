@@ -11982,4 +11982,175 @@ describe("server polish shell and push hooks", () => {
       }
     });
   });
+
+  test("model.request caches fork.sessionID across primary turns and invalidates on session.deleted", async () => {
+    await withTempDir("agy-fork-cache-", async (root) => {
+      let sessionGetCalls = 0;
+      let forkID = "parent_fork_1";
+      const sessionHooks = new Map<string, Array<(input: any) => any>>();
+      let pushEvent: ((evt: any) => void) | undefined;
+      let closeEvents: (() => void) | undefined;
+      const eventQueue: any[] = [];
+      let waiter: (() => void) | undefined;
+
+      const ctx: any = {
+        options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+        location: { directory: root, project: { id: "proj_fork_cache" } },
+        storage: createReloadTestStorage(),
+        integration: {
+          transform: async () => {},
+          connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+        },
+        provider: { reload: async () => {}, transform: async () => {} },
+        aisdk: { hook: async () => {} },
+        session: {
+          hook: async (name: string, fn: (input: any) => any) => {
+            const list = sessionHooks.get(name) ?? [];
+            list.push(fn);
+            sessionHooks.set(name, list);
+          },
+          get: async ({ sessionID }: { readonly sessionID: string }) => {
+            if (sessionID === "ses_fork_cached") {
+              sessionGetCalls += 1;
+              return { id: sessionID, fork: { sessionID: forkID } };
+            }
+            return {};
+          },
+        },
+        event: {
+          subscribe: ({ signal }: { readonly signal?: AbortSignal }) => ({
+            async *[Symbol.asyncIterator]() {
+              let done = false;
+              const wake = () => {
+                const w = waiter;
+                waiter = undefined;
+                w?.();
+              };
+              pushEvent = (evt) => {
+                eventQueue.push(evt);
+                wake();
+              };
+              closeEvents = () => {
+                done = true;
+                wake();
+              };
+              signal?.addEventListener("abort", () => {
+                done = true;
+                wake();
+              }, { once: true });
+              while (!done) {
+                while (eventQueue.length > 0) yield eventQueue.shift();
+                if (done) break;
+                await new Promise<void>((resolve) => { waiter = resolve; });
+              }
+            },
+          }),
+        },
+      };
+
+      const dispose = await (plugin as any).setup(withPluginServices(ctx));
+      try {
+        const modelRequestHook = sessionHooks.get("model.request")?.[0];
+        expect(modelRequestHook).toBeDefined();
+
+        const req1 = { sessionID: "ses_fork_cached", kind: "primary", agent: "build", model: {}, headers: {} as Record<string, string> };
+        await modelRequestHook!(req1);
+        expect(req1.headers["x-opencode-fork-session-id"]).toBe("parent_fork_1");
+        expect(sessionGetCalls).toBe(1);
+
+        const req2 = { sessionID: "ses_fork_cached", kind: "primary", agent: "build", model: {}, headers: {} as Record<string, string> };
+        await modelRequestHook!(req2);
+        expect(req2.headers["x-opencode-fork-session-id"]).toBe("parent_fork_1");
+        expect(sessionGetCalls).toBe(1);
+
+        forkID = "parent_fork_2";
+        pushEvent?.({ type: "session.deleted", data: { sessionID: "ses_fork_cached" } });
+        await new Promise((r) => setTimeout(r, 25));
+
+        const req3 = { sessionID: "ses_fork_cached", kind: "primary", agent: "build", model: {}, headers: {} as Record<string, string> };
+        await modelRequestHook!(req3);
+        expect(req3.headers["x-opencode-fork-session-id"]).toBe("parent_fork_2");
+        expect(sessionGetCalls).toBe(2);
+      } finally {
+        closeEvents?.();
+        if (typeof dispose === "function") await dispose();
+      }
+    });
+  });
+
+  test("hasManualOpenCodeSkills is cached per directory and invalidated by invalidateManualSkillsCache", async () => {
+    await withTempDir("agy-manual-skills-cache-", async (root) => {
+      let skillListCalls = 0;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_manual_skills" } },
+        storage: createReloadTestStorage(),
+        skill: {
+          list: async () => {
+            skillListCalls += 1;
+            return { data: [{ id: "manual-only", description: "Manual skill", autoinvoke: false, path: path.join(root, "SKILL.md") }] };
+          },
+        },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: true,
+        worktrees: false,
+      });
+      try {
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(skillListCalls).toBe(1);
+
+        bridge.invalidateManualSkillsCache();
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(skillListCalls).toBe(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("buildMcpServers preserves deterministic server order when bridges attach concurrently", async () => {
+    await withTempDir("agy-mcp-order-", async (root) => {
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_mcp_order" } },
+        storage: createReloadTestStorage(),
+      };
+      const delaySrv = (name: string, ms: number) => async () => {
+        await new Promise((r) => setTimeout(r, ms));
+        return { name, type: "http", url: `http://127.0.0.1:1/${name}`, headers: [] };
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: true },
+        skills: true,
+        worktrees: true,
+        subagentBroker: {
+          buildMcpServer: delaySrv("opencode-subagent", 0),
+          revokeSession: async () => {},
+        } as any,
+      });
+      (bridge as any).codeModeHost = { buildMcpServer: delaySrv("code", 30), revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).skillBridgeHost = { buildMcpServer: delaySrv("opencode-skill", 20), revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).worktreeBridgeHost = { buildMcpServer: delaySrv("opencode-worktree", 10), revokeSession: async () => {}, dispose: async () => {} };
+      try {
+        const res = await (bridge as any).buildMcpServers("ses_order", root, true, "build", true, true, false);
+        expect(res.servers.map((s: any) => s.name)).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+        ]);
+        expect(res.eagerServerNames).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+        ]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

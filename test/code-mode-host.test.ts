@@ -2412,4 +2412,90 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       await host.dispose().catch(() => {});
     }
   });
+
+  test("single-use standby worker pool does not pre-spawn on buildMcpServer, consumes standby on next execute, isolates state, and cleans up on revokeSession/dispose", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    try {
+      const server1 = await host.buildMcpServer("warm-s1", cwd);
+      expect(server1).toBeDefined();
+      expect(hostAny.warmWorkers.size).toBe(0);
+
+      const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
+
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      const spawnedPids: number[] = [];
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+
+      // First execute spawns cold worker and schedules 1 standby worker for this workspace.
+      const res1 = await runExecute(target1, "const callOneLocal = 'from-call-1'; return { ok: 1, callOneLocal };");
+      expect(res1.ok).toBe(true);
+      expect(res1.result).toEqual({ ok: 1, callOneLocal: "from-call-1" });
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect(spawnedPids.length).toBe(2);
+      const firstCallPid = spawnedPids[0];
+
+      const standbyEntry1 = [...hostAny.warmWorkers.values()][0];
+      expect(standbyEntry1).toBeDefined();
+      const standbyPid1 = standbyEntry1.child.pid;
+      expect(typeof standbyPid1).toBe("number");
+      expect(standbyPid1).not.toBe(firstCallPid);
+
+      // Spy on takeWarmWorker to confirm call 2 consumes the exact standby worker handle.
+      const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
+      let claimedChild: any;
+      hostAny.takeWarmWorker = (workspaceRoot: string, nodeBinary: string) => {
+        claimedChild = origTakeWarmWorker(workspaceRoot, nodeBinary);
+        return claimedChild;
+      };
+
+      const res2 = await runExecute(target1, "return { leaked: typeof callOneLocal };");
+      expect(res2.ok).toBe(true);
+      expect(res2.result).toEqual({ leaked: "undefined" });
+      expect(claimedChild).toBe(standbyEntry1.child);
+      expect(claimedChild.pid).toBe(standbyPid1);
+      expect(claimedChild.pid).not.toBe(firstCallPid);
+
+      // Fresh standby worker is scheduled afterward with a distinct process.
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const standbyEntry2 = [...hostAny.warmWorkers.values()][0];
+      expect(standbyEntry2.child).not.toBe(standbyEntry1.child);
+      expect(standbyEntry2.child.pid).not.toBe(standbyPid1);
+
+      const waitForProcessExit = async (child: any) => {
+        if (child.exitCode !== null || child.signalCode !== null) return true;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+        return child.exitCode !== null || child.signalCode !== null;
+      };
+
+      // Revoking the only session for this workspace terminates and removes the standby worker.
+      await host.revokeSession("warm-s1");
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(await waitForProcessExit(standbyEntry2.child)).toBe(true);
+
+      // New session + execute warms a standby worker; dispose() terminates it cleanly.
+      const server2 = await host.buildMcpServer("warm-s2", cwd);
+      expect(server2).toBeDefined();
+      const target2 = { url: server2!.url, auth: server2!.headers?.[0]?.value ?? "" };
+      const res3 = await runExecute(target2, "return 42;");
+      expect(res3.ok).toBe(true);
+      expect(res3.result).toBe(42);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const standbyEntry3 = [...hostAny.warmWorkers.values()][0];
+
+      await host.dispose();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(await waitForProcessExit(standbyEntry3.child)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
 });

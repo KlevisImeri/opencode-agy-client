@@ -24,6 +24,7 @@ import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
+const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
 export const CODE_MODE_WAIT_TOOL_NAME = "wait";
@@ -677,6 +678,7 @@ export class CodeModeHost {
   private limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
+  private readonly warmWorkers = new Map<string, { readonly child: ChildProcessWithoutNullStreams; readonly nodeBinary: string; readonly timer: ReturnType<typeof setTimeout>; readonly detach: () => void }>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
   private readonly jobWaiters = new Set<JobWaiter>();
@@ -705,7 +707,12 @@ export class CodeModeHost {
   get workerPath() { return WORKER_PATH; }
   get nodeBinary() { return this.lastResolvedNodeBinary; }
   getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
-  updateOptions = (rawOptions: CodeModeOptions | undefined) => { this.limits = normalizeCodeModeOptions(rawOptions); };
+  updateOptions = (rawOptions: CodeModeOptions | undefined) => {
+    this.limits = normalizeCodeModeOptions(rawOptions);
+    if (!this.limits.enabled) {
+      for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
+    }
+  };
   getOpenCodeToolNames = () => this.getOpenCodeVirtualTools().map((t) => t.name);
   getDiagnostics = () => ({
     connectedMcps: [...this.proxiedClients.keys()], activeExecutions: this.activeExecutions,
@@ -829,6 +836,8 @@ export class CodeModeHost {
   }
 
   async revokeSession(sessionID: string): Promise<void> {
+    const revokedCap = this.server.capabilities.get(sessionID);
+    const revokedWorkspaceKey = revokedCap ? normalizePathKey(path.resolve(revokedCap.cwd)) : undefined;
     revokeSessionCapability(this.server, sessionID);
     this.rejectWaiters("Code Mode session was revoked", sessionID);
     this.rejectJobWaiters("Code Mode session was revoked", sessionID);
@@ -837,7 +846,11 @@ export class CodeModeHost {
     for (const job of jobs) job.cancel();
     for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
     const workers = this.activeWorkers.get(sessionID);
-    if (workers) { this.activeWorkers.delete(sessionID); await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0))); }
+    const toTerminate: ChildProcess[] = [];
+    if (workers) { this.activeWorkers.delete(sessionID); toTerminate.push(...workers); }
+    const warmWorker = revokedWorkspaceKey && !this.hasActiveCapabilityForWorkspace(revokedWorkspaceKey) ? this.evictWarmWorker(revokedWorkspaceKey) : undefined;
+    if (warmWorker) toTerminate.push(warmWorker);
+    if (toTerminate.length > 0) await Promise.allSettled(toTerminate.map((w) => terminateProcessTree(w, 0)));
     if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
   }
 
@@ -848,11 +861,11 @@ export class CodeModeHost {
     clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down"); this.rejectJobWaiters("Code Mode server has been shut down");
     for (const job of [...this.activeJobs.values()]) job.cancel();
     this.completedJobs.clear(); this.jobWaiters.clear();
-    const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
+    const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), warmChildren = this.evictAllWarmWorkers(), clients = [...this.proxiedClients.values()];
     const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
     this.activeWorkers.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
-    this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
+    this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...warmChildren.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
 
@@ -1531,6 +1544,91 @@ export class CodeModeHost {
     return true;
   }
 
+  private spawnWorkerProcess(nodeBinary: string, workspaceRoot: string): ChildProcessWithoutNullStreams {
+    return spawn(nodeBinary, [WORKER_PATH], {
+      cwd: os.tmpdir(), windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
+      env: buildSanitizedEnv(process.env, {
+        OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: workspaceRoot,
+        OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_BACKGROUND_TIMEOUT_MS),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES),
+      }) as NodeJS.ProcessEnv,
+    });
+  }
+
+  private evictWarmWorker(key: string): ChildProcessWithoutNullStreams | undefined {
+    const entry = this.warmWorkers.get(key);
+    if (!entry) return undefined;
+    this.warmWorkers.delete(key);
+    clearTimeout(entry.timer);
+    entry.detach();
+    return entry.child;
+  }
+
+  private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] {
+    const children: ChildProcessWithoutNullStreams[] = [];
+    for (const key of [...this.warmWorkers.keys()]) {
+      const child = this.evictWarmWorker(key);
+      if (child) children.push(child);
+    }
+    return children;
+  }
+
+  private hasActiveCapabilityForWorkspace(workspaceKey: string): boolean {
+    return [...this.server.capabilities.values()].some((c) => normalizePathKey(path.resolve(c.cwd)) === workspaceKey);
+  }
+
+  private takeWarmWorker(workspaceRoot: string, nodeBinary: string): ChildProcessWithoutNullStreams | undefined {
+    const key = normalizePathKey(workspaceRoot);
+    const entry = this.warmWorkers.get(key);
+    if (!entry) return undefined;
+    this.evictWarmWorker(key);
+    if (entry.nodeBinary === nodeBinary && !entry.child.killed && entry.child.exitCode === null && entry.child.signalCode === null && !entry.child.stdin.destroyed) {
+      return entry.child;
+    }
+    void this.trackTermination(terminateProcessTree(entry.child, 0));
+    return undefined;
+  }
+
+  private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string): void {
+    if (this.server.disposed || !this.limits.enabled) return;
+    const key = normalizePathKey(workspaceRoot);
+    if (this.warmWorkers.has(key) || !this.hasActiveCapabilityForWorkspace(key)) return;
+    if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+      const oldest = this.warmWorkers.keys().next().value as string | undefined;
+      if (oldest !== undefined) {
+        const evicted = this.evictWarmWorker(oldest);
+        if (evicted) void this.trackTermination(terminateProcessTree(evicted, 0));
+      }
+    }
+    let child: ChildProcessWithoutNullStreams;
+    try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { return; }
+    const onStdinError = () => {};
+    child.stdin.on("error", onStdinError);
+    const onIdleExit = () => {
+      if (this.warmWorkers.get(key) === entry) {
+        this.warmWorkers.delete(key);
+        clearTimeout(entry.timer);
+        entry.detach();
+      }
+    };
+    child.on("exit", onIdleExit);
+    child.on("error", onIdleExit);
+    const detach = () => {
+      child.off("exit", onIdleExit);
+      child.off("error", onIdleExit);
+      child.stdin.off("error", onStdinError);
+    };
+    const timer = setTimeout(() => {
+      if (this.warmWorkers.get(key) !== entry) return;
+      this.evictWarmWorker(key);
+      void this.trackTermination(terminateProcessTree(child, 0));
+    }, WARM_WORKER_IDLE_MS);
+    timer.unref?.();
+    const entry = { child, nodeBinary, timer, detach };
+    this.warmWorkers.set(key, entry);
+  }
+
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
     if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MB limit");
     const nodeBinary = (this.lastResolvedNodeBinary ??= resolveNodeBinary());
@@ -1538,15 +1636,13 @@ export class CodeModeHost {
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
     const mcpServerNames = this.getAllNamespaceNames(), deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
+    const workspaceRoot = path.resolve(cap.cwd);
     const child = (() => {
       try {
-        return spawn(nodeBinary, [WORKER_PATH], {
-          cwd: os.tmpdir(), windowsHide: true, shell: false, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
-          env: buildSanitizedEnv(process.env, { OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd), OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_BACKGROUND_TIMEOUT_MS),
-            OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES), OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES) }) as NodeJS.ProcessEnv,
-        });
+        return this.takeWarmWorker(workspaceRoot, nodeBinary) ?? this.spawnWorkerProcess(nodeBinary, workspaceRoot);
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
+    queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary));
     child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);

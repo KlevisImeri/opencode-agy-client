@@ -1383,7 +1383,6 @@ describe("SubagentBroker node tests", () => {
       expect(first.ok).toBe(true);
       const childID = first.childSessionID!;
       await yieldTick();
-      await yieldTick();
 
       harness.hookRefs["experimental.idle"]?.({
         sessionID: childID,
@@ -2381,6 +2380,41 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
       fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("waitForChild does not invoke ctx.session.context twice on a failed child outcome", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    let contextCalls = 0;
+    const origContext = ctx.session.context;
+    ctx.session.context = async (input: { readonly sessionID: string }) => {
+      contextCalls += 1;
+      return origContext(input);
+    };
+    ctx.session.prompt = async ({ sessionID }: { readonly sessionID: string }) => {
+      const child = harness.sessions.get(sessionID) as ChildState;
+      child.inFlightPrompts += 1;
+      await yieldTick();
+      child.outcome = "failed";
+      child.error = "child boom";
+      child.inFlightPrompts -= 1;
+      for (const resolve of child.waiters.splice(0)) resolve();
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callTool(harness, "run", {
+        description: "failing child",
+        prompt: "fail now",
+        agent: "explore",
+      });
+      expect(started.ok).toBe(true);
+      await delay(50);
+      expect(contextCalls).toBe(1);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
     }
   });
 

@@ -1214,9 +1214,7 @@ describe("agy 1.5.31 compatibility", () => {
           await drainStream(stream);
         };
         await runTurn();
-        expect(harness.setConfigOptionCalls).toEqual([
-          { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
-        ]);
+        expect(harness.setConfigOptionCalls).toEqual([]);
 
         harness.setConfigOptionCalls.length = 0;
         await runTurn("high");
@@ -1230,6 +1228,169 @@ describe("agy 1.5.31 compatibility", () => {
         expect(harness.setConfigOptionCalls).toEqual([
           { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
         ]);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/new seeded configOptions skips redundant set_config_option for default and matching explicit effort", async () => {
+    await withTempDir("agy-perf-seed-default-", async (directory) => {
+      const thoughtOptions = [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ];
+      const harness = createAg151Harness(directory, {
+        newSessionExtra: {
+          configOptions: [
+            { id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+            { id: "thought_level", currentValue: "medium", options: thoughtOptions },
+          ],
+        },
+      });
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        // Default effort on Turn 1 -> 0 setConfigOption calls.
+        const { stream: s1 } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders("ses_seed_default", "build"),
+        } as any);
+        await drainStream(s1);
+        expect(harness.setConfigOptionCalls).toEqual([]);
+
+        // Matching explicit effort on Turn 1 -> 0 setConfigOption calls.
+        const { stream: s2 } = await model.doStream({
+          prompt: userPrompt,
+          headers: { ...primaryHeaders("ses_seed_explicit", "build"), "x-opencode-variant": "medium" },
+        } as any);
+        await drainStream(s2);
+        expect(harness.setConfigOptionCalls).toEqual([]);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("switching effort on same base model sends only thought_level, while switching back to default sends model", async () => {
+    await withTempDir("agy-perf-effort-switch-", async (directory) => {
+      const thoughtOptions = [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ];
+      const harness = createAg151Harness(directory, {
+        newSessionExtra: {
+          configOptions: [
+            { id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+            { id: "thought_level", currentValue: "medium", options: thoughtOptions },
+          ],
+        },
+      });
+      const sessionID = "ses_perf_effort_switch";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        let promptHistory: any[] = [];
+        const runTurn = async (variant?: string) => {
+          const prompt = [...promptHistory, ...userPrompt];
+          promptHistory = [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }];
+          const { stream } = await model.doStream({
+            prompt,
+            headers: { ...primaryHeaders(sessionID, "build"), ...(variant ? { "x-opencode-variant": variant } : {}) },
+          } as any);
+          await drainStream(stream);
+        };
+
+        await runTurn("medium");
+        expect(harness.setConfigOptionCalls).toEqual([]);
+
+        await runTurn("high");
+        expect(harness.setConfigOptionCalls).toEqual([
+          { sessionId: "acp-1", configId: "thought_level", value: "high" },
+        ]);
+
+        harness.setConfigOptionCalls.length = 0;
+        await runTurn();
+        expect(harness.setConfigOptionCalls).toEqual([
+          { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
+        ]);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("live turn with unchanged base instructions and changed bridge instructions prepends only the bridge delta", async () => {
+    await withTempDir("agy-perf-ins-live-delta-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false, builtins: true });
+      const sessionID = "ses_perf_ins_live_delta";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream: s1 } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
+        } as any);
+        await drainStream(s1);
+        const turn1Text = promptText(harness.promptCalls.slice(0, 1));
+        expect(turn1Text).toContain("STATIC AGENTS RULES");
+        expect(turn1Text).toContain("[OpenCode worktrees]");
+
+        // Simulate bridge instruction change (worktree tool list changes) while static base instructions remain identical.
+        const bridgeAny = harness.bridge as any;
+        bridgeAny.worktreeBridgeHost.getAvailableToolNames = () => ["worktree_list", "worktree_create"];
+        const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const { stream: s2 } = await model.doStream({
+          prompt: turn2Prompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
+        } as any);
+        await drainStream(s2);
+        const turn2Text = promptText(harness.promptCalls.slice(1, 2));
+        expect(turn2Text).toContain("[OpenCode session instructions]");
+        expect(turn2Text).toContain("[OpenCode worktrees]");
+        expect(turn2Text).not.toContain("STATIC AGENTS RULES");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/resume with unchanged base instructions and changed bridge instructions appends only the bridge delta", async () => {
+    await withTempDir("agy-perf-ins-resume-delta-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const sessionID = "ses_perf_ins_resume_delta";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream: s1 } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
+        } as any);
+        await drainStream(s1);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const newAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(newAppend).toContain("STATIC AGENTS RULES");
+        expect(newAppend).toContain("[OpenCode worktrees]");
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        // Simulate bridge instruction change while static base instructions stay unchanged.
+        const bridgeAny = harness.bridge as any;
+        bridgeAny.worktreeBridgeHost.getAvailableToolNames = () => ["worktree_list", "worktree_create"];
+        const beforeResumeTurn = harness.promptCalls.length;
+        const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const { stream: s2 } = await model.doStream({
+          prompt: turn2Prompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
+        } as any);
+        await drainStream(s2);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toContain("[OpenCode session instructions]");
+        expect(resumeAppend).toContain("[OpenCode worktrees]");
+        expect(resumeAppend).not.toContain("STATIC AGENTS RULES");
+        expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
       } finally {
         await harness.bridge.disposeAll({ allowHandover: false });
       }

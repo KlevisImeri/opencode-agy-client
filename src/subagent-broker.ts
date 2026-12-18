@@ -1327,18 +1327,25 @@ export class SubagentBroker {
         this.throwIfAborted(run);
         await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
         this.throwIfAborted(run);
-        const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
+        const [info, messagesResult] = await Promise.all([
+          this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined),
+          this.ctx.session.context({ sessionID: childSessionID }).then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const, value: [] as any[] }),
+          ),
+        ]);
         if (!info) throw new SubagentFailure("CHILD_FAILED", "OpenCode subagent child session was not found");
         this.checkChildModel(run, info);
         if (info.outcome === "failed" || info.outcome === "interrupted") {
-          const outcomeMessages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
+          const outcomeMessages = messagesResult.value;
           const lastAssistant = Array.isArray(outcomeMessages) ? outcomeMessages.filter((m) => m?.type === "assistant").at(-1) : undefined;
           const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
           const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
           const detail = contextError || infoError;
           throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
         }
-        const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => { throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context"); });
+        if (!messagesResult.ok) throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context");
+        const messages = messagesResult.value;
         const allAssistant = messages.filter((m) => m?.type === "assistant");
         const assistant = allAssistant.slice(turnPriorCount).at(-1);
         if (assistant) {
