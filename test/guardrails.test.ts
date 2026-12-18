@@ -53,6 +53,7 @@ import {
   OPENCODE_INSTRUCTIONS_MAX_CHARS,
   buildCodeModeInstructionBlock,
   clearDeferredShutdownTurns,
+  clearInstructionRuleCache,
   clearReloadHandoverRegistry,
   collectAntigravityNativeRulePaths,
   createAcpApiCallError,
@@ -61,9 +62,11 @@ import {
   extractOpenCodeInstructions,
   formatStatusMarkdown,
   formatStatusPlain,
+  invalidateAgentSystemCache,
   mapAcpStopReason,
   normalizeToolDisplayName,
   parseHistoryCheckpoints,
+  resolveAgentSystem,
   toUpstreamApiCallError,
   unwrapLazyMcpToolCall,
   type AgyStatusSnapshot,
@@ -75,6 +78,7 @@ import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import {
   AgyNotFoundError,
   buildAgySpawnEnv,
+  clearAgyBinaryCache,
   clearAgyQuotaCache,
   fetchAgyQuotaStructured,
   getLastSeenAgyQuota,
@@ -12672,5 +12676,98 @@ describe("server polish shell and push hooks", () => {
         await bridge.disposeAll({ allowHandover: false });
       }
     });
+  });
+
+  test("searchWindowsPathForAgy deduplicates normalized PATH directories and matches PATHEXT case-insensitively", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-win-path-dedup-", async (root) => {
+      const binDir = path.join(root, "BinDir");
+      fs.mkdirSync(binDir, { recursive: true });
+      const statSpy = spyOn(fs, "statSync");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${binDir}${path.delimiter}${binDir}${path.sep}${path.delimiter}${binDir.toLowerCase()}`,
+        pathext: ".exe;.cmd",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      try {
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+        const checkedInBin = statSpy.mock.calls.filter(([p]) => {
+          const s = String(p).toLowerCase();
+          return s.startsWith(binDir.toLowerCase());
+        });
+        expect(checkedInBin.length).toBe(4);
+      } finally {
+        statSpy.mockRestore();
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("extractOpenCodeInstructions caches native rule discovery and invalidates via clearInstructionRuleCache", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-rule-cache-", async (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const ruleFile = path.join(repoRoot, "AGENTS.md");
+      const ruleContent = "# Project Rules\nAlways run typecheck.";
+      fs.writeFileSync(ruleFile, ruleContent);
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [{ key: "core/instructions", text: `Instructions from: ${ruleFile}\n${ruleContent}` }],
+            },
+          },
+        },
+      ];
+      try {
+        const first = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        expect(first).toBeUndefined();
+
+        const readDirSpy = spyOn(fs, "readdirSync");
+        const second = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        expect(second).toBeUndefined();
+        expect(readDirSpy).not.toHaveBeenCalled();
+        readDirSpy.mockRestore();
+
+        fs.unlinkSync(ruleFile);
+        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+
+        clearInstructionRuleCache();
+        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toContain("Always run typecheck.");
+      } finally {
+        clearInstructionRuleCache();
+      }
+    });
+  });
+
+  test("resolveAgentSystem caches per (agentApi, agentID, cwd) and invalidates via invalidateAgentSystemCache", async () => {
+    invalidateAgentSystemCache();
+    let calls = 0;
+    let systemText = "Version 1";
+    const api = {
+      get: async () => {
+        calls += 1;
+        return { data: { mode: "primary", system: systemText } };
+      },
+    };
+    try {
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 1");
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 1");
+      expect(calls).toBe(1);
+
+      systemText = "Version 2";
+      invalidateAgentSystemCache();
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 2");
+      expect(calls).toBe(2);
+    } finally {
+      invalidateAgentSystemCache();
+    }
   });
 });

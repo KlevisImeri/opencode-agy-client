@@ -152,7 +152,6 @@ export default Plugin.define({
         checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
         getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID),
       });
-      await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
     }
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
@@ -184,6 +183,7 @@ export default Plugin.define({
     await Promise.all([
       bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
       bridge.refreshCodeModeWebsearchState().catch(() => {}),
+      subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
     ]);
 
     let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined, appliedQbToken: string | undefined, appliedQbPort: number | undefined;
@@ -225,12 +225,15 @@ export default Plugin.define({
         bridge.setQuotaBridgeInfo({ enabled: true, active: false });
       }
     };
-    const [, shellHookReg, integrationReg, legacyMigration] = await Promise.all([
-      reconcileQuotaBridge({ recordStartupWarning: true }),
+    let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).finally(() => {
+      quotaBridgeStartupPromise = undefined;
+    });
+    const [shellHookReg, integrationReg, initialActiveConnection] = await Promise.all([
       (async () => {
         try {
           if (typeof (ctx as any)?.shell?.hook === "function") {
-            return await ctx.shell.hook("create.before", (invocation) => {
+            return await ctx.shell.hook("create.before", async (invocation) => {
+              if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
               const quotaBridge = quotaBridgeHandle;
               if (quotaBridge?.wroteEnvToken !== true || !quotaBridge.token) return;
               const env = invocation?.env;
@@ -252,13 +255,15 @@ export default Plugin.define({
           else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
         }
       }),
-      bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false })),
+      ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) ?? Promise.resolve(undefined),
     ]);
+    const legacyMigration = await bridge.migrateLegacyIntegrationConnection({ activeConnection: initialActiveConnection }).catch(() => ({ fallbackEnabled: false }));
+    const postMigrationConnOpt = initialActiveConnection !== undefined ? { activeConnection: initialActiveConnection } : undefined;
     trackRegistration(shellHookReg);
     trackRegistration(integrationReg);
     let providerFallbackEnabled = legacyMigration.fallbackEnabled;
-    await bridge.resolveAuth().catch(() => {});
-    await bridge.refreshDuplicateConnectionWarning().catch(() => {});
+    await bridge.resolveAuth(postMigrationConnOpt).catch(() => {});
+    await bridge.refreshDuplicateConnectionWarning(postMigrationConnOpt).catch(() => {});
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string; readonly emitNoticeChange?: boolean }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
       if (opts?.refreshCredentials) { clearAgyQuotaCache(); bridge.invalidateAuthCache(); }
@@ -288,7 +293,7 @@ export default Plugin.define({
       });
       bridge.markCatalogApplied();
     }));
-    await bridge.syncConnectionHealth().catch(() => {});
+    await bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
 
     const FORK_SESSION_ID_CACHE_MAX = 256;
     const forkSessionIdCache = new Map<string, string | null>();
@@ -473,6 +478,8 @@ export default Plugin.define({
     const settingsMutationQueue = createSettingsMutationQueue();
     const buildCurrentSettingsSnapshot = async (signal?: AbortSignal): Promise<AgySettingsSnapshot> => {
       if (signal?.aborted) throw abortError(signal);
+      if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+      if (signal?.aborted) throw abortError(signal);
       const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
       const liveList = await ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined);
       const duplicateConnectionsNotice = await bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning());
@@ -518,7 +525,10 @@ export default Plugin.define({
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
           bridge.invalidateAuthCache();
           if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
-          if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) await reconcileQuotaBridge();
+          if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) {
+            if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+            await reconcileQuotaBridge();
+          }
           const snapshot = await buildCurrentSettingsSnapshot();
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
@@ -602,6 +612,7 @@ export default Plugin.define({
             }),
           ]).finally(() => clearTimeout(drainTimer));
         } finally {
+          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
           await quotaBridgeHandle?.close().catch(() => {});
         }
         await Promise.allSettled([
@@ -642,7 +653,11 @@ export default Plugin.define({
               await subagentBroker?.handleEvent(evt).catch(() => {});
             } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
               await subagentBroker?.handleEvent(evt).catch(() => {});
+              if (evt.type === "agent.updated" || evt.type === "config.updated") {
+                bridge.invalidateAgentSystemCache();
+              }
               if (evt.type === "config.updated") {
+                bridge.clearInstructionRuleCache();
                 bridge.invalidateManualSkillsCache();
                 bridge.invalidateAuthCache();
                 await bridge.refreshCodeModeWebsearchState().catch(() => {});
@@ -704,6 +719,7 @@ export default Plugin.define({
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
     if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
+    if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });
   },
 });

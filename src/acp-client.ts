@@ -232,11 +232,23 @@ export class AcpProcess {
     this.proc.stderr.on("error", () => {});
     this.proc.stdout.on("data", (chunk: Buffer) => this.stdoutParser.push(chunk));
     this.proc.stderr.on("data", (chunk: Buffer) => {
-      this.stderrBuffer += this.stderrDecoder.write(chunk);
+      const text = this.stderrDecoder.write(chunk);
+      if (!text) return;
+      const parts = text.split(/\r?\n/);
+      if (parts.length === 1) {
+        this.stderrBuffer += parts[0];
+        if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
+        return;
+      }
+      const prev = text.charCodeAt(0) === 10 && this.stderrBuffer.charCodeAt(this.stderrBuffer.length - 1) === 13
+        ? this.stderrBuffer.slice(0, -1)
+        : this.stderrBuffer;
+      const firstLine = prev + parts[0];
+      this.stderrBuffer = parts[parts.length - 1];
       if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
-      const lines = this.stderrBuffer.split(/\r?\n/);
-      this.stderrBuffer = lines.pop() ?? "";
-      for (const line of lines) {
+      for (let i = 0; i < parts.length - 1; i++) {
+        const raw = i === 0 ? firstLine : parts[i];
+        const line = raw.length > MAX_STDERR_BUFFER_CHARS ? raw.slice(-MAX_STDERR_BUFFER_CHARS) : raw;
         if (!line.trim()) continue;
         this.stderrLines.push(scrubSecrets(line, this.stderrSecrets));
         if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift();
@@ -350,7 +362,7 @@ export class AcpProcess {
   private write(payload: unknown): boolean {
     if (this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null || !this.proc.stdin.writable) return false;
     try {
-      this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => { if (err) { this.closed = true; this.failAllPending(err); } });
+      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
       return true;
     } catch { return false; }
   }

@@ -20,8 +20,14 @@ interface AgyQuotaInfoSection { readonly title: string; readonly body: string; }
 interface ParsedAgyUsage { readonly buckets: readonly AgyQuotaBucket[]; readonly textRows: readonly AgyQuotaTextRow[]; readonly info: readonly AgyQuotaInfoSection[]; readonly responseText?: string; }
 interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; readonly text?: string; }
 
-const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string | undefined =>
-  win ? Object.entries(env).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1] : env[key];
+const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string | undefined => {
+  if (!win) return env[key];
+  const lower = key.toLowerCase();
+  for (const k in env) {
+    if (Object.hasOwn(env, k) && k.toLowerCase() === lower) return env[k];
+  }
+  return undefined;
+};
 
 /** Checks whether a file path points to an executable regular file. */
 export function isExecutableFile(filePath: string, isWin = process.platform === "win32"): boolean {
@@ -71,9 +77,14 @@ function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
   const parts = (typeof rawExt === "string" && rawExt.trim() ? rawExt : ".EXE;.CMD;.BAT;.COM").split(";").map((p) => p.trim().toLowerCase()).filter(Boolean).map((p) => (p.startsWith(".") ? p : `.${p}`));
   const exts = [...new Set([...parts, ".ps1"])];
   let exe: string | undefined, other: string | undefined, extensionless: string | undefined, shim: string | undefined;
+  const seenDirs = new Set<string>();
   for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
+    const normalized = path.normalize(dir);
+    const dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
+    if (seenDirs.has(dedupKey)) continue;
+    seenDirs.add(dedupKey);
     for (const ext of exts) {
       const candidate = path.join(dir, `agy${ext}`);
       if (!isExecutableFile(candidate, true)) continue;

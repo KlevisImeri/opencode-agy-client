@@ -3413,5 +3413,143 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         }
       });
     });
+
+    test("session/resume reuses prepRes instruction hashes and computes session instructions once per cold/resume turn", async () => {
+      await withTempDir("agy-perf-resume-prep-", async (directory) => {
+        const kv = new Map<string, unknown>([
+          ["opencode-agy-client:session:ses_res", "acp-prev"],
+          ["opencode-agy-client:instructions:ses_res", "full-hash"],
+          ["opencode-agy-client:instructions-base:ses_res", "base-hash"],
+          ["opencode-agy-client:instructions-bridge:ses_res", "bridge-hash"],
+          ["opencode-agy-client:instructions-base-chunks:ses_res", ["chunk-1"]],
+          ["opencode-agy-client:agent:ses_res", "build"],
+          ["opencode-agy-client:date:ses_res", "2026-12-19"],
+        ]);
+        const getCounts = new Map<string, number>();
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_res" } },
+            storage: {
+              get: async (k: string) => {
+                getCounts.set(k, (getCounts.get(k) ?? 0) + 1);
+                return kv.get(k);
+              },
+              set: async (k: string, v: unknown) => { kv.set(k, v); },
+              remove: async (k: string) => { kv.delete(k); },
+            },
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: {
+              get: async () => ({ id: "ses_res", location: { directory }, agent: "build" }),
+              context: async () => [],
+            },
+            createProc: undefined,
+          } as any,
+          directory,
+          {
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            disableHandover: true,
+            createProc: (opts: any) => ({
+              isClosed: false,
+              agentVersion: "1.6.0",
+              supportsEmbeddedContext: () => true,
+              supportsImage: () => true,
+              supportsAudio: () => false,
+              supportsSystemPromptAppend: () => true,
+              supportsResumeSession: () => true,
+              supportsForkSession: () => true,
+              supportsCloseSession: () => true,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async (sid: string) => {
+                opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => {},
+              closeSession: async () => {},
+              rebindHandlers: () => {},
+              setMcpServers: () => {},
+              dispose: async () => {},
+            }) as any,
+          },
+        );
+        const origCompute = (bridge as any).computeSessionInstructions.bind(bridge);
+        let computeCalls = 0;
+        (bridge as any).computeSessionInstructions = async (...args: any[]) => {
+          computeCalls += 1;
+          return origCompute(...args);
+        };
+        try {
+          const model = bridge.createLanguageModel("gemini-4-neon");
+          const result = await model.doGenerate({
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_res", "x-opencode-agent": "build" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+            providerOptions: { "agy-client": { agent: "build", instructions: "Project note" } },
+          } as any);
+          expect(result.content).toEqual([{ type: "text", text: "ok" }]);
+          expect(computeCalls).toBe(1);
+          expect(getCounts.get("opencode-agy-client:instructions:ses_res")).toBe(1);
+          expect(getCounts.get("opencode-agy-client:instructions-base:ses_res")).toBe(1);
+          expect(getCounts.get("opencode-agy-client:instructions-bridge:ses_res")).toBe(1);
+          expect(getCounts.get("opencode-agy-client:instructions-base-chunks:ses_res")).toBe(1);
+          expect(getCounts.get("opencode-agy-client:agent:ses_res")).toBe(1);
+          expect(getCounts.get("opencode-agy-client:date:ses_res")).toBe(1);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
+    });
+
+    test("updateCatalogFromSessionData skips redundant syncCatalogToStorage calls when raw source is unchanged within TTL", async () => {
+      await withTempDir("agy-perf-catalog-sig-", async (directory) => {
+        const storage = createStorage();
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_cat_sig" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async () => ({}), context: async () => [] },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+        );
+        let syncCalls = 0;
+        const origSync = (bridge as any).syncCatalogToStorage.bind(bridge);
+        (bridge as any).syncCatalogToStorage = (...args: any[]) => {
+          syncCalls += 1;
+          return origSync(...args);
+        };
+        try {
+          const sample = {
+            models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }], currentModelId: "gemini-4-neon" },
+            configOptions: [{ id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }],
+          };
+          (bridge as any).updateCatalogFromSessionData(sample);
+          await (bridge as any).catalogWriteChain;
+          expect(syncCalls).toBe(1);
+
+          (bridge as any).updateCatalogFromSessionData(sample);
+          await (bridge as any).catalogWriteChain;
+          expect(syncCalls).toBe(1);
+
+          (bridge as any).updateCatalogFromSessionData({
+            ...sample,
+            models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }, { modelId: "gemini-4-carbon", name: "Gemini 4 Carbon" }], currentModelId: "gemini-4-neon" },
+          });
+          await (bridge as any).catalogWriteChain;
+          expect(syncCalls).toBe(2);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
+    });
   });
 });
