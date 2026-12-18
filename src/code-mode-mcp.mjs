@@ -64,7 +64,7 @@ function suggestNames(target, candidates, max = 5) {
   return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((e) => e.candidate);
 }
 
-class DiagnosticError extends Error {
+export class DiagnosticError extends Error {
   constructor(diagnostic, logs, logsTruncated, toolCalls) {
     super(diagnostic?.message ?? "Code Mode execution failed");
     this.name = "DiagnosticError"; this.diagnostic = diagnostic;
@@ -826,7 +826,7 @@ export async function fetchTool(rawUrl, init, limits) {
   };
 }
 
-async function runCodeMode(options, hostBridge, onToolEvent) {
+export async function runCodeMode(options, hostBridge, onToolEvent) {
   const root = await fs.realpath(options.workspaceRoot);
   const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
   const logs = [], recordedCalls = [];
@@ -997,7 +997,10 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
     globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool }, ...(typeof options.sessionID === "string" && options.sessionID ? { sessionID: options.sessionID } : {}) }),
   });
-  const outcome = await runtime.execute(options.code);
+  const compiled = runtime.compile(options.code);
+  if (!compiled.ok) throw new DiagnosticError(normalizeDiagnostic(compiled.error), logs, logsTruncated, snapshotRecordedCalls());
+  options.onPrepared?.();
+  const outcome = await runtime.execute(compiled.value);
   if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls());
   const warnings = (Array.isArray(outcome.warnings) ? outcome.warnings : []).slice(0, 20).map((warning) => {
     const normalized = normalizeDiagnostic(warning);
@@ -1010,6 +1013,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls());
   return { output: JSON.parse(json), toolCalls: snapshotRecordedCalls() };
 }
+
+export { runCodeMode as executeCodeModeScript };
 
 const writeNdjson = (msg, cb) => (cb ? process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8", cb) : process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8"));
 
@@ -1069,7 +1074,7 @@ function startCodeModeWorker() {
       let toolEventCount = 0;
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
-      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined }, hostBridge, onToolEvent).then(
+      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }) }, hostBridge, onToolEvent).then(
         ({ output, toolCalls }) => writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0)),
         (error) => {
           const diagError = error instanceof DiagnosticError ? error : undefined;

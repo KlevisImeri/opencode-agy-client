@@ -39,6 +39,10 @@ module.exports = plugin.defineWindow((ctx) => {
         try { return String(Servers.Current() || ""); } catch { return ""; }
     };
     let activeServerKey = currentServerKey();
+    /**
+     * @param {string} serverKey
+     * @returns {boolean}
+     */
     const isStaleServerKey = (serverKey) => {
         const current = currentServerKey();
         return serverKey !== "" && current !== "" && serverKey !== current;
@@ -54,7 +58,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const storedQuotaRaw = quotaMemory.Get();
     const storedServerKey = helpers.isRecord(storedQuotaRaw) && typeof storedQuotaRaw.quotaServerKey === "string" ? storedQuotaRaw.quotaServerKey : "";
     const storedMatchesServer = storedServerKey === "" || activeServerKey === "" || storedServerKey === activeServerKey;
-    const storedQuota = helpers.isRecord(storedQuotaRaw) && storedMatchesServer ? storedQuotaRaw : {};
+    const storedQuota = /** @type {any} */ (helpers.isRecord(storedQuotaRaw) && storedMatchesServer ? storedQuotaRaw : {});
     const storedBlock =
         helpers.isRecord(storedQuota.block) &&
         (storedQuota.block.kind === "none" || storedQuota.block.kind === "cooldown" || storedQuota.block.kind === "tos_disabled")
@@ -67,12 +71,12 @@ module.exports = plugin.defineWindow((ctx) => {
     let badgesSignature = "";
     let lastLoadedPort = -1;
     let manualRefreshSeq = 0;
-    let quotaRefreshedHandle = null;
-    let titlebarContribution = null;
-    const retryHandles = { settings: null, quota: null };
-    const tasks = [];
+    let quotaRefreshedHandle = /** @type {any} */ (null);
+    let titlebarContribution = /** @type {any} */ (null);
+    const retryHandles = /** @type {Record<string, any>} */ ({ settings: null, quota: null });
+    const tasks = /** @type {any[]} */ ([]);
 
-    const state = {
+    const state = /** @type {any} */ ({
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
         updateAvailable: false, updateStatus: "idle",
         quotaSessionId: typeof storedQuota.quotaSessionId === "string" ? storedQuota.quotaSessionId : "",
@@ -81,7 +85,7 @@ module.exports = plugin.defineWindow((ctx) => {
         quotaUpdatedAt: typeof storedQuota.quotaUpdatedAt === "number" && Number.isFinite(storedQuota.quotaUpdatedAt) ? storedQuota.quotaUpdatedAt : 0,
         quotaLoading: false, quotaRefreshed: false, block: storedBlock,
         alert: typeof storedQuota.alert === "string" ? storedQuota.alert : "", connected: true,
-    };
+    });
 
     const quotaSeq = helpers.createQuotaSequenceGuard();
 
@@ -91,7 +95,12 @@ module.exports = plugin.defineWindow((ctx) => {
             try { titlebarContribution.Refresh(); } catch {}
         }
     };
+    /**
+     * @param {any} handle
+     * @returns {any}
+     */
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
+    /** @param {string} kind */
     const cancelRetry = (kind) => {
         const h = retryHandles[kind];
         if (h && typeof h.cancel === "function") h.cancel();
@@ -116,19 +125,27 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         });
     };
+    /**
+     * @param {string} kind
+     * @param {number} attempt
+     * @param {(attempt: number) => any} fn
+     */
     const scheduleRetry = (kind, attempt, fn) => {
         retryHandles[kind] = task.delay(RPC_RETRY_DELAY_SECONDS, () => {
             retryHandles[kind] = null;
             if (!disposed) void fn(attempt + 1);
         });
     };
+    /** @param {any} err @returns {boolean} */
     const isTransientRpcUnavailable = (err) =>
         helpers.extractRpcError(err).kind === "none" && /rpc is unavailable/i.test(helpers.formatRpcError(err));
     const routedSession = () => {
         const s = Sessions.Routed();
         return s === undefined || s === null ? undefined : s;
     };
+    /** @param {any} s @returns {any} */
     const sessionDirectory = (s) => (s && typeof s.directory === "string" && s.directory !== "" ? s.directory : undefined);
+    /** @param {any} sessionId @returns {any} */
     const providerModel = (sessionId) => {
         const s = Sessions.Get(sessionId);
         return s && s.providerId === PROVIDER_ID ? s : undefined;
@@ -192,12 +209,17 @@ module.exports = plugin.defineWindow((ctx) => {
         const server = currentServerKey() || state.quotaServerKey || "";
         return { sessionId, server };
     };
+    /** @param {any} spec */
     const notifyViaHost = (spec) => {
         if (disposed || !Notifications || typeof Notifications.Notify !== "function") return;
         try {
             Notifications.Notify(spec);
         } catch {}
     };
+    /**
+     * @param {any} notice
+     * @param {any} blockKind
+     */
     const notifyBlockTransition = (notice, blockKind) => {
         if (!notice) return;
         const kind = typeof blockKind === "string" && blockKind !== "" ? blockKind : "none";
@@ -212,6 +234,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ...(kind === "tos_disabled" ? { variant: "error" } : {}),
         });
     };
+    /** @param {any} version */
     const notifyUpdateAvailable = (version) => {
         const versionText = typeof version === "string" && version !== "" ? version : String(version || "");
         const { sessionId, server } = notifySessionAndServer();
@@ -224,6 +247,12 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     };
 
+    /**
+     * @param {string} method
+     * @param {any} input
+     * @param {any} directory
+     * @returns {Promise<any>}
+     */
     async function callAgyRpc(method, input, directory) {
         const response = await Server.RpcAsync(RPC_ID, method, input || {}, { ...(directory ? { directory } : {}), timeout: RPC_TIMEOUT_SECONDS });
         return disposed ? undefined : helpers.unwrapRpcPayload(method, response);
@@ -240,6 +269,10 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    /**
+     * @param {any} event
+     * @returns {any}
+     */
     function applyBlockEvent(event) {
         const next = helpers.nextBlockAlertState({ block: state.block, alert: state.alert }, event, System.Now());
         state.block = next.block;
@@ -250,6 +283,10 @@ module.exports = plugin.defineWindow((ctx) => {
         return next;
     }
 
+    /**
+     * @param {any} block
+     * @returns {any}
+     */
     function applyBlock(block) {
         if (!block) return undefined;
         const next = applyBlockEvent({ kind: "state_changed", block });
@@ -259,6 +296,11 @@ module.exports = plugin.defineWindow((ctx) => {
         return next;
     }
 
+    /**
+     * @param {any} sessionId
+     * @param {any} entries
+     * @param {any} updatedAt
+     */
     function applyQuota(sessionId, entries, updatedAt) {
         applyBlockEvent({ kind: "quota_updated" });
         state.quotaServerKey = currentServerKey() || state.quotaServerKey;
@@ -271,6 +313,10 @@ module.exports = plugin.defineWindow((ctx) => {
         publishModelBadges();
     }
 
+    /**
+     * @param {any} autoCheck
+     * @param {any} lastCheckedAt
+     */
     function updateUpdatePrefs(autoCheck, lastCheckedAt) {
         const prefs = updatePrefs.Get();
         updatePrefs.Set({
@@ -279,6 +325,7 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    /** @param {any} result */
     function commitSnapshot(result) {
         state.snapshot = result;
         if (result && result.effective && result.effective.updates) {
@@ -295,6 +342,7 @@ module.exports = plugin.defineWindow((ctx) => {
         publishModelBadges();
     }
 
+    /** @param {number} [attempt] @returns {Promise<void>} */
     async function loadSettings(attempt) {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         const requestServerKey = currentServerKey();
@@ -320,6 +368,12 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
+    /**
+     * @param {string} method
+     * @param {any} input
+     * @param {any} [successMessage]
+     * @returns {Promise<boolean>}
+     */
     async function saveSettings(method, input, successMessage) {
         const requestServerKey = currentServerKey();
         state.saving = true;
@@ -341,12 +395,18 @@ module.exports = plugin.defineWindow((ctx) => {
         return saved;
     }
 
+    /**
+     * @param {any} patch
+     * @param {any} [successMessage]
+     * @returns {Promise<boolean>}
+     */
     async function mutateSettings(patch, successMessage) {
         if (disposed || state.saving) return false;
         state.settingsError = "";
         return saveSettings("updateSettings", patch, successMessage);
     }
 
+    /** @param {string} kind @returns {Promise<void>} */
     async function saveQuotaBridgeField(kind) {
         if (kind === "port") {
             const check = helpers.validateQuotaBridgePortInput(portEditor.Text());
@@ -375,6 +435,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (confirmed && !disposed) await saveSettings("resetSettings", {}, "Settings reset to defaults.");
     }
 
+    /** @param {boolean} verbose @returns {Promise<void>} */
     async function runStatus(verbose) {
         const session = routedSession();
         const requestServerKey = currentServerKey();
@@ -416,6 +477,12 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    /**
+     * @param {any} showErrors
+     * @param {number} [attempt]
+     * @param {any} [manual]
+     * @returns {Promise<void>}
+     */
     async function refreshQuota(showErrors, attempt, manual) {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         cancelRetry("quota");
@@ -482,6 +549,13 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    /**
+     * @param {string} path
+     * @param {any} body
+     * @param {string} fallback
+     * @param {any} opts
+     * @returns {Promise<any>}
+     */
     async function requestPlugin(path, body, fallback, opts) {
         const res = await Server.RequestAsync(body === undefined ? "GET" : "POST", path, body, opts);
         if (!res || !res.ok) {
@@ -491,7 +565,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (msg === "" && typeof res.text === "string") msg = helpers.normalizeSingleLine(res.text);
                 if (msg === "" && typeof res.error === "string") msg = res.error;
             }
-            const err = { type: "rpc.plugin", message: msg || fallback };
+            const err = /** @type {any} */ ({ type: "rpc.plugin", message: msg || fallback });
             if (helpers.isRecord(res) && typeof res.status === "number") err.status = res.status;
             throw err;
         }
@@ -500,17 +574,27 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function updateFlowAdapter() {
         const dir = sessionDirectory(routedSession());
+        /** @param {number} timeout @returns {any} */
         const reqOpts = (timeout) => (dir ? { directory: dir, timeout } : { timeout });
         return {
             isAborted: () => disposed,
             getStatus: () => state.updateStatus,
+            /** @param {any} s */
             setStatus: (s) => { state.updateStatus = s; fire(); refreshTitlebarItem(); },
+            /** @param {any} a */
             setUpdateAvailable: (a) => { state.updateAvailable = a === true; fire(); refreshTitlebarItem(); },
             listPlugins: () => requestPlugin("/api/plugin", undefined, "Could not load the plugin list.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            /** @param {any} target @returns {Promise<any>} */
             checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "Could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
+            /** @param {any} target @returns {Promise<any>} */
             updatePlugin: (target) => requestPlugin("/api/plugin/update", { targets: [target] }, "Update failed. Check your plugin list and try again.", reqOpts(PLUGIN_UPDATE_TIMEOUT_SECONDS)),
             recordLastCheckedAt: () => updateUpdatePrefs(undefined, System.Now()),
+            /** @param {any} m */
             showInfo: (m) => Toast.Info("Antigravity Updates", m),
+            /**
+             * @param {any} version
+             * @param {any} install
+             */
             showAutoUpdateAvailable: (version, install) => {
                 notifyUpdateAvailable(version);
                 return Toast.Show({
@@ -518,6 +602,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     actions: [{ label: "Install update", variant: "primary", run: () => { if (install) void installPluginUpdate(install.target); } }],
                 });
             },
+            /** @param {any} version @returns {Promise<boolean>} */
             confirmInstall: (version) =>
                 Dialog.ConfirmAsync({
                     title: "Antigravity Update Available",
@@ -529,7 +614,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 return () => t.Dismiss();
             },
             showUpdated: () => Toast.Success("Antigravity Updated", "Antigravity plugin updated. Restart OpenCode Rune to load UI changes."),
+            /** @param {any} m */
             showError: (m) => Toast.Error("Antigravity Updates", m),
+            /** @param {any} install @returns {string} */
             describeUnavailableInstall: (install) =>
                 install.kind === "local" ? helpers.formatLocalInstallMessage(install.path)
                     : install.kind === "other" ? "Antigravity plugin is installed from " + (install.sourceType || "another source") + ". Manage updates from that source."
@@ -538,6 +625,7 @@ module.exports = plugin.defineWindow((ctx) => {
         };
     }
 
+    /** @param {any} target @returns {Promise<void>} */
     async function installPluginUpdate(target) {
         if (disposed || !target || state.updateStatus === "updating") return;
         const a = updateFlowAdapter();
@@ -554,6 +642,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    /** @param {any} manual @returns {Promise<void>} */
     async function runCheckForUpdates(manual) {
         if (!disposed) await helpers.runAgyUpdateFlow(updateFlowAdapter(), { manual });
     }
@@ -569,8 +658,13 @@ module.exports = plugin.defineWindow((ctx) => {
         fire();
     }
 
+    /**
+     * @param {string} section
+     * @param {any} effective
+     * @returns {any}
+     */
     function renderControlRows(section, effective) {
-        return helpers.AGY_SETTINGS_CONTROL_ROWS.filter((spec) => spec.section === section).map((spec) => {
+        return /** @type {any[]} */ (helpers.AGY_SETTINGS_CONTROL_ROWS).filter((spec) => spec.section === section).map((spec) => {
             const control = spec.kind === "select"
                 ? ui.select({ key: spec.id + "-select", label: spec.title, options: spec.options, value: spec.readSelect(effective), disabled: state.saving, onChange: (e) => { void mutateSettings(spec.patchSelect(e.value)); } })
                 : ui.switch({
@@ -581,11 +675,19 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    /**
+     * @param {string} key
+     * @param {string} title
+     * @param {any} rows
+     * @param {any} [footer]
+     * @returns {any}
+     */
     function renderSection(key, title, rows, footer) {
         if (footer === undefined) return ui.settingsList({ key, title }, rows);
         return ui.col({ key, w: "full", gap: 8 }, [ui.settingsList({ title }, rows), ui.text(footer, { size: 12, color: "text-weak", wrap: true, px: 2 })]);
     }
 
+    /** @param {any} opts @returns {any} */
     function renderMcpSection(opts) {
         const snap = state.snapshot;
         const lists = opts.lists(snap.effective);
@@ -602,6 +704,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     (row) => [row.name, row.mode, row.description, row.available, row.eligible, state.saving].join("|"),
                     (row) => {
                         const rowKey = "agy-mcp-" + opts.scope + "-" + row.name;
+                        /** @param {any} mode */
                         const onMode = (mode) => { void mutateSettings(opts.patch(helpers.applyMcpServerMode(lists.allow, lists.deny, row.name, mode))); };
                         return ui.settingsRow(
                             { id: rowKey, key: rowKey, title: row.name, description: row.description },
@@ -619,6 +722,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return renderSection(opts.key, opts.title, rows, opts.footer);
     }
 
+    /** @param {any} opts @returns {any} */
     function renderBridgeFieldControl(opts) {
         if (opts.readOnly) {
             return ui.field({ key: opts.keyPrefix + "-field", editor: opts.editor, label: opts.label, ...(opts.secure ? { secure: true } : {}), readOnly: true, disabled: true, placeholder: opts.readOnlyPlaceholder });
@@ -634,6 +738,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return invalid ? ui.col({ key: opts.keyPrefix + "-controls", w: "full", gap: 4 }, [row, ui.text(check.message, { size: 12, color: "status-danger", wrap: true })]) : row;
     }
 
+    /** @param {any} view @returns {any} */
     function renderSettingsPage(view) {
         return view.Memo("agy-settings-page", [changed.Version(), String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
             if (state.loading && !state.snapshot) {
@@ -676,13 +781,18 @@ module.exports = plugin.defineWindow((ctx) => {
                 renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
                 renderMcpSection({
                     key: "agy-section-code-mode", title: "Code Mode MCP Access", footer: CODE_MODE_FOOTER, scope: "codeMode",
+                    /** @param {any} e @returns {any} */
                     lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
+                    /** @param {any} u @returns {any} */
                     patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
+                    /** @param {any} serverRows @returns {any} */
                     leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No MCP servers found" : "Code Mode MCP servers", description: serverRows.length === 0 ? "Add MCP servers in opencode.json(c) to allow or deny them here." : "Choose Allow, Deny, or Default for each MCP server." })],
                 }),
                 renderMcpSection({
                     key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
+                    /** @param {any} e @returns {any} */
                     lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
+                    /** @param {any} u @returns {any} */
                     patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
                     leadingRows: () => renderControlRows("mcp-forward", effective),
                     emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to allow or deny forwarding." }),
@@ -724,7 +834,9 @@ module.exports = plugin.defineWindow((ctx) => {
             ),
     });
 
+    /** @param {any} t @returns {string} */
     const pillDetailColor = (t) => (t === "danger" ? "status-danger" : t === "warning" ? "status-warning" : t === "success" ? "status-success" : "text-weak");
+    /** @param {number} ms @returns {any} */
     const utcOffset = (ms) => (typeof System.UtcOffset === "function" ? System.UtcOffset(ms) : -new Date(ms).getTimezoneOffset() * 60);
 
     const localeThemeKey = () => {
@@ -735,6 +847,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch { return ""; }
     };
 
+    /** @param {string} sessionId @returns {any} */
     function buildPillViewForSession(sessionId) {
         const s = providerModel(sessionId);
         if (!s) return undefined;
@@ -746,8 +859,25 @@ module.exports = plugin.defineWindow((ctx) => {
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(), utcOffset,
             quotaUpdatedAt: quotaMatches ? state.quotaUpdatedAt : 0,
             quotaRefreshed: state.quotaRefreshed && quotaMatches,
-            ...(I18n && typeof I18n.Date === "function" ? { formatDate: (ms, style) => { try { const value = I18n.Date(ms, style); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } } } : {}),
-            ...(I18n && typeof I18n.Number === "function" ? { formatPercent: (pct) => { try { const value = I18n.Number(pct / 100, { style: "percent", maxFraction: 0 }); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } } } : {}),
+            ...(I18n && typeof I18n.Date === "function"
+                ? {
+                    /**
+                     * @param {number} ms
+                     * @param {any} style
+                     * @returns {any}
+                     */
+                    formatDate: (ms, style) => { try { const value = I18n.Date(ms, style); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } },
+                }
+                : {}),
+            ...(I18n && typeof I18n.Number === "function"
+                ? {
+                    /**
+                     * @param {number} pct
+                     * @returns {any}
+                     */
+                    formatPercent: (pct) => { try { const value = I18n.Number(pct / 100, { style: "percent", maxFraction: 0 }); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } },
+                }
+                : {}),
             actions: { showStatus: () => { void runStatus(false); }, showVerboseStatus: () => { void runStatus(true); }, showQuota: () => { void refreshQuota(true, 0, true); }, refreshSession: () => { void runRefresh(); }, checkForUpdates: () => { void runCheckForUpdates(true); } },
         });
     }
@@ -761,8 +891,13 @@ module.exports = plugin.defineWindow((ctx) => {
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 const pillView = buildPillViewForSession(props.sessionId);
                 if (!pillView) return null;
-                const infoRows = pillView.rows.filter((r) => r.kind !== "action");
-                const actionRows = pillView.rows.filter((r) => r.kind === "action");
+                const infoRows = /** @type {any[]} */ (pillView.rows).filter((r) => r.kind !== "action");
+                const actionRows = /** @type {any[]} */ (pillView.rows).filter((r) => r.kind === "action");
+                /**
+                 * @param {any} row
+                 * @param {any} size
+                 * @returns {any}
+                 */
                 const lead = (row, size) => [
                     ...(typeof row.icon === "string" && row.icon !== "" ? [ui.icon(row.icon, { size: 13, ...(row.tone !== undefined ? { tone: row.tone } : {}) })] : []),
                     ui.text(row.label, { size, truncate: true, grow: 1 }),
@@ -836,14 +971,15 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
-    const COMMAND_RUNNERS = {
+    const COMMAND_RUNNERS = /** @type {Record<string, any>} */ ({
         status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
         refresh: () => runRefresh(), "update.check": () => runCheckForUpdates(true), "update.auto": () => toggleAutoUpdateCheck(),
-    };
+    });
     for (const d of helpers.AGY_COMMAND_DESCRIPTORS) {
         ctx.AddCommand({ id: d.id, title: d.title, description: d.description, keywords: d.keywords, group: d.group, section: d.section, enabled: isCommandsEnabled, hidden: () => !isCommandsEnabled(), ...(d.id === "refresh" ? { requiresSession: true } : {}), run: COMMAND_RUNNERS[d.id] });
     }
 
+    /** @param {any} opts @returns {any} */
     function renderTextDialog(opts) {
         const bodyProps = /** @type {any} */ ({ key: opts.keyPrefix + "-dialog-body", w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 4, ...(opts.bodyGap !== undefined ? { gap: opts.bodyGap } : {}) });
         return ui.col({ key: opts.keyPrefix + "-dialog", w: "full", h: "full", gap: 12 }, [
@@ -859,6 +995,11 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
+    /**
+     * @param {any} _view
+     * @param {any} props
+     * @returns {any}
+     */
     const renderStatusDialog = (_view, props) => {
         const data = helpers.isRecord(props.data) ? props.data : {};
         const markdown = typeof data.markdown === "string" ? data.markdown : "";
@@ -873,13 +1014,19 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddDialog({
         id: "quota", title: "Antigravity Quota", size: "large", layer: "standard",
         render: (_view, props) => {
-            const text = helpers.isRecord(props.data) && typeof props.data.text === "string" ? props.data.text : "";
+            const data = /** @type {any} */ (helpers.isRecord(props.data) ? props.data : {});
+            const text = typeof data.text === "string" ? data.text : "";
             return renderTextDialog({ keyPrefix: "agy-quota", heading: "Antigravity Quota", description: "Remaining Antigravity model quota", body: ui.code({ content: text, language: "text", wrap: true }), copyText: text, copyTitle: "Copied Antigravity quota" });
         },
     });
 
     const stopRpcEvents = helpers.subscribeAgyRpcEvents(
         {
+            /**
+             * @param {any} type
+             * @param {any} handler
+             * @returns {any}
+             */
             on: (type, handler) => {
                 const conn = Server.OnEvent(type).Connect((e) => {
                     const eventServerId = e && typeof e.serverId === "string" ? e.serverId : "";
@@ -891,7 +1038,9 @@ module.exports = plugin.defineWindow((ctx) => {
             },
         },
         {
+            /** @param {any} event */
             onSettingsChanged: (event) => { if (!disposed) { state.settingsError = ""; commitSnapshot(event); fire(); } },
+            /** @param {any} p */
             onQuotaUpdated: (p) => {
                 if (disposed) return;
                 quotaSeq.invalidate();
@@ -899,6 +1048,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const sid = state.quotaSessionId || (routed && routed.providerId === PROVIDER_ID ? routed.id : "");
                 applyQuota(sid, p.entries, p.updatedAt);
             },
+            /** @param {any} nextBlock */
             onStateChanged: (nextBlock) => {
                 if (disposed) return;
                 quotaSeq.invalidate();
@@ -912,6 +1062,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     void refreshQuota(true);
                 }
             },
+            /** @param {any} payload */
             onSessionReset: (payload) => {
                 if (disposed) return;
                 const resetId = typeof payload.sessionID === "string" ? payload.sessionID : "";
@@ -968,6 +1119,7 @@ module.exports = plugin.defineWindow((ctx) => {
             void refreshQuota(false);
         }
     }) : null;
+    /** @param {string} nextKey */
     function handleServerSwitch(nextKey) {
         activeServerKey = nextKey;
         quotaSeq.invalidate();
@@ -1034,7 +1186,15 @@ module.exports = plugin.defineWindow((ctx) => {
             run: () => { void runCheckForUpdates(false); },
             isDisposed: () => disposed,
         },
-        { delayMs: helpers.AUTO_UPDATE_DELAY_MS, schedule: (run, ms) => { const h = task.delay(ms / 1000, run); return () => { if (h && typeof h.cancel === "function") h.cancel(); }; } },
+        {
+            delayMs: helpers.AUTO_UPDATE_DELAY_MS,
+            /**
+             * @param {any} run
+             * @param {number} ms
+             * @returns {any}
+             */
+            schedule: (run, ms) => { const h = task.delay(ms / 1000, run); return () => { if (h && typeof h.cancel === "function") h.cancel(); }; },
+        },
     );
 
     ctx.Disposing.Connect(() => {

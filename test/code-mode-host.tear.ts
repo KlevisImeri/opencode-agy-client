@@ -10,7 +10,8 @@ rl.on("line", (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (!msg || typeof msg !== "object" || msg.id === undefined) return;
-  const delay = msg.method === "initialize" ? 45 : 15;
+  let delay = msg.method === "initialize" ? 45 : 15;
+  if (msg.method === "tools/call" && msg.params && msg.params.arguments && typeof msg.params.arguments.delayMs === "number") delay = msg.params.arguments.delayMs;
   setTimeout(() => {
     let result = {};
     if (msg.method === "initialize") {
@@ -49,7 +50,12 @@ interface App {
   spawnedDuringDispose: boolean;
   workerSpawnedForRevoked: boolean;
   leakedProxiedClients: number;
-  readonly state: { revokeOnWebsearchPermission: boolean; websearchQueries: number };
+  duplicateWaitNotices: number;
+  leakedJobWaiters: number;
+  leakedAfterRevoke: boolean;
+  waitOutcomeMismatches: number;
+  lostTimeoutResults: boolean;
+  readonly state: { revokeOnWebsearchPermission: boolean; websearchQueries: number; syntheticCalls: string[] };
 }
 
 interface Snap {
@@ -62,6 +68,15 @@ interface Snap {
   readonly spawnedDuringDispose: boolean;
   readonly workerSpawnedForRevoked: boolean;
   readonly leakedProxiedClients: number;
+  readonly activeJobCount: number;
+  readonly jobWaiterCount: number;
+  readonly completedJobCount: number;
+  readonly syntheticNoticeCount: number;
+  readonly duplicateWaitNotices: number;
+  readonly leakedJobWaiters: number;
+  readonly leakedAfterRevoke: boolean;
+  readonly waitOutcomeMismatches: number;
+  readonly lostTimeoutResults: boolean;
 }
 
 type Act =
@@ -72,7 +87,11 @@ type Act =
   | { readonly op: "burst5ThenDispose" }
   | { readonly op: "connectRacingDispose" }
   | { readonly op: "probeReadOnlyCatalog" }
-  | { readonly op: "websearchThenRevoke" };
+  | { readonly op: "websearchThenRevoke" }
+  | { readonly op: "backgroundWaitThenCancel" }
+  | { readonly op: "backgroundWaitThenRevoke" }
+  | { readonly op: "backgroundWaitThenDispose" }
+  | { readonly op: "backgroundWaitTimeout" };
 
 type Reply =
   | { readonly op: "build"; readonly ok: boolean; readonly error?: string }
@@ -82,7 +101,11 @@ type Reply =
   | { readonly op: "burst5ThenDispose" }
   | { readonly op: "connectRacingDispose"; readonly leaked: number }
   | { readonly op: "probeReadOnlyCatalog"; readonly ok: boolean; readonly tools: readonly string[]; readonly error: string | null }
-  | { readonly op: "websearchThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly queried: boolean };
+  | { readonly op: "websearchThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly queried: boolean }
+  | { readonly op: "backgroundWaitThenCancel"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "backgroundWaitThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "backgroundWaitThenDispose"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "backgroundWaitTimeout"; readonly ok: boolean; readonly error: string | null; readonly notices: number };
 
 async function callExecute(target: { readonly url: string; readonly auth: string }, code: string): Promise<string> {
   try {
@@ -102,10 +125,77 @@ async function callExecute(target: { readonly url: string; readonly auth: string
   }
 }
 
+interface ParsedToolOutcome { readonly ok: boolean; readonly result: any; readonly error: string | null }
+
+async function callToolParsed(target: { readonly url: string; readonly auth: string }, name: string, args: Record<string, unknown>): Promise<ParsedToolOutcome> {
+  let body: string;
+  try {
+    const res = await fetch(target.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: target.auth },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    body = await res.text().catch(() => "");
+  } catch (err) {
+    return { ok: false, result: undefined, error: `err:${err instanceof Error ? err.message : String(err)}` };
+  }
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed?.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") return { ok: false, result: undefined, error: parsed.error.message };
+    const text = parsed?.result?.content?.[0]?.text;
+    if (typeof text !== "string") return { ok: false, result: undefined, error: String(text ?? body) };
+    const payload = JSON.parse(text);
+    if (parsed?.result?.isError === true) return { ok: false, result: undefined, error: payload && typeof payload === "object" && typeof payload.error === "string" ? payload.error : text };
+    if (payload && typeof payload === "object" && typeof payload.error === "string") return { ok: false, result: undefined, error: payload.error };
+    return { ok: true, result: payload && typeof payload === "object" && "result" in payload ? payload.result : payload, error: null };
+  } catch (err) {
+    return { ok: false, result: undefined, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const noticesForJob = (app: App, jobId: string): number => app.state.syntheticCalls.filter((text) => text.includes(jobId)).length;
+
+async function noticeForJob(app: App, jobId: string, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (noticesForJob(app, jobId) === 0) {
+    if (Date.now() > deadline) return false;
+    await sleep(10);
+  }
+  return true;
+}
+
+async function waitForWaiters(h: any, count = 1, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while ((h.jobWaiters?.size ?? 0) < count) {
+    if (Date.now() > deadline) return false;
+    await sleep(10);
+  }
+  return true;
+}
+
+async function settleRace(promise: Promise<unknown>, ms: number): Promise<"settled" | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.allSettled([promise]).then(() => "settled" as const),
+      new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), ms); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const interferenceError = (error: string | null | undefined): boolean => /unauthorized|revoked|disposed|shut down|err:/i.test(String(error ?? ""));
+
+function sessionInterfered(h: any, target: { readonly url: string; readonly auth: string }): boolean {
+  const current = h.server.capabilities?.get("s1");
+  return h.server.disposed === true || !current || `Bearer ${current.token}` !== target.auth;
+}
+
 const cmHost = host<App, Act, Reply, Snap>({
   open() {
     const cwd = process.cwd();
-    const state = { revokeOnWebsearchPermission: false, websearchQueries: 0 };
+    const state = { revokeOnWebsearchPermission: false, websearchQueries: 0, syntheticCalls: [] as string[] };
     const h = new CodeModeHost(
       cwd,
       { enabled: true, mcpAllow: ["fake"] },
@@ -127,6 +217,12 @@ const cmHost = host<App, Act, Reply, Snap>({
             }
           },
         },
+        session: {
+          synthetic: async (input: Record<string, any>) => {
+            state.syntheticCalls.push(String(input.text ?? ""));
+            return {};
+          },
+        },
       },
       () => "build",
     );
@@ -138,6 +234,11 @@ const cmHost = host<App, Act, Reply, Snap>({
       spawnedDuringDispose: false,
       workerSpawnedForRevoked: false,
       leakedProxiedClients: 0,
+      duplicateWaitNotices: 0,
+      leakedJobWaiters: 0,
+      leakedAfterRevoke: false,
+      waitOutcomeMismatches: 0,
+      lostTimeoutResults: false,
       state,
     };
   },
@@ -168,6 +269,129 @@ const cmHost = host<App, Act, Reply, Snap>({
         const res = await app.host.buildMcpServer("s1", app.cwd);
         if (res) app.serverInfo = { url: res.url, auth: res.headers?.[0]?.value ?? "" };
       } catch {}
+    }
+
+    if (a.op === "backgroundWaitThenCancel") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed) return { op: "backgroundWaitThenCancel", ok: false, error: "no-server", notices: 0 };
+      const started = await callToolParsed(target, "execute", { code: 'const r = await tools.fake.get_weather({ delayMs: 350 }); return { via: "wait-cancel", ok: r.ok };', background: true });
+      const jobId = started.result?.jobId as string | undefined;
+      if (!started.ok || typeof jobId !== "string") {
+        if (interferenceError(started.error) || sessionInterfered(h, target)) return { op: "backgroundWaitThenCancel", ok: false, error: "no-server", notices: 0 };
+        app.waitOutcomeMismatches += 1;
+        return { op: "backgroundWaitThenCancel", ok: false, error: started.error ?? "no-job", notices: 0 };
+      }
+      const waitP = callToolParsed(target, "wait", { jobId });
+      await waitForWaiters(h, 1);
+      const cancelRes = await callToolParsed(target, "cancel", { jobId });
+      const settled = (await settleRace(waitP, 3_000)) === "settled";
+      let ok = settled;
+      if (!settled) app.waitOutcomeMismatches += 1;
+      else {
+        const waited = await waitP;
+        const claimed = waited.ok && (waited.result?.status === "cancelled" || waited.result?.status === "completed") && waited.result?.jobId === jobId;
+        ok = claimed || interferenceError(waited.error);
+        if (!ok) app.waitOutcomeMismatches += 1;
+        if (waited.result?.status === "cancelled" && !cancelRes.ok && !interferenceError(cancelRes.error)) app.waitOutcomeMismatches += 1;
+      }
+      await sleep(40);
+      const notices = noticesForJob(app, jobId);
+      if (notices > 0) app.duplicateWaitNotices += notices;
+      if ([...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId)) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
+      if (h.completedJobs?.has?.(jobId) && !sessionInterfered(h, target)) app.waitOutcomeMismatches += 1;
+      return { op: "backgroundWaitThenCancel", ok: ok && notices === 0, error: settled ? null : "wait-did-not-settle", notices };
+    }
+
+    if (a.op === "backgroundWaitThenRevoke") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed) return { op: "backgroundWaitThenRevoke", ok: false, error: "no-server", notices: 0 };
+      const done = await callToolParsed(target, "execute", { code: 'await tools.fake.get_weather({ delayMs: 120 }); return { done: true };', background: true });
+      const doneJobId = done.result?.jobId as string | undefined;
+      const doneOk = done.ok && typeof doneJobId === "string" && (await noticeForJob(app, doneJobId, 1_500)) && h.completedJobs?.has?.(doneJobId);
+      if (!doneOk && !interferenceError(done.error) && !sessionInterfered(h, target)) app.waitOutcomeMismatches += 1;
+      const started = await callToolParsed(target, "execute", { code: 'const r = await tools.fake.get_weather({ delayMs: 500 }); return { via: "wait-revoke", ok: r.ok };', background: true });
+      const jobId = started.result?.jobId as string | undefined;
+      if (!started.ok || typeof jobId !== "string") {
+        if (interferenceError(started.error) || sessionInterfered(h, target)) return { op: "backgroundWaitThenRevoke", ok: false, error: "no-server", notices: 0 };
+        app.waitOutcomeMismatches += 1;
+        return { op: "backgroundWaitThenRevoke", ok: false, error: started.error ?? "no-job", notices: 0 };
+      }
+      const waitP = callToolParsed(target, "wait", { jobId });
+      await waitForWaiters(h, 1);
+      await app.host.revokeSession("s1");
+      app.serverInfo = null;
+      const settled = (await settleRace(waitP, 3_000)) === "settled";
+      if (!settled) app.waitOutcomeMismatches += 1;
+      else {
+        const waited = await waitP;
+        if (waited.ok) app.waitOutcomeMismatches += 1;
+      }
+      await sleep(40);
+      const leakedCompleted = [doneJobId, jobId].some((id) => typeof id === "string" && h.completedJobs?.has?.(id));
+      const leakedActive = h.activeJobs?.has?.(jobId) === true;
+      const leakedWaiter = [...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId);
+      if (leakedCompleted || leakedActive || leakedWaiter) app.leakedAfterRevoke = true;
+      if (leakedWaiter) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
+      const notices = noticesForJob(app, jobId);
+      if (notices > 0) app.duplicateWaitNotices += notices;
+      return { op: "backgroundWaitThenRevoke", ok: settled && notices === 0 && !leakedCompleted && !leakedActive && !leakedWaiter, error: settled ? null : "wait-did-not-settle", notices };
+    }
+
+    if (a.op === "backgroundWaitThenDispose") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed) return { op: "backgroundWaitThenDispose", ok: false, error: "no-server", notices: 0 };
+      const started = await callToolParsed(target, "execute", { code: 'const r = await tools.fake.get_weather({ delayMs: 500 }); return { via: "wait-dispose", ok: r.ok };', background: true });
+      const jobId = started.result?.jobId as string | undefined;
+      if (!started.ok || typeof jobId !== "string") {
+        if (interferenceError(started.error) || sessionInterfered(h, target)) return { op: "backgroundWaitThenDispose", ok: false, error: "no-server", notices: 0 };
+        app.waitOutcomeMismatches += 1;
+        return { op: "backgroundWaitThenDispose", ok: false, error: started.error ?? "no-job", notices: 0 };
+      }
+      const waitP = callToolParsed(target, "wait", { jobId });
+      await waitForWaiters(h, 1);
+      await app.host.dispose();
+      app.disposedFinished = true;
+      const settled = (await settleRace(waitP, 3_000)) === "settled";
+      if (!settled) app.waitOutcomeMismatches += 1;
+      await sleep(30);
+      const notices = noticesForJob(app, jobId);
+      if (notices > 0) app.duplicateWaitNotices += notices;
+      if ((h.jobWaiters?.size ?? 0) > 0) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, h.jobWaiters.size);
+      return { op: "backgroundWaitThenDispose", ok: settled && notices === 0, error: settled ? null : "wait-did-not-settle", notices };
+    }
+
+    if (a.op === "backgroundWaitTimeout") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed) return { op: "backgroundWaitTimeout", ok: false, error: "no-server", notices: 0 };
+      const started = await callToolParsed(target, "execute", { code: 'const r = await tools.fake.get_weather({ delayMs: 350 }); return { via: "timeout", ok: r.ok };', background: true });
+      const jobId = started.result?.jobId as string | undefined;
+      if (!started.ok || typeof jobId !== "string") {
+        if (interferenceError(started.error) || sessionInterfered(h, target)) return { op: "backgroundWaitTimeout", ok: false, error: "no-server", notices: 0 };
+        app.waitOutcomeMismatches += 1;
+        return { op: "backgroundWaitTimeout", ok: false, error: started.error ?? "no-job", notices: 0 };
+      }
+      const timedOut = await callToolParsed(target, "wait", { jobId, timeoutMs: 40 });
+      if (!timedOut.ok && (interferenceError(timedOut.error) || sessionInterfered(h, target))) return { op: "backgroundWaitTimeout", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
+      let ok = timedOut.ok && timedOut.result?.status === "running" && timedOut.result?.timedOut === true && timedOut.result?.jobId === jobId;
+      if (!ok) app.waitOutcomeMismatches += 1;
+      if ([...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId)) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
+      const noticed = await noticeForJob(app, jobId);
+      if (!noticed && sessionInterfered(h, target)) return { op: "backgroundWaitTimeout", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
+      if (!noticed) app.lostTimeoutResults = true;
+      let notices = noticesForJob(app, jobId);
+      if (noticed) {
+        if (notices !== 1) app.duplicateWaitNotices += Math.max(0, notices - 1);
+        if (!h.completedJobs?.has?.(jobId) && !sessionInterfered(h, target)) app.waitOutcomeMismatches += 1;
+        const cached = await callToolParsed(target, "wait", { jobId });
+        if (!cached.ok && (interferenceError(cached.error) || sessionInterfered(h, target))) return { op: "backgroundWaitTimeout", ok: false, error: "no-server", notices };
+        const cachedOk = cached.ok && cached.result?.status === "completed" && cached.result?.alreadyNotified === true;
+        ok = ok && cachedOk;
+        if (!cachedOk) app.waitOutcomeMismatches += 1;
+        notices = noticesForJob(app, jobId);
+        if (notices !== 1) app.duplicateWaitNotices += Math.max(0, notices - 1);
+      }
+      if ([...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId)) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
+      return { op: "backgroundWaitTimeout", ok: ok && noticed && notices === 1, error: noticed ? null : "timeout-result-lost", notices };
     }
 
     if (a.op === "burst5ThenRevoke") {
@@ -275,6 +499,15 @@ const cmHost = host<App, Act, Reply, Snap>({
     let activeWorkerCount = 0;
     for (const set of h.activeWorkers.values()) activeWorkerCount += set.size;
     return {
+      activeJobCount: h.activeJobs?.size ?? 0,
+      jobWaiterCount: h.jobWaiters?.size ?? 0,
+      completedJobCount: h.completedJobs?.size ?? 0,
+      syntheticNoticeCount: app.state.syntheticCalls.length,
+      duplicateWaitNotices: app.duplicateWaitNotices,
+      leakedJobWaiters: app.leakedJobWaiters,
+      leakedAfterRevoke: app.leakedAfterRevoke,
+      waitOutcomeMismatches: app.waitOutcomeMismatches,
+      lostTimeoutResults: app.lostTimeoutResults,
       disposedFinished: app.disposedFinished,
       capCount: h.server.capabilities.size,
       activeWorkerCount,
@@ -318,6 +551,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       choice({ op: "burst5ThenRevoke" }, 1),
       choice({ op: "burst5ThenDispose" }, 1),
       choice({ op: "connectRacingDispose" }, 1),
+      choice({ op: "backgroundWaitThenCancel" }, 1),
+      choice({ op: "backgroundWaitThenRevoke" }, 1),
+      choice({ op: "backgroundWaitThenDispose" }, 1),
+      choice({ op: "backgroundWaitTimeout" }, 1),
       ...(snap.capCount > 0
         ? [choice({ op: "probeReadOnlyCatalog" }, 2), choice({ op: "websearchThenRevoke" }, 2)]
         : []),
@@ -349,6 +586,11 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
         "tools.opencode.websearch queried the provider after the session capability was revoked",
       );
     }
+    const waitOps = ["backgroundWaitThenCancel", "backgroundWaitThenRevoke", "backgroundWaitThenDispose", "backgroundWaitTimeout"] as const;
+    if ((waitOps as readonly string[]).includes(sent.action.op) && "ok" in reply && "error" in reply) {
+      if (reply.error === "no-server" || reply.error === "disposed") return;
+      assert(reply.ok, `${sent.action.op}-wait-outcome-ok`, `${sent.action.op} failed: ${reply.error}`);
+    }
   },
   check(w) {
     const snap = w.snapshots.cmHost;
@@ -366,6 +608,31 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       snap.leakedProxiedClients === 0,
       "dispose-leaks-no-proxied-mcp",
       `CodeModeHost.dispose() leaked ${snap.leakedProxiedClients} proxied stdio MCP client(s)`,
+    );
+    assert(
+      snap.duplicateWaitNotices === 0,
+      "wait-claim-suppresses-duplicate-notice",
+      `wait claimed ${snap.duplicateWaitNotices} background result(s) that also delivered a <background-result> notice`,
+    );
+    assert(
+      snap.leakedJobWaiters === 0 && snap.jobWaiterCount === 0,
+      "wait-leaks-no-job-waiters",
+      `CodeModeHost leaked job waiters (recorded=${snap.leakedJobWaiters}, current=${snap.jobWaiterCount})`,
+    );
+    assert(
+      !snap.leakedAfterRevoke,
+      "revoke-leaks-no-wait-jobs",
+      "revokeSession left active jobs, job waiters, or completed jobs for session s1",
+    );
+    assert(
+      snap.waitOutcomeMismatches === 0,
+      "wait-outcomes-match-claim-cancel-timeout",
+      `background wait produced ${snap.waitOutcomeMismatches} unexpected outcome(s)`,
+    );
+    assert(
+      !snap.lostTimeoutResults,
+      "wait-timeout-preserves-background-result",
+      "a timed-out wait lost the background result instead of delivering its notice",
     );
     if (snap.disposedFinished) {
       assert(
@@ -387,6 +654,11 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
         snap.activeExecutions === 0 && snap.executionWaiters === 0,
         "disposed-no-executions",
         `disposed CodeModeHost has activeExecutions=${snap.activeExecutions}, waiters=${snap.executionWaiters}`,
+      );
+      assert(
+        snap.jobWaiterCount === 0 && snap.activeJobCount === 0 && snap.completedJobCount === 0,
+        "disposed-no-wait-jobs",
+        `disposed CodeModeHost has jobWaiters=${snap.jobWaiterCount}, activeJobs=${snap.activeJobCount}, completedJobs=${snap.completedJobCount}`,
       );
     }
   },

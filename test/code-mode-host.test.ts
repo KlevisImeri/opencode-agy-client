@@ -100,6 +100,7 @@ rl.on("line", (line) => {
       callAttempts += 1;
       if (callAttempts <= 1) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "transient call failure" } }) + "\\n"); return; }
     }
+    if (msg.method === "tools/call" && process.env.FAKE_MCP_MODE === "validated") bumpCounter("call");
     let result = {};
     if (msg.method === "initialize") {
       result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } };
@@ -155,6 +156,29 @@ rl.on("line", (line) => {
             tool("dir/tool", { readOnlyHint: true }),
             tool("bad\\ntool", { readOnlyHint: true }),
             tool("get_thing", { readOnlyHint: true })
+          ]
+        };
+      }
+      if (process.env.FAKE_MCP_MODE === "validated") {
+        result = {
+          tools: [
+            {
+              name: "validated_lookup",
+              description: "validated lookup",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  query: { type: "string" },
+                  limit: { type: "integer" },
+                  enabled: { type: "boolean" },
+                  tags: { type: "array" },
+                  opts: { type: "object" },
+                  mode: { type: "string", enum: ["fast", "slow"] }
+                },
+                required: ["query"]
+              },
+              annotations: { readOnlyHint: true }
+            }
           ]
         };
       }
@@ -309,6 +333,27 @@ async function runExecute(target: { readonly url: string; readonly auth: string 
 
 async function runCancel(target: { readonly url: string; readonly auth: string }, jobId: string): Promise<ExecuteOutcome> {
   return parseToolOutcome(await callToolRaw(target, "cancel", { jobId }));
+}
+
+async function runWait(target: { readonly url: string; readonly auth: string }, args: Record<string, unknown> = {}): Promise<ExecuteOutcome> {
+  return parseToolOutcome(await callToolRaw(target, "wait", args));
+}
+
+async function callRpcRaw(target: { readonly url: string; readonly auth: string }, method: string, params: Record<string, unknown> = {}): Promise<any> {
+  const res = await fetch(target.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: target.auth },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return JSON.parse(await res.text());
+}
+
+async function waitForJobWaiters(host: any, count = 1, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while ((host.jobWaiters?.size ?? 0) < count) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${count} job waiter(s); got ${host.jobWaiters?.size ?? 0}`);
+    await sleep(10);
+  }
 }
 
 async function waitForSynthetic(state: ScenarioState, count = 1, timeoutMs = 5_000): Promise<void> {
@@ -529,6 +574,56 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("execute with background: true and a syntax error rejects without a jobId or background notice", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const hostAny = s.host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const directErr = await hostAny
+        .runInWorker(cap, "const broken = (", new AbortController().signal, { foregroundTimeoutMs: 5_000, background: true })
+        .catch((e: unknown) => e);
+      expect(directErr).toBeInstanceOf(Error);
+      expect((directErr as Error).name).toBe("CodeModeDiagnosticError");
+      expect(String((directErr as Error).message)).toContain("SyntaxError");
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      const res = await runExecute(target, "const broken = (", { background: true });
+      expect(res.ok).toBe(false);
+      expect(res.result?.jobId).toBeUndefined();
+      expect(res.result?.status).toBeUndefined();
+      expect(String(res.error ?? "")).toContain("SyntaxError");
+      await sleep(50);
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect(s.state.syntheticCalls.length).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("execute with background: true and valid fast code returns a running job and notifies on completion", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const res = await runExecute(target, "return { ok: true }", { background: true });
+      expect(res.ok).toBe(true);
+      expect(res.result.status).toBe("running");
+      expect(res.result.jobId).toMatch(/^cm-\d+$/);
+      await waitForSynthetic(s.state);
+      const notice = s.state.syntheticCalls[0]!;
+      expect(notice.text).toContain(`<background-result kind="codemode" jobId="${res.result.jobId}">`);
+      expect(notice.text).toContain('"ok":true');
+      expect(notice.text).toContain("</background-result>");
+      expect((s.host as any).activeJobs.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
   test("execute exceeding foreground timeout hands off to background and notifies on completion", async () => {
     const s = makeScenarioHost();
     try {
@@ -606,6 +701,253 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(await settleWithin([...(s.host as any).pendingTerminations], 2_000)).toBe("settled");
       await sleep(1_100);
       expect(s.state.syntheticCalls.length).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("tools/list includes the read-only wait tool and documents wait in tool and instruction text", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const listed = await callRpcRaw(target, "tools/list", {});
+      const names = (listed.result.tools as Array<{ name: string }>).map((t) => t.name);
+      expect(names).toContain("execute");
+      expect(names).toContain("wait");
+      expect(names).toContain("cancel");
+      const waitTool = (listed.result.tools as any[]).find((t) => t.name === "wait");
+      expect(waitTool.title).toBe("Wait for Code Mode Job");
+      expect(waitTool.description).toContain("Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification.");
+      expect(waitTool.description).toContain("Omit jobId to wait for the next active background Code Mode job in this session.");
+      expect(waitTool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+      expect(waitTool.inputSchema.properties.jobId.description).toContain("Optional background Code Mode job ID returned by execute");
+      expect(waitTool.inputSchema.properties.timeoutMs.type).toBe("integer");
+      expect(waitTool.inputSchema.properties.timeoutMs.minimum).toBe(1);
+      expect(waitTool.inputSchema.properties.timeoutMs.maximum).toBe(270_000);
+      expect(waitTool.inputSchema.properties.timeoutMs.description).toBe("Maximum wait time in milliseconds (default 120000, max 270000).");
+      const hostAny = s.host as any;
+      expect(hostAny.buildToolDefinition([]).description).toContain("Background jobs can be awaited with wait({ jobId?, timeoutMs? }) (which claims the result without a duplicate notice) or stopped with cancel({ jobId }).");
+      expect(buildCodeModeInstructionBlock([], [])).toContain("can be awaited in-turn with `wait({ jobId?, timeoutMs? })` (suppressing the duplicate notification)");
+      const badJobId = await runWait(target, { jobId: "   " });
+      expect(badJobId.ok).toBe(false);
+      expect(String(badJobId.error)).toContain("jobId must be a non-empty string");
+      for (const timeoutMs of [0, -1, 1.5, "40"]) {
+        const badTimeout = await runWait(target, { timeoutMs });
+        expect(badTimeout.ok).toBe(false);
+        expect(String(badTimeout.error)).toContain("timeoutMs must be a positive integer");
+      }
+      const idle = await runWait(target, {});
+      expect(idle.ok).toBe(true);
+      expect(idle.result).toEqual({ status: "idle", message: "No active background Code Mode jobs for this session." });
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("wait({ jobId }) on a running background job returns its output in-turn and suppresses the background notice", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const started = await runExecute(target, 'const r = await tools.fake.get_weather({ delayMs: 400 }); return { answer: 42, ok: r.ok };', { background: true });
+      expect(started.ok).toBe(true);
+      expect(started.result.status).toBe("running");
+      expect(started.result.message).toContain("Call wait({ jobId }) if you have no other work");
+      const jobId = started.result.jobId as string;
+      const waited = await runWait(target, { jobId });
+      expect(waited.ok).toBe(true);
+      expect(waited.result).toEqual({ status: "completed", jobId, output: { result: { answer: 42, ok: true } } });
+      await sleep(80);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      const hostAny = s.host as any;
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("wait({}) returns the first completing background job, suppresses only that notice, then reports idle", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const first = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 300 }); return { which: "first" };', { background: true });
+      const second = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 900 }); return { which: "second" };', { background: true });
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      const waited = await runWait(target, {});
+      expect(waited.ok).toBe(true);
+      expect(waited.result).toEqual({ status: "completed", jobId: first.result.jobId, output: { result: { which: "first" } } });
+      expect(s.state.syntheticCalls.length).toBe(0);
+      await waitForSynthetic(s.state, 1, 5_000);
+      expect(s.state.syntheticCalls.length).toBe(1);
+      expect(s.state.syntheticCalls[0]!.text).toContain(`<background-result kind="codemode" jobId="${second.result.jobId}">`);
+      expect(s.state.syntheticCalls[0]!.text).toContain('"which":"second"');
+      const idle = await runWait(target, {});
+      expect(idle.ok).toBe(true);
+      expect(idle.result).toEqual({ status: "idle", message: "No active background Code Mode jobs for this session." });
+      expect((s.host as any).jobWaiters.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("wait timeout detaches cleanly, the job later delivers its notice, and a later wait returns the cached notified result", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const started = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 600 }); return { late: true };', { background: true });
+      expect(started.ok).toBe(true);
+      const jobId = started.result.jobId as string;
+      const timedOut = await runWait(target, { jobId, timeoutMs: 40 });
+      expect(timedOut.ok).toBe(true);
+      expect(timedOut.result.status).toBe("running");
+      expect(timedOut.result.timedOut).toBe(true);
+      expect(timedOut.result.jobId).toBe(jobId);
+      expect(timedOut.result.activeJobIds).toEqual([jobId]);
+      expect(timedOut.result.message).toContain('<background-result kind="codemode">');
+      const hostAny = s.host as any;
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.activeJobs.has(jobId)).toBe(true);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      await waitForSynthetic(s.state, 1, 5_000);
+      expect(s.state.syntheticCalls[0]!.text).toContain(`<background-result kind="codemode" jobId="${jobId}">`);
+      expect(s.state.syntheticCalls[0]!.text).toContain('"late":true');
+      expect(hostAny.completedJobs.get(jobId)?.notified).toBe(true);
+      const cached = await runWait(target, { jobId });
+      expect(cached.ok).toBe(true);
+      expect(cached.result).toEqual({ status: "completed", jobId, output: { result: { late: true } }, alreadyNotified: true });
+      expect(hostAny.completedJobs.has(jobId)).toBe(false);
+      expect(s.state.syntheticCalls.length).toBe(1);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("cancel while wait is pending wakes wait with cancelled and delivers no background notice", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const started = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 900 }); return { never: true };', { background: true });
+      expect(started.ok).toBe(true);
+      const jobId = started.result.jobId as string;
+      const waitP = runWait(target, { jobId });
+      await waitForJobWaiters(s.host as any, 1);
+      const cancelled = await runCancel(target, jobId);
+      expect(cancelled.ok).toBe(true);
+      expect(cancelled.result).toEqual({ jobId, cancelled: true });
+      const waited = await waitP;
+      expect(waited.ok).toBe(true);
+      expect(waited.result).toEqual({ status: "cancelled", jobId, message: "Code Mode background job was cancelled" });
+      await sleep(80);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      const hostAny = s.host as any;
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("wait isolates sessions for active and completed jobs", async () => {
+    const s = makeScenarioHost();
+    try {
+      const s1Server = await s.host.buildMcpServer("s1", s.cwd);
+      const s2Server = await s.host.buildMcpServer("s2", s.cwd);
+      expect(s1Server).toBeDefined();
+      expect(s2Server).toBeDefined();
+      const s1 = { url: s1Server!.url, auth: s1Server!.headers?.[0]?.value ?? "" };
+      const s2 = { url: s2Server!.url, auth: s2Server!.headers?.[0]?.value ?? "" };
+      const active = await runExecute(s1, 'await tools.fake.get_weather({ delayMs: 900 }); return { active: true };', { background: true });
+      expect(active.ok).toBe(true);
+      const activeJobId = active.result.jobId as string;
+      const crossActive = await runWait(s2, { jobId: activeJobId });
+      expect(crossActive.ok).toBe(false);
+      expect(String(crossActive.error)).toContain(`Code Mode background job not found: ${activeJobId}`);
+      expect((s.host as any).activeJobs.has(activeJobId)).toBe(true);
+      const cleaned = await runCancel(s1, activeJobId);
+      expect(cleaned.ok).toBe(true);
+      const completedRun = await runExecute(s1, 'await tools.fake.get_weather({ delayMs: 250 }); return { crossCompleted: true };', { background: true });
+      expect(completedRun.ok).toBe(true);
+      const completedJobId = completedRun.result.jobId as string;
+      await waitForSynthetic(s.state, 1, 5_000);
+      expect((s.host as any).completedJobs.get(completedJobId)?.sessionID).toBe("s1");
+      const crossCompleted = await runWait(s2, { jobId: completedJobId });
+      expect(crossCompleted.ok).toBe(false);
+      expect(String(crossCompleted.error)).toContain(`Code Mode background job not found: ${completedJobId}`);
+      const own = await runWait(s1, { jobId: completedJobId });
+      expect(own.ok).toBe(true);
+      expect(own.result).toEqual({ status: "completed", jobId: completedJobId, output: { result: { crossCompleted: true } }, alreadyNotified: true });
+      expect(s.state.syntheticCalls.length).toBe(1);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("wait on a foreground job is rejected", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const hostAny = s.host as any;
+      const foregroundP = runExecute(target, 'await tools.fake.get_weather({ delayMs: 700 }); return { foreground: true };');
+      const deadline = Date.now() + 5_000;
+      let jobId = "";
+      while (Date.now() < deadline) {
+        const job = [...hostAny.activeJobs.values()][0];
+        if (job && !job.backgrounded) { jobId = job.jobId as string; break; }
+        await sleep(10);
+      }
+      expect(jobId).toMatch(/^cm-\d+$/);
+      const waited = await runWait(target, { jobId });
+      expect(waited.ok).toBe(false);
+      expect(String(waited.error)).toContain(`Code Mode job is still running in the foreground: ${jobId}`);
+      const foreground = await foregroundP;
+      expect(foreground.ok).toBe(true);
+      expect(foreground.result).toEqual({ foreground: true });
+      expect(s.state.syntheticCalls.length).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("revokeSession rejects an in-flight wait and clears completed jobs for the session", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const done = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 250 }); return { done: 1 };', { background: true });
+      expect(done.ok).toBe(true);
+      await waitForSynthetic(s.state, 1, 5_000);
+      const hostAny = s.host as any;
+      expect(hostAny.completedJobs.get(done.result.jobId)?.notified).toBe(true);
+      const long = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 900 }); return { long: 1 };', { background: true });
+      expect(long.ok).toBe(true);
+      const waitP = runWait(target, { jobId: long.result.jobId as string });
+      await waitForJobWaiters(hostAny, 1);
+      await s.host.revokeSession("s1");
+      expect(await settleWithin([waitP], 2_000)).toBe("settled");
+      const waited = await waitP;
+      expect(waited.ok).toBe(false);
+      expect(String(waited.error)).toContain("revoked");
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect([...hostAny.completedJobs.values()].filter((j: any) => j.sessionID === "s1").length).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+      expect(s.state.syntheticCalls.length).toBe(1);
     } finally {
       await s.host.dispose().catch(() => {});
     }
@@ -1055,6 +1397,110 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(executed).toBe(0);
     } finally {
       await host.dispose().catch(() => {});
+    }
+  });
+
+  test("registered MCP tool calls reject invalid types and enum values with Expected input while allowing valid extra keys", async () => {
+    const cwd = process.cwd();
+    const executed: Array<Record<string, unknown>> = [];
+    const handler: any = {
+      name: "lookup",
+      description: "Lookup",
+      options: { namespace: "reg" },
+      input: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "integer" },
+          enabled: { type: "boolean" },
+          tags: { type: "array" },
+          opts: { type: "object" },
+          mode: { type: "string", enum: ["fast", "slow"] },
+        },
+        required: ["query"],
+      },
+      execute: async (args: Record<string, unknown>) => {
+        executed.push(args);
+        return { output: { ok: true } };
+      },
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => [handler] } } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const invalidCases: Array<{ readonly args: Record<string, unknown>; readonly fragment: string }> = [
+        { args: {}, fragment: "Missing required argument: query" },
+        { args: { query: 123 }, fragment: "Invalid argument query: expected string" },
+        { args: { query: "q", limit: "2" }, fragment: "Invalid argument limit: expected integer" },
+        { args: { query: "q", limit: 1.5 }, fragment: "Invalid argument limit: expected integer" },
+        { args: { query: "q", enabled: "yes" }, fragment: "Invalid argument enabled: expected boolean" },
+        { args: { query: "q", tags: "a" }, fragment: "Invalid argument tags: expected array" },
+        { args: { query: "q", opts: [] }, fragment: "Invalid argument opts: expected object" },
+        { args: { query: "q", mode: "turbo" }, fragment: 'Invalid argument mode: expected one of "fast", "slow"' },
+      ];
+      for (const { args, fragment } of invalidCases) {
+        const err = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args }, Date.now() + 5_000).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(TypeError);
+        expect(String((err as Error).message)).toContain(fragment);
+        expect(String((err as Error).message)).toContain("Expected input:");
+      }
+      expect(executed.length).toBe(0);
+      const validArgs = { query: "q", limit: 2, enabled: true, tags: ["a"], opts: { x: 1 }, mode: "fast", extra: "allowed" };
+      const ok = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args: validArgs }, Date.now() + 5_000);
+      expect(ok).toEqual({ ok: true });
+      expect(executed).toEqual([validArgs]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("stdio fallback MCP tool calls reject invalid arguments with Expected input without dispatching tools/call", async () => {
+    const counter = makeCounterFile("cm-validated-");
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["validated"] },
+      () => [["validated", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "validated", FAKE_MCP_COUNTER_FILE: counter.file } }]],
+      undefined,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("s1");
+      const callValidated = (args: Record<string, unknown>) =>
+        hostAny.handleProxiedCall(cap, { server: "validated", tool: "validated_lookup", args }, Date.now() + 5_000).catch((e: unknown) => e);
+      const invalidCases: Array<{ readonly args: Record<string, unknown>; readonly fragment: string }> = [
+        { args: {}, fragment: "Missing required argument: query" },
+        { args: { query: "q", limit: "2" }, fragment: "Invalid argument limit: expected integer" },
+        { args: { query: "q", enabled: "yes" }, fragment: "Invalid argument enabled: expected boolean" },
+        { args: { query: "q", tags: "a" }, fragment: "Invalid argument tags: expected array" },
+        { args: { query: "q", opts: [] }, fragment: "Invalid argument opts: expected object" },
+        { args: { query: "q", mode: "turbo" }, fragment: 'Invalid argument mode: expected one of "fast", "slow"' },
+      ];
+      for (const { args, fragment } of invalidCases) {
+        const err = await callValidated(args);
+        expect(err).toBeInstanceOf(TypeError);
+        expect(String((err as Error).message)).toContain(fragment);
+        expect(String((err as Error).message)).toContain("Expected input:");
+        expect(counter.read().call ?? 0).toBe(0);
+      }
+      const validArgs = { query: "q", limit: 2, enabled: true, tags: ["a"], opts: { x: 1 }, mode: "fast", extra: "allowed" };
+      const ok = await hostAny.handleProxiedCall(cap, { server: "validated", tool: "validated_lookup", args: validArgs }, Date.now() + 5_000);
+      expect(ok).toEqual({ ok: true });
+      expect(counter.read().call).toBe(1);
+    } finally {
+      await host.dispose().catch(() => {});
+      removeCounterDir(counter.dir);
     }
   });
 

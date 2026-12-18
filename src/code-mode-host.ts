@@ -26,6 +26,11 @@ const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 2_000;
+export const CODE_MODE_WAIT_TOOL_NAME = "wait";
+export const CODE_MODE_MAX_WAIT_MS = 270_000;
+export const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
+export const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
+export const CODE_MODE_MAX_COMPLETED_JOBS = 128;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
 const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"] as const;
 const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
@@ -65,6 +70,23 @@ interface ActiveCodeModeJob {
   readonly sessionID: string;
   cancel: () => void;
   backgrounded: boolean;
+}
+interface CompletedCodeModeJob {
+  readonly jobId: string;
+  readonly sessionID: string;
+  readonly finishedAt: number;
+  readonly ok: boolean;
+  readonly value?: unknown;
+  readonly error?: Error;
+  readonly cancelled?: boolean;
+  readonly notified: boolean;
+}
+interface JobWaiter {
+  readonly sessionID: string;
+  readonly jobId?: string;
+  readonly finish: (completed: CompletedCodeModeJob) => void;
+  readonly reject: (err: Error) => void;
+  readonly cleanup: () => void;
 }
 
 class CodeModeDiagnosticError extends Error {
@@ -154,6 +176,42 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
     json = JSON.stringify(out);
   }
   return out;
+}
+
+function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs: Record<string, unknown>, signature: string): void {
+  const suffix = signature ? `. Expected input: ${signature}` : "";
+  if (Array.isArray(inputSchema.required)) {
+    for (const key of inputSchema.required) {
+      if (typeof key === "string" && (!(key in callArgs) || callArgs[key] === undefined)) throw new TypeError(`Missing required argument: ${key}${suffix}`);
+    }
+  }
+  if (!isPlainObject(inputSchema.properties)) return;
+  const matchesType = (val: unknown, type: string): boolean => {
+    switch (type) {
+      case "string": return typeof val === "string";
+      case "number": return typeof val === "number" && Number.isFinite(val);
+      case "integer": return typeof val === "number" && Number.isInteger(val);
+      case "boolean": return typeof val === "boolean";
+      case "array": return Array.isArray(val);
+      case "object": return isPlainObject(val);
+      case "null": return val === null;
+      default: return true;
+    }
+  };
+  const properties = inputSchema.properties as Record<string, unknown>;
+  for (const [key, val] of Object.entries(callArgs)) {
+    if (val === undefined) continue;
+    const propRaw = properties[key];
+    if (!isPlainObject(propRaw)) continue;
+    const prop = propRaw as Record<string, unknown>;
+    if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+      const matches = prop.enum.some((e) => (e !== null && typeof e === "object") || (val !== null && typeof val === "object") ? JSON.stringify(e) === JSON.stringify(val) : e === val);
+      if (!matches) throw new TypeError(`Invalid argument ${key}: expected one of ${prop.enum.slice(0, 5).map((v) => JSON.stringify(v)).join(", ")}${prop.enum.length > 5 ? ", ..." : ""}${suffix}`);
+      continue;
+    }
+    const types = typeof prop.type === "string" ? [prop.type] : Array.isArray(prop.type) ? prop.type.filter((t): t is string => typeof t === "string") : [];
+    if (types.length > 0 && !types.some((t) => matchesType(val, t))) throw new TypeError(`Invalid argument ${key}: expected ${types.join(" | ")}${suffix}`);
+  }
 }
 
 function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
@@ -620,6 +678,8 @@ export class CodeModeHost {
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
+  private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
+  private readonly jobWaiters = new Set<JobWaiter>();
   private activeExecutions = 0; private executionSeq = 0; private jobSeq = 0; private mcpCallSeq = 0;
   private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
@@ -638,7 +698,7 @@ export class CodeModeHost {
       label: "CodeModeHost", maxBodyBytes: MAX_HTTP_BODY_BYTES,
       formatError: (error) => formatError(error, this.collectProxiedEnvSecrets()), onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
     });
-    this.reaperTimer = setInterval(() => { if (!this.server.disposed) this.reapIdleProxiedClients(); }, REAPER_INTERVAL_MS);
+    this.reaperTimer = setInterval(() => { if (!this.server.disposed) { this.reapIdleProxiedClients(); this.pruneCompletedJobs(); } }, REAPER_INTERVAL_MS);
     this.reaperTimer.unref?.();
   }
 
@@ -751,11 +811,31 @@ export class CodeModeHost {
     }
   }
 
+  private pruneCompletedJobs(now = Date.now()): void {
+    for (const [jobId, job] of this.completedJobs) if (now - job.finishedAt > CODE_MODE_COMPLETED_JOB_TTL_MS) this.completedJobs.delete(jobId);
+    while (this.completedJobs.size > CODE_MODE_MAX_COMPLETED_JOBS) {
+      const oldest = this.completedJobs.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.completedJobs.delete(oldest);
+    }
+  }
+
+  private rejectJobWaiters(reason: string, sessionID?: string): void {
+    for (const waiter of [...this.jobWaiters]) {
+      if (sessionID !== undefined && waiter.sessionID !== sessionID) continue;
+      this.jobWaiters.delete(waiter);
+      waiter.cleanup(); waiter.reject(new Error(reason));
+    }
+  }
+
   async revokeSession(sessionID: string): Promise<void> {
     revokeSessionCapability(this.server, sessionID);
     this.rejectWaiters("Code Mode session was revoked", sessionID);
+    this.rejectJobWaiters("Code Mode session was revoked", sessionID);
+    for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
     const jobs = [...this.activeJobs.values()].filter((job) => job.sessionID === sessionID);
     for (const job of jobs) job.cancel();
+    for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
     const workers = this.activeWorkers.get(sessionID);
     if (workers) { this.activeWorkers.delete(sessionID); await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0))); }
     if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
@@ -765,8 +845,9 @@ export class CodeModeHost {
 
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
-    clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down");
+    clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down"); this.rejectJobWaiters("Code Mode server has been shut down");
     for (const job of [...this.activeJobs.values()]) job.cancel();
+    this.completedJobs.clear(); this.jobWaiters.clear();
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), clients = [...this.proxiedClients.values()];
     const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
@@ -793,7 +874,7 @@ export class CodeModeHost {
       `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
       "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if the script is still running, it continues in the background without stopping and later notifies the session via <background-result kind=\"codemode\">. " +
       "Pass timeout (positive integer milliseconds, clamped to 1000-170000) to change the foreground wait, or background: true to return a running job immediately. " +
-      "Background jobs can be stopped with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
+      "Background jobs can be awaited with wait({ jobId?, timeoutMs? }) (which claims the result without a duplicate notice) or stopped with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
       code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" },
       timeout: intProp(1, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS, `Foreground wait in milliseconds before continuing in the background. Defaults to ${CODE_MODE_TIMEOUT_MS} (2 minutes); values are clamped to 1000-${CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS}.`),
@@ -808,6 +889,47 @@ export class CodeModeHost {
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   });
+
+  private buildWaitToolDefinition = () => ({
+    name: CODE_MODE_WAIT_TOOL_NAME, title: "Wait for Code Mode Job",
+    description: "Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification. Omit jobId to wait for the next active background Code Mode job in this session.",
+    inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
+      jobId: strProp("Optional background Code Mode job ID returned by execute, for example cm-1. Omit to wait for the next active background job in this session."),
+      timeoutMs: intProp(1, CODE_MODE_MAX_WAIT_MS, "Maximum wait time in milliseconds (default 120000, max 270000)."),
+    }) },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  });
+
+  private formatCompletedJobResult(completed: CompletedCodeModeJob) {
+    if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId: completed.jobId, message: "Code Mode background job was cancelled", ...(completed.notified ? { alreadyNotified: true } : {}) });
+    if (completed.ok) return this.formatToolResult({ status: "completed", jobId: completed.jobId, output: completed.value, ...(completed.notified ? { alreadyNotified: true } : {}) });
+    return this.formatToolResult({ status: "failed", jobId: completed.jobId, ...this.buildExecutionErrorPayload(completed.error), ...(completed.notified ? { alreadyNotified: true } : {}) }, true);
+  }
+
+  private waitForBackgroundJob(cap: SessionCapability, targetJobId: string | undefined, timeoutMs: number, abortSignal: AbortSignal): Promise<CompletedCodeModeJob | undefined> {
+    if (abortSignal.aborted) return Promise.reject(new Error("Code Mode wait was cancelled"));
+    return new Promise<CompletedCodeModeJob | undefined>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort = () => {};
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        abortSignal.removeEventListener("abort", onAbort);
+      };
+      const waiter: JobWaiter = {
+        sessionID: cap.sessionID,
+        ...(targetJobId !== undefined ? { jobId: targetJobId } : {}),
+        finish: (completed) => { cleanup(); resolve(completed); },
+        reject: (err) => { cleanup(); reject(err); },
+        cleanup,
+      };
+      this.jobWaiters.add(waiter);
+      timer = setTimeout(() => { this.jobWaiters.delete(waiter); cleanup(); resolve(undefined); }, timeoutMs);
+      timer.unref?.();
+      onAbort = () => { this.jobWaiters.delete(waiter); cleanup(); reject(new Error("Code Mode wait was cancelled")); };
+      if (abortSignal.aborted) onAbort();
+      else abortSignal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
 
   private formatToolResult(payload: unknown, isError = false) {
     const text = JSON.stringify(payload);
@@ -1259,9 +1381,7 @@ export class CodeModeHost {
     const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
     delete inputSchema.$schema;
     const inputSummary = summarizeInputSchema(inputSchema), signature = Object.keys(inputSummary).length > 0 ? JSON.stringify(inputSummary) : "";
-    for (const key of Array.isArray(inputSchema.required) ? inputSchema.required : []) {
-      if (typeof key === "string" && (!(key in callArgs) || callArgs[key] === undefined)) throw new TypeError(`Missing required argument: ${key}${signature ? `. Expected input: ${signature}` : ""}`);
-    }
+    validateMcpToolArguments(inputSchema, callArgs, signature);
     if (isBlockedFirecrawlCall(tool.name, callArgs)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     this.assertSessionCapabilityActive(cap);
     const rem = Math.max(1_000, deadlineMs - Date.now()), timeoutMs = Math.max(1_000, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs, CODE_MODE_BACKGROUND_TIMEOUT_MS) ?? rem) : rem);
@@ -1314,6 +1434,13 @@ export class CodeModeHost {
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
     this.proxiedCatalogCache.set(target.name, client.tools);
     if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames]);
+    if (input.args !== undefined && !isPlainObject(input.args)) throw new TypeError("Proxied MCP tool arguments must be an object");
+    const stdioTool = client.tools.find((t) => t.name === toolName);
+    const stdioInputSchema: Record<string, unknown> = stdioTool && isPlainObject(stdioTool.inputSchema) ? { ...stdioTool.inputSchema } : { type: "object", properties: {} };
+    delete stdioInputSchema.$schema;
+    const stdioSummary = summarizeInputSchema(stdioInputSchema);
+    const stdioSignature = Object.keys(stdioSummary).length > 0 ? JSON.stringify(stdioSummary) : "";
+    validateMcpToolArguments(stdioInputSchema, (input.args ?? {}) as Record<string, unknown>, stdioSignature);
     if (isBlockedFirecrawlCall(toolName, input.args)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     const rem = Math.max(1_000, deadlineMs - Date.now());
     return client.callTool(toolName, input.args ?? {}, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs, CODE_MODE_BACKGROUND_TIMEOUT_MS) ?? rem) : rem, abortSignal);
@@ -1390,17 +1517,18 @@ export class CodeModeHost {
     return `${open}\n${truncateUtf8(body, budget)}${suffix}`;
   }
 
-  private deliverBackgroundResult(cap: SessionCapability, jobId: string, err: Error | undefined, value: unknown): void {
+  private deliverBackgroundResult(cap: SessionCapability, jobId: string, err: Error | undefined, value: unknown): boolean {
     const secrets = this.collectProxiedEnvSecrets();
     const payload = err ? this.buildExecutionErrorPayload(err) : (value ?? null);
     let body: string;
     try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable" }); }
     const text = this.buildBackgroundResultText(jobId, scrubSecrets(body, secrets));
     const sessionApi = this.openCodeCtx?.session;
-    if (typeof sessionApi?.synthetic !== "function") return;
+    if (typeof sessionApi?.synthetic !== "function") return false;
     try {
       void Promise.resolve(sessionApi.synthetic({ sessionID: cap.sessionID as any, text, description: "opencode-agy-client Code Mode background result", delivery: "queue", resume: true })).catch(() => {});
-    } catch {}
+    } catch { return false; }
+    return true;
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
@@ -1428,7 +1556,7 @@ export class CodeModeHost {
       const workerSet = this.activeWorkers.get(cap.sessionID) ?? new Set<ChildProcess>();
       this.activeWorkers.set(cap.sessionID, workerSet); workerSet.add(child);
       const jobAbort = new AbortController();
-      let workerSettled = false, callSettled = false, suppressed = false, stderrTail = "";
+      let workerSettled = false, callSettled = false, suppressed = false, prepared = false, cancelled = false, stderrTail = "";
       let foregroundTimer: ReturnType<typeof setTimeout> | undefined, backgroundTimer: ReturnType<typeof setTimeout> | undefined;
       let onAbort = () => {};
 
@@ -1436,6 +1564,7 @@ export class CodeModeHost {
         jobId, sessionID: cap.sessionID, backgrounded: false,
         cancel: () => {
           suppressed = true;
+          cancelled = true;
           if (!workerSettled) finish(new Error(job.backgrounded ? "Code Mode background job was cancelled" : "Code Mode execution was cancelled"));
         },
       };
@@ -1459,9 +1588,28 @@ export class CodeModeHost {
         this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
         while (this.recentExecutions.length > 10) this.recentExecutions.shift();
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot(); void this.trackTermination(terminateProcessTree(child, 0));
-        if (job.backgrounded && !suppressed) {
-          const current = this.server.capabilities.get(cap.sessionID);
-          if (!this.server.disposed && current && current.token === cap.token) this.deliverBackgroundResult(cap, jobId, err, value);
+        if (job.backgrounded) {
+          let waiter: JobWaiter | undefined, sessionWideWaiter: JobWaiter | undefined;
+          for (const w of this.jobWaiters) {
+            if (w.sessionID !== cap.sessionID) continue;
+            if (w.jobId === jobId) { waiter = w; break; }
+            if (w.jobId === undefined && sessionWideWaiter === undefined) sessionWideWaiter = w;
+          }
+          waiter ??= sessionWideWaiter;
+          if (waiter) {
+            this.jobWaiters.delete(waiter); waiter.cleanup();
+            waiter.finish({ jobId, sessionID: cap.sessionID, finishedAt, ok: !err, value, error: err, cancelled, notified: false });
+          } else {
+            const current = this.server.capabilities.get(cap.sessionID);
+            const capabilityActive = !this.server.disposed && current !== undefined && current.token === cap.token;
+            let delivered = false;
+            if (!suppressed && capabilityActive) delivered = this.deliverBackgroundResult(cap, jobId, err, value);
+            const notified = !suppressed && delivered;
+            if (capabilityActive) {
+              this.completedJobs.set(jobId, { jobId, sessionID: cap.sessionID, finishedAt, ok: !err, value, error: err, cancelled, notified });
+              this.pruneCompletedJobs(finishedAt);
+            }
+          }
         }
         if (err) rejectCall(err); else resolveCall(value);
       };
@@ -1473,7 +1621,7 @@ export class CodeModeHost {
         abortSignal.removeEventListener("abort", onAbort);
         backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
         backgroundTimer.unref?.();
-        resolveCall({ status: "running", jobId, elapsedMs: Math.max(0, Date.now() - startedAt), message: `Code Mode script is running in the background (jobId: ${jobId}). You will be notified via <background-result kind="codemode"> when it finishes. Do not poll, sleep, or re-run it.` });
+        resolveCall({ status: "running", jobId, elapsedMs: Math.max(0, Date.now() - startedAt), message: `Code Mode script is running in the background (jobId: ${jobId}). Call wait({ jobId }) if you have no other work, or wait for the <background-result kind="codemode"> notification when it finishes. Do not poll, sleep, or re-run it.` });
       };
 
       onAbort = () => { if (!job.backgrounded) finish(new Error("Code Mode execution was cancelled")); };
@@ -1493,6 +1641,11 @@ export class CodeModeHost {
           try { msg = JSON.parse(line); } catch { return; }
           if (workerSettled) return;
           if (!msg || typeof msg !== "object") return;
+          if (msg.type === "prepared") {
+            prepared = true;
+            if (options.background) handoffToBackground();
+            return;
+          }
           if (msg.type === "tool_event") { this.applyToolEvent(executionCalls, msg); return; }
           if (msg.type === "done") {
             if (msg.ok) return finish(undefined, msg.output, msg.toolCalls);
@@ -1510,8 +1663,13 @@ export class CodeModeHost {
       child.on("exit", (code, signal) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : ""))));
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
       writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID });
-      if (options.background) handoffToBackground();
-      else {
+      if (options.background) {
+        foregroundTimer = setTimeout(() => {
+          if (!prepared) finish(new Error("Code Mode worker timed out before preparing script"));
+          else handoffToBackground();
+        }, options.foregroundTimeoutMs);
+        foregroundTimer.unref?.();
+      } else {
         foregroundTimer = setTimeout(handoffToBackground, options.foregroundTimeoutMs);
         foregroundTimer.unref?.();
       }
@@ -1523,7 +1681,7 @@ export class CodeModeHost {
     return dispatchMcpRpc({
       serverName: CODE_MODE_SERVER_NAME, message,
       getInstructions: () => buildCodeModeInstructionBlock(proxiedNames, this.getOpenCodeToolNames()),
-      listTools: () => [this.buildToolDefinition(proxiedNames), this.buildCancelToolDefinition()],
+      listTools: () => [this.buildToolDefinition(proxiedNames), this.buildWaitToolDefinition(), this.buildCancelToolDefinition()],
       callTool: async (toolName, args) => {
         if (toolName === CODE_MODE_CANCEL_TOOL_NAME) {
           if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
@@ -1534,6 +1692,40 @@ export class CodeModeHost {
           if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
           job.cancel();
           return this.formatToolResult({ jobId, cancelled: true });
+        }
+        if (toolName === CODE_MODE_WAIT_TOOL_NAME) {
+          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          let jobId: string | undefined;
+          if (args.jobId !== undefined) {
+            jobId = nonEmptyStr(args.jobId);
+            if (!jobId) throw new RpcError(-32602, "jobId must be a non-empty string");
+          }
+          let timeoutMs = CODE_MODE_DEFAULT_WAIT_MS;
+          if (args.timeoutMs !== undefined) {
+            if (typeof args.timeoutMs !== "number" || !Number.isInteger(args.timeoutMs) || args.timeoutMs <= 0) throw new RpcError(-32602, "timeoutMs must be a positive integer");
+            timeoutMs = Math.min(CODE_MODE_MAX_WAIT_MS, args.timeoutMs);
+          }
+          if (jobId !== undefined) {
+            const job = this.activeJobs.get(jobId);
+            if (!job || job.sessionID !== cap.sessionID) {
+              this.pruneCompletedJobs();
+              const completed = this.completedJobs.get(jobId);
+              if (completed && completed.sessionID === cap.sessionID) {
+                this.completedJobs.delete(jobId);
+                return this.formatCompletedJobResult(completed);
+              }
+              throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+            }
+            if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
+          } else {
+            const activeBackgroundJobs = [...this.activeJobs.values()].filter((j) => j.sessionID === cap.sessionID && j.backgrounded);
+            if (activeBackgroundJobs.length === 0) return this.formatToolResult({ status: "idle", message: "No active background Code Mode jobs for this session." });
+          }
+          let completed: CompletedCodeModeJob | undefined;
+          try { completed = await this.waitForBackgroundJob(cap, jobId, timeoutMs, abortSignal); }
+          catch (error) { return this.formatToolResult(this.buildExecutionErrorPayload(error), true); }
+          if (!completed) return this.formatToolResult({ status: "running", timedOut: true, ...(jobId ? { jobId } : {}), activeJobIds: [...this.activeJobs.values()].filter((j) => j.sessionID === cap.sessionID && j.backgrounded).map((j) => j.jobId), message: "Background Code Mode job is still running. It will notify via <background-result kind=\"codemode\"> when it finishes." });
+          return this.formatCompletedJobResult(completed);
         }
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
         if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");

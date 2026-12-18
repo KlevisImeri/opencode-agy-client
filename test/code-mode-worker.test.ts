@@ -12,6 +12,8 @@ import { Host, Runtime } from "psychoscript";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import {
+  DiagnosticError,
+  executeCodeModeScript,
   fetchTool,
   htmlToMarkdown,
   htmlToText,
@@ -763,7 +765,74 @@ async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Pr
   }
 }
 
+describe("executeCodeModeScript prepared signal", () => {
+  const runDirect = async (code: string, onPrepared: () => void): Promise<any> => {
+    const root = createWorkspaceFixture();
+    try {
+      return await executeCodeModeScript(
+        { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [], onPrepared },
+        { search: async () => [], call: async () => ({}) },
+        undefined,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  test("invokes onPrepared for valid JavaScript and TypeScript syntax", async () => {
+    let jsPrepared = 0;
+    const js = await runDirect("return { ok: true };", () => { jsPrepared += 1; });
+    expect(jsPrepared).toBe(1);
+    expect(js.output.result).toEqual({ ok: true });
+    let tsPrepared = 0;
+    const ts = await runDirect("const value: number = 7; return { value };", () => { tsPrepared += 1; });
+    expect(tsPrepared).toBe(1);
+    expect(ts.output.result).toEqual({ value: 7 });
+  });
+
+  test("throws DiagnosticError without invoking onPrepared on syntax error and empty code", async () => {
+    let syntaxPrepared = 0;
+    const syntaxErr = await runDirect("const broken = (", () => { syntaxPrepared += 1; }).catch((e: unknown) => e);
+    expect(syntaxErr).toBeInstanceOf(DiagnosticError);
+    expect((syntaxErr as any).diagnostic.kind).toBe("ParseError");
+    expect(syntaxPrepared).toBe(0);
+    let emptyPrepared = 0;
+    const emptyErr = await runDirect("   \n\t", () => { emptyPrepared += 1; }).catch((e: unknown) => e);
+    expect(emptyErr).toBeInstanceOf(DiagnosticError);
+    expect((emptyErr as any).diagnostic.kind).toBe("ParseError");
+    expect(emptyPrepared).toBe(0);
+  });
+});
+
 describe("code-mode-mcp worker subprocess", () => {
+  test(
+    "prepared message precedes done for valid code and is absent on syntax error",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "return { ok: true };" });
+        const prepared = await worker.next((message) => message.type === "prepared");
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(prepared.type).toBe("prepared");
+        expect(done.ok).toBe(true);
+        expect(worker.messages.findIndex((m) => m.type === "prepared")).toBeLessThan(worker.messages.findIndex((m) => m.type === "done"));
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+      });
+      await withWorkerFixture(async (worker) => {
+        worker.send({ type: "run", code: "const broken = (" });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(done.ok).toBe(false);
+        expect(done.diagnostic.kind).toBe("ParseError");
+        expect(worker.messages.some((m) => m.type === "prepared")).toBe(false);
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
   test(
     "read, glob, grep, multiline context, limits, skipped files, and sensitive path denial",
     async () => {
