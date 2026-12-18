@@ -9,7 +9,9 @@ import {
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
   areUtilityCommandsEnabled,
+  buildComposerTopBanner,
   buildMcpServerPickerItems,
+  compactQuotaBadgeForWidth,
   buildSettingsMenuRows,
   createQuotaSequenceGuard,
   describeQuotaPace,
@@ -50,6 +52,7 @@ import {
   runAgyUpdateFlow,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
+  subscribePluginUpdated,
   subscribeServerReconnect,
   toggleMcpServerInList,
   validateQuotaBridgePortInput,
@@ -229,6 +232,45 @@ describe("subscribeServerReconnect", () => {
     expect(calls).toBe(1);
     expect(() => cleanupUndefined()).not.toThrow();
     expect(() => cleanupVoidUnsub()).not.toThrow();
+  });
+});
+
+describe("subscribePluginUpdated", () => {
+  test("subscribes to plugin.updated, triggers callback, and cleans up idempotently", () => {
+    const handlers = new Map<string, Set<(event: any) => void>>();
+    let unsubCalls = 0;
+    const data = {
+      on(type: "plugin.updated", handler: (event: any) => void) {
+        let set = handlers.get(type);
+        if (!set) {
+          set = new Set();
+          handlers.set(type, set);
+        }
+        set.add(handler);
+        return () => {
+          unsubCalls += 1;
+          set?.delete(handler);
+        };
+      },
+    };
+    let updates = 0;
+    const cleanup = subscribePluginUpdated(data, () => {
+      updates += 1;
+    });
+    const registered = [...(handlers.get("plugin.updated") ?? [])];
+    expect(registered).toHaveLength(1);
+    registered[0]!({});
+    expect(updates).toBe(1);
+    cleanup();
+    cleanup();
+    expect(unsubCalls).toBe(1);
+    expect(handlers.get("plugin.updated")?.size ?? 0).toBe(0);
+    registered[0]!({});
+    expect(updates).toBe(1);
+  });
+
+  test("returns a safe no-op cleanup when the event bus is unavailable", () => {
+    expect(() => subscribePluginUpdated(undefined, () => {})()).not.toThrow();
   });
 });
 
@@ -1811,6 +1853,49 @@ propTest(
     .example(["cooldown", BASE_NOW_MS - 1, "Account disabled for Terms of Service violation", false]),
 );
 
+describe("compactQuotaBadgeForWidth", () => {
+  const badge = { prefix: "AGY ", filled: "██", empty: "░░░", pctText: " 40%", resetText: " · 2h", level: "ok" as const };
+
+  test("keeps the full badge at 64 columns and above, and for an unknown width", () => {
+    expect(compactQuotaBadgeForWidth(badge, 100)).toEqual(badge);
+    expect(compactQuotaBadgeForWidth(badge, 64)).toEqual(badge);
+    expect(compactQuotaBadgeForWidth(badge, undefined)).toEqual(badge);
+  });
+
+  test("sheds only the reset suffix from 44 through 63 columns", () => {
+    expect(compactQuotaBadgeForWidth(badge, 63)).toEqual({ ...badge, resetText: "" });
+    expect(compactQuotaBadgeForWidth(badge, 44)).toEqual({ ...badge, resetText: "" });
+  });
+
+  test("sheds the prefix and reset suffix below 44 columns", () => {
+    expect(compactQuotaBadgeForWidth(badge, 43)).toEqual({ ...badge, prefix: "", resetText: "" });
+    expect(compactQuotaBadgeForWidth(badge, 20)).toEqual({ ...badge, prefix: "", resetText: "" });
+  });
+});
+
+describe("buildComposerTopBanner", () => {
+  test("returns null in the normal state", () => {
+    expect(buildComposerTopBanner()).toBeNull();
+    expect(buildComposerTopBanner({})).toBeNull();
+    expect(buildComposerTopBanner({ blocked: false, requiresRefresh: false, updateAvailable: false })).toBeNull();
+  });
+
+  test("applies blocked, then refresh, then update priority", () => {
+    expect(buildComposerTopBanner({ blocked: true, requiresRefresh: true, updateAvailable: true, alertText: "Rate limited" })).toMatchObject({ kind: "blocked" });
+    expect(buildComposerTopBanner({ blocked: false, requiresRefresh: true, updateAvailable: true })).toMatchObject({ kind: "refresh" });
+    expect(buildComposerTopBanner({ blocked: false, requiresRefresh: false, updateAvailable: true })).toMatchObject({ kind: "update" });
+  });
+
+  test("renders a single-line truncated blocked message", () => {
+    const banner = buildComposerTopBanner({ blocked: true, alertText: `Line one\n${"x".repeat(300)}` });
+    expect(banner?.kind).toBe("blocked");
+    expect(banner?.text).toContain("Line one");
+    expect(banner?.text).not.toContain("\n");
+    expect(banner!.text.length).toBeLessThanOrEqual(160);
+    expect(banner!.text.endsWith("…")).toBe(true);
+  });
+});
+
 describe("filterSelectOptions", () => {
   const options = [
     { value: "quota", title: "Quota Bridge port", description: "Enter a localhost port", footer: "Auto (OS-assigned)", category: "Bridge & Auth" },
@@ -1839,5 +1924,44 @@ describe("filterSelectOptions", () => {
     const result = filterSelectOptions("on", options);
     expect(result.map((option) => option.value)).toEqual(["updates", "sidebar"]);
     expect(result[0]).toBe(options[1]);
+  });
+
+  test("ranks exact substring matches before fuzzy subsequence matches", () => {
+    const fuzzyOptions = [
+      { value: "token", title: "Quota Bridge token", description: "Secret token row", category: "Bridge & Auth" },
+      { value: "exact", title: "Other setting", description: "contains qbt exactly", category: "Misc" },
+      { value: "port", title: "Quota Bridge port", description: "Enter a localhost port", category: "Bridge & Auth" },
+    ];
+    const result = filterSelectOptions("qbt", fuzzyOptions);
+    expect(result.map((option) => option.value)).toEqual(["exact", "token", "port"]);
+  });
+
+  test("fuzzy subsequence matches weight title above category and description", () => {
+    const weighted = [
+      { value: "desc", title: "Plain row", description: "quiet button toggle", category: "Misc" },
+      { value: "cat", title: "Plain row", description: "Nothing here", category: "Quiet Button Toggle" },
+      { value: "title", title: "Quiet Button Toggle", description: "Nothing here", category: "Misc" },
+    ];
+    expect(filterSelectOptions("qbt", weighted).map((option) => option.value)).toEqual(["title", "cat", "desc"]);
+  });
+
+  test("matches initials-style queries against MCP forwarding titles", () => {
+    const fuzzyOptions = [
+      { value: "quotaBridge.token", title: "Quota Bridge token", description: "Secret token row", category: "Bridge & Auth" },
+      { value: "mcpForward.enabled", title: "MCP forwarding", description: "Connect allowed MCP servers", category: "MCP Servers" },
+      { value: "codeMode.enabled", title: "Code Mode", description: "Read-only scripts", category: "Bridges" },
+    ];
+    const result = filterSelectOptions("mcpfwd", fuzzyOptions);
+    expect(result[0]?.value).toBe("mcpForward.enabled");
+    expect(result.map((option) => option.value)).toContain("mcpForward.enabled");
+  });
+
+  test("keeps stable order for equal fuzzy scores", () => {
+    const fuzzyOptions = [
+      { value: "first", title: "Quota Bridge token" },
+      { value: "second", title: "Quota Bridge token" },
+      { value: "third", title: "Quota Bridge token", disabled: true },
+    ];
+    expect(filterSelectOptions("qbt", fuzzyOptions).map((option) => option.value)).toEqual(["first", "second"]);
   });
 });

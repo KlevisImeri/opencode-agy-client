@@ -349,6 +349,15 @@ export function formatQuotaBadge(entries: readonly QuotaEntryLike[], modelID?: s
     : undefined;
 }
 
+/** Compacts a quota badge for narrow terminals: shed the reset suffix below 64 columns and the prefix below 44. */
+export function compactQuotaBadgeForWidth<T extends QuotaBadgeView>(badge: T, terminalWidth: number | undefined): T {
+  if (!badge || typeof terminalWidth !== "number" || !Number.isFinite(terminalWidth) || terminalWidth >= 64) return badge;
+  if (terminalWidth < 44) return { ...badge, prefix: "", resetText: "" };
+  return { ...badge, resetText: "" };
+}
+
+export const compactBadgeForWidth = compactQuotaBadgeForWidth;
+
 function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
   const iso = optStr(entry.resetTimeIso);
   if (!iso) return roundedPct >= 100 ? "full" : "";
@@ -396,6 +405,44 @@ export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?:
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;
 }
 
+export type ComposerTopBannerKind = "blocked" | "refresh" | "update";
+export type ComposerTopBannerLevel = "warn" | "low" | "info";
+
+export interface ComposerTopBannerView {
+  readonly kind: ComposerTopBannerKind;
+  readonly text: string;
+  readonly level: ComposerTopBannerLevel;
+}
+
+export interface ComposerTopBannerInput {
+  readonly blocked?: boolean;
+  readonly requiresRefresh?: boolean;
+  readonly updateAvailable?: boolean;
+  readonly alertText?: string;
+  readonly message?: string;
+  readonly level?: "warn" | "low";
+}
+
+const COMPOSER_BANNER_MAX_LENGTH = 160;
+
+/** Builds the single-line session composer banner; priority is blocked, then refresh, then update. Returns null in the normal state. */
+export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): ComposerTopBannerView | null {
+  const truncate = (text: string): string => (text.length > COMPOSER_BANNER_MAX_LENGTH ? `${text.slice(0, COMPOSER_BANNER_MAX_LENGTH - 1).trimEnd()}…` : text);
+  if (input.blocked) {
+    const detail = normalizeSingleLine(input.alertText ?? input.message ?? "");
+    return { kind: "blocked", level: input.level ?? "warn", text: truncate(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.") };
+  }
+  if (input.requiresRefresh) {
+    return { kind: "refresh", level: "warn", text: "Antigravity settings changed. Click to refresh this session." };
+  }
+  if (input.updateAvailable) {
+    return { kind: "update", level: "info", text: "Antigravity update available. Click to check for updates." };
+  }
+  return null;
+}
+
+export const buildSessionComposerBanner = buildComposerTopBanner;
+
 export function formatRpcError(err: unknown): string {
   const raw = err instanceof Error && err.message.trim() ? err.message : typeof err === "string" ? err
     : isRecord(err) ? (typeof err.message === "string" && err.message.trim() ? err.message : isRecord(err.data) && typeof err.data.message === "string" ? err.data.message : "") : "";
@@ -414,6 +461,16 @@ export function subscribeServerReconnect(data: ServerConnectedSource | undefined
   if (!data) return () => {};
   let active = true;
   const dispose = data.on("server.connected", () => { if (active) onReconnect(); });
+  return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
+}
+
+export interface PluginUpdatedSource { readonly on: (type: "plugin.updated", handler: (event: any) => void) => (() => void) | void; }
+
+/** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
+export function subscribePluginUpdated(data: PluginUpdatedSource | undefined, onPluginUpdated: () => void): () => void {
+  if (!data || typeof data.on !== "function") return () => {};
+  let active = true;
+  const dispose = data.on("plugin.updated", () => { if (active) onPluginUpdated(); });
   return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
 }
 
@@ -893,13 +950,60 @@ export interface AgySelectOptionLike {
   readonly disabled?: boolean;
 }
 
+const FUZZY_FIELD_WEIGHTS = { title: 30, category: 20, description: 10, footer: 5 } as const;
+
+function fuzzySubsequenceScore(field: string, query: string, weight: number): number | undefined {
+  const haystack = field.toLowerCase();
+  let queryIndex = 0;
+  let firstIndex = -1;
+  let lastIndex = -1;
+  for (let index = 0; index < haystack.length && queryIndex < query.length; index += 1) {
+    if (haystack[index] === query[queryIndex]) {
+      if (firstIndex < 0) firstIndex = index;
+      lastIndex = index;
+      queryIndex += 1;
+    }
+  }
+  if (queryIndex !== query.length || firstIndex < 0) return undefined;
+  const span = lastIndex - firstIndex + 1;
+  return weight * 1000 - span * 10 - firstIndex;
+}
+
 export function filterSelectOptions<T extends AgySelectOptionLike>(query: string, options: readonly T[]): T[] {
   const enabled = options.filter((option) => option.disabled !== true);
   const normalizedQuery = query.trim().toLowerCase();
   if (!normalizedQuery) return [...enabled];
-  return enabled.filter((option) =>
-    [option.title, option.description, option.footer, option.category].some(
-      (value) => typeof value === "string" && value.toLowerCase().includes(normalizedQuery),
-    ),
-  );
+
+  interface ScoredOption { readonly option: T; readonly index: number; readonly tier: number; readonly score: number; }
+  const scored: ScoredOption[] = [];
+  for (let index = 0; index < enabled.length; index += 1) {
+    const option = enabled[index]!;
+    const fields = [
+      { value: option.title, weight: FUZZY_FIELD_WEIGHTS.title, fuzzy: true },
+      { value: option.category, weight: FUZZY_FIELD_WEIGHTS.category, fuzzy: true },
+      { value: option.description, weight: FUZZY_FIELD_WEIGHTS.description, fuzzy: true },
+      { value: option.footer, weight: FUZZY_FIELD_WEIGHTS.footer, fuzzy: false },
+    ] as const;
+
+    let exactScore: number | undefined;
+    let fuzzyScore: number | undefined;
+    for (const field of fields) {
+      if (typeof field.value !== "string") continue;
+      const position = field.value.toLowerCase().indexOf(normalizedQuery);
+      if (position >= 0) {
+        const candidate = field.weight * 1000 - position;
+        exactScore = exactScore === undefined ? candidate : Math.max(exactScore, candidate);
+        continue;
+      }
+      if (!field.fuzzy) continue;
+      const candidate = fuzzySubsequenceScore(field.value, normalizedQuery, field.weight);
+      if (candidate !== undefined) fuzzyScore = fuzzyScore === undefined ? candidate : Math.max(fuzzyScore, candidate);
+    }
+
+    if (exactScore !== undefined) scored.push({ option, index, tier: 1, score: exactScore });
+    else if (fuzzyScore !== undefined) scored.push({ option, index, tier: 0, score: fuzzyScore });
+  }
+
+  scored.sort((a, b) => b.tier - a.tier || b.score - a.score || a.index - b.index);
+  return scored.map((entry) => entry.option);
 }

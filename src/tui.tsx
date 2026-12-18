@@ -4,14 +4,14 @@ import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
   AGY_COMMAND_DESCRIPTORS, AGY_CONTROL_BY_ROW_ID, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
-  applySettingsToTuiOptions, areUtilityCommandsEnabled, buildMcpServerPickerItems, buildSettingsMenuRows, createQuotaSequenceGuard,
+  applySettingsToTuiOptions, areUtilityCommandsEnabled, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
-  shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribeServerReconnect, toggleMcpServerInList,
+  shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerInList,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
-  type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
+  type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type ComposerTopBannerView, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
 } from "./tui-helpers.js";
 
@@ -33,6 +33,45 @@ interface ScrollBoxLike {
   scrollBy?: (delta: number) => void;
   scrollTo?: (pos: number) => void;
   scrollHeight?: number;
+  height?: unknown;
+  viewportHeight?: unknown;
+  viewHeight?: unknown;
+  clientHeight?: unknown;
+  viewport?: { readonly height?: unknown } | unknown;
+  view?: { readonly height?: unknown } | unknown;
+  dimensions?: { readonly height?: unknown } | unknown;
+}
+
+function scrollboxViewportHeight(scrollbox: ScrollBoxLike | undefined, fallback: number): number {
+  const candidates: unknown[] = [
+    scrollbox?.viewportHeight,
+    scrollbox?.viewHeight,
+    scrollbox?.clientHeight,
+    scrollbox?.height,
+    isRecordLike(scrollbox?.viewport) ? scrollbox.viewport.height : undefined,
+    isRecordLike(scrollbox?.view) ? scrollbox.view.height : undefined,
+    isRecordLike(scrollbox?.dimensions) ? scrollbox.dimensions.height : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return Math.floor(candidate);
+  }
+  return typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 1;
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stableThemeTokenValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((entry) => stableThemeTokenValue(entry)).join(",")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length > 0) return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableThemeTokenValue(entry)}`).join(",")}}`;
+    return JSON.stringify(String(value));
+  }
+  return JSON.stringify(String(value));
 }
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
@@ -105,10 +144,6 @@ export default Plugin.define({
         try { cleanups[i]?.(); } catch {}
       }
     };
-    const serverStatus: any = await rpc.status({}).catch(() => undefined);
-    const initialOpts = resolveTuiOptions({ tui: serverStatus?.tui });
-    const initialBlock = parseStatusResponse(serverStatus).block;
-    const initialMarkdownSyntaxStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
     const destroyMarkdownStyle = (style: unknown) => {
       if (!style || typeof (style as { destroy?: unknown }).destroy !== "function") return;
       const destroyable = style as { destroy: () => void };
@@ -125,11 +160,17 @@ export default Plugin.define({
     };
 
     try {
-    const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(initialMarkdownSyntaxStyle);
+    const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(undefined);
     cleanups.push(() => destroyMarkdownStyle(markdownSyntaxStyle()));
-    let lastMarkdownThemeMode: unknown = context.themeMode;
+    const markdownThemeFingerprint = () => `${String(context.themeMode)}:${stableThemeTokenValue(context.theme?.markdown ?? null)}`;
+    let lastMarkdownFingerprint = markdownThemeFingerprint();
     let markdownStyleSeq = 0;
-    const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(initialOpts);
+    const initialMarkdownSeq = ++markdownStyleSeq;
+    void loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown).then((style) => {
+      if (disposed || initialMarkdownSeq !== markdownStyleSeq) { destroyMarkdownStyle(style); return; }
+      setMarkdownSyntaxStyle(style);
+    }, () => {});
+    const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(resolveTuiOptions(undefined));
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
     const [requiresRefresh, setRequiresRefresh] = createSignal(false);
@@ -150,24 +191,23 @@ export default Plugin.define({
 
     let checkedQuotaPlugin = false;
     let checkingQuotaPlugin = false;
+    let quotaPluginGeneration = 0;
+    let hydrationSeq = 0;
     let reconnectDebounceTimer: ReturnType<typeof setTimeout> | undefined;
     let reconnectSyncInFlight = false;
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
     let updateStatus: PluginUpdateStatus = "idle";
 
-    const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0 } });
+    const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0, updateAvailable: false } });
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
       initial: { entries: [] as QuotaEntryLike[], alert: undefined as string | undefined, block: undefined as AgyBlockState | undefined },
     });
 
-    if (serverStatus !== undefined) {
-      if (initialBlock && isBlockActive(initialBlock)) {
-        updateQuotaState((d) => { d.block = initialBlock; d.alert = initialBlock.message; });
-      } else {
-        updateQuotaState((d) => { d.block = { kind: "none" }; d.alert = undefined; });
-      }
-    }
+    const updateAvailable = () => (updatePrefs as { readonly updateAvailable?: unknown }).updateAvailable === true;
+    const setUpdateAvailable = (available: boolean) => {
+      void setUpdatePrefs((d) => { (d as { updateAvailable?: boolean }).updateAvailable = available; }).catch(() => undefined);
+    };
 
     const autoUpdateCheckEnabled = () => settingsSnapshot()?.effective.updates.autoCheck ?? true;
     const isQuotaIndicatorVisible = () => shouldShowQuotaIndicator(tuiOpts().quotaIndicator, quotaPluginActive());
@@ -180,12 +220,15 @@ export default Plugin.define({
     async function ensureQuotaPluginChecked(): Promise<void> {
       if (checkedQuotaPlugin || checkingQuotaPlugin || disposed) return;
       checkingQuotaPlugin = true;
+      const generation = quotaPluginGeneration;
       try {
         const listed = await context.client.plugin.list({ location: context.location ?? context.data.location.default() }).catch(() => undefined);
+        if (generation !== quotaPluginGeneration || disposed) return;
         if (listed !== undefined) checkedQuotaPlugin = true;
-        if (!disposed) setQuotaPluginActive(hasOpencodeQuotaPlugin(listed));
+        setQuotaPluginActive(hasOpencodeQuotaPlugin(listed));
       } finally {
         checkingQuotaPlugin = false;
+        if (!disposed && generation !== quotaPluginGeneration && tuiOpts().quotaIndicator !== false) void ensureQuotaPluginChecked();
       }
     }
 
@@ -196,13 +239,6 @@ export default Plugin.define({
       if (nextTui.quotaIndicator !== false) void ensureQuotaPluginChecked();
       if (opts?.requiresRefresh) setRequiresRefresh(true);
     }
-
-    const [initialSettingsRaw] = await Promise.all([
-      rpc.getSettings({}).catch(() => undefined),
-      initialOpts.quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve(),
-    ]);
-    const initialSettings = parseSettingsSnapshot(initialSettingsRaw);
-    if (initialSettings) applySettingsSnapshot(initialSettings);
 
     function setQuotaAlert(block: AgyBlockState | undefined, alert: string | undefined, entries?: readonly QuotaEntryLike[]): void {
       updateQuotaState((d) => {
@@ -321,24 +357,68 @@ export default Plugin.define({
     function visibleBadge(input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined {
       const badge = currentBadge();
       if (!badge) return undefined;
-      return badge.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? badge : undefined;
+      const compacted = compactQuotaBadgeForWidth(badge, terminalDims().width);
+      return badge.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? compacted : undefined;
     }
 
     function currentHomeAlert(): QuotaSidebarAlert | undefined {
       return isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined;
     }
 
+    function currentComposerBanner() {
+      const homeAlert = currentHomeAlert();
+      return buildComposerTopBanner({
+        blocked: isAgyModelActive() && isBlockActive(quotaState.block, Date.now()),
+        requiresRefresh: requiresRefresh(),
+        updateAvailable: updateAvailable(),
+        alertText: quotaState.alert ?? quotaState.block?.message,
+        ...(homeAlert ? { level: homeAlert.level } : {}),
+      });
+    }
+
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
-      const close = () => context.ui.dialog.clear();
+      const [copyFeedback, setCopyFeedback] = createSignal("");
+      let copyTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearCopyTimer = () => {
+        if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; }
+      };
+      const clearCopyFeedback = () => { clearCopyTimer(); setCopyFeedback(""); };
+      cleanups.push(clearCopyTimer);
+      const copyDialogText = () => {
+        const renderer = context.renderer as { readonly copyToClipboardOSC52?: unknown } | undefined;
+        let copied = false;
+        if (typeof renderer?.copyToClipboardOSC52 === "function") {
+          try {
+            copied = (renderer.copyToClipboardOSC52 as (text: string) => unknown).call(renderer, message.replaceAll("\0", "")) !== false;
+          } catch {
+            copied = false;
+          }
+        }
+        setCopyFeedback(copied ? "Copied" : "Copy unavailable");
+        clearCopyTimer();
+        copyTimer = setTimeout(() => { copyTimer = undefined; setCopyFeedback(""); }, 2000);
+        (copyTimer as unknown as { unref?: () => void }).unref?.();
+      };
+      const close = () => { clearCopyFeedback(); context.ui.dialog.clear(); };
+      const dialogTheme = typeof context.theme?.surface === "function" ? context.theme.surface("dialog") : context.theme;
+      const dialogTextToken = typeof dialogTheme?.text === "string" ? dialogTheme.text : dialogTheme?.text?.base;
+      const dialogMutedToken = typeof dialogTheme?.text?.muted === "string" ? dialogTheme.text.muted : dialogTheme?.muted;
+      const dialogBase = dialogTextToken ?? dialogTheme?.foreground ?? dialogTheme?.base ?? baseText();
+      const dialogMuted = dialogMutedToken ?? mutedColor();
+      const dialogAccentBg = dialogTheme?.background?.action?.primary?.focused ?? dialogTheme?.accentBackground ?? dialogTheme?.background?.accent ?? context.theme.background.action.primary.focused;
+      const dialogAccentFg = dialogTheme?.text?.action?.primary?.focused ?? dialogTheme?.accent ?? context.theme.text.action.primary.focused;
       context.ui.dialog.show(() => {
         const scrollRef: { current: ScrollBoxLike | undefined } = { current: undefined };
         const scrollBy = (d: number) => scrollRef.current?.scrollBy?.(d);
+        const dialogBodyHeight = () => Math.max(8, (terminalDims().height || context.renderer?.height || 32) - 8);
+        const viewportHeight = () => scrollboxViewportHeight(scrollRef.current, dialogBodyHeight());
         const scrollBinds: ReadonlyArray<readonly [string, string, () => void]> = [
           ["up", "Scroll up", () => scrollBy(-1)], ["down", "Scroll down", () => scrollBy(1)],
           ["k", "Scroll up", () => scrollBy(-1)], ["j", "Scroll down", () => scrollBy(1)],
-          ["pageup", "Page up", () => scrollBy(-12)], ["pagedown", "Page down", () => scrollBy(12)],
+          ["pageup", "Page up", () => scrollBy(-viewportHeight())], ["pagedown", "Page down", () => scrollBy(viewportHeight())],
           ["home", "Scroll to top", () => scrollRef.current?.scrollTo?.(0)],
           ["end", "Scroll to bottom", () => scrollRef.current?.scrollTo?.(scrollRef.current?.scrollHeight ?? 9999)],
+          ["c", "Copy dialog text", copyDialogText],
           ["return", formatDialogCloseTitle(title), close],
         ];
         context.keymap.layer(() => ({ mode: "modal", commands: scrollBinds.map(([bind, t, run]) => ({ bind, title: t, group: "Dialog", run })) }));
@@ -346,21 +426,22 @@ export default Plugin.define({
         return (
           <box flexDirection="column" paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
             <box flexDirection="row" justifyContent="space-between">
-              <text fg={baseText()}>{title}</text>
-              <text flexShrink={0} fg={mutedColor()} onMouseUp={close}>esc</text>
+              <text fg={dialogBase}>{title}</text>
+              <text flexShrink={0} fg={dialogMuted} onMouseUp={close}>esc</text>
             </box>
-            <scrollbox ref={(el: ScrollBoxLike | undefined) => (scrollRef.current = el)} maxHeight={Math.max(8, (terminalDims().height || context.renderer?.height || 32) - 8)} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
-              {options?.markdown && markdownSyntaxStyle() ? <markdown content={message} syntaxStyle={markdownSyntaxStyle() as any} conceal fg={mutedColor()} /> : <text wrapMode="word" fg={mutedColor()}>{message}</text>}
+            <scrollbox ref={(el: ScrollBoxLike | undefined) => (scrollRef.current = el)} maxHeight={dialogBodyHeight()} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: true }}>
+              {options?.markdown && markdownSyntaxStyle() ? <markdown content={message} syntaxStyle={markdownSyntaxStyle() as any} conceal fg={dialogMuted} /> : <text wrapMode="word" fg={dialogMuted}>{message}</text>}
             </scrollbox>
             <box flexDirection="row" justifyContent="space-between" alignItems="center">
-              <text fg={mutedColor()}>↑/↓ scroll · enter close</text>
-              <box paddingLeft={3} paddingRight={3} onMouseUp={close} backgroundColor={context.theme.background.action.primary.focused}>
-                <text fg={context.theme.text.action.primary.focused}>ok</text>
+              <text fg={dialogMuted}>↑/↓ scroll · c copy · enter close</text>
+              <text fg={dialogMuted}>{copyFeedback()}</text>
+              <box paddingLeft={3} paddingRight={3} onMouseUp={close} backgroundColor={dialogAccentBg}>
+                <text fg={dialogAccentFg}>ok</text>
               </box>
             </box>
           </box>
         );
-      });
+      }, clearCopyTimer);
       context.ui.dialog.set({ size, centered: true });
     }
 
@@ -424,6 +505,7 @@ export default Plugin.define({
           isAborted: () => disposed,
           getStatus: () => updateStatus,
           setStatus: (s) => { updateStatus = s; },
+          setUpdateAvailable,
           listPlugins: () => context.client.plugin.list(locInput),
           checkPlugin: (target) => context.client.plugin.check({ ...(location ? { location } : {}), target }),
           updatePlugin: (target) => context.client.plugin.update({ ...(location ? { location } : {}), targets: [target] }),
@@ -599,17 +681,28 @@ export default Plugin.define({
       mode: "global",
       commands: [
         { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
-        ...AGY_COMMAND_DESCRIPTORS.map((d) => ({
-          id: `agy-client.${d.id}`,
-          title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
-          description: d.description,
-          group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
-        })),
+        ...AGY_COMMAND_DESCRIPTORS.map((d) => {
+          const command: Record<string, unknown> = {
+            id: `agy-client.${d.id}`,
+            title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
+            description: d.description,
+            group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
+          };
+          if (d.id === "update.check") {
+            void updateAvailable();
+            Object.defineProperty(command, "title", { enumerable: true, get: () => (updateAvailable() ? "Antigravity: Check for updates (update available)" : d.title) });
+            Object.defineProperty(command, "suggested", { enumerable: true, get: () => updateAvailable() });
+          }
+          if (d.id === "refresh") {
+            void requiresRefresh();
+            Object.defineProperty(command, "suggested", { enumerable: true, get: () => requiresRefresh() });
+          }
+          return command as any;
+        }),
       ],
     }));
 
     const shouldAutoUpdate = () => shouldRunAutoUpdateCheck({ autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt }, Date.now());
-    if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
 
     cleanups.push(context.ui.slot({
         append: "prompt.footer",
@@ -635,22 +728,22 @@ export default Plugin.define({
           <Show when={currentSidebar()}>
             {(view: () => QuotaSidebarView) => (
               <box flexDirection="column" onMouseUp={() => void runQuota(input?.sessionID)}>
-                <text fg={baseText()}>{view().title}</text>
+                <text wrapMode="none" truncate fg={baseText()}>{view().title}</text>
                 <Show when={view().rows.length > 0}>
                   <box flexDirection="column">
                     <For each={view().rows}>
                       {(row: QuotaSidebarRow) => (
                         <box flexDirection="column">
                           <box flexDirection="row" justifyContent="space-between">
-                            <text fg={mutedColor()}>{row.label}</text>
-                            <text flexShrink={0} fg={quotaColor(row.level)}>{row.pctText}</text>
+                            <text wrapMode="none" truncate fg={mutedColor()}>{row.label}</text>
+                            <text wrapMode="none" truncate flexShrink={0} fg={quotaColor(row.level)}>{row.pctText}</text>
                           </box>
                           <box flexDirection="row" justifyContent="space-between">
                             <box flexDirection="row" flexShrink={0}>
-                              <text fg={quotaColor(row.level)}>{row.filled}</text>
-                              <text fg={mutedColor()}>{row.empty}</text>
+                              <text wrapMode="none" truncate fg={quotaColor(row.level)}>{row.filled}</text>
+                              <text wrapMode="none" truncate fg={mutedColor()}>{row.empty}</text>
                             </box>
-                            <Show when={row.resetText}><text flexShrink={0} fg={mutedColor()}>{row.resetText}</text></Show>
+                            <Show when={row.resetText}><text wrapMode="none" truncate flexShrink={0} fg={mutedColor()}>{row.resetText}</text></Show>
                           </box>
                         </box>
                       )}
@@ -660,7 +753,7 @@ export default Plugin.define({
                 <Show when={view().alert}>
                   {(alert: () => QuotaSidebarAlert) => (
                     <box paddingTop={view().rows.length > 0 ? 1 : 0}>
-                      <text wrapMode="word" fg={alertColor(alert().level)}>{alert().text}</text>
+                      <text wrapMode="none" truncate fg={alertColor(alert().level)}>{alert().text}</text>
                     </box>
                   )}
                 </Show>
@@ -673,7 +766,27 @@ export default Plugin.define({
         append: "home.footer.status",
         render: () => (
           <Show when={currentHomeAlert()}>
-            {(alert: () => QuotaSidebarAlert) => <text fg={alertColor(alert().level)}>{alert().text}</text>}
+            {(alert: () => QuotaSidebarAlert) => <text wrapMode="none" truncate fg={alertColor(alert().level)}>{alert().text}</text>}
+          </Show>
+        ),
+      }));
+    cleanups.push(context.ui.slot({
+        append: "session.composer.top",
+        render: () => (
+          <Show when={currentComposerBanner()}>
+            {(banner: () => ComposerTopBannerView) => {
+              const activate = () => {
+                const current = banner();
+                if (current.kind === "blocked") void runStatus(false);
+                else if (current.kind === "refresh") void runRefresh();
+                else void runCheckForUpdates({ manual: true });
+              };
+              return (
+                <box onMouseUp={activate}>
+                  <text wrapMode="none" truncate fg={banner().kind === "blocked" ? alertColor(banner().level === "low" ? "low" : "warn") : baseText()}>{banner().text}</text>
+                </box>
+              );
+            }}
           </Show>
         ),
       }));
@@ -699,15 +812,24 @@ export default Plugin.define({
         onSettingsChanged: (event) => applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh }),
       }));
     cleanups.push(subscribeServerReconnect(context.data, () => scheduleReconnectSync()));
+    if (typeof (context.data as { readonly on?: unknown } | undefined)?.on === "function") {
+      cleanups.push(subscribePluginUpdated(context.data as any, () => {
+        if (disposed) return;
+        quotaPluginGeneration += 1;
+        checkedQuotaPlugin = false;
+        setUpdateAvailable(false);
+        if (tuiOpts().quotaIndicator !== false) void ensureQuotaPluginChecked();
+      }));
+    }
     cleanups.push(() => {
       if (reconnectDebounceTimer !== undefined) { clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = undefined; }
     });
     cleanups.push(createRoot((dispose: () => void) => {
         createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
         createEffect(() => {
-          const themeMode: unknown = context.themeMode;
-          if (themeMode === lastMarkdownThemeMode) return;
-          lastMarkdownThemeMode = themeMode;
+          const fingerprint = markdownThemeFingerprint();
+          if (fingerprint === lastMarkdownFingerprint) return;
+          lastMarkdownFingerprint = fingerprint;
           const seq = ++markdownStyleSeq;
           void (async () => {
             const nextStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
@@ -723,6 +845,32 @@ export default Plugin.define({
     const timer = setInterval(() => { if (quotaPollingActive()) void refreshQuota(); }, QUOTA_REFRESH_INTERVAL_MS);
     timer.unref?.();
     cleanups.push(() => clearInterval(timer));
+
+    async function hydrateInitialState(): Promise<void> {
+      const seq = ++hydrationSeq;
+      const status: any = await rpc.status({}).catch(() => undefined);
+      if (disposed || seq !== hydrationSeq) return;
+      const opts = resolveTuiOptions({ tui: status?.tui });
+      setTuiOpts(opts);
+      if (status !== undefined) {
+        const block = parseStatusResponse(status).block;
+        if (block && isBlockActive(block)) {
+          updateQuotaState((d) => { d.block = block; d.alert = block.message; });
+        } else {
+          updateQuotaState((d) => { d.block = { kind: "none" }; d.alert = undefined; });
+        }
+      }
+      const [settingsRaw] = await Promise.all([
+        rpc.getSettings({}).catch(() => undefined),
+        opts.quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve(),
+      ]);
+      if (disposed || seq !== hydrationSeq) return;
+      const settings = parseSettingsSnapshot(settingsRaw);
+      if (settings) applySettingsSnapshot(settings);
+      if (disposed || seq !== hydrationSeq) return;
+      if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));
+    }
+    void hydrateInitialState().catch(() => {});
 
     return runCleanups;
     } catch (err) {

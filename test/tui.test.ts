@@ -101,7 +101,8 @@ describe("src/tui.tsx", () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     try {
-      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "sidebar.content"]);
+      await flushMicrotasks(25);
+      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "session.composer.top", "sidebar.content"]);
       const globalLayer = h.layers.find((layer) => layer.mode === "global");
       expect(globalLayer).toBeDefined();
       for (const id of ["agy-client.settings", ...AGY_COMMAND_DESCRIPTORS.map((d) => `agy-client.${d.id}`)]) {
@@ -130,6 +131,7 @@ describe("src/tui.tsx", () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
+    await flushMicrotasks(25);
     const statusCommand = h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === "agy-client.status");
     let resolveStatus!: (value: any) => void;
     h.rpc.status = () => new Promise((resolve) => { resolveStatus = resolve; });
@@ -137,7 +139,7 @@ describe("src/tui.tsx", () => {
     cleanup();
     resolveStatus({ summary: "late", markdown: "# late" });
     await run;
-    await Promise.resolve(); await Promise.resolve();
+    await flushMicrotasks(10);
     expect(h.getIdleCalls()).toBe(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
     expect(h.dialogShows).toHaveLength(0);
@@ -151,6 +153,7 @@ describe("src/tui.tsx", () => {
     h.context.renderer.height = 40;
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
       h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
       const commands = new Map(h.layers.find((layer) => layer.mode === "global").commands.map((c: any) => [c.id, c]));
       await commands.get("agy-client.status").run();
@@ -204,12 +207,50 @@ describe("src/tui.tsx", () => {
     expect(offCalls).toBe(1);
   });
 
+  test("showTextDialog scrollbox maxHeight and PageUp/PageDown fallback track terminal resize within the same dialog render", async () => {
+    const h = createHarness();
+    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
+    h.context.renderer.width = 80;
+    h.context.renderer.height = 40;
+    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+      if (event === "resize") resizeHandlers.add(handler);
+    };
+    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+      if (event === "resize") resizeHandlers.delete(handler);
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
+      await globalCommand(h, "agy-client.status").run();
+      const tree = h.dialogShows.at(-1)!();
+      expect(findAll(tree, "scrollbox")[0]?.props.maxHeight).toBe(32);
+      const deltas: number[] = [];
+      findAll(tree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => deltas.push(d), scrollHeight: 999 });
+      const modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "pageup").run();
+      modal.commands.find((c: any) => c.bind === "pagedown").run();
+      expect(deltas).toEqual([-32, 32]);
+      for (const handler of [...resizeHandlers]) handler(100, 50);
+      modal.commands.find((c: any) => c.bind === "pageup").run();
+      modal.commands.find((c: any) => c.bind === "pagedown").run();
+      expect(deltas).toEqual([-32, 32, -42, 42]);
+      expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(42);
+      for (const handler of [...resizeHandlers]) handler(80, 20);
+      expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(12);
+      expect(resizeHandlers.size).toBe(1);
+    } finally {
+      cleanup();
+      await Promise.resolve();
+    }
+    expect(resizeHandlers.size).toBe(0);
+  });
+
   test("setup failure after style creation destroys the style", async () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     h.context.ui.slot = () => { throw new Error("slot boom"); };
     await expect(plugin.setup(h.context)).rejects.toThrow("slot boom");
-    await Promise.resolve(); await Promise.resolve();
+    await flushMicrotasks(25);
     expect(coreState.calls).toHaveLength(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
   });
@@ -344,6 +385,7 @@ describe("src/tui.tsx", () => {
     h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
       expect(sharedMemory.block).toEqual({ kind: "none" });
       expect(sharedMemory.alert).toBeUndefined();
     } finally { cleanup(); await Promise.resolve(); }
@@ -360,7 +402,7 @@ describe("src/tui.tsx", () => {
       throw new Error("slot2 boom");
     };
     await expect(plugin.setup(h.context)).rejects.toThrow("slot2 boom");
-    await Promise.resolve(); await Promise.resolve();
+    await flushMicrotasks(25);
     expect(slotCleanups).toEqual([1]);
     expect(coreState.calls).toHaveLength(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
@@ -370,6 +412,7 @@ describe("src/tui.tsx", () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
+    await flushMicrotasks(25);
     const style = coreState.styles[0]!;
     let destroys = 0;
     style.destroy = () => { destroys += 1; throw new Error("destroy boom"); };
@@ -380,12 +423,13 @@ describe("src/tui.tsx", () => {
     coreState.calls = []; coreState.styles = [];
     const h2 = createHarness();
     const cleanup2 = await plugin.setup(h2.context);
+    await flushMicrotasks(25);
     const style2 = coreState.styles[0]!;
     let destroys2 = 0;
     style2.destroy = () => { destroys2 += 1; throw new Error("destroy boom"); };
     h2.context.renderer.idle = () => Promise.reject(new Error("idle reject"));
     cleanup2();
-    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    await flushMicrotasks(10);
     expect(destroys2).toBe(1);
   });
 
@@ -453,7 +497,7 @@ describe("src/tui.tsx", () => {
     const realSetTimeout = globalThis.setTimeout;
     const realClearTimeout = globalThis.clearTimeout;
     try {
-      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      await flushMicrotasks(30);
       const callsAfterSetup = listCalls;
       expect(callsAfterSetup).toBe(2);
       failList = false;
@@ -467,7 +511,7 @@ describe("src/tui.tsx", () => {
       h.handlers.get("server.connected")?.[0]?.();
       expect(debounce).toBeDefined();
       debounce!();
-      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      await flushMicrotasks(25);
       expect(listCalls).toBe(callsAfterSetup + 1);
     } finally {
       globalThis.setTimeout = realSetTimeout;
@@ -753,6 +797,7 @@ describe("src/tui.tsx", () => {
     let cleanup: (() => void) | undefined;
     try {
       cleanup = await plugin.setup(h.context);
+      await flushMicrotasks(30);
       expect(scheduled).toBeDefined();
       scheduled!();
       await flushMicrotasks(20);
@@ -829,6 +874,7 @@ describe("src/tui.tsx", () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
       const markdownEffect = solidState.effects.at(-1);
@@ -861,6 +907,7 @@ describe("src/tui.tsx", () => {
     h.context.theme.markdown = {};
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true });
       expect(coreState.calls[0]?.styles["markup.heading"]).not.toHaveProperty("fg");
@@ -916,5 +963,374 @@ describe("src/tui.tsx", () => {
       mcpPending.resolve(undefined);
       await run;
     } finally { cleanup(); await flushMicrotasks(); }
+  });
+
+  test("setup registers commands and slots while initial RPCs are still pending and adds no slash commands", async () => {
+    const h = createHarness();
+    const statusPending = deferred<any>();
+    const settingsPending = deferred<any>();
+    h.rpc.status = () => statusPending.promise;
+    h.rpc.getSettings = () => settingsPending.promise;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "session.composer.top", "sidebar.content"]);
+      const globalLayer = h.layers.find((layer) => layer.mode === "global");
+      expect(globalLayer).toBeDefined();
+      for (const id of ["agy-client.settings", ...AGY_COMMAND_DESCRIPTORS.map((d) => `agy-client.${d.id}`)]) {
+        const command = globalLayer.commands.find((c: any) => c.id === id);
+        expect(command).toBeDefined();
+        expect(command).not.toHaveProperty("slash");
+      }
+      expect(globalLayer.commands.some((c: any) => String(c.id).includes("agy-settings") || String(c.id).includes("antigravity-settings"))).toBe(false);
+      statusPending.resolve(baseStatus);
+      settingsPending.resolve(baseSettings);
+      await flushMicrotasks(25);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("plugin.updated re-checks opencode-quota and clears stale updateAvailable", async () => {
+    const h = createHarness();
+    const prefs: any = { lastCheckedAt: 0, updateAvailable: true };
+    h.context.storage.store = () => [prefs, async (mutate: (d: any) => void) => { mutate(prefs); }];
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: "auto" } });
+    h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: "auto" } } });
+    let listCalls = 0;
+    h.context.client.plugin.list = async () => { listCalls += 1; return { data: [] }; };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(30);
+      const callsAfterSetup = listCalls;
+      expect(callsAfterSetup).toBeGreaterThan(0);
+      const updateCommand = globalCommand(h, "agy-client.update.check");
+      expect(updateCommand.title).toBe("Antigravity: Check for updates (update available)");
+      expect(updateCommand.suggested).toBe(true);
+      const handler = h.handlers.get("plugin.updated")?.[0];
+      expect(handler).toBeDefined();
+      handler!({});
+      expect(prefs.updateAvailable).toBe(false);
+      await flushMicrotasks(25);
+      expect(listCalls).toBeGreaterThan(callsAfterSetup);
+      expect(updateCommand.title).toBe("Antigravity: Check for updates");
+      expect(updateCommand.suggested).toBe(false);
+      cleanup();
+      prefs.updateAvailable = true;
+      const callsBeforeStale = listCalls;
+      handler!({});
+      await flushMicrotasks(10);
+      expect(prefs.updateAvailable).toBe(true);
+      expect(listCalls).toBe(callsBeforeStale);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("showTextDialog uses dialog surface tokens while prompt.footer slots keep base tokens", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+    h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } } });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const surfaceCalls: string[] = [];
+    h.context.theme.surface = (name: string) => {
+      surfaceCalls.push(name);
+      return {
+        text: { base: "#dlg-base", muted: "#dlg-muted", action: { primary: { focused: "#dlg-fg" } } },
+        background: { action: { primary: { focused: "#dlg-bg" } } },
+      };
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({ data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }], updatedAt: 123 } });
+      const promptClaim = h.slots.find((entry) => entry.append === "prompt.footer");
+      const promptShow = promptClaim.render({ mode: "normal", showDetails: true });
+      const promptInner = promptShow.props.children(() => promptShow.props.when);
+      const promptTextColors = findAll(promptInner, "text").map((node: any) => node.props.fg);
+      expect(promptTextColors).toContain("#888");
+      expect(promptTextColors).not.toContain("#dlg-muted");
+
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
+      await globalCommand(h, "agy-client.status").run();
+      expect(surfaceCalls).toContain("dialog");
+      const tree = h.dialogShows.at(-1)!();
+      const titleNode = findAll(tree, "text").find((node: any) => node.props.children === "Antigravity Status");
+      expect(titleNode?.props.fg).toBe("#dlg-base");
+      expect(findAll(tree, "markdown")[0]?.props.fg).toBe("#dlg-muted");
+      const okBox = findAll(tree, "box").find((node: any) => node.props.backgroundColor === "#dlg-bg");
+      expect(okBox).toBeDefined();
+      expect(findAll(okBox, "text")[0]?.props.fg).toBe("#dlg-fg");
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("same-mode markdown token swap rebuilds the markdown style", async () => {
+    coreState.calls = []; coreState.styles = []; solidState.effects = [];
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(1);
+      const markdownEffect = solidState.effects.at(-1);
+      expect(markdownEffect).toBeDefined();
+      expect(h.context.themeMode).toBe("dark");
+      h.context.theme.markdown.heading = "#newheading";
+      h.context.theme.markdown.code = "#newcode";
+      markdownEffect!();
+      await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(2);
+      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#newheading" });
+      expect(coreState.calls[1]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#newcode" });
+      expect(coreState.styles[0]?.destroyCount).toBe(1);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("dialog c copies NUL-stripped text with Copied feedback, falls back when unsupported, and clears feedback on close", async () => {
+    const h = createHarness();
+    h.context.renderer.height = 40;
+    const copied: string[] = [];
+    h.context.renderer.copyToClipboardOSC52 = (text: string) => { copied.push(text); return true; };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "alpha\0beta\0gamma" });
+      await globalCommand(h, "agy-client.status").run();
+      let tree = h.dialogShows.at(-1)!();
+      expect(tree).toBeDefined();
+      let modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "c").run();
+      expect(copied).toEqual(["alphabetagamma"]);
+      tree = h.dialogShows.at(-1)!();
+      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Copied");
+      modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "return").run();
+      tree = h.dialogShows.at(-1)!();
+      expect(findAll(tree, "text").map((node: any) => node.props.children)).not.toContain("Copied");
+    } finally { cleanup(); await flushMicrotasks(10); }
+
+    const h2 = createHarness();
+    const cleanup2 = await plugin.setup(h2.context);
+    try {
+      await flushMicrotasks(25);
+      h2.rpc.status = async () => ({ ...baseStatus, markdown: "body" });
+      await globalCommand(h2, "agy-client.status").run();
+      h2.dialogShows.at(-1)!();
+      const modal = h2.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "c").run();
+      const tree = h2.dialogShows.at(-1)!();
+      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Copy unavailable");
+    } finally { cleanup2(); await flushMicrotasks(10); }
+  });
+
+  test("dialog PageUp and PageDown scroll by scrollbox viewport height with dialog-height fallback", async () => {
+    const h = createHarness();
+    h.context.renderer.height = 40;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "Body" });
+      await globalCommand(h, "agy-client.status").run();
+      let tree = h.dialogShows.at(-1)!();
+      const deltas: number[] = [];
+      findAll(tree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => deltas.push(d), viewportHeight: 25, scrollHeight: 999 });
+      let modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "pageup").run();
+      modal.commands.find((c: any) => c.bind === "pagedown").run();
+      expect(deltas).toEqual([-25, 25]);
+
+      tree = h.dialogShows.at(-1)!();
+      const fallbackDeltas: number[] = [];
+      findAll(tree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => fallbackDeltas.push(d), scrollHeight: 999 });
+      modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      modal.commands.find((c: any) => c.bind === "pageup").run();
+      modal.commands.find((c: any) => c.bind === "pagedown").run();
+      expect(fallbackDeltas).toEqual([-32, 32]);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("prompt.footer badge compacts for narrow terminals at 64, 44..63, and below 44 columns", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
+    h.context.renderer.width = 80;
+    h.context.renderer.height = 40;
+    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => { if (event === "resize") resizeHandlers.add(handler); };
+    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => { if (event === "resize") resizeHandlers.delete(handler); };
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+    h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } } });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString() }], updatedAt: 123 },
+      });
+      const claim = h.slots.find((entry) => entry.append === "prompt.footer");
+      const whenFor = () => claim.render({ mode: "normal", showDetails: true })?.props?.when;
+      const resize = (width: number) => { for (const handler of [...resizeHandlers]) handler(width, 40); };
+      expect(whenFor()).toMatchObject({ prefix: "AGY " });
+      expect(whenFor().resetText).toContain("·");
+      resize(64);
+      expect(whenFor()).toMatchObject({ prefix: "AGY " });
+      expect(whenFor().resetText).toContain("·");
+      resize(63);
+      expect(whenFor()).toMatchObject({ prefix: "AGY ", resetText: "" });
+      resize(44);
+      expect(whenFor()).toMatchObject({ prefix: "AGY ", resetText: "" });
+      resize(43);
+      expect(whenFor()).toMatchObject({ prefix: "", resetText: "", pctText: " 40%" });
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("sidebar rows and home footer alert text use wrapMode none with truncate", async () => {
+    const h = createHarness();
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({ data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40 }], updatedAt: 123 } });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." } });
+
+      const homeClaim = h.slots.find((entry) => entry.append === "home.footer.status");
+      const homeShow = homeClaim.render();
+      const homeAlertNode = homeShow.props.children(() => homeShow.props.when);
+      expect(homeAlertNode.props).toMatchObject({ wrapMode: "none", truncate: true });
+
+      const sidebarClaim = h.slots.find((entry) => entry.append === "sidebar.content");
+      const sidebarShow = sidebarClaim.render({ sessionID: "sess-1" });
+      const view = sidebarShow.props.when;
+      expect(view).toBeDefined();
+      const sidebarTree = sidebarShow.props.children(() => view);
+      const collect = (node: any, out: any[] = []): any[] => {
+        if (!node || typeof node !== "object") return out;
+        out.push(node);
+        const children = node.props?.children;
+        for (const child of Array.isArray(children) ? children : [children]) collect(child, out);
+        return out;
+      };
+      const forNode = collect(sidebarTree).find((node: any) => Array.isArray(node.props?.each));
+      expect(forNode).toBeDefined();
+      const rowTree = forNode.props.children(view.rows[0]);
+      const rowTexts = findAll(rowTree, "text");
+      expect(rowTexts.length).toBeGreaterThan(0);
+      for (const textNode of rowTexts) expect(textNode.props).toMatchObject({ wrapMode: "none", truncate: true });
+      const alertShow = collect(sidebarTree).find((node: any) => node.props?.when === view.alert);
+      const alertTree = alertShow.props.children(() => view.alert);
+      expect(findAll(alertTree, "text")[0]?.props).toMatchObject({ wrapMode: "none", truncate: true });
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("durable updateAvailable from older prefs without the key is tolerated and clears after an up-to-date check", async () => {
+    const h = createHarness();
+    const prefs: any = { lastCheckedAt: 0 };
+    h.context.storage.store = () => [prefs, async (mutate: (d: any) => void) => { mutate(prefs); }];
+    const pluginEntry = { id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client@0.8.0", version: "0.8.0", outdated: false, updating: false }, state: { status: "active" } };
+    h.context.client.plugin.list = async () => ({ data: [pluginEntry] });
+    h.context.client.plugin.check = async () => ({ data: [pluginEntry] });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const updateCommand = globalCommand(h, "agy-client.update.check");
+      expect(updateCommand.title).toBe("Antigravity: Check for updates");
+      expect(updateCommand.suggested).toBe(false);
+      prefs.updateAvailable = true;
+      expect(updateCommand.title).toBe("Antigravity: Check for updates (update available)");
+      expect(updateCommand.suggested).toBe(true);
+      await updateCommand.run();
+      await flushMicrotasks(10);
+      expect(prefs.updateAvailable).toBe(false);
+      expect(updateCommand.title).toBe("Antigravity: Check for updates");
+      expect(updateCommand.suggested).toBe(false);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("Refresh command is suggested only while requiresRefresh is true", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const refreshCommand = globalCommand(h, "agy-client.refresh");
+      expect(refreshCommand.suggested).toBe(false);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true } });
+      expect(refreshCommand.suggested).toBe(true);
+      await refreshCommand.run();
+      await flushMicrotasks(10);
+      expect(refreshCommand.suggested).toBe(false);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("session.composer.top returns a reactive Show node whose when is null normally, gates blocked on the agy model, and prioritizes blocked over refresh and update", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const prefs: any = { lastCheckedAt: 0, updateAvailable: false };
+    h.context.storage.store = () => [prefs, async (mutate: (d: any) => void) => { mutate(prefs); }];
+    let model: any = { providerID: "other", modelID: "gpt-5" };
+    h.context.ui.model.current = () => model;
+    let statusCalls = 0;
+    let resetCalls = 0;
+    h.rpc.status = async () => { statusCalls += 1; return { ...baseStatus, markdown: "## Status" }; };
+    h.rpc.reset = async () => { resetCalls += 1; return { reset: true }; };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(30);
+      const claim = h.slots.find((entry) => entry.append === "session.composer.top");
+      expect(claim).toBeDefined();
+      const initialShow = claim.render({ sessionID: "sess-1" });
+      expect(initialShow?.props?.when).toBeNull();
+      expect(typeof initialShow?.props?.children).toBe("function");
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." } });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true } });
+      prefs.updateAvailable = true;
+      const gatedShow = claim.render({ sessionID: "sess-1" });
+      expect(gatedShow.props.when).toMatchObject({ kind: "refresh" });
+      expect(gatedShow.props.when.text).toContain("settings changed");
+      const gated = gatedShow.props.children(() => gatedShow.props.when);
+      expect(findAll(gated, "text")[0]?.props.children).toContain("settings changed");
+      model = { providerID: "agy-client", modelID: "gemini-3" };
+      const blockedShow = claim.render({ sessionID: "sess-1" });
+      expect(blockedShow.props.when).toMatchObject({ kind: "blocked" });
+      const blocked = blockedShow.props.children(() => blockedShow.props.when);
+      const blockedText = findAll(blocked, "text")[0];
+      expect(blockedText?.props.children).toContain("Rate limited");
+      expect(blockedText?.props).toMatchObject({ wrapMode: "none", truncate: true });
+      const statusBaseline = statusCalls;
+      const dialogsBaseline = h.dialogShows.length;
+      blocked.props.onMouseUp();
+      await flushMicrotasks(25);
+      expect(statusCalls).toBeGreaterThan(statusBaseline);
+      expect(h.dialogShows.length).toBeGreaterThan(dialogsBaseline);
+      expect(resetCalls).toBe(0);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
+      expect(claim.render({ sessionID: "sess-1" })?.props?.when).toMatchObject({ kind: "refresh" });
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("session.composer.top refresh and update banners run their click actions and return to a null when when normal", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const prefs: any = { lastCheckedAt: 0, updateAvailable: true };
+    h.context.storage.store = () => [prefs, async (mutate: (d: any) => void) => { mutate(prefs); }];
+    const resetInputs: any[] = [];
+    h.rpc.reset = async (input: any) => { resetInputs.push(input); return { reset: true, sessionID: input?.sessionID }; };
+    let listCalls = 0;
+    h.context.client.plugin.list = async () => { listCalls += 1; return { data: [] }; };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(30);
+      const claim = h.slots.find((entry) => entry.append === "session.composer.top");
+      expect(claim.render({ sessionID: "sess-1" })?.props?.when).toMatchObject({ kind: "update" });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true } });
+      const refreshShow = claim.render({ sessionID: "sess-1" });
+      expect(refreshShow.props.when).toMatchObject({ kind: "refresh" });
+      const refreshBanner = refreshShow.props.children(() => refreshShow.props.when);
+      expect(findAll(refreshBanner, "text")[0]?.props.children).toContain("settings changed");
+      refreshBanner.props.onMouseUp();
+      await flushMicrotasks(25);
+      expect(resetInputs).toEqual([{ sessionID: "sess-1" }]);
+
+      const updateShow = claim.render({ sessionID: "sess-1" });
+      expect(updateShow.props.when).toMatchObject({ kind: "update" });
+      const updateBanner = updateShow.props.children(() => updateShow.props.when);
+      expect(findAll(updateBanner, "text")[0]?.props.children).toContain("update available");
+      const listBaseline = listCalls;
+      updateBanner.props.onMouseUp();
+      await flushMicrotasks(25);
+      expect(listCalls).toBeGreaterThan(listBaseline);
+      expect(prefs.updateAvailable).toBe(false);
+      expect(claim.render({ sessionID: "sess-1" })?.props?.when).toBeNull();
+      expect(typeof claim.render({ sessionID: "sess-1" })?.props?.children).toBe("function");
+    } finally { cleanup(); await flushMicrotasks(10); }
   });
 });
