@@ -4,11 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
 import { FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
   buildTokenUsage,
   buildUsage,
+  formatStatusMarkdown,
+  formatStatusPlain,
   isPromptTextAlreadyContained,
   readAcpTurnContext,
   resolveAgentSystem,
@@ -3582,6 +3585,172 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           await bridge.disposeAll({ allowHandover: false });
         }
       });
+    });
+  });
+});
+
+describe("core turn trim consistency", () => {
+  test("bounds string tool-result scrubbing input beyond 64 KB + 32 KB while preserving the 64 KB cap", async () => {
+    await withTempDir("agy-core-trim-scrub-", async (directory) => {
+      const secret = `ghp_${"A".repeat(20)}`;
+      const rawOutput = `${secret} ${"x".repeat(120_000)}`;
+      expect(rawOutput.length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 32_768);
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_huge",
+            name: "read",
+            title: "Read huge",
+            rawInput: { path: "huge.txt" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_huge",
+            status: "completed",
+            rawOutput,
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_core_trim_scrub";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const parts = await drainStream(stream);
+        const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge");
+        expect(toolResult).toBeDefined();
+        const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
+        expect(typeof outText).toBe("string");
+        expect(outText).not.toContain(secret);
+        expect(outText).toContain("[REDACTED]");
+        expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
+        expect(outText.endsWith(`\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`)).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("reuses resolvedOpenCodeSkills within a turn and clears the cache on setSessionSkills", async () => {
+    await withTempDir("agy-core-trim-skills-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_core_trim_skills";
+      writeSkill(directory, "reuse-skill");
+      try {
+        (bridge as any).skillBridgeHost = undefined;
+        const host = (bridge as any).ensureSkillBridgeHost();
+        const getSessionSkills = (host as any).getSessionSkills as (sessionID: string, cwd: string) => Promise<any>;
+        expect(typeof getSessionSkills).toBe("function");
+
+        bridge.setSessionSkills(sid, [{ id: "reuse-skill", description: "reuse skill" }]);
+        const session = (bridge as any).getOrCreateSession(sid);
+        const first = await getSessionSkills(sid, directory);
+        expect(first).toHaveLength(1);
+        expect(first[0].id).toBe("reuse-skill");
+        expect(session.resolvedOpenCodeSkills).toBe(first);
+        expect(await getSessionSkills(sid, directory)).toBe(first);
+
+        const sentinel = [{ id: "reuse-skill", description: "sentinel" }];
+        session.resolvedOpenCodeSkills = sentinel;
+        expect(await getSessionSkills(sid, directory)).toBe(sentinel);
+
+        bridge.setSessionSkills(sid, [{ id: "reuse-skill", description: "reuse skill" }]);
+        expect(session.resolvedOpenCodeSkills).toBeUndefined();
+        const third = await getSessionSkills(sid, directory);
+        expect(third).toHaveLength(1);
+        expect(third[0].id).toBe("reuse-skill");
+        expect(third).not.toBe(sentinel);
+        expect(session.resolvedOpenCodeSkills).toBe(third);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("coalesces overlapping refreshDuplicateConnectionWarning calls and refreshes fresh after completion", async () => {
+    await withTempDir("agy-core-trim-dup-", async (directory) => {
+      let getCalls = 0;
+      let resolveCalls = 0;
+      let gated = true;
+      let releaseGet: () => void = () => {};
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      const connections = [
+        { id: "conn-a", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+        { id: "conn-b", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+      ];
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_core_trim_dup" } },
+          storage: createStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+          skill: { list: async () => ({ location: { directory }, data: [] }) },
+          integration: {
+            get: async () => {
+              getCalls += 1;
+              if (gated) await getGate;
+              return { data: { connections } };
+            },
+            connection: {
+              active: async () => connections[0],
+              resolve: async () => {
+                resolveCalls += 1;
+                return { credential: { type: "external", methodID: "oauth-personal" } };
+              },
+              status: async () => {},
+            },
+          },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true } as any,
+      );
+      try {
+        const first = bridge.refreshDuplicateConnectionWarning();
+        const second = bridge.refreshDuplicateConnectionWarning();
+        releaseGet();
+        const [firstResult, secondResult] = await Promise.all([first, second]);
+        expect(firstResult).toBeDefined();
+        expect(secondResult).toBe(firstResult);
+        expect(getCalls).toBe(1);
+        expect(resolveCalls).toBe(2);
+
+        gated = false;
+        const third = await bridge.refreshDuplicateConnectionWarning();
+        expect(third).toBe(firstResult);
+        expect(getCalls).toBe(2);
+        expect(resolveCalls).toBe(4);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("getStatusFormatted derives summary and markdown from a single snapshot", async () => {
+    await withTempDir("agy-core-trim-status-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      try {
+        const orig = (bridge as any).getStatusSnapshot.bind(bridge) as (sid?: string) => any;
+        let snapshotCalls = 0;
+        (bridge as any).getStatusSnapshot = (sid?: string) => {
+          snapshotCalls += 1;
+          return orig(sid);
+        };
+        const formatted = bridge.getStatusFormatted(undefined, { verbose: true });
+        expect(snapshotCalls).toBe(1);
+        const snap = orig(undefined);
+        expect(formatted).toEqual({ summary: formatStatusPlain(snap, { verbose: true }), markdown: formatStatusMarkdown(snap, { verbose: true }) });
+        expect(formatted.summary).toBe(bridge.getStatusSummary(undefined, { verbose: true }));
+        expect(formatted.markdown).toBe(bridge.getStatusMarkdown(undefined, { verbose: true }));
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
     });
   });
 });

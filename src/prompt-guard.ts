@@ -440,9 +440,8 @@ const isToolMediaMessage = (msg: any) =>
   typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
 
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
-  const keyed = members.map((member) => [canonicalJson(member), member] as const);
-  keyed.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  return sha256Hex({ role, members: keyed.map(([, member]) => member) });
+  const sortedCanonical = members.map((member) => canonicalJson(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
 };
 
 const isSkippedHistoryMsg = (msg: any) =>
@@ -485,6 +484,39 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
     groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });
   }
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
+}
+
+/** Reuses `priorGroups` for a reference-equal prior prefix and fingerprints only the appended tail. Falls back to a full fingerprint when the tail would merge into the last prior group. */
+export function extendPromptGroupFingerprints(
+  effectivePrompt: readonly any[],
+  priorPrompt: readonly any[],
+  priorGroups: readonly HistoryGroup[] | undefined,
+  savedPrefix: readonly HistoryCheckpoint[] = [],
+): HistoryGroup[] {
+  if (!priorGroups || effectivePrompt.length < priorPrompt.length) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+  for (let i = 0; i < priorPrompt.length; i++) {
+    if (effectivePrompt[i] !== priorPrompt[i]) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+  }
+  if (priorGroups.some((g) => g.start < 0 || g.end < g.start || g.end > priorPrompt.length)) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+  const lastPrior = priorGroups[priorGroups.length - 1];
+  if (lastPrior) {
+    let firstTrailing: any;
+    for (let i = priorPrompt.length; i < effectivePrompt.length; i++) {
+      const msg = effectivePrompt[i];
+      if (isSkippedHistoryMsg(msg)) continue;
+      if (visibleMessageParts(msg).length === 0) continue;
+      firstTrailing = msg;
+      break;
+    }
+    if (firstTrailing && ((lastPrior.role === "tool" && isToolMediaMessage(firstTrailing)) || (lastPrior.role === "user" && firstTrailing.role === "user"))) {
+      return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+    }
+  }
+  const trailingGroups = fingerprintPromptGroups(effectivePrompt.slice(priorPrompt.length), savedPrefix.slice(priorGroups.length));
+  return [
+    ...priorGroups.map(({ hash, role, start, end }) => ({ hash, role, start, end })),
+    ...trailingGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start + priorPrompt.length, end: end + priorPrompt.length })),
+  ];
 }
 
 export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;

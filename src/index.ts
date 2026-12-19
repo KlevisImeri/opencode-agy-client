@@ -455,7 +455,7 @@ export default Plugin.define({
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
       addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
-        const r = await fetchAndBroadcastQuota();
+        const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
         await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
       });
       addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
@@ -562,8 +562,9 @@ export default Plugin.define({
           await bridge.refreshDuplicateConnectionWarning().catch(() => {});
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
+          const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
           const result = {
-            summary: bridge.getStatusSummary(sid, { verbose }), markdown: bridge.getStatusMarkdown(sid, { verbose }),
+            summary, markdown,
             ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
             activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
             tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },

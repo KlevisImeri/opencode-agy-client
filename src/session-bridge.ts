@@ -25,7 +25,7 @@ import {
   ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN, ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
-  decideHistorySync, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
+  decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
   hasNonAcpAssistantHistory, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
@@ -140,7 +140,7 @@ const KEY_PREFIX = {
 } as const;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
 const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
-const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 5_000;
+const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 60_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
@@ -1172,6 +1172,7 @@ export class AgySessionBridge {
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private duplicateConnectionWarning?: string;
+  private duplicateConnectionWarningInFlight?: Promise<string | undefined>;
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string };
@@ -1272,7 +1273,9 @@ export class AgySessionBridge {
     return (this.skillBridgeHost ??= new SkillBridgeHost(
       async (sid, cwd) => {
         const s = this.sessions.get(sid);
-        return s?.openCodeSkills?.length ? (s.resolvedOpenCodeSkills = await resolveOpenCodeSkills(s.openCodeSkills, cwd, { skillApi: this.ctx.skill })) : [];
+        if (!s?.openCodeSkills?.length) return [];
+        if (s.resolvedOpenCodeSkills !== undefined) return s.resolvedOpenCodeSkills;
+        return (s.resolvedOpenCodeSkills = await resolveOpenCodeSkills(s.openCodeSkills, cwd, { skillApi: this.ctx.skill }));
       },
       { skillApi: this.ctx.skill, permission: this.ctx.permission, getSessionAgent: (sid) => this.sessions.get(sid)?.agent },
     ));
@@ -1415,6 +1418,17 @@ export class AgySessionBridge {
   getDuplicateConnectionWarning = (): string | undefined => this.duplicateConnectionWarning;
 
   async refreshDuplicateConnectionWarning(options?: { readonly activeConnection?: any }): Promise<string | undefined> {
+    if (this.duplicateConnectionWarningInFlight) return this.duplicateConnectionWarningInFlight;
+    const pending = this.refreshDuplicateConnectionWarningUnchecked(options);
+    this.duplicateConnectionWarningInFlight = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.duplicateConnectionWarningInFlight === pending) this.duplicateConnectionWarningInFlight = undefined;
+    }
+  }
+
+  private async refreshDuplicateConnectionWarningUnchecked(options?: { readonly activeConnection?: any }): Promise<string | undefined> {
     if (typeof this.ctx.integration?.get !== "function" || typeof this.ctx.integration?.connection?.resolve !== "function") {
       this.duplicateConnectionWarning = undefined;
       return undefined;
@@ -2117,6 +2131,10 @@ export class AgySessionBridge {
 
   getStatusSummary = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusPlain(this.getStatusSnapshot(sid), opts);
   getStatusMarkdown = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusMarkdown(this.getStatusSnapshot(sid), opts);
+  getStatusFormatted = (sid?: string, opts?: AgyStatusFormatOptions): { readonly summary: string; readonly markdown: string } => {
+    const snap = this.getStatusSnapshot(sid);
+    return { summary: formatStatusPlain(snap, opts), markdown: formatStatusMarkdown(snap, opts) };
+  };
 
   private loadPersistedCooldown = (): Promise<void> =>
     (this.cooldownLoadPromise ??= (async () => {
@@ -3767,7 +3785,10 @@ export class AgySessionBridge {
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
     if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
-    else if (typeof resultPayload === "string") resultPayload = truncateToolOutput(scrubSecrets(resultPayload));
+    else if (typeof resultPayload === "string") {
+      const bounded = resultPayload.length > TOOL_OUTPUT_MAX_CHARS + 32_768 ? resultPayload.slice(0, TOOL_OUTPUT_MAX_CHARS + 32_768) : resultPayload;
+      resultPayload = truncateToolOutput(scrubSecrets(bounded));
+    }
     else {
       const rawJson = JSON.stringify(resultPayload) ?? "{}";
       const scrubbed = scrubSecrets(rawJson);
@@ -4073,12 +4094,14 @@ export class AgySessionBridge {
 
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
         const priorGroupsCache = new WeakMap<object, ReturnType<typeof fingerprintPromptGroups>>();
+        let capturedPriorGroups: { readonly checkpoints: readonly HistoryCheckpoint[]; readonly groups: ReturnType<typeof fingerprintPromptGroups> } | undefined;
         const evalDecision = (sh: PersistedHistoryCheckpoints) => {
           let groups: ReturnType<typeof fingerprintPromptGroups> | undefined;
           if (!sh.prefixCount && sh.checkpoints.length > 0) {
             groups = priorGroupsCache.get(sh.checkpoints);
             if (!groups) { groups = fingerprintPromptGroups(priorPrompt, sh.checkpoints); priorGroupsCache.set(sh.checkpoints, groups); }
           }
+          capturedPriorGroups = groups ? { checkpoints: sh.checkpoints, groups } : undefined;
           return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, ...(groups ? { groups } : {}) });
         };
         await bridge.flushPendingHistorySave(s);
@@ -4165,7 +4188,10 @@ export class AgySessionBridge {
         }
 
         let liveProc = ensured.proc, liveAcpSid = ensured.acpSessionId;
-        const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints, promptGroups = fingerprintPromptGroups(effectivePrompt, pfxSaved), rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
+        const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints;
+        const priorGroupsForEffective = capturedPriorGroups?.checkpoints === pfxSaved ? capturedPriorGroups.groups : undefined;
+        const promptGroups = priorGroupsForEffective ? extendPromptGroupFingerprints(effectivePrompt, priorPrompt, priorGroupsForEffective, pfxSaved) : fingerprintPromptGroups(effectivePrompt, pfxSaved);
+        const rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;
         const turn: ActiveTurn = {
           modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
