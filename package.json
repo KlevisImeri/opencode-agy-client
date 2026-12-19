@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "files": [
-    "src"
+    "src",
+    "!src/rune/tsconfig.json"
   ],
   "exports": {
     ".": "./src/index.ts",
