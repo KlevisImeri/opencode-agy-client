@@ -917,8 +917,6 @@ export class CodeModeHost {
     return tools;
   }
 
-  private getAllNamespaceNames = () => [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...this.resolveMcpTargets().map((t) => t.name)];
-
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
     if (this.server.disposed) throw new Error("Code Mode server has been shut down");

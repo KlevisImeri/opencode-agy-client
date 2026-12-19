@@ -1,5 +1,4 @@
 import dns from "node:dns/promises";
-import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -234,11 +233,25 @@ async function readTextFile(root, absolute, maxFileBytes, knownStat) {
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
 
+function countNewlines(text) {
+  let count = 0;
+  let idx = text.indexOf("\n");
+  while (idx !== -1) {
+    count += 1;
+    idx = text.indexOf("\n", idx + 1);
+  }
+  return count;
+}
+
 function redactMultilineSecrets(rawText) {
   const replaced = rawText.replace(
     /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
     (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
   );
+  if (!replaced.includes("\r")) {
+    const fast = scrubSecrets(replaced);
+    if (countNewlines(fast) === countNewlines(replaced)) return fast;
+  }
   return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
 }
 

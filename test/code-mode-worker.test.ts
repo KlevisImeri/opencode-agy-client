@@ -1249,6 +1249,87 @@ describe("code-mode-mcp worker subprocess", () => {
   );
 
   test(
+    "read preserves line counts and next_line when secret prefixes end at a newline",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(path.join(root, "bearer-cross.txt"), "Bearer\nnext_line_after_bearer\nfinal line", "utf8");
+        fs.writeFileSync(path.join(root, "authorization-cross.txt"), "authorization:\nnext_line_after_authorization\nfinal line", "utf8");
+        fs.writeFileSync(path.join(root, "token-cross.txt"), "token:\nnext_line_after_token\nfinal line", "utf8");
+        const code = [
+          'const bearer = await tools.read({ path: "bearer-cross.txt", lineNumbers: true });',
+          'const authorization = await tools.read({ path: "authorization-cross.txt", lineNumbers: true });',
+          'const token = await tools.read({ path: "token-cross.txt", lineNumbers: true });',
+          "return { bearer, authorization, token };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const { bearer, authorization, token } = done.output.result;
+        expect(bearer.totalLines).toBe(3);
+        expect(bearer.truncated).toBe(false);
+        expect(bearer.content.split("\n")).toHaveLength(3);
+        expect(bearer.content).toBe("1: Bearer\n2: next_line_after_bearer\n3: final line");
+        expect(bearer.content).toContain("next_line_after_bearer");
+        expect(authorization.totalLines).toBe(3);
+        expect(authorization.truncated).toBe(false);
+        expect(authorization.content.split("\n")).toHaveLength(3);
+        expect(authorization.content).toBe("1: authorization:\n2: next_line_after_authorization\n3: final line");
+        expect(authorization.content).toContain("next_line_after_authorization");
+        expect(token.totalLines).toBe(3);
+        expect(token.truncated).toBe(false);
+        expect(token.content.split("\n")).toHaveLength(3);
+        expect(token.content).toBe("1: token:\n2: next_line_after_token\n3: final line");
+        expect(token.content).toContain("next_line_after_token");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read redacts single-line secrets and multiline PEM blocks with exact line alignment",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(
+          path.join(root, "secrets.txt"),
+          [
+            "visible before",
+            "key sk-1234567890abcdef end",
+            "Authorization: supersecretvalue123",
+            "api_key=supersecretvalue123",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA1234567890secret",
+            "-----END RSA PRIVATE KEY-----",
+            "visible after pem",
+          ].join("\n"),
+          "utf8",
+        );
+        worker.send({ type: "run", code: 'return await tools.read({ path: "secrets.txt", lineNumbers: true });' });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.totalLines).toBe(8);
+        expect(result.truncated).toBe(false);
+        expect(result.content.split("\n")).toHaveLength(8);
+        expect(result.content).toBe(
+          "1: visible before\n2: key [REDACTED] end\n3: Authorization: [REDACTED]\n4: api_key=[REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: [REDACTED]\n8: visible after pem",
+        );
+        expect(result.content).not.toContain("sk-1234567890abcdef");
+        expect(result.content).not.toContain("supersecretvalue123");
+        expect(result.content).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
+        expect(result.content).not.toContain("-----BEGIN");
+        expect(result.content).not.toContain("-----END");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "erasable TypeScript syntax executes",
     async () => {
       await withWorkerFixture(async (worker) => {
