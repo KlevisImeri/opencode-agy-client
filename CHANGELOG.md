@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Code Mode
+
+#### Improvements
+
+- Dynamically discover and proxy connected OpenCode MCP servers and plugin tool namespaces (such as `darkline`, `browser`, `rune`, `automation`, and OAuth remotes) directly from `ctx.tool.list()`, collapsing dotted sub-namespaces under their root (`browser`), supporting multi-segment calls (`tools.browser.tabs.open`), blocking reserved dotted prefixes (`opencode.session`), and refreshing caches mid-session on `ctx.tool.transform` and `mcp.status.changed`. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
+- Default empty `codeMode.mcpAllow` to follow all connected OpenCode namespaces minus `codeMode.mcpDeny` (preserving non-empty `mcpAllow` as an explicit allowlist), gate non-read-only OpenCode-registered MCP tool calls fail-closed behind `ctx.permission.assert` (omitting `save`) while keeping read-only subagent children and `StdioMcpProxyClient` fallback strictly read-only, forward `core/mcp-guidance` when Code Mode is enabled, and align TUI and Rune Settings MCP copy. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
+
+### Subagents
+
+#### Bug fixes
+
+- Fixed `persistInterruptedTurns()` in `src/session-bridge.ts` so OpenCode-native (non-broker) subagent child sessions running on `agy-client/*` models auto-resume across plugin reloads and service restarts while broker-owned child sessions remain managed by `SubagentBroker`. ([`d55b7ee`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d55b7ee))
+
 ## 0.9.1 - 2026-12-18
 
 ### Highlights
