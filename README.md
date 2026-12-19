@@ -1,9 +1,9 @@
 # opencode-agy-client
 
-[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.6.3%20tested-2563eb?style=flat-square)
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) [![CI](https://img.shields.io/github/actions/workflow/status/bukanpeneliti/opencode-agy-client/ci.yml?branch=main&style=flat-square&label=CI%20Linux%2FmacOS%2FWindows)](https://github.com/bukanpeneliti/opencode-agy-client/actions/workflows/ci.yml) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.6.4%20tested-2563eb?style=flat-square)
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-works-with-g-dark-20.svg"><img alt="Works with OpenCode" src="https://opencode.ai/brand/badges/opencode-works-with-g-light-20.svg" height="20"></picture></a> <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20"></picture></a>
 
-Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. The plugin registers the `agy-client` provider through the unmodified `agy` CLI and connects Antigravity sessions to OpenCode permissions, quota tracking, Code Mode, skills, Git worktrees, and subagents.
+Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. `opencode-agy-client` runs as a strict thin client over the unmodified `agy acp` binary with zero OAuth token extraction, adding native OpenCode permissions, live quota and pace indicators in TUI and OpenCode Desktop (Rune), restart-safe sessions, Code Mode, skills, Git worktrees, and subagents.
 
 https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 
@@ -27,8 +27,8 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 
 - **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output (`1.5.31+` for server effort defaults and eager built-in bridges; `1.6.0+` for MCP tool annotations and default effort probing).
 - **OpenCode**: Use the latest OpenCode v2 release for the best experience (`v2.6.4+` recommended for full TUI and OpenCode Desktop (Rune) support). Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
-- **Node.js `24+` or Bun `1.4+`**: Required on `PATH` for Code Mode. To skip this requirement, turn off **Code Mode** in Antigravity Settings.
-- **Platform**: Windows is tested. macOS and Linux code paths exist and remain untested.
+- **Node.js `24+` or Bun `1.4+`**: Required on `PATH` (or via `OPENCODE_AGY_CLIENT_NODE_BIN`) for Code Mode. When an older Node.js version is earlier on `PATH`, the plugin automatically checks for a compatible Node.js `24+` or Bun `1.4+` executable; if none is available, Code Mode disables cleanly and `/agy-status` displays exact fix steps. Turn off **Code Mode** in Antigravity Settings to skip this requirement.
+- **Platform**: Automated test and model suites run in GitHub Actions across Linux, macOS, and Windows. End-to-end live `agy` CLI testing is verified on Windows; macOS and Linux runtime paths follow standard POSIX conventions and welcome bug reports via `/agy-status verbose`.
 
 ## Quick start
 
@@ -36,10 +36,11 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 2. Add the plugin to OpenCode:
 
 ```sh
-# npm
-opencode plugin add opencode-agy-client@0.9.1
+# Latest from npm (recommended)
+opencode plugin add opencode-agy-client
 
-# or GitHub
+# Or pin a specific release (npm or GitHub)
+opencode plugin add opencode-agy-client@0.9.1
 opencode plugin add github:bukanpeneliti/opencode-agy-client#0.9.1
 ```
 
@@ -274,12 +275,19 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 - **Windows wrapper script only (`.cmd`, `.bat`, `.ps1`)**: Install the compiled `agy.exe` on `PATH` or point `AGY_BIN` directly to `agy.exe`.
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` for ACP or `1.5.22+` for JSON quota output.
 - **Unknown authentication method warning**: Use `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
-- **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off **Code Mode** in Antigravity Settings.
+- **Code Mode runtime missing or outdated**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or turn off **Code Mode** in Antigravity Settings. Run `/agy-status` to see the detected version and remediation hint.
 - **Quota port collision (`(auto port fallback)` in `/agy-status verbose`)**: Change **Quota bridge port** in Antigravity Settings or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
 - **Subagent model access errors**: Configure an eligible model (a non-Orchestrator `agy-client/*` model or another provider model included in your OpenCode provider plan).
 - **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens (auto-compacting near `367k`) to reduce long-context quota burn. Opt out by adding `"-opencode.provider.claude-context-caps"` to `plugins` or setting `limit.context` per model in `opencode.json`.
 
 </details>
+
+## FAQ
+
+- **How does this differ from OAuth-token proxy wrappers?** `opencode-agy-client` spawns the unmodified official `agy acp --stdio` binary and leaves Antigravity's agent loop, built-in tools, and credentials untouched. It never extracts, copies, or replays OAuth tokens outside `agy`. See [Terms notice](#terms-notice).
+- **Does it work on macOS and Linux?** The automated unit and model test suites run on Linux, macOS, and Windows in CI, and binary resolution handles standard Homebrew, `~/.local/bin`, and `~/.bun/bin` paths. End-to-end live testing against the `agy` binary currently runs on Windows; open a bug report with `/agy-status verbose` if you hit a macOS or Linux quirk.
+- **Does it work with `@slkiser/opencode-quota`?** Yes. The TUI footer quota badge defaults to `Auto` and hides automatically when `opencode-quota` is active, and the built-in local quota bridge exposes a `quota-v1` endpoint for `opencode-quota` (`External quota integration` above).
+- **What happens if I only have Node.js 22 LTS installed?** Core Antigravity chat, models, skills, worktrees, and subagents work normally. Code Mode checks runtime versions automatically, skips Node.js `< 24` to use Bun `1.4+` if available, or disables Code Mode cleanly with a setup hint in `/agy-status`.
 
 ## Advanced documentation
 

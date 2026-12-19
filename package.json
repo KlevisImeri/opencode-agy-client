@@ -1,7 +1,7 @@
 {
   "name": "opencode-agy-client",
   "version": "0.9.1",
-  "description": "Antigravity (Agent Client Protocol / agy acp) provider for OpenCode v2",
+  "description": "Antigravity (agy acp) thin-client provider for OpenCode v2 with quota UI, Code Mode, skills, worktrees, and subagents",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -67,8 +67,16 @@
   "keywords": [
     "opencode",
     "opencode-plugin",
+    "opencode-provider",
     "antigravity",
+    "google-antigravity",
+    "gemini",
     "agy",
-    "acp"
+    "acp",
+    "agent-client-protocol",
+    "rune",
+    "mcp",
+    "code-mode",
+    "quota"
   ]
 }
