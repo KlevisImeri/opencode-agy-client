@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import http from "node:http";
@@ -28,6 +28,7 @@ import {
   webfetchTool,
 } from "../src/code-mode-mcp.mjs";
 import { scrubSecrets } from "../src/security.mjs";
+import { resolveNodeBinary } from "../src/code-mode-config.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 
@@ -655,8 +656,8 @@ function createWorkspaceFixture(): string {
   return root;
 }
 
-function startWorker(root: string, envOverrides: Record<string, string> = {}): WorkerHandle {
-  const child = spawn(process.execPath, [WORKER_PATH], {
+function startWorker(root: string, envOverrides: Record<string, string> = {}, binary: string = process.execPath): WorkerHandle {
+  const child = spawn(binary, [WORKER_PATH], {
     env: {
       ...process.env,
       OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: root,
@@ -749,11 +750,11 @@ function startWorker(root: string, envOverrides: Record<string, string> = {}): W
   };
 }
 
-async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>, envOverrides: Record<string, string> = {}): Promise<void> {
+async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>, envOverrides: Record<string, string> = {}, binary: string = process.execPath): Promise<void> {
   const root = createWorkspaceFixture();
   let worker: WorkerHandle | undefined;
   try {
-    worker = startWorker(root, envOverrides);
+    worker = startWorker(root, envOverrides, binary);
     await run(worker, root);
   } finally {
     if (worker) {
@@ -1981,4 +1982,238 @@ describe("grep context scrubbing and long-line match counting", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+});
+
+describe("code-mode parallel walker under the Node worker", () => {
+  const NODE_WORKER_BINARY = (() => {
+    try {
+      const result = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8", windowsHide: true, shell: false });
+      const resolved = typeof result.stdout === "string" ? result.stdout.trim() : "";
+      if (result.status === 0 && resolved) return resolved;
+    } catch {}
+    return resolveNodeBinary();
+  })();
+
+  function writeFixtureFile(root: string, rel: string, content = "needle\n"): void {
+    const full = path.join(root, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+  }
+
+  async function withNodeWorkerFixture(setup: (root: string) => void, run: (worker: WorkerHandle, root: string) => Promise<void>): Promise<void> {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-node-worker-"));
+    let worker: WorkerHandle | undefined;
+    try {
+      setup(root);
+      worker = startWorker(root, { OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536", OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096" }, NODE_WORKER_BINARY);
+      await run(worker, root);
+    } finally {
+      if (worker) {
+        try { worker.child.kill("SIGKILL"); } catch {}
+        await worker.exited;
+      }
+      try { fs.rmSync(path.join(root, "linkdir"), { force: true }); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  async function runNodeCode(worker: WorkerHandle, code: string): Promise<any> {
+    worker.send({ type: "run", code });
+    const done = await worker.next((message) => message.type === "done");
+    const exit = await worker.exited;
+    expect(exit.timedOut).toBe(false);
+    expect(exit.code).toBe(0);
+    expect(done.ok).toBe(true);
+    return done;
+  }
+
+  test(
+    "skips ignored directories and ignored regular files in glob and grep, and multiline grep stats inside the scan",
+    async () => {
+      await withNodeWorkerFixture((root) => {
+        writeFixtureFile(root, "a.txt");
+        writeFixtureFile(root, "keep.md", "hello\n");
+        writeFixtureFile(root, "multi.txt", "foo\nbar\n");
+        writeFixtureFile(root, "sub/keep.txt");
+        writeFixtureFile(root, "dist/in.txt");
+        writeFixtureFile(root, "node_modules/pkg/x.txt");
+        writeFixtureFile(root, "build/y.txt");
+        writeFixtureFile(root, "sub/dist/z.txt");
+        writeFixtureFile(root, "target");
+        writeFixtureFile(root, "sub/coverage");
+      }, async (worker) => {
+        const done = await runNodeCode(worker, [
+          'const globTxt = await tools.glob({ pattern: "*.txt" });',
+          'const globAll = await tools.glob({ pattern: "**/*" });',
+          'const grep = await tools.grep({ pattern: "needle" });',
+          'const multi = await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, path: "multi.txt" });',
+          "return { globTxt, globAll, grepPaths: grep.matches.map((m) => m.path).sort(), multi };",
+        ].join("\n"));
+        const result = done.output.result;
+        expect(result.globTxt.files).toEqual(["a.txt", "multi.txt", "sub/keep.txt"]);
+        expect(result.globAll.files).toEqual(["a.txt", "keep.md", "multi.txt", "sub/keep.txt"]);
+        expect(result.grepPaths).toEqual(["a.txt", "sub/keep.txt"]);
+        expect(result.multi.matches).toHaveLength(1);
+        expect(result.multi.matches[0].path).toBe("multi.txt");
+        expect(result.multi.matches[0].text).toBe("foo\nbar");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "never prunes a start directory named dist while still ignoring nested dist below it",
+    async () => {
+      await withNodeWorkerFixture((root) => {
+        writeFixtureFile(root, "dist/d.txt");
+        writeFixtureFile(root, "dist/sub/e.txt");
+        writeFixtureFile(root, "dist/dist/f.txt");
+      }, async (worker) => {
+        const done = await runNodeCode(worker, [
+          'const glob = await tools.glob({ pattern: "*.txt", path: "dist" });',
+          'const grep = await tools.grep({ pattern: "needle", path: "dist", include: "*.txt" });',
+          "return { glob, grepPaths: grep.matches.map((m) => m.path).sort() };",
+        ].join("\n"));
+        expect(done.output.result.glob.files).toEqual(["dist/d.txt", "dist/sub/e.txt"]);
+        expect(done.output.result.grepPaths).toEqual(["dist/d.txt", "dist/sub/e.txt"]);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "skips symlinked directories and junctions without descending into them",
+    async () => {
+      let junctionCreated = false;
+      let fileLinkCreated = false;
+      await withNodeWorkerFixture((root) => {
+        writeFixtureFile(root, "real/a.txt");
+        writeFixtureFile(root, "real/b.txt");
+        try {
+          fs.symlinkSync(path.join(root, "real"), path.join(root, "linkdir"), "junction");
+          junctionCreated = true;
+        } catch {}
+        try {
+          fs.symlinkSync(path.join(root, "real", "a.txt"), path.join(root, "link.txt"));
+          fileLinkCreated = true;
+        } catch {}
+      }, async (worker) => {
+        const done = await runNodeCode(worker, [
+          'const glob = await tools.glob({ pattern: "*.txt" });',
+          'const grep = await tools.grep({ pattern: "needle", include: "*.txt" });',
+          "return { glob, grepPaths: grep.matches.map((m) => m.path).sort() };",
+        ].join("\n"));
+        expect(junctionCreated).toBe(true);
+        expect(done.output.result.glob.files).toEqual(["real/a.txt", "real/b.txt"]);
+        expect(done.output.result.grepPaths).toEqual(["real/a.txt", "real/b.txt"]);
+        if (fileLinkCreated) expect(done.output.result.glob.files).not.toContain("link.txt");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "dotfiles follow Node glob semantics for explicit dot segments, and brace globs match alternatives",
+    async () => {
+      await withNodeWorkerFixture((root) => {
+        writeFixtureFile(root, ".hidden.txt");
+        writeFixtureFile(root, "visible.txt");
+        writeFixtureFile(root, "sub/.hidden2.txt");
+        writeFixtureFile(root, ".github/workflows/ci.yml", "name: ci\n");
+        writeFixtureFile(root, ".github/workflows/ci.yaml", "name: ci\n");
+        writeFixtureFile(root, "src/a.ts");
+        writeFixtureFile(root, "src/b.js");
+        writeFixtureFile(root, "src/c.md", "hello\n");
+      }, async (worker) => {
+        const done = await runNodeCode(worker, [
+          'const txt = await tools.glob({ pattern: "*.txt" });',
+          'const hiddenExact = await tools.glob({ pattern: ".hidden.txt" });',
+          'const ymlExplicit = await tools.glob({ pattern: ".github/**/*.yml" });',
+          'const ymlStar = await tools.glob({ pattern: "**/*.yml" });',
+          'const brace = await tools.glob({ pattern: "*.{ts,js}" });',
+          'const srcBrace = await tools.glob({ pattern: "src/*.{ts,js}" });',
+          "return { txt, hiddenExact, ymlExplicit, ymlStar, brace, srcBrace };",
+        ].join("\n"));
+        const result = done.output.result;
+        expect(result.txt.files).toEqual(["visible.txt"]);
+        expect(result.hiddenExact.files).toEqual([".hidden.txt"]);
+        expect(result.ymlExplicit.files).toEqual([".github/workflows/ci.yml"]);
+        expect(result.ymlStar.files).toEqual([]);
+        expect(result.brace.files).toEqual(["src/a.ts", "src/b.js"]);
+        expect(result.srcBrace.files).toEqual(["src/a.ts", "src/b.js"]);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "includeStats controls returned stats, sortBy mtime orders deterministically, and truncation slices after sorting",
+    async () => {
+      await withNodeWorkerFixture((root) => {
+        const now = Date.now();
+        const put = (rel: string, content: string, ageMs: number) => {
+          writeFixtureFile(root, rel, content);
+          const when = new Date(now - ageMs);
+          fs.utimesSync(path.join(root, ...rel.split("/")), when, when);
+        };
+        put("a.txt", "aa\n", 300_000);
+        put("b.txt", "bbbb\n", 200_000);
+        put("c.txt", "c\n", 100_000);
+        put("sub/d.txt", "ddddd\n", 400_000);
+      }, async (worker) => {
+        const done = await runNodeCode(worker, [
+          'const statsFalse = await tools.glob({ pattern: "a.txt", includeStats: false });',
+          'const statsTrue = await tools.glob({ pattern: "a.txt", includeStats: true });',
+          'const mtime = await tools.glob({ pattern: "*.txt", sortBy: "mtime" });',
+          'const mtimeStats = await tools.glob({ pattern: "*.txt", sortBy: "mtime", includeStats: true });',
+          'const limited = await tools.glob({ pattern: "*.txt", limit: 2 });',
+          'const limitedAgain = await tools.glob({ pattern: "*.txt", limit: 2 });',
+          "return { statsFalse, statsTrue, mtime, mtimeStats, limited, limitedAgain };",
+        ].join("\n"));
+        const result = done.output.result;
+        expect(result.statsFalse.files).toEqual(["a.txt"]);
+        expect(result.statsTrue.files).toHaveLength(1);
+        expect(result.statsTrue.files[0].path).toBe("a.txt");
+        expect(result.statsTrue.files[0].size).toBe(3);
+        expect(typeof result.statsTrue.files[0].mtimeMs).toBe("number");
+        expect(result.mtime.files).toEqual(["c.txt", "b.txt", "a.txt", "sub/d.txt"]);
+        expect(result.mtimeStats.files.map((f: any) => f.path)).toEqual(["c.txt", "b.txt", "a.txt", "sub/d.txt"]);
+        const mtimes = result.mtimeStats.files.map((f: any) => f.mtimeMs);
+        expect(mtimes).toEqual([...mtimes].sort((x: number, y: number) => y - x));
+        expect(result.limited.files).toEqual(["a.txt", "b.txt"]);
+        expect(result.limited.truncated).toBe(true);
+        expect(result.limitedAgain).toEqual(result.limited);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "worker done output embedded from the validated JSON string preserves nested values",
+    async () => {
+      await withNodeWorkerFixture(() => {}, async (worker) => {
+        const expected = { text: "a\"b\nline2\\slash é", arr: [1, "two", true, null], nested: { n: 42 } };
+        const done = await runNodeCode(worker, "return " + JSON.stringify(expected) + ";");
+        expect(done.output.result).toEqual(expected);
+        expect(done.toolCalls).toEqual([]);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test("executeCodeModeScript onOutputJson receives JSON matching the direct output shape", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-output-json-"));
+    try {
+      const bridge = { search: async () => [], call: async () => ({}) };
+      const base = { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code: "return { ok: true, text: 'héllo' };", mcpServerNames: [] as string[] };
+      const direct = await executeCodeModeScript(base, bridge, undefined);
+      expect(direct.output.result).toEqual({ ok: true, text: "héllo" });
+      let captured = "";
+      const viaCallback = await executeCodeModeScript({ ...base, onOutputJson: (json: string) => { captured = json; } }, bridge, undefined);
+      expect(viaCallback.output).toBeUndefined();
+      expect(JSON.parse(captured)).toEqual(direct.output);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

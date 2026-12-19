@@ -3184,4 +3184,78 @@ describe("Code Mode host perf caches", () => {
       await host.dispose().catch(() => {});
     }
   });
+
+  test("repeated buildMcpServer refreshes the warm slot idle timer without spawning a replacement", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    try {
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      const spawnedPids: number[] = [];
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+
+      await host.buildMcpServer("warm-refresh-s1", cwd);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const firstPool = [...hostAny.warmWorkers.values()][0];
+      expect(firstPool.slots.length).toBe(1);
+      const firstTimer = firstPool.slots[0].timer;
+      const firstChild = firstPool.slots[0].child;
+      expect(spawnedPids.length).toBe(1);
+
+      await host.buildMcpServer("warm-refresh-s2", cwd);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const refreshedPool = [...hostAny.warmWorkers.values()][0];
+      expect(refreshedPool.slots.length).toBe(1);
+      expect(refreshedPool.slots[0].child).toBe(firstChild);
+      expect(refreshedPool.slots[0].child.pid).toBe(spawnedPids[0]);
+      expect(refreshedPool.slots[0].timer).not.toBe(firstTimer);
+      expect(spawnedPids.length).toBe(1);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("warm pool recency touch on repeated build moves the workspace to most-recently-used so eviction drops the least recently used pool", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-warm-recency-"));
+    const dirs = ["ws-a", "ws-b", "ws-c", "ws-d", "ws-e"].map((name) => {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    const host = new CodeModeHost(root, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    const waitForProcessExit = async (child: any) => {
+      if (child.exitCode !== null || child.signalCode !== null) return true;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+      return child.exitCode !== null || child.signalCode !== null;
+    };
+    try {
+      for (let i = 0; i < 4; i += 1) await host.buildMcpServer(`warm-recency-${i}`, dirs[i]!);
+      expect(hostAny.warmWorkers.size).toBe(4);
+      const keysAfterFour = [...hostAny.warmWorkers.keys()];
+      const firstKey = keysAfterFour[0]!;
+      const secondKey = keysAfterFour[1]!;
+      const secondChild = hostAny.warmWorkers.get(secondKey).slots[0].child;
+
+      await host.buildMcpServer("warm-recency-touch", dirs[0]!);
+      expect(hostAny.warmWorkers.size).toBe(4);
+      expect([...hostAny.warmWorkers.keys()].at(-1)).toBe(firstKey);
+
+      await host.buildMcpServer("warm-recency-4", dirs[4]!);
+      expect(hostAny.warmWorkers.size).toBe(4);
+      expect(hostAny.warmWorkers.has(secondKey)).toBe(false);
+      expect(hostAny.warmWorkers.has(firstKey)).toBe(true);
+      expect(await waitForProcessExit(secondChild)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

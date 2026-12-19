@@ -618,3 +618,201 @@ describe("isSensitiveResource URL handling", () => {
     expect(isSensitiveResource("http://127.0.0.1:$port?api_key=abc")).toBe(true);
   });
 });
+
+describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
+  const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
+  const refIsSensitiveQueryName = (name: string) =>
+    name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
+
+  function unguardedScrubSecrets(text: string, secrets?: readonly string[]): string {
+    if (!text) return text;
+    let scrubbed: string = text;
+    if (secrets) {
+      const sorted = [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+      for (const v of sorted) scrubbed = scrubbed.split(v).join("[REDACTED]");
+    }
+    return scrubbed
+      .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
+      .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
+        password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+      )
+      .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+        refIsSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
+      )
+      .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+      .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
+      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+      .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+      .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+      .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
+      .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
+      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
+      .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
+      .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+      .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
+      .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
+      .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
+      .replace(
+        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+        (_m: string, name: string) => `${name}=[REDACTED]`,
+      );
+  }
+
+  const differentialCases: Array<{ text: string; secrets?: string[] }> = [
+    { text: "-----BEGIN RSA PRIVATE KEY-----\nMIIsecret1234567890abcdef\n-----END RSA PRIVATE KEY----- tail" },
+    { text: "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----" },
+    { text: "see https://user:pass123@example.com/x end" },
+    { text: "see https://tok3nValue123@example.com/x end" },
+    { text: "https://a.test/?token=abc123456&page=2&sig=xyz789&secret=shh123456&ok=1" },
+    { text: "Bearer abcdefghijklmnop" },
+    { text: "Authorization: Bearer abcdefghijklmnop" },
+    { text: "proxy-authorization: Basic abcdef123456" },
+    { text: "x-api-key: abcdef123456789" },
+    { text: "Cookie: session=abc123456789" },
+    { text: "Set-Cookie: sid=abc123456789; HttpOnly" },
+    { text: "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123 end" },
+    { text: "oauth ya29.AbCdEfGhij123456 end" },
+    { text: "refresh 1//0gAbCdEfGhij123456 end" },
+    { text: "key sk-1234567890abcdef end" },
+    { text: "google AIzaSyD1234567890abcd end" },
+    { text: "gh ghp_1234567890abcdefghij end" },
+    { text: "gh gho_1234567890abcdefghij end" },
+    { text: "gh ghu_1234567890abcdefghij end" },
+    { text: "gh ghs_1234567890abcdefghij end" },
+    { text: "gh ghr_1234567890abcdefghij end" },
+    { text: "pat github_pat_1234567890abcdefghijklmnop end" },
+    { text: "stripe sk_live_1234567890abcd end" },
+    { text: "stripe sk_test_1234567890abcd end" },
+    { text: "npm npm_1234567890abcdef end" },
+    { text: "hf hf_1234567890abcdef end" },
+    { text: "gl glpat-1234567890abcdef end" },
+    { text: "aws AKIAIOSFODNN7EXAMPLE end" },
+    { text: "aws ASIAIOSFODNN7EXAMPLE end" },
+    { text: "slack xoxa-1234567890-abcdef end" },
+    { text: "slack xoxb-1234567890-abcdef end" },
+    { text: "slack xoxp-1234567890-abcdef end" },
+    { text: "slack xoxr-1234567890-abcdef end" },
+    { text: "slack xoxs-1234567890-abcdef end" },
+    { text: "password=hunter2secret end" },
+    { text: "passwd=hunter2secret end" },
+    { text: "pwd=hunter2secret end" },
+    { text: "token: abc123secret end" },
+    { text: "secret=abc123secret end" },
+    { text: 'api_key="quoted secret value" end' },
+    { text: "apikey=abc123secret end" },
+    { text: "access_key=abc123secret end" },
+    { text: "private_key=abc123secret end" },
+    { text: "client_secret: xyzsecret123 end" },
+    { text: "MY_KEY=topsecretvalue end" },
+    { text: "MY_TOKEN=topsecretvalue end" },
+    { text: "MY_SECRET=topsecretvalue end" },
+    { text: "MY_PASSWORD=topsecretvalue end" },
+    { text: "BEARER abcdefghijklmnop" },
+    { text: "BeArEr abcdefghijklmnop" },
+    { text: "AUTHORIZATION: abcdef123456789" },
+    { text: "PrOxY-AuThOrIzAtIoN: abcdef123456789" },
+    { text: "X-API-KEY: abcdef123456789" },
+    { text: "COOKIE: session=abc123456789" },
+    { text: "SeT-CoOkIe: sid=abc123456789" },
+    { text: "PaSsWoRd=hunter2secret end" },
+    { text: "API_KEY=abc123secret end" },
+    { text: "my_secret=topsecretvalue end" },
+    { text: "My_SeCrEt=topsecretvalue end" },
+    { text: "Token: abc123secret end" },
+    { text: '{"password": "my secret pass"}' },
+    { text: "secret='two words'" },
+    { text: "token: `alpha beta`," },
+    { text: "leak literal-secret-value here", secrets: ["literal-secret-value"] },
+    { text: "aaa bbb aaa", secrets: ["aaa", "bbb"] },
+  ];
+
+  test("guarded scrubSecrets equals the unguarded chain across all secret families", () => {
+    for (const { text, secrets } of differentialCases) {
+      expect(scrubSecrets(text, secrets)).toBe(unguardedScrubSecrets(text, secrets));
+    }
+  });
+
+  test("guarded scrubSecrets equals the unguarded chain on chained replacements", () => {
+    const chained: Array<{ text: string; secrets?: string[] }> = [
+      { text: "https://user:pass@example.com/ Bearer abcdefghijklmnop", secrets: ["://user:pass@"] },
+      { text: "-----BEGIN PRIVATE KEY-----\nbodysecret123456\n-----END PRIVATE KEY-----", secrets: ["-----BEGIN PRIVATE KEY-----"] },
+      { text: "-----BEGIN PRIVATE KEY-----\nbodysecret123456\n-----END PRIVATE KEY-----", secrets: ["-----"] },
+      { text: "Bearer abcdefghijklmnop Authorization: abcdefghijklmnop", secrets: ["Bearer abcdefghijklmnop"] },
+      { text: "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123", secrets: ["eyJ"] },
+      { text: "password=hunter2secret token=abc123secret", secrets: ["password="] },
+      { text: "https://e.com/?token=abc123456&page=2", secrets: ["?"] },
+      { text: "https://e.com/?page=2&token=abc123456", secrets: ["&"] },
+      { text: "Authorization: Bearer abcdefghijklmnop" },
+      { text: "Bearer token=abc123456789 password=hunter2secret" },
+      { text: "https://user:pass@example.com/?token=abc123456 Bearer abcdefghijklmnop" },
+      { text: "sk-1234567890abcdef and literal123456", secrets: ["literal123456"] },
+    ];
+    for (const { text, secrets } of chained) {
+      expect(scrubSecrets(text, secrets)).toBe(unguardedScrubSecrets(text, secrets));
+    }
+  });
+
+  test("guarded scrubSecrets equals the unguarded chain and leaves clean text unchanged", () => {
+    const clean = [
+      "hello world, no secrets here.",
+      "https://example.com/path?page=2&other=value",
+      "user@example.com sent a message",
+      "monkey=banana key=value auth=true",
+      "----- not a pem block -----",
+      "sk- short AIza123 xoxb-12",
+      "Bearer",
+      "password and token are words without assignment",
+      "a".repeat(5_000),
+    ];
+    for (const text of clean) {
+      expect(scrubSecrets(text)).toBe(text);
+      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+    }
+    const nearMiss = ["Bearer appears as a word", "-----".repeat(100), "https://" + "a".repeat(5_000)];
+    for (const text of nearMiss) {
+      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+    }
+  });
+
+  test("guarded scrubSecrets equals the unguarded chain on pathological long-token and URL inputs", () => {
+    const cases = [
+      "a".repeat(20_000),
+      "sk-" + "a".repeat(10_000),
+      "AIza" + "a".repeat(10_000),
+      "https://" + "u".repeat(5_000) + ":" + "p".repeat(5_000) + "@example.com/" + "x".repeat(5_000),
+      "https://" + "a".repeat(10_000),
+      "Bearer " + "t".repeat(10_000),
+      "eyJ" + "a".repeat(5_000) + "." + "b".repeat(5_000) + "." + "c".repeat(5_000),
+      "https://e.com/?token=" + "v".repeat(10_000),
+      "-----BEGIN PRIVATE KEY-----\n" + "b".repeat(10_000) + "\n-----END PRIVATE KEY-----",
+      "-----BEGIN PRIVATE KEY-----\n" + "b".repeat(20_000) + "\n-----END PRIVATE KEY-----",
+      "-----".repeat(2_000),
+      "ghp_" + "g".repeat(10_000) + " password=" + "h".repeat(10_000),
+    ];
+    for (const text of cases) {
+      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+    }
+  });
+
+  const differentialCase = gen
+    .tuple(token, caseMode, caseMask, gen.int({ min: 0, max: 5 }))
+    .map(([value, mode, mask, form]) => {
+      const texts = [
+        `${applyCase("Bearer", mode, mask)} ${value}`,
+        `${applyCase("Authorization", mode, mask)}: ${value}`,
+        `${applyCase("X-Api-Key", mode, mask)}: ${value}`,
+        `${applyCase("password", mode, mask)}=${value}`,
+        `${applyCase("MY_SECRET", mode, mask)}: ${value}`,
+        `https://user:${value}@example.com/?token=${value}&page=2`,
+      ];
+      return texts[form] ?? texts[0]!;
+    });
+
+  propTest(
+    "guarded scrubSecrets matches the unguarded chain on generated case variants",
+    property(differentialCase, (text) => {
+      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+    }),
+  );
+});

@@ -18,8 +18,24 @@ const MAX_RECORDED_CALLS = 64;
 const FORBIDDEN_FETCH_HEADERS = new Set(["host", "authorization", "proxy-authorization", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te"]);
 const FETCH_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const GREP_CONCURRENCY = 12;
-const IGNORED_GLOBS = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"]
-  .flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
+const IGNORED_NAMES = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"];
+const IGNORED_GLOBS = IGNORED_NAMES.flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
+const IGNORED_BASENAMES = new Set(IGNORED_NAMES);
+const WALK_CONCURRENCY = 16;
+
+async function mapWithBoundedConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"];
 const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip"]);
 const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
@@ -117,6 +133,7 @@ export function normalizeGlobPattern(pattern) {
 
 async function* iterateSafeFiles(root, start, pattern, options) {
   const skipBinaryExtensions = options?.skipBinaryExtensions === true;
+  const needStats = options?.needStats === true;
   const onSkipped = options?.onSkipped;
   const dirRealCache = new Map();
   const resolveDirReal = async (dir) => {
@@ -137,19 +154,70 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     return;
   }
   if (!startStat.isDirectory()) return;
-  for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
-    const full = path.join(start, matchRel);
-    const relative = path.relative(root, full);
-    if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
-    let st, real;
-    try { st = await fs.lstat(full); } catch { continue; }
-    if (!st.isFile() || st.isSymbolicLink()) continue;
-    if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
-    const dirReal = await resolveDirReal(path.dirname(full));
-    if (dirReal === undefined) continue;
-    real = st.isSymbolicLink() ? await fs.realpath(full).catch(() => undefined) : path.join(dirReal, path.basename(full));
-    if (!real || !isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
-    yield { full, rel: relative.split(path.sep).join("/"), stat: st };
+  if (typeof process?.versions?.bun === "string") {
+    for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
+      const full = path.join(start, matchRel);
+      const relative = path.relative(root, full);
+      if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
+      let st, real;
+      try { st = await fs.lstat(full); } catch { continue; }
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
+      const dirReal = await resolveDirReal(path.dirname(full));
+      if (dirReal === undefined) continue;
+      real = st.isSymbolicLink() ? await fs.realpath(full).catch(() => undefined) : path.join(dirReal, path.basename(full));
+      if (!real || !isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+      yield { full, rel: relative.split(path.sep).join("/"), stat: needStats ? st : undefined };
+    }
+    return;
+  }
+  const queue = [start];
+  while (queue.length > 0) {
+    const batchDirs = queue.splice(0, WALK_CONCURRENCY);
+    const batchResults = await Promise.all(batchDirs.map(async (dir) => {
+      const dirReal = await resolveDirReal(dir);
+      if (dirReal === undefined || !isPathInsideRoot(root, dirReal)) return undefined;
+      if (isSensitiveRelativePath(path.relative(root, dirReal), { blockGitDir: true })) return undefined;
+      let entries;
+      try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return undefined; }
+      return { dir, dirReal, entries };
+    }));
+    const candidates = [];
+    for (const result of batchResults) {
+      if (!result) continue;
+      const { dir, dirReal, entries } = result;
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        if (IGNORED_BASENAMES.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        const relative = path.relative(root, full);
+        if (entry.isDirectory()) {
+          if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
+          queue.push(full);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const relToStart = path.relative(start, full).split(path.sep).join("/");
+        if (!path.matchesGlob(relToStart, pattern)) continue;
+        if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
+        const real = path.join(dirReal, entry.name);
+        if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+        if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
+        candidates.push({ full, rel: relative.split(path.sep).join("/") });
+      }
+    }
+    if (!needStats) {
+      for (const candidate of candidates) yield { ...candidate, stat: undefined };
+    } else {
+      const stats = await mapWithBoundedConcurrency(candidates, WALK_CONCURRENCY, async (candidate) => {
+        try { return await fs.lstat(candidate.full); } catch { return undefined; }
+      });
+      for (let i = 0; i < candidates.length; i += 1) {
+        const stat = stats[i];
+        if (!stat || !stat.isFile() || stat.isSymbolicLink()) continue;
+        yield { ...candidates[i], stat };
+      }
+    }
   }
 }
 
@@ -357,14 +425,15 @@ async function globTool(input, root) {
   if (sortBy !== "path" && sortBy !== "mtime") throw new TypeError("sortBy must be 'path' or 'mtime'");
   const resultLimit = boundedNumber(input.limit, MAX_GLOB_RESULTS, 1, MAX_GLOB_RESULTS);
   const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
-  const entries = [], scanLimit = sortBy === "mtime" ? MAX_GLOB_SCAN : resultLimit + 1;
+  const needStats = Boolean(includeStats || sortBy === "mtime");
+  const entries = [];
   let hitScanLimit = false;
-  for await (const { rel, stat } of iterateSafeFiles(root, start, pattern)) {
-    entries.push({ path: rel, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
-    if (entries.length >= scanLimit) { hitScanLimit = true; break; }
+  for await (const { rel, stat } of iterateSafeFiles(root, start, pattern, { needStats })) {
+    entries.push(needStats ? { path: rel, size: stat?.size ?? 0, mtimeMs: Math.round(stat?.mtimeMs ?? 0) } : { path: rel });
+    if (entries.length >= MAX_GLOB_SCAN) { hitScanLimit = true; break; }
   }
-  const truncated = sortBy === "mtime" ? entries.length > resultLimit || hitScanLimit : entries.length > resultLimit;
   entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
+  const truncated = entries.length > resultLimit || hitScanLimit;
   const files = entries.slice(0, resultLimit);
   return { files: includeStats ? files : files.map((e) => e.path), truncated };
 }
@@ -585,7 +654,7 @@ async function grepTool(input, root, limits) {
       .finally(() => { inFlight.delete(task); });
     inFlight.add(task);
   };
-  for await (const item of iterateSafeFiles(root, start, includePattern, { skipBinaryExtensions: true, onSkipped: () => { if (!truncated) skippedFiles += 1; } })) {
+  for await (const item of iterateSafeFiles(root, start, includePattern, { skipBinaryExtensions: true, needStats: false, onSkipped: () => { if (!truncated) skippedFiles += 1; } })) {
     if (truncated) break;
     launch(item);
     if (inFlight.size >= GREP_CONCURRENCY) {
@@ -1159,6 +1228,10 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
   try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: "Code Mode return value is not JSON-serializable: " + formatError(error) }), logs, logsTruncated, snapshotRecordedCalls()); }
   const bytes = Buffer.byteLength(json, "utf8");
   if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls());
+  if (typeof options.onOutputJson === "function") {
+    options.onOutputJson(json);
+    return { output: undefined, toolCalls: snapshotRecordedCalls() };
+  }
   return { output: JSON.parse(json), toolCalls: snapshotRecordedCalls() };
 }
 
@@ -1222,8 +1295,16 @@ function startCodeModeWorker() {
       let toolEventCount = 0;
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
-      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }) }, hostBridge, onToolEvent).then(
-        ({ output, toolCalls }) => writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0)),
+      let outputJson;
+      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, hostBridge, onToolEvent).then(
+        ({ output, toolCalls }) => {
+          if (typeof outputJson === "string") {
+            const line = `{"type":"done","ok":true,"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`;
+            process.stdout.write(line, "utf8", () => process.exit(0));
+          } else {
+            writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0));
+          }
+        },
         (error) => {
           const diagError = error instanceof DiagnosticError ? error : undefined;
           const diagnostic = diagError ? diagError.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });

@@ -32,7 +32,7 @@ const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
   readonly nodeBinary: string;
-  readonly timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>;
   readonly detach: () => void;
 }
 
@@ -931,8 +931,10 @@ export class CodeModeHost {
     if (!this.websearchStateInitialized) await (this.websearchRefreshPromise ?? this.refreshWebsearchState(resolvedCwd));
     const server = await this.server.issueSessionServer({ serverName: CODE_MODE_SERVER_NAME, sessionID, canReuse: (e) => normalizePathKey(e.cwd) === normalizePathKey(resolvedCwd), create: (base) => ({ ...base, cwd: resolvedCwd }) });
     if (server && this.limits.enabled && !this.server.disposed) {
-      const pool = this.warmWorkers.get(normalizePathKey(resolvedCwd));
+      const key = normalizePathKey(resolvedCwd);
+      const pool = this.warmWorkers.get(key);
       if (!pool || pool.slots.length === 0) this.scheduleWarmWorker(resolvedCwd, nodeBinary);
+      else this.refreshWarmWorkerPool(key, pool);
     }
     return server;
   }
@@ -1830,6 +1832,35 @@ export class CodeModeHost {
     });
   }
 
+  private touchWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
+    if (this.warmWorkers.get(key) === pool) {
+      this.warmWorkers.delete(key);
+      this.warmWorkers.set(key, pool);
+    }
+  }
+
+  private armWarmWorkerTimer(key: string, slot: WarmWorkerSlot): void {
+    clearTimeout(slot.timer);
+    slot.timer = this.createWarmWorkerTimer(key, slot.child);
+  }
+
+  private refreshWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
+    this.touchWarmWorkerPool(key, pool);
+    for (const slot of [...pool.slots]) this.armWarmWorkerTimer(key, slot);
+  }
+
+  private createWarmWorkerTimer(key: string, child: ChildProcessWithoutNullStreams): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      const currentPool = this.warmWorkers.get(key);
+      const target = currentPool?.slots.find((s) => s.child === child);
+      if (!currentPool || !target) return;
+      this.removeWarmSlot(key, target);
+      void this.trackTermination(terminateProcessTree(child, 0));
+    }, WARM_WORKER_IDLE_MS);
+    timer.unref?.();
+    return timer;
+  }
+
   private removeWarmSlot(key: string, slot: WarmWorkerSlot): void {
     const pool = this.warmWorkers.get(key);
     if (!pool) return;
@@ -1870,6 +1901,7 @@ export class CodeModeHost {
     const key = normalizePathKey(workspaceRoot);
     const pool = this.warmWorkers.get(key);
     if (pool) {
+      this.touchWarmWorkerPool(key, pool);
       while (pool.slots.length > 0) {
         const slot = pool.slots.shift()!;
         clearTimeout(slot.timer);
@@ -1910,6 +1942,8 @@ export class CodeModeHost {
       }
       pool = { slots: [], targetDepth: 1 };
       this.warmWorkers.set(key, pool);
+    } else if (pool.slots.length > 0) {
+      this.refreshWarmWorkerPool(key, pool);
     }
     while (pool.slots.length < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
@@ -1924,13 +1958,7 @@ export class CodeModeHost {
         child.off("error", onIdleExit);
         child.stdin.off("error", onStdinError);
       };
-      const timer = setTimeout(() => {
-        const currentPool = this.warmWorkers.get(key);
-        if (!currentPool || !currentPool.slots.includes(slot)) return;
-        this.removeWarmSlot(key, slot);
-        void this.trackTermination(terminateProcessTree(child, 0));
-      }, WARM_WORKER_IDLE_MS);
-      timer.unref?.();
+      const timer = this.createWarmWorkerTimer(key, child);
       const slot: WarmWorkerSlot = { child, nodeBinary, timer, detach };
       pool.slots.push(slot);
     }

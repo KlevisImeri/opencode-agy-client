@@ -56,41 +56,67 @@ function sortedSecretsFor(secrets) {
   return [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
 }
 
+const BEARER_TRIGGER_RE = /\bBearer\s/i;
+const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
+const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+
 export function scrubSecrets(text, secrets) {
   if (!text) return text;
   let scrubbed = text;
   const sorted = sortedSecretsFor(secrets);
   if (sorted) {
     for (const v of sorted) {
-      scrubbed = scrubbed.split(v).join("[REDACTED]");
+      if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
     }
   }
-  return scrubbed
-    .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m, scheme, _user, password) =>
+  if (scrubbed.includes("-----")) {
+    scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
+  }
+  if (scrubbed.includes("://") && scrubbed.includes("@")) {
+    scrubbed = scrubbed.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m, scheme, _user, password) =>
       password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
-    )
-    .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match, sep, name) =>
+    );
+  }
+  if (scrubbed.includes("?") || scrubbed.includes("&")) {
+    scrubbed = scrubbed.replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match, sep, name) =>
       isSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-    .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-    .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-    .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
-    .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
-    .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
-    .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
-    .replace(
+    );
+  }
+  if (BEARER_TRIGGER_RE.test(scrubbed)) {
+    scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
+  }
+  if (AUTH_HEADER_TRIGGER_RE.test(scrubbed)) {
+    scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+  }
+  if (scrubbed.includes("eyJ")) scrubbed = scrubbed.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]");
+  if (scrubbed.includes("ya29.")) scrubbed = scrubbed.replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
+  if (scrubbed.includes("1//")) scrubbed = scrubbed.replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
+  if (scrubbed.includes("sk-")) scrubbed = scrubbed.replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]");
+  if (scrubbed.includes("AIza")) scrubbed = scrubbed.replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]");
+  if (scrubbed.includes("ghp_") || scrubbed.includes("gho_") || scrubbed.includes("ghu_") || scrubbed.includes("ghs_") || scrubbed.includes("ghr_")) {
+    scrubbed = scrubbed.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]");
+  }
+  if (scrubbed.includes("github_pat_")) scrubbed = scrubbed.replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]");
+  if (scrubbed.includes("sk_live_") || scrubbed.includes("sk_test_")) {
+    scrubbed = scrubbed.replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]");
+  }
+  if (scrubbed.includes("npm_") || scrubbed.includes("hf_")) {
+    scrubbed = scrubbed.replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]");
+  }
+  if (scrubbed.includes("glpat-")) scrubbed = scrubbed.replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]");
+  if (scrubbed.includes("AKIA") || scrubbed.includes("ASIA")) {
+    scrubbed = scrubbed.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]");
+  }
+  if (scrubbed.includes("xoxb-") || scrubbed.includes("xoxa-") || scrubbed.includes("xoxp-") || scrubbed.includes("xoxr-") || scrubbed.includes("xoxs-")) {
+    scrubbed = scrubbed.replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]");
+  }
+  if (KEY_VALUE_TRIGGER_RE.test(scrubbed)) {
+    scrubbed = scrubbed.replace(
       /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m, name) => `${name}=[REDACTED]`,
     );
+  }
+  return scrubbed;
 }
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
