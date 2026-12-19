@@ -4,7 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
-import { CODE_MODE_BACKGROUND_TIMEOUT_MS, buildForwardedMcpServers, isSafeMcpIdentifier, parseClampedTimeoutMs, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
+import {
+  CODE_MODE_BACKGROUND_TIMEOUT_MS,
+  buildForwardedMcpServers,
+  clearCodeModeRuntimeCache,
+  isSafeMcpIdentifier,
+  parseClampedTimeoutMs,
+  resolveCodeModeMcpTargets,
+  resolveCodeModeRuntimeDiagnostic,
+  resolveNodeBinary,
+  type CodeModeRuntimeProbeResult,
+} from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/session-tools.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -3257,5 +3267,150 @@ describe("Code Mode host perf caches", () => {
       await host.dispose().catch(() => {});
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Code Mode runtime validation", () => {
+  const isWin = process.platform === "win32";
+  const nodeName = isWin ? "node.exe" : "node";
+  const bunName = isWin ? "bun.exe" : "bun";
+
+  function withIsolatedRuntimeDirs(fn: (ctx: { root: string; emptyDir: string; makeBin: (sub: string, name: string) => string; baseEnv: NodeJS.ProcessEnv }) => void): void {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-check-"));
+    const emptyDir = path.join(root, "empty");
+    fs.mkdirSync(emptyDir, { recursive: true });
+    const origDesc = Object.getOwnPropertyDescriptor(process, "execPath");
+    const makeBin = (sub: string, name: string): string => {
+      const dir = path.join(root, sub);
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, "stub", { mode: 0o755 });
+      return file;
+    };
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: "",
+      HOME: emptyDir,
+      USERPROFILE: emptyDir,
+      ProgramFiles: emptyDir,
+      LOCALAPPDATA: emptyDir,
+    };
+    try {
+      clearCodeModeRuntimeCache();
+      Object.defineProperty(process, "execPath", { value: path.join(emptyDir, "opencode-host"), configurable: true });
+      fn({ root, emptyDir, makeBin, baseEnv });
+    } finally {
+      if (origDesc) Object.defineProperty(process, "execPath", origDesc);
+      clearCodeModeRuntimeCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("accepts a compatible Node.js 24+ binary", () => {
+    withIsolatedRuntimeDirs(({ makeBin, baseEnv }) => {
+      const node24 = makeBin("bin", nodeName);
+      const env = { ...baseEnv, PATH: path.dirname(node24) };
+      const probe = (bin: string): CodeModeRuntimeProbeResult => {
+        expect(bin).toBe(node24);
+        return { runtime: "node", version: "24.2.0", ok: true };
+      };
+      expect(resolveCodeModeRuntimeDiagnostic(env, process.platform, probe)).toEqual({
+        path: node24,
+        runtime: "node",
+        version: "24.2.0",
+      });
+    });
+  });
+
+  test("skips incompatible Node.js 22 in PATH and selects compatible Bun 1.4+ later in PATH", () => {
+    withIsolatedRuntimeDirs(({ makeBin, baseEnv }) => {
+      const node22 = makeBin("dir1", nodeName);
+      const bun14 = makeBin("dir2", bunName);
+      const probed: string[] = [];
+      const env = { ...baseEnv, PATH: [path.dirname(node22), path.dirname(bun14)].join(path.delimiter) };
+      const probe = (bin: string): CodeModeRuntimeProbeResult => {
+        probed.push(bin);
+        if (bin === node22) {
+          return {
+            runtime: "node",
+            version: "22.14.0",
+            ok: false,
+            error: `Node.js v22.14.0 at ${node22} is below the required version (Node.js 24+ or Bun 1.4+).`,
+          };
+        }
+        return { runtime: "bun", version: "1.4.1", ok: true };
+      };
+      expect(resolveCodeModeRuntimeDiagnostic(env, process.platform, probe)).toEqual({
+        path: bun14,
+        runtime: "bun",
+        version: "1.4.1",
+      });
+      expect(probed).toEqual([node22, bun14]);
+    });
+  });
+
+  test("reports detected version and remediation options when only incompatible Node.js 22 is present", () => {
+    withIsolatedRuntimeDirs(({ makeBin, baseEnv }) => {
+      const node22 = makeBin("only-old", nodeName);
+      const env = { ...baseEnv, PATH: path.dirname(node22) };
+      const probe = (): CodeModeRuntimeProbeResult => ({
+        runtime: "node",
+        version: "22.11.0",
+        ok: false,
+        error: `Node.js v22.11.0 at ${node22} is below the required version (Node.js 24+ or Bun 1.4+).`,
+      });
+      const diag = resolveCodeModeRuntimeDiagnostic(env, process.platform, probe);
+      expect(diag.path).toBeNull();
+      expect(diag.runtime).toBe("node");
+      expect(diag.version).toBe("22.11.0");
+      expect(diag.error).toContain("v22.11.0");
+      expect(diag.error).toContain("Node.js 24+ or Bun 1.4+");
+      expect(diag.error).toContain("OPENCODE_AGY_CLIENT_NODE_BIN");
+      expect(diag.error).toContain("turn off Code Mode in Antigravity Settings");
+    });
+  });
+
+  test("rejects incompatible OPENCODE_AGY_CLIENT_NODE_BIN without falling back to PATH", () => {
+    withIsolatedRuntimeDirs(({ makeBin, baseEnv }) => {
+      const override22 = makeBin("override", nodeName);
+      const pathBun14 = makeBin("fallback", bunName);
+      const probed: string[] = [];
+      const env = {
+        ...baseEnv,
+        OPENCODE_AGY_CLIENT_NODE_BIN: override22,
+        PATH: path.dirname(pathBun14),
+      };
+      const probe = (bin: string): CodeModeRuntimeProbeResult => {
+        probed.push(bin);
+        if (bin === override22) {
+          return {
+            runtime: "node",
+            version: "22.5.0",
+            ok: false,
+            error: `Node.js v22.5.0 at ${override22} is below the required version (Node.js 24+ or Bun 1.4+).`,
+          };
+        }
+        return { runtime: "bun", version: "1.4.2", ok: true };
+      };
+      const diag = resolveCodeModeRuntimeDiagnostic(env, process.platform, probe);
+      expect(diag.path).toBeNull();
+      expect(diag.runtime).toBe("node");
+      expect(diag.version).toBe("22.5.0");
+      expect(diag.error).toContain("OPENCODE_AGY_CLIENT_NODE_BIN");
+      expect(diag.error).toContain("v22.5.0");
+      expect(diag.error).toContain("update OPENCODE_AGY_CLIENT_NODE_BIN");
+      expect(probed).toEqual([override22]);
+    });
+  });
+
+  test("reports remediation options when no Node.js or Bun binary is found", () => {
+    withIsolatedRuntimeDirs(({ emptyDir, baseEnv }) => {
+      const env = { ...baseEnv, PATH: emptyDir };
+      const diag = resolveCodeModeRuntimeDiagnostic(env, process.platform);
+      expect(diag.path).toBeNull();
+      expect(diag.error).toContain("No Node.js 24+ or Bun 1.4+ executable was found");
+      expect(diag.error).toContain("OPENCODE_AGY_CLIENT_NODE_BIN");
+      expect(diag.error).toContain("turn off Code Mode in Antigravity Settings");
+      expect(() => resolveNodeBinary(env, process.platform)).toThrow("No Node.js 24+ or Bun 1.4+ executable was found");
+    });
   });
 });

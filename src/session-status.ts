@@ -1,4 +1,4 @@
-import { scrubSecrets, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
+import { MIN_AGY_ACP_VERSION, isVersionAtLeast, parseSemver, scrubSecrets, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { formatCooldownDuration, type QuotaBucket, type QuotaErrorKind } from "./prompt-guard.js";
 
 type BridgeAuthSource = "connection" | "option" | "environment" | "cached-login";
@@ -12,7 +12,7 @@ export interface AgyStatusSnapshot {
   readonly agyBinaryPath?: string;
   readonly agyBinaryError?: string;
   readonly nativeCommandCount?: number;
-  readonly auth: { readonly method?: string; readonly source: BridgeAuthSource; readonly connectionLabel?: string; readonly tier?: string; readonly warning?: string };
+  readonly auth: { readonly method?: string; readonly source: BridgeAuthSource; readonly connectionLabel?: string; readonly tier?: string; readonly warning?: string; readonly apiKeyMissing?: boolean };
   readonly sessions: { readonly tracked: number; readonly liveProcesses: number; readonly activeTurns: number };
   readonly catalog: { readonly total: number; readonly deprecated: number };
   readonly cachedQuota?: { readonly buckets: readonly AgyQuotaBucket[]; readonly ageMs: number };
@@ -106,9 +106,25 @@ function formatBridgeRow(key: StatusBridgeKey, snap: AgyStatusSnapshot, verbose:
 }
 
 function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string; readonly tag: string; readonly subtag?: string; readonly body: string }> {
+  const setupAlerts: Array<{ readonly prefix: string; readonly tag: string; readonly subtag?: string; readonly body: string }> = [];
+  if (snap.agyBinaryError) {
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: snap.agyBinaryError });
+  } else if (!snap.agyBinaryPath && !snap.agyVersion) {
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.' });
+  }
+  if (snap.agyVersion && parseSemver(snap.agyVersion) && !isVersionAtLeast(snap.agyVersion, MIN_AGY_ACP_VERSION)) {
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: `Antigravity CLI v${snap.agyVersion} is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.` });
+  }
+  if (snap.auth.apiKeyMissing) {
+    setupAlerts.push({ prefix: "Setup", tag: "auth", body: "Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY." });
+  }
+  if (snap.bridges.codeMode.state === "unavailable") {
+    setupAlerts.push({ prefix: "Setup", tag: "code-mode", body: snap.bridges.codeMode.warning });
+  }
   return [
     ...(snap.tosDisabled ? [{ prefix: "Account disabled", tag: "tos", body: `${snap.tosDisabled.reason}. Switch accounts or API keys with /connect, or reload after appeal.` }] : []),
     ...snap.cooldowns.map((c) => ({ prefix: "Cooldown", tag: c.bucket, ...(c.kind ? { subtag: c.kind } : {}), body: `${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})` })),
+    ...setupAlerts,
     ...(snap.auth.warning ? [{ prefix: "Warning", tag: "auth", body: snap.auth.warning }] : []),
     ...snap.warnings.map((w) => ({ prefix: "Warning", tag: w.category, body: w.message })),
   ];

@@ -2824,6 +2824,94 @@ describe("status formatting and diagnostics", () => {
   test("getLastSeenAgyQuota returns undefined when cache is cold", () => {
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "nonexistent-fp" })).toBeUndefined();
   });
+
+  test("formatStatusMarkdown and formatStatusPlain hoist setup alert when agy binary is missing", () => {
+    const missingAgy: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      agyVersion: undefined,
+      agyBinaryPath: undefined,
+      agyBinaryError: undefined,
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+    };
+    const md = formatStatusMarkdown(missingAgy);
+    expect(md.indexOf("> **Alerts**")).toBeLessThan(md.indexOf("| Runtime | Value |"));
+    expect(md).toContain("Setup (`agy`): Antigravity CLI (\"agy\") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.");
+    const plain = formatStatusPlain(missingAgy);
+    expect(plain.indexOf("Alerts\n")).toBe(0);
+    expect(plain).toContain("Setup [agy]: Antigravity CLI (\"agy\") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.");
+  });
+
+  test("formatStatusMarkdown and formatStatusPlain hoist setup alert for agyBinaryError", () => {
+    const badAgy: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      agyVersion: undefined,
+      agyBinaryPath: undefined,
+      agyBinaryError: "AGY_BIN points to a missing file: C:\\missing\\agy.exe",
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+    };
+    expect(formatStatusMarkdown(badAgy)).toContain("Setup (`agy`): AGY_BIN points to a missing file: C:\\missing\\agy.exe");
+    expect(formatStatusPlain(badAgy)).toContain("Setup [agy]: AGY_BIN points to a missing file: C:\\missing\\agy.exe");
+  });
+
+  test("formatStatusMarkdown and formatStatusPlain hoist setup alert for agy < 1.5.1", () => {
+    const oldAgy: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      agyVersion: "1.4.0",
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+    };
+    const md = formatStatusMarkdown(oldAgy);
+    expect(md).toContain("Setup (`agy`): Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.");
+    const plain = formatStatusPlain(oldAgy);
+    expect(plain).toContain("Setup [agy]: Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.");
+  });
+
+  test("formatStatusMarkdown and formatStatusPlain hoist setup alert when Gemini API key is missing", () => {
+    const missingKey: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      auth: { method: "gemini-api-key", source: "option", apiKeyMissing: true },
+      warnings: [],
+      cooldowns: [],
+    };
+    const md = formatStatusMarkdown(missingKey);
+    expect(md).toContain("Setup (`auth`): Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.");
+    const plain = formatStatusPlain(missingKey);
+    expect(plain).toContain("Setup [auth]: Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.");
+  });
+
+  test("getStatusSnapshot marks Code Mode unavailable before any turn when runtime is incompatible", async () => {
+    await withTempDir("agy-status-cm-runtime-", async (directory) => {
+      const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_status" } },
+          storage: createReloadTestStorage(),
+        } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: true },
+          skills: false,
+          worktrees: false,
+          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+          resolveCodeModeRuntimeDiagnostic: () => ({ path: null, runtime: "node", version: "22.12.0", error: runtimeError }),
+        },
+      );
+      try {
+        const snap = bridge.getStatusSnapshot();
+        expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
+        expect(formatStatusMarkdown(snap)).toContain(`Setup (\`code-mode\`): ${runtimeError}`);
+        expect(formatStatusPlain(snap)).toContain(`Setup [code-mode]: ${runtimeError}`);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });
 
 describe("ToS fail-stop hardening", () => {

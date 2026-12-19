@@ -10,7 +10,7 @@ import {
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
-import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
@@ -77,6 +77,7 @@ interface AgyBridgeOptions {
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   readonly probeRunner?: (input: AgyProbeInput) => Promise<AgyProbeResult | undefined>;
   readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic;
+  readonly resolveCodeModeRuntimeDiagnostic?: () => CodeModeRuntimeDiagnostic;
   readonly onBlockStateChanged?: (state: AgyBlockState) => void;
 }
 interface QuotaBridgeStatusInfo { readonly enabled: boolean; readonly active: boolean; readonly port?: number; readonly url?: string; readonly requestedPort?: number; readonly fallback?: boolean; }
@@ -1220,6 +1221,7 @@ export class AgySessionBridge {
   private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
   private readonly resolveBinaryDiagnosticFn: () => AgyBinaryDiagnostic;
+  private readonly resolveCodeModeRuntimeFn: () => CodeModeRuntimeDiagnostic;
 
   constructor(
     private readonly ctx: BridgeContext,
@@ -1245,6 +1247,7 @@ export class AgySessionBridge {
     this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
     this.resolveBinaryDiagnosticFn = options?.resolveBinaryDiagnostic ?? (() => resolveAgyBinaryDiagnostic());
+    this.resolveCodeModeRuntimeFn = options?.resolveCodeModeRuntimeDiagnostic ?? (() => resolveCodeModeRuntimeDiagnostic());
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
     if (options?.disableHandover !== true) this.adoptHandoverProcesses();
@@ -1702,6 +1705,9 @@ export class AgySessionBridge {
       acpSid = typeof res?.sessionId === "string" && res.sessionId.trim() ? res.sessionId.trim() : undefined;
       const tier = extractAccountTier(res);
       return { ...(ver ? { agentVersion: ver } : {}), ...(res?.models !== undefined ? { models: res.models } : {}), ...(res?.configOptions !== undefined ? { configOptions: res.configOptions } : {}), ...(tier ? { tier } : {}) };
+    } catch (err) {
+      if (!this.disposed && !input.signal.aborted && typeof proc.agentVersion === "string" && proc.agentVersion.trim()) this.lastKnownAgyVersion = proc.agentVersion.trim();
+      throw err;
     } finally {
       input.signal.removeEventListener("abort", onAbort);
       if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) await proc.closeSession(acpSid).catch(() => {});
@@ -2058,8 +2064,22 @@ export class AgySessionBridge {
 
   getStatusSnapshot(sessionID?: string): AgyStatusSnapshot {
     const now = Date.now(), diag = this.codeModeEnabled ? this.codeModeHost?.getDiagnostics() : undefined;
-    const codeMode: AgyStatusSnapshot["bridges"]["codeMode"] = !this.codeModeEnabled || !this.codeModeHost ? { state: "disabled" }
-      : this.codeModeWarning ? { state: "unavailable", warning: scrubSecrets(this.codeModeWarning) }
+    let codeMode: AgyStatusSnapshot["bridges"]["codeMode"];
+    if (!this.codeModeEnabled || !this.codeModeHost) {
+      codeMode = { state: "disabled" };
+    } else if (this.codeModeWarning) {
+      codeMode = { state: "unavailable", warning: scrubSecrets(this.codeModeWarning) };
+    } else {
+      const runtimeError = !this.codeModeHost.nodeBinary ? (() => {
+        try {
+          const rt = this.resolveCodeModeRuntimeFn();
+          return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
+        } catch (err) {
+          return scrubSecrets(err instanceof Error ? err.message : String(err));
+        }
+      })() : undefined;
+      codeMode = runtimeError
+        ? { state: "unavailable", warning: runtimeError }
         : {
             state: "enabled", openCodeTools: this.codeModeHost.getOpenCodeToolNames(), proxiedMcps: this.codeModeHost.getProxiedMcpNames(),
             connectedMcps: diag?.connectedMcps ?? [], activeExecutions: diag?.activeExecutions ?? 0,
@@ -2067,6 +2087,7 @@ export class AgySessionBridge {
             ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, toolCount: r.toolCalls.length, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: r.error.slice(0, 120) } : {}) })) } : {}),
             ...(this.codeModeHost.nodeBinary ? { workerNode: this.codeModeHost.nodeBinary } : {}), ...(this.codeModeHost.workerPath ? { workerPath: this.codeModeHost.workerPath } : {}),
           };
+    }
     const skInfo = this.skillsEnabled ? this.skillBridgeHost?.getStatusInfo() : undefined, wtInfo = this.worktreesEnabled ? this.worktreeBridgeHost?.getStatusInfo() : undefined;
     const skills: AgyStatusSnapshot["bridges"]["skills"] = !this.skillsEnabled ? { state: "disabled" } : this.skillBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.skillBridgeWarning) } : skInfo?.enabled ? { state: "enabled", activeSessions: skInfo.activeSessions } : { state: "disabled" };
     const worktrees: AgyStatusSnapshot["bridges"]["worktrees"] = !this.worktreesEnabled ? { state: "disabled" } : this.worktreeBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.worktreeBridgeWarning) } : wtInfo?.enabled ? { state: "enabled", tools: wtInfo.tools, activeSessions: wtInfo.activeSessions } : { state: "disabled" };
@@ -2114,12 +2135,13 @@ export class AgySessionBridge {
       return c && c.until > now ? [{ bucket, remainingSec: Math.ceil((c.until - now) / 1000), reason: scrubSecrets(c.reason), ...(c.kind ? { kind: c.kind } : {}) }] : [];
     });
     const tosDisabled = this.getTosDisabledState();
+    const apiKeyMissing = authSummary.method === "gemini-api-key" && !authSummary.apiKeyFingerprint && !hasEnvGeminiApiKey();
     const activeTurns = [...this.sessions.values()].filter((sess) => Boolean(sess.activeTurn)).length;
     return {
       pluginVersion: PLUGIN_VERSION, ...(this.lastKnownAgyVersion ? { agyVersion: this.lastKnownAgyVersion } : {}),
       ...(agyBinaryPath ? { agyBinaryPath } : {}), ...(agyBinaryError ? { agyBinaryError } : {}),
       ...(typeof this.lastKnownCommandCount === "number" ? { nativeCommandCount: this.lastKnownCommandCount } : {}),
-      auth: { ...(authSummary.method ? { method: authSummary.method } : {}), source: authSummary.source, ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}), ...(this.lastKnownAccountTier ? { tier: this.lastKnownAccountTier } : {}), ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning) } : {}) },
+      auth: { ...(authSummary.method ? { method: authSummary.method } : {}), source: authSummary.source, ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}), ...(this.lastKnownAccountTier ? { tier: this.lastKnownAccountTier } : {}), ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning) } : {}), ...(apiKeyMissing ? { apiKeyMissing: true } : {}) },
       sessions: { tracked: this.sessions.size, liveProcesses: this.activeProcs.size, activeTurns },
       catalog: { total: this.catalog.length, deprecated: this.catalog.filter((m) => m.deprecated).length },
       ...(cachedQuota ? { cachedQuota } : {}),
@@ -2297,13 +2319,18 @@ export class AgySessionBridge {
           proc = p;
           this.activeProcs.add(p);
           return (async () => {
-            const initRes: any = await p.initialize();
-            const agyVer = p.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
-            if (agyVer) this.lastKnownAgyVersion = agyVer;
-            s.supportsEmbeddedContext = p.supportsEmbeddedContext(); s.supportsImage = p.supportsImage();
-            s.supportsAudio = p.supportsAudio(); s.supportsSystemPromptAppend = p.supportsSystemPromptAppend();
-            const authed = await p.authenticateIfConfigured(auth.method);
-            return { authed };
+            try {
+              const initRes: any = await p.initialize();
+              const agyVer = p.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
+              if (agyVer) this.lastKnownAgyVersion = agyVer;
+              s.supportsEmbeddedContext = p.supportsEmbeddedContext(); s.supportsImage = p.supportsImage();
+              s.supportsAudio = p.supportsAudio(); s.supportsSystemPromptAppend = p.supportsSystemPromptAppend();
+              const authed = await p.authenticateIfConfigured(auth.method);
+              return { authed };
+            } catch (err) {
+              if (typeof p.agentVersion === "string" && p.agentVersion.trim()) this.lastKnownAgyVersion = p.agentVersion.trim();
+              throw err;
+            }
           })();
         };
 
