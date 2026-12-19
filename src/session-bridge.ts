@@ -320,7 +320,7 @@ function sameCountMap(a: ReadonlyMap<string, number> | undefined, b: ReadonlyMap
   return true;
 }
 
-const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/codemode-agents", "core/mcp-guidance", "core/skill-guidance", "core/secrets"]);
+const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/codemode-agents", "core/skill-guidance", "core/secrets"]);
 const FILE_BACKED_CORE_INSTRUCTIONS = new Set(["core/instructions", "core/cwd-instructions"]);
 
 function collectAlwaysOnRuleDir(dirPath: string, out: Set<string>): void {
@@ -565,10 +565,11 @@ function deduplicateFileBackedInstructions(
   return kept.join("\n\n").trim();
 }
 
-export function extractOpenCodeInstructions(system: unknown, options?: { readonly cwd?: string; readonly homeDir?: string }): string | undefined {
+export function extractOpenCodeInstructions(system: unknown, options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean }): string | undefined {
   if (!Array.isArray(system) || system.length <= 1) return undefined;
   const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
   const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
+  const includeMcpGuidance = options?.includeMcpGuidance !== false;
   const priority: string[] = [];
   const coreItems: Array<{ readonly fileBacked: boolean; readonly text: string }> = [];
   let hasFileBacked = false;
@@ -580,7 +581,7 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
         if (!text) continue;
         const key = typeof entry?.key === "string" ? entry.key : "";
         if (!key.startsWith("core/")) priority.push(text);
-        else if (!SKIPPED_CORE_INSTRUCTIONS.has(key)) {
+        else if (!SKIPPED_CORE_INSTRUCTIONS.has(key) && (includeMcpGuidance || key !== "core/mcp-guidance")) {
           const fileBacked = FILE_BACKED_CORE_INSTRUCTIONS.has(key);
           if (fileBacked) hasFileBacked = true;
           coreItems.push({ fileBacked, text });
@@ -598,7 +599,7 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
   if (!hasFileBacked) return formatOutput([...priority, ...coreItems.map((item) => item.text)]);
 
   const rawHash = hashNormalizedText(JSON.stringify([priority, coreItems.map((item) => [item.fileBacked ? 1 : 0, item.text])]));
-  const extKey = `${cwd ?? ""}\0${homeDir}\0${rawHash}\0${instructionRuleCacheGeneration}`;
+  const extKey = `${cwd ?? ""}\0${homeDir}\0${includeMcpGuidance ? 1 : 0}\0${rawHash}\0${instructionRuleCacheGeneration}`;
   const now = Date.now();
   const cached = extractedInstructionsCache.get(extKey);
   if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) return cached.value;
@@ -1238,6 +1239,7 @@ export class AgySessionBridge {
       this.defaultCwd, this.bridgeOptions.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
       { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission, tool: this.ctx.tool, vcs: this.ctx.vcs, reference: this.ctx.reference, skill: this.ctx.skill, agent: this.ctx.agent, session: this.ctx.session },
       (sid) => this.sessions.get(sid)?.agent,
+      (sid) => Boolean(this.sessions.get(sid)?.isReadOnlySubagentChild || this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(sid)),
     ));
   }
   private ensureSkillBridgeHost(): SkillBridgeHost {
@@ -1910,7 +1912,12 @@ export class AgySessionBridge {
   ): Promise<{ readonly text?: string; readonly hash: string; readonly baseText?: string; readonly baseHash: string; readonly baseChunkHashes: readonly string[]; readonly bridgeText?: string; readonly bridgeHash: string }> {
     const wtAttached = bridgeFlags?.worktreeBridgeAttached ?? (s.worktreeBridgeAttached === true);
     const skAttached = bridgeFlags?.skillBridgeAttached ?? (s.skillBridgeAttached === true);
-    const codeBlock = this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning ? buildCodeModeInstructionBlock(this.codeModeHost.getProxiedMcpNames(), this.codeModeHost.getOpenCodeToolNames()) : undefined;
+    const proxiedMcpNames = this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning
+      ? typeof this.codeModeHost.refreshProxiedMcpNames === "function"
+        ? await this.codeModeHost.refreshProxiedMcpNames()
+        : this.codeModeHost.getProxiedMcpNames()
+      : undefined;
+    const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
     const skillsTurn = turnCtx?.skills ?? storedCtx?.skills;
     const resolvedSk = skillsTurn?.length && this.isSkillBridgeEnabled() ? await resolveOpenCodeSkills(skillsTurn, s.cwd, { skillApi: this.ctx.skill }) : undefined;

@@ -129,7 +129,10 @@ export default Plugin.define({
         websearchDisabled = ed.default.get() === false;
         if (bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
       }),
-      ctx.tool.transform((ed) => { todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite"); }),
+      ctx.tool.transform((ed) => {
+        todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
+        if (bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
+      }),
     ])) trackRegistration(reg);
 
     const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
@@ -315,7 +318,7 @@ export default Plugin.define({
         flagAcpToolErrors(input.messages);
         sanitizeForAcpModel(input.messages);
         const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
-        const instructions = extractOpenCodeInstructions(input.system, { cwd }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
+        const instructions = extractOpenCodeInstructions(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
         const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
         bridge.setSessionAgent(sid, agentID);
         bridge.setSessionInstructions(sid, instructions);
@@ -481,7 +484,15 @@ export default Plugin.define({
       if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
       if (signal?.aborted) throw abortError(signal);
       const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
-      const liveList = await ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined);
+      const [liveList, liveTools] = await Promise.all([
+        ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
+        typeof ctx.tool?.list === "function" ? ctx.tool.list().catch(() => []) : Promise.resolve([]),
+      ]);
+      const liveToolNamespaces = [...new Set(
+        (Array.isArray(liveTools) ? liveTools : [])
+          .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
+          .map((tool: any) => tool.options.namespace.trim()),
+      )];
       const duplicateConnectionsNotice = await bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning());
       if (signal?.aborted) throw abortError(signal);
       return {
@@ -491,7 +502,7 @@ export default Plugin.define({
         quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
         ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
         ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
-        availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList),
+        availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList, liveToolNamespaces),
         updatedAt: settingsUpdatedAt,
       };
     };

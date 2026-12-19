@@ -706,8 +706,8 @@ export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSetting
 export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
 export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
 export const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
-export const formatMcpListSummary = (names: readonly string[]): string =>
-  names.length === 0 ? "None" : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
+export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
+  names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 
 export function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
   const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>();
@@ -896,7 +896,7 @@ export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec 
 }
 
 const MCP_PICKER_META: ReadonlyArray<readonly [SettingsRowId, string, string, (e: AgyEffectiveSettings) => readonly string[], (o: AgySettingsOverrides) => unknown]> = [
-  ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Choose MCP servers that Code Mode can read.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
+  ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Leave empty to follow OpenCode, or choose specific MCP servers for Code Mode.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
   ["codeMode.mcpDeny", "Code Mode: Denied MCP servers", "Block specific MCP servers from Code Mode.", (e) => e.codeMode.mcpDeny, (o) => o.codeMode?.mcpDeny],
   ["mcpForward.allow", "MCP forwarding: Allowed servers", "Choose MCP servers to connect directly to Antigravity.", (e) => e.mcpForward.allow, (o) => o.mcpForward?.allow],
   ["mcpForward.deny", "MCP forwarding: Denied servers", "Block specific MCP servers from Antigravity.", (e) => e.mcpForward.deny, (o) => o.mcpForward?.deny],
@@ -914,7 +914,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     ({ kind: "row", id, label, value, description, ...extra });
   const mcpRow = (i: number) => {
     const [id, label, desc, list, ov] = MCP_PICKER_META[i]!;
-    return row(id, label, `${formatMcpListSummary(list(eff))} ▸`, desc, { overridden: ov(overrides) !== undefined });
+    return row(id, label, `${formatMcpListSummary(list(eff), id === "codeMode.mcpAllow" ? "All connected" : "None")} ▸`, desc, { overridden: ov(overrides) !== undefined });
   };
   return [
     { kind: "section", title: "TUI" }, ctrl("tui.quotaIndicator"), ctrl("tui.sidebar"), ctrl("tui.commands"),

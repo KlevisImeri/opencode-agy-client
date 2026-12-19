@@ -16,7 +16,7 @@ const RPC_RETRY_MAX_ATTEMPTS = 2;
 const RPC_TIMEOUT_SECONDS = 30;
 const PLUGIN_REQUEST_TIMEOUT_SECONDS = 30;
 const PLUGIN_UPDATE_TIMEOUT_SECONDS = 120;
-const CODE_MODE_FOOTER = "Allowed MCP servers are available as read-only tools in Code Mode. Applies to new sessions.";
+const CODE_MODE_FOOTER = "Connected OpenCode MCP servers are available in Code Mode unless denied. Applies immediately.";
 const FORWARD_FOOTER = "Allowed MCP servers connect directly to Antigravity. Applies to new sessions.";
 
 module.exports = plugin.defineWindow((ctx) => {

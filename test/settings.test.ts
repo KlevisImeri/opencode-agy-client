@@ -2527,3 +2527,63 @@ propTest(
     expect(await fresh.enqueue(() => Promise.resolve("fresh"))).toBe("fresh");
   }),
 );
+
+test("buildAvailableMcpServers marks live tool namespaces codeModeEligible and non-forwardable", () => {
+  const result = buildAvailableMcpServers(
+    [
+      ["static-off", { type: "remote", url: "https://mcp.example.com/off", codemode: false }],
+      ["static-disabled", { type: "local", command: ["node", "off.js"], disabled: true }],
+    ],
+    { data: [] },
+    ["darkline", "browser", "code", "search", "static-off", "static-disabled", "bad/name"],
+  );
+  expect(result).toEqual([
+    {
+      name: "browser",
+      type: "unknown",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: false,
+    },
+    {
+      name: "darkline",
+      type: "unknown",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: false,
+    },
+    {
+      name: "static-disabled",
+      type: "local",
+      status: "disabled",
+      disabled: true,
+      codeModeEligible: false,
+      forwardEligible: false,
+    },
+    {
+      name: "static-off",
+      type: "remote",
+      status: "unknown",
+      codemode: false,
+      codeModeEligible: false,
+      forwardEligible: true,
+    },
+  ]);
+});
+
+test("buildAvailableMcpServers excludes reserved dotted namespaces and collapses browser sub-namespaces", () => {
+  const result = buildAvailableMcpServers(
+    [],
+    { data: [] },
+    ["opencode.session", "code.internal", "builtin.helpers", "browser", "browser.tabs", "browser.files"],
+  );
+  expect(result).toEqual([
+    {
+      name: "browser",
+      type: "unknown",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: false,
+    },
+  ]);
+});

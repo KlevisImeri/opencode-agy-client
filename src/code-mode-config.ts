@@ -12,8 +12,22 @@ export const CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS = 170_000;
 export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
-const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+export const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
+export const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+
+export function getRootMcpNamespace(name: string): string {
+  const trimmed = name.trim();
+  const dot = trimmed.indexOf(".");
+  return dot > 0 ? trimmed.slice(0, dot) : trimmed;
+}
+
+export function isReservedOrBuiltinMcpName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  if (RESERVED_MCP_NAMES.has(lower) || CODE_MODE_BUILTIN_NAMES.has(lower)) return true;
+  const root = getRootMcpNamespace(lower);
+  return RESERVED_MCP_NAMES.has(root) || CODE_MODE_BUILTIN_NAMES.has(root);
+}
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
 type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
 
@@ -73,7 +87,13 @@ interface CodeModeRemoteMcpTarget {
   readonly executionTimeoutMs?: number;
 }
 
-export type CodeModeProxiedMcpTarget = CodeModeStdioMcpTarget | CodeModeRemoteMcpTarget;
+export interface CodeModeRegisteredMcpTarget {
+  readonly type: "registered";
+  readonly name: string;
+  readonly executionTimeoutMs?: number;
+}
+
+export type CodeModeProxiedMcpTarget = CodeModeStdioMcpTarget | CodeModeRemoteMcpTarget | CodeModeRegisteredMcpTarget;
 
 interface EligibleHttpMcpEntry {
   readonly type: "http";
@@ -184,23 +204,23 @@ function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
 ): CodeModeProxiedMcpTarget[];
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
 ): Array<CodeModeStdioMcpTarget | EligibleHttpMcpEntry>;
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean },
+  options: { readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
 ): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
   const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
-    if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || !allowSet.has(name)) continue;
+    if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || (!options.allowAll && !allowSet.has(name))) continue;
     if (!config || typeof config !== "object" || config.disabled === true || (options.respectCodeModeFlag && config.codemode === false)) continue;
 
     if (config.type === "local") {
@@ -251,12 +271,59 @@ function collectEligibleMcpEntries(
   return targets;
 }
 
-export function resolveCodeModeMcpTargets(entries: ReadonlyArray<readonly [string, any]>, options?: CodeModeOptions): CodeModeProxiedMcpTarget[] {
+export function resolveCodeModeMcpTargets(
+  entries: ReadonlyArray<readonly [string, any]>,
+  options?: CodeModeOptions,
+  registeredNamespaces?: readonly string[],
+): CodeModeProxiedMcpTarget[] {
   const norm = normalizeCodeModeOptions(options);
-  return !norm.enabled || norm.mcpAllow.length === 0
-    ? []
-    : collectEligibleMcpEntries(entries, new Set(norm.mcpAllow), new Set(norm.mcpDeny), { remoteCodeMode: true, respectCodeModeFlag: true })
-      .filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
+  if (!norm.enabled) return [];
+  const allowAll = norm.mcpAllow.length === 0;
+  const allowSet = new Set(norm.mcpAllow);
+  const denySet = new Set(norm.mcpDeny);
+  const staticTargets = collectEligibleMcpEntries(entries, allowSet, denySet, {
+    remoteCodeMode: true,
+    respectCodeModeFlag: true,
+    allowAll,
+  }).filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
+
+  const normalizeKey = (value: string) => value.replace(/[^a-zA-Z0-9_-]+/g, "_");
+  const configuredNames = new Set<string>();
+  for (const [rawName] of entries) {
+    if (typeof rawName !== "string") continue;
+    const trimmed = rawName.trim();
+    if (!trimmed) continue;
+    configuredNames.add(trimmed);
+    configuredNames.add(trimmed.toLowerCase());
+    const normalized = normalizeKey(trimmed);
+    configuredNames.add(normalized);
+    configuredNames.add(normalized.toLowerCase());
+  }
+
+  const seen = new Set(staticTargets.map((t) => t.name));
+  const combined: CodeModeProxiedMcpTarget[] = [...staticTargets];
+  for (const rawNs of registeredNamespaces ?? []) {
+    if (typeof rawNs !== "string") continue;
+    const ns = rawNs.trim();
+    if (!ns || !isSafeMcpIdentifier(ns) || isReservedOrBuiltinMcpName(ns)) continue;
+    const rootNs = getRootMcpNamespace(ns);
+    if (!rootNs || !isSafeMcpIdentifier(rootNs) || isReservedOrBuiltinMcpName(rootNs)) continue;
+    if (denySet.has(rootNs) || denySet.has(ns)) continue;
+    if (!allowAll && !allowSet.has(rootNs) && !allowSet.has(ns)) continue;
+    const rootNorm = normalizeKey(rootNs);
+    const nsNorm = normalizeKey(ns);
+    if (
+      configuredNames.has(rootNs) || configuredNames.has(rootNs.toLowerCase()) ||
+      configuredNames.has(rootNorm) || configuredNames.has(rootNorm.toLowerCase()) ||
+      configuredNames.has(ns) || configuredNames.has(ns.toLowerCase()) ||
+      configuredNames.has(nsNorm) || configuredNames.has(nsNorm.toLowerCase())
+    ) continue;
+    if (seen.has(rootNs)) continue;
+    seen.add(rootNs);
+    combined.push({ type: "registered", name: rootNs });
+  }
+  combined.sort((a, b) => a.name.localeCompare(b.name));
+  return combined;
 }
 
 export function buildForwardedMcpServers(

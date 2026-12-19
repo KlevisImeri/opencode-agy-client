@@ -8,7 +8,7 @@ import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinary, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
@@ -66,6 +66,20 @@ export const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 export const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 export const CODE_MODE_MAX_COMPLETED_JOBS = 128;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
+function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (tool?.options?.codemode === false) continue;
+    const rawNs = tool?.options?.namespace;
+    if (typeof rawNs !== "string") continue;
+    const ns = rawNs.trim();
+    if (!ns || isReservedOrBuiltinMcpName(ns)) continue;
+    const rootNs = getRootMcpNamespace(ns);
+    if (!rootNs || !isSafeMcpIdentifier(rootNs) || isReservedOrBuiltinMcpName(rootNs)) continue;
+    seen.add(rootNs);
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
 const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"] as const;
 const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const MUTATING_TOOL_WORDS = new Set([
@@ -92,6 +106,7 @@ interface OpenCodeMcpToolMatch {
   readonly hasRegisteredTools: boolean;
   readonly tools: readonly McpToolRecord[];
   readonly handlers: ReadonlyMap<string, RegisteredOpenCodeTool>;
+  readonly readOnlyNames: ReadonlySet<string>;
 }
 interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
 interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
@@ -732,6 +747,7 @@ export class CodeModeHost {
   private searchCatalogOptionsVersion = 0;
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
   private openCodeToolListInFlight?: { readonly version: number; readonly promise: Promise<readonly RegisteredOpenCodeTool[]> };
+  private lastRegisteredNamespaces: string[] = [];
   private readonly registeredMcpToolsCache = new Map<string, { readonly version: number; readonly match: OpenCodeMcpToolMatch }>();
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
@@ -739,6 +755,7 @@ export class CodeModeHost {
   constructor(
     private readonly defaultCwd: string, rawOptions: CodeModeOptions | undefined, private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
     private readonly openCodeCtx?: CodeModeOpenCodeContext, private readonly getSessionAgent?: (sessionID: string) => string | undefined,
+    private readonly isReadOnlySession?: (sessionID: string) => boolean,
   ) {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.server = new LoopbackMcpHttpServer<SessionCapability>({
@@ -752,6 +769,10 @@ export class CodeModeHost {
   get workerPath() { return WORKER_PATH; }
   get nodeBinary() { return this.lastResolvedNodeBinary; }
   getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
+  async refreshProxiedMcpNames(): Promise<string[]> {
+    await this.getOpenCodeRegisteredTools().catch(() => []);
+    return this.getProxiedMcpNames();
+  }
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.searchCatalogOptionsVersion += 1;
@@ -770,7 +791,7 @@ export class CodeModeHost {
   private isWebsearchDisabledByHost = () => this.openCodeCtx?.isWebsearchDisabled?.() === true;
   private isWebsearchApiReady = () => !this.isWebsearchDisabledByHost() && typeof this.openCodeCtx?.websearch?.query === "function" && typeof this.openCodeCtx?.permission?.assert === "function";
   private isWebsearchEnabledNow = () => this.websearchEnabled && this.isWebsearchApiReady();
-  private resolveMcpTargets = () => resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits);
+  private resolveMcpTargets = () => resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits, this.lastRegisteredNamespaces);
   private collectSecretsFromTargets = (targets: readonly CodeModeProxiedMcpTarget[]) => targets.flatMap((t) => (t.type === "stdio" ? collectEnvSecrets(t.env) : []));
   private collectProxiedEnvSecrets = () => this.collectSecretsFromTargets(this.resolveMcpTargets());
 
@@ -1025,6 +1046,7 @@ export class CodeModeHost {
 
   invalidateProxiedToolList(serverName?: string): void {
     this.invalidateOpenCodeToolListCache();
+    this.searchCatalogOptionsVersion += 1;
     this.searchCatalogCache.clear();
     const trimmed = nonEmptyStr(serverName);
     if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools(); return; }
@@ -1053,6 +1075,7 @@ export class CodeModeHost {
         if (this.openCodeToolListVersion === version) {
           this.openCodeToolListVersion += 1;
           this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
+          this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
           this.registeredMcpToolsCache.clear();
           this.searchCatalogCache.clear();
         }
@@ -1066,19 +1089,36 @@ export class CodeModeHost {
   }
 
   private findOpenCodeMcpTools(target: CodeModeProxiedMcpTarget, registeredTools: readonly RegisteredOpenCodeTool[], secrets?: readonly string[]): OpenCodeMcpToolMatch {
-    const namespace = normalizeMcpNamespace(target.name), resolvedSecrets = secrets ?? this.collectProxiedEnvSecrets(), rawMatched = registeredTools.filter((tool) => tool?.options?.namespace === namespace);
-    const seen = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
+    const namespace = normalizeMcpNamespace(target.name), resolvedSecrets = secrets ?? this.collectProxiedEnvSecrets();
+    const matchSubNamespaces = target.type === "registered";
+    const rawMatched = registeredTools.filter((tool) => {
+      const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
+      if (!toolNs) return false;
+      return toolNs === namespace || (matchSubNamespaces && toolNs.startsWith(`${namespace}.`));
+    });
+    const seen = new Set<string>(), readOnlyNames = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
     for (const tool of rawMatched) {
       const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
       const cmRecord = cmOpts as Record<string, unknown> | undefined;
       const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
       const annotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
-      if (tool.options?.codemode === false || !isReadOnlyMcpTool({ name: tool.name, annotations })) continue;
+      if (tool.options?.codemode === false) continue;
+      const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const rawToolName = typeof tool.name === "string" ? tool.name : "";
       if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
-      const name = rawToolName.trim();
-      if (!name || !isSafeMcpIdentifier(name) || seen.has(name)) continue;
+      const baseName = rawToolName.trim();
+      if (!baseName || !isSafeMcpIdentifier(baseName)) continue;
+      const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
+      let name = baseName;
+      if (matchSubNamespaces && toolNs.startsWith(`${namespace}.`)) {
+        const subPrefix = toolNs.slice(namespace.length + 1);
+        const prefixSegments = subPrefix.split(".");
+        if (!subPrefix || !prefixSegments.every((seg) => Boolean(seg) && isSafeMcpIdentifier(seg))) continue;
+        name = `${subPrefix}.${baseName}`;
+      }
+      if (!isSafeMcpIdentifier(name) || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
+      if (readOnly) readOnlyNames.add(name);
       const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
       const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
       delete inputSchema.$schema;
@@ -1087,7 +1127,7 @@ export class CodeModeHost {
       tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, resolvedSecrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
-    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers };
+    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers, readOnlyNames };
   }
 
   private async getRegisteredMcpToolsForTarget(target: CodeModeProxiedMcpTarget, secrets?: readonly string[]): Promise<OpenCodeMcpToolMatch | undefined> {
@@ -1360,7 +1400,7 @@ export class CodeModeHost {
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
   }
 
-  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[]) {
+  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false) {
     const targets = cachedTargets ?? this.resolveMcpTargets(), secrets = cachedSecrets ?? this.collectSecretsFromTargets(targets), openCodeTools = this.getOpenCodeVirtualTools(), serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
     const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
     const queryFilter = rawQuery.toLowerCase(), queryTokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
@@ -1369,14 +1409,27 @@ export class CodeModeHost {
     if (input.offset !== undefined && (typeof input.offset !== "number" || !Number.isInteger(input.offset) || input.offset < 0)) throw new TypeError("search offset must be a non-negative integer");
     const offset = typeof input.offset === "number" ? input.offset : 0, includeBuiltin = !serverFilter || serverFilter === BUILTIN_NAMESPACE;
     const includeOpenCode = openCodeTools.length > 0 && (!serverFilter || serverFilter === OPENCODE_NAMESPACE);
-    const selected = serverFilter === OPENCODE_NAMESPACE || serverFilter === BUILTIN_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
+    let selected = serverFilter === OPENCODE_NAMESPACE || serverFilter === BUILTIN_NAMESPACE ? [] : serverFilter ? targets.filter((t) => t.name === serverFilter) : targets;
+    let toolSubPrefix = "";
+    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0 && serverFilter.includes(".")) {
+      const rootFilter = getRootMcpNamespace(serverFilter);
+      const rootMatched = targets.filter((t) => t.name === rootFilter);
+      if (rootMatched.length > 0) {
+        selected = rootMatched;
+        toolSubPrefix = serverFilter.slice(rootFilter.length + 1) + ".";
+      }
+    }
     if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
     const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools }] : []),
     ];
     const settled = await Promise.allSettled(selected.map(async (t) => {
       const match = await this.getRegisteredMcpToolsForTarget(t, secrets);
-      if (match?.hasRegisteredTools) return { server: t.name, tools: match.tools };
+      if (match?.hasRegisteredTools) {
+        const filtered = match.tools.filter((tool) => (!readOnlyOnly || match.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
+        return { server: t.name, tools: filtered };
+      }
+      if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       try {
         const c = await this.getOrConnectProxiedClient(t);
@@ -1396,6 +1449,7 @@ export class CodeModeHost {
     if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
     const catalogSignature = [
       serverFilter,
+      String(readOnlyOnly),
       String(this.openCodeToolListVersion),
       String(this.isWebsearchEnabledNow()),
       this.websearchProviders.map((p) => p.id).join(","),
@@ -1493,8 +1547,10 @@ export class CodeModeHost {
     return new CodeModeDiagnosticError(diagnostic, logs, Boolean(msg.logsTruncated), this.sanitizeToolCalls(msg.toolCalls, secrets));
   }
 
-  private async executeRegisteredMcpTool(cap: SessionCapability, target: CodeModeProxiedMcpTarget, tool: RegisteredOpenCodeTool, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal, cachedSecrets?: readonly string[]): Promise<unknown> {
+  private async executeRegisteredMcpTool(cap: SessionCapability, target: CodeModeProxiedMcpTarget, tool: RegisteredOpenCodeTool, rawArgs: unknown, deadlineMs: number, abortSignal: AbortSignal | undefined, cachedSecrets: readonly string[] | undefined, isReadOnlyTool: boolean): Promise<unknown> {
     if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
+    const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
+    if (!isReadOnlyTool && readOnlySession) throw new Error(`Tool "${tool.name}" on "${target.name}" is blocked in read-only subagent sessions`);
     if (rawArgs !== undefined && !isPlainObject(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
     const callArgs = (rawArgs ?? {}) as Record<string, unknown>;
     const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
@@ -1507,6 +1563,25 @@ export class CodeModeHost {
     });
     if (isBlockedFirecrawlCall(tool.name, callArgs)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     this.assertSessionCapabilityActive(cap);
+    if (!isReadOnlyTool) {
+      if (typeof this.openCodeCtx?.permission?.assert !== "function") {
+        throw new Error(`Tool "${tool.name}" on "${target.name}" requires OpenCode permission approval, which is unavailable`);
+      }
+      const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
+      const actionNamespace = target.type === "registered" && toolNs.startsWith(`${target.name}.`) ? toolNs : target.name;
+      const action = typeof tool.options?.permission === "string" && tool.options.permission.trim() ? tool.options.permission.trim() : `${actionNamespace}_${tool.name}`;
+      const agent = this.getSessionAgent?.(cap.sessionID);
+      const resource = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim() : `${actionNamespace}_${tool.name}`;
+      await this.openCodeCtx.permission.assert({
+        sessionID: cap.sessionID as any,
+        ...(agent ? { agent: agent as any } : {}),
+        action,
+        resources: [resource],
+        metadata: { server: target.name, tool: tool.name, codemode: true },
+      });
+      if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
+      this.assertSessionCapabilityActive(cap);
+    }
     const rem = Math.max(1_000, deadlineMs - Date.now()), timeoutMs = Math.max(1_000, target.executionTimeoutMs !== undefined ? Math.min(rem, parseClampedTimeoutMs(target.executionTimeoutMs, CODE_MODE_BACKGROUND_TIMEOUT_MS) ?? rem) : rem);
     const controller = new AbortController(), onAbort = () => controller.abort(), timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
@@ -1527,11 +1602,13 @@ export class CodeModeHost {
     this.assertSessionCapabilityActive(cap);
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
-    const unavailableErr = (kind: string, label: string, avail: readonly string[]) => {
+    const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = true) => {
       const ranked = closestToolNames(toolName, avail, 3);
       const shown = ranked.length > 0 ? ranked : [...avail].slice(0, 3);
       const remaining = Math.max(0, avail.length - shown.length);
-      return new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on ${kind} "${label}"${ranked.length > 0 ? `. Did you mean ${ranked.join(", ")}?` : ""}${avail.length ? `. Available read-only tools: ${shown.join(", ")}${remaining > 0 ? ` ... and ${remaining} more` : ""}` : ""}`);
+      const reason = readOnlyOnly ? "is unavailable or blocked as non-read-only" : "is unavailable";
+      const availLabel = readOnlyOnly ? "Available read-only tools" : "Available tools";
+      return new Error(`Tool "${toolName}" ${reason} on ${kind} "${label}"${ranked.length > 0 ? `. Did you mean ${ranked.join(", ")}?` : ""}${avail.length ? `. ${availLabel}: ${shown.join(", ")}${remaining > 0 ? ` ... and ${remaining} more` : ""}` : ""}`);
     };
     if (serverName === OPENCODE_NAMESPACE) {
       if (toolName === "models") return this.executeOpenCodeModels(cap.cwd, input.args);
@@ -1547,11 +1624,16 @@ export class CodeModeHost {
     const target = (cachedTargets ?? this.resolveMcpTargets()).find((t) => t.name === serverName);
     if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
     const match = await this.getRegisteredMcpToolsForTarget(target, cachedSecrets);
+    if (target.type === "registered" && !match?.hasRegisteredTools) throw new Error(`Registered MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
     if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
-    if (target.type === "remote" || match?.hasRegisteredTools) {
+    if (target.type === "registered" || target.type === "remote" || match?.hasRegisteredTools) {
+      const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
       const handler = match?.handlers.get(toolName);
-      if (!handler) throw unavailableErr("server", serverName, (match?.tools ?? []).map((t) => t.name));
-      return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal, cachedSecrets);
+      if (!handler) {
+        const avail = (match?.tools ?? []).filter((t) => !readOnlySession || Boolean(match?.readOnlyNames.has(t.name))).map((t) => t.name);
+        throw unavailableErr("server", serverName, avail, readOnlySession);
+      }
+      return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal, cachedSecrets, Boolean(match?.readOnlyNames.has(toolName)));
     }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
@@ -1779,6 +1861,9 @@ export class CodeModeHost {
     await this.acquireExecutionSlot(cap.sessionID, abortSignal);
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
+    await this.getOpenCodeRegisteredTools().catch(() => []);
+    const curAfterList = this.server.capabilities.get(cap.sessionID);
+    if (abortSignal.aborted || this.server.disposed || !curAfterList || curAfterList.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
     let cachedTargetsVersion = this.searchCatalogOptionsVersion;
     let cachedRunTargets = this.resolveMcpTargets();
     let cachedRunSecrets = this.collectSecretsFromTargets(cachedRunTargets);
@@ -1939,7 +2024,7 @@ export class CodeModeHost {
             return finish(failure, undefined, msg.toolCalls, true);
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
-          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets) : undefined;
+          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID))) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets) : undefined;
           if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err, getRunTargetsAndSecrets().secrets) }));
         },
         { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },

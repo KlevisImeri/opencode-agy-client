@@ -2101,6 +2101,89 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
     expect(extracted).not.toContain("MY_SECRET");
   });
 
+  test("forwards core/mcp-guidance when includeMcpGuidance is omitted or true and skips it when false", async () => {
+    await withTempDir("agy-instr-mcp-", (root) => {
+      const homeDir = path.join(root, "home");
+      const extraRules = path.join(root, "EXTRA.md");
+      fs.mkdirSync(homeDir, { recursive: true });
+      fs.writeFileSync(extraRules, "Extra workspace rule", "utf8");
+      const mcpText = '<mcp_instructions><server name="darkline">Use darkline for PDF annotations.</server></mcp_instructions>';
+      const system = [
+        { text: "base harness prompt" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/mcp-guidance", text: mcpText },
+                { key: "core/instructions", text: `Instructions from: ${extraRules}\nExtra workspace rule` },
+              ],
+            },
+          },
+        },
+      ];
+
+      expect(extractOpenCodeInstructions(system, { cwd: root, homeDir })).toContain(mcpText);
+      expect(extractOpenCodeInstructions(system, { cwd: root, homeDir, includeMcpGuidance: true })).toContain(mcpText);
+      const disabled = extractOpenCodeInstructions(system, { cwd: root, homeDir, includeMcpGuidance: false });
+      expect(disabled).toContain("Extra workspace rule");
+      expect(disabled).not.toContain("darkline");
+    });
+  });
+
+  test("computeSessionInstructions refreshes bridgeText after invalidateProxiedToolList", async () => {
+    await withTempDir("agy-bridge-mcp-refresh-", async (root) => {
+      let registeredTools: any[] = [
+        {
+          id: "alpha_ping",
+          name: "ping",
+          description: "Ping alpha",
+          input: { type: "object", properties: {} },
+          options: { namespace: "alpha", annotations: { readOnlyHint: true } },
+          execute: async () => ({ output: { ok: true } }),
+        },
+      ];
+      const ctx = {
+        location: { directory: root, project: { id: "proj_mcp_refresh" } },
+        storage: createReloadTestStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        tool: { list: async () => registeredTools },
+        session: {},
+      } as any;
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: true },
+        skills: false,
+        worktrees: false,
+      } as any);
+      try {
+        const host = (bridge as any).ensureCodeModeHost();
+        const session = (bridge as any).getOrCreateSession("ses_mcp_refresh");
+        const first = await (bridge as any).computeSessionInstructions(session);
+        expect(first.bridgeText).toContain("connected OpenCode MCP and plugin tool namespaces (alpha)");
+        expect(first.bridgeText).not.toContain("darkline");
+
+        registeredTools = [
+          ...registeredTools,
+          {
+            id: "darkline_save",
+            name: "save",
+            description: "Save PDF",
+            input: { type: "object", properties: {} },
+            options: { namespace: "darkline" },
+            execute: async () => ({ output: { ok: true } }),
+          },
+        ];
+        host.invalidateProxiedToolList();
+
+        const second = await (bridge as any).computeSessionInstructions(session);
+        expect(second.bridgeText).toContain("connected OpenCode MCP and plugin tool namespaces (alpha, darkline)");
+      } finally {
+        await (bridge as any).codeModeHost?.dispose?.().catch(() => {});
+      }
+    });
+  });
+
   test("deduplicates workspace, ancestor, always-on rules, global, and symlinked native Antigravity rules while keeping OpenCode-only files", async () => {
     await withTempDir("agy-instr-dedup-", (root) => {
       const repoRoot = path.join(root, "repo");
@@ -7114,8 +7197,22 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       "opencode-skill",
     ];
 
-    // codemode: true must never bypass mcpAllow.
-    expect(resolveCodeModeMcpTargets(entries, { enabled: true })).toEqual([]);
+    // Empty mcpAllow allows all eligible non-denied servers; codemode: false, disabled, invalid URLs, and reserved names remain excluded.
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true }).map((t) => t.name)).toEqual([
+      "clamped",
+      "invalid-timeouts",
+      "remote-denied",
+      "remote-oauth",
+      "remote-plain",
+    ]);
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true, mcpDeny: ["remote-denied"] }).map((t) => t.name)).toEqual([
+      "clamped",
+      "invalid-timeouts",
+      "remote-oauth",
+      "remote-plain",
+    ]);
+    // Non-empty mcpAllow still restricts strictly to listed servers.
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: ["clamped"] }).map((t) => t.name)).toEqual(["clamped"]);
 
     const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow, mcpDeny: ["remote-denied"] });
     expect(targets.map((t) => t.name)).toEqual(["clamped", "invalid-timeouts", "remote-oauth", "remote-plain"]);
@@ -7437,6 +7534,8 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
       ];
       const executed: string[] = [];
       const seenContexts: any[] = [];
+      const permissionCalls: any[] = [];
+      let denyPermission = false;
       let listCalls = 0;
       const registeredTools = [
         {
@@ -7486,7 +7585,10 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
           description: "Create an item",
           input: { type: "object", properties: {} },
           options: { namespace: "remote_docs" },
-          execute: async () => ({ output: { created: true } }),
+          execute: async () => {
+            executed.push("create_item");
+            return { output: { created: true } };
+          },
         },
         {
           id: "remote_docs_delete_item",
@@ -7494,7 +7596,10 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
           description: "Delete an item",
           input: { type: "object", properties: {} },
           options: { namespace: "remote_docs" },
-          execute: async () => ({ output: { deleted: true } }),
+          execute: async () => {
+            executed.push("delete_item");
+            return { output: { deleted: true } };
+          },
         },
         {
           id: "remote_docs_delete_record",
@@ -7502,7 +7607,10 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
           description: "Delete a record",
           input: { type: "object", properties: {} },
           options: { namespace: "remote_docs", codemode: { idempotent: true } },
-          execute: async () => ({ output: { deleted: true } }),
+          execute: async () => {
+            executed.push("delete_record");
+            return { output: { deleted: true } };
+          },
         },
         {
           id: "remote_docs_get_hidden",
@@ -7539,8 +7647,17 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         root,
         { enabled: true, mcpAllow: ["remote.docs", "oauth.docs"] },
         () => entries,
-        { tool: { list: async () => { listCalls += 1; return registeredTools as any; } } },
+        {
+          tool: { list: async () => { listCalls += 1; return registeredTools as any; } },
+          permission: {
+            assert: async (req: any) => {
+              permissionCalls.push(req);
+              if (denyPermission) throw new Error("Permission denied by test");
+            },
+          },
+        },
         () => "build",
+        (sid) => sid === "sess-ro",
       );
       try {
         const server = await host.buildMcpServer("sess-remote", root);
@@ -7552,7 +7669,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         });
         expect(found.result.isError).not.toBe(true);
         const foundPayload = JSON.parse(found.result.content[0].text).result;
-        expect(foundPayload.map((item: any) => item.tool)).toEqual(["get_page", "get_secret"]);
+        expect(foundPayload.map((item: any) => item.tool)).toEqual(["create_item", "delete_item", "delete_record", "get_page", "get_secret"]);
         expect(foundPayload.find((item: any) => item.tool === "get_secret").description).toContain("[REDACTED]");
         expect(foundPayload.find((item: any) => item.tool === "get_secret").description).not.toContain("sk-ant");
 
@@ -7589,6 +7706,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(runResult.search).toContain("results for code mode");
         expect(runResult.search).not.toContain("sk-ant");
         expect(executed).toEqual(["get_page", "get_secret", "search_pages"]);
+        expect(permissionCalls).toHaveLength(0);
         expect(listCalls).toBe(2);
         expect(seenContexts).toHaveLength(1);
         expect(seenContexts[0]).toMatchObject({ sessionID: "sess-remote", agent: "build", codemode: true });
@@ -7598,15 +7716,76 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(host.getDiagnostics().connectedMcps).toEqual([]);
         expect(host.getProxiedMcpNames()).toEqual(["oauth.docs", "remote.docs"]);
 
-        for (const toolName of ["create_item", "delete_item", "delete_record", "get_hidden"]) {
-          const blocked = await callCodeModeRpc(server!, "tools/call", {
+        for (const toolName of ["create_item", "delete_item", "delete_record"]) {
+          const allowed = await callCodeModeRpc(server!, "tools/call", {
             name: "execute",
             arguments: { code: `return await tools["remote.docs"][${JSON.stringify(toolName)}]({});` },
           });
-          expect(blocked.result.isError).toBe(true);
-          expect(JSON.parse(blocked.result.content[0].text).error).toContain("unavailable or blocked as non-read-only");
+          expect(allowed.result.isError).not.toBe(true);
         }
-        expect(executed).not.toContain("create_item");
+        expect(executed).toEqual(["get_page", "get_secret", "search_pages", "create_item", "delete_item", "delete_record"]);
+        expect(permissionCalls).toEqual([
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_create_item", resources: ["remote_docs_create_item"], metadata: { server: "remote.docs", tool: "create_item", codemode: true } },
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_delete_item", resources: ["remote_docs_delete_item"], metadata: { server: "remote.docs", tool: "delete_item", codemode: true } },
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_delete_record", resources: ["remote_docs_delete_record"], metadata: { server: "remote.docs", tool: "delete_record", codemode: true } },
+        ]);
+        for (const req of permissionCalls) expect("save" in req).toBe(false);
+
+        denyPermission = true;
+        const denied = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].create_item({});` },
+        });
+        expect(denied.result.isError).toBe(true);
+        expect(JSON.parse(denied.result.content[0].text).error).toContain("Permission denied by test");
+        expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+        denyPermission = false;
+
+        const hidden = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].get_hidden({});` },
+        });
+        expect(hidden.result.isError).toBe(true);
+        const hiddenErr = JSON.parse(hidden.result.content[0].text).error;
+        expect(hiddenErr).toContain('Tool "get_hidden" is unavailable on server "remote.docs"');
+        expect(hiddenErr).toContain("Available tools:");
+        expect(hiddenErr).not.toContain("blocked as non-read-only");
+
+        const roServer = await host.buildMcpServer("sess-ro", root);
+        expect(roServer).toBeDefined();
+        const roSearch = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "remote.docs" });` },
+        });
+        expect(roSearch.result.isError).not.toBe(true);
+        expect(JSON.parse(roSearch.result.content[0].text).result.map((item: any) => item.tool)).toEqual(["get_page", "get_secret"]);
+        const roBlocked = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].create_item({});` },
+        });
+        expect(roBlocked.result.isError).toBe(true);
+        expect(JSON.parse(roBlocked.result.content[0].text).error).toContain("blocked in read-only subagent sessions");
+        expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+
+        const noPermHost = new CodeModeHost(
+          root,
+          { enabled: true, mcpAllow: ["remote.docs"] },
+          () => entries,
+          { tool: { list: async () => registeredTools as any } },
+          () => "build",
+        );
+        try {
+          const npServer = await noPermHost.buildMcpServer("sess-np", root);
+          const npCall = await callCodeModeRpc(npServer!, "tools/call", {
+            name: "execute",
+            arguments: { code: `return await tools["remote.docs"].create_item({});` },
+          });
+          expect(npCall.result.isError).toBe(true);
+          expect(JSON.parse(npCall.result.content[0].text).error).toContain("requires OpenCode permission approval, which is unavailable");
+          expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+        } finally {
+          await noPermHost.dispose();
+        }
 
         const missing = await callCodeModeRpc(server!, "tools/call", {
           name: "execute",
@@ -10505,19 +10684,20 @@ propTest(
       const denySet = new Set(deny);
 
       const proxied = resolveCodeModeMcpTargets(entries, { enabled, mcpAllow: allow, mcpDeny: deny });
-      if (!enabled || allow.length === 0) {
+      if (!enabled) {
         expect(proxied).toEqual([]);
       } else {
+        const allowAll = allow.length === 0;
         for (const target of proxied) {
           expect(RESERVED_MCP_NAMES_LOWER.has(target.name.toLowerCase())).toBe(false);
-          expect(allowSet.has(target.name)).toBe(true);
+          expect(allowAll || allowSet.has(target.name)).toBe(true);
           expect(denySet.has(target.name)).toBe(false);
           if (target.type === "stdio") {
             if (target.startupTimeoutMs !== undefined) {
               expect(target.startupTimeoutMs).toBeGreaterThanOrEqual(1_000);
               expect(target.startupTimeoutMs).toBeLessThanOrEqual(CODE_MODE_TIMEOUT_MS);
             }
-          } else {
+          } else if (target.type === "remote") {
             const proto = new URL(target.url).protocol;
             expect(proto === "http:" || proto === "https:").toBe(true);
           }
@@ -10528,7 +10708,7 @@ propTest(
             !s.disabled &&
             !s.codemodeFalse &&
             !RESERVED_MCP_NAMES_LOWER.has(s.name.toLowerCase()) &&
-            allowSet.has(s.name) &&
+            (allowAll || allowSet.has(s.name)) &&
             !denySet.has(s.name),
         );
         expectedProxiedSpecs.sort((a, b) => a.name.localeCompare(b.name));

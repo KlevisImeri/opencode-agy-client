@@ -1072,7 +1072,10 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
       if (p.length === 1 && p[0] === "search" && !searchOwnedByProxied) return searchTool;
       if (p.length === 1 && Object.hasOwn(builtinTools, p[0]) && !(p[0] === "search" && searchOwnedByProxied)) return builtinTools[p[0]];
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
-      if (p.length === 2 && mcpServerSet.has(p[0])) return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: p[1], args: args ?? {} }), { type: "async" });
+      if (p.length >= 2 && p.length <= 4 && mcpServerSet.has(p[0])) {
+        const toolPath = p.slice(1).join(".");
+        return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: toolPath, args: args ?? {} }), { type: "async" });
+      }
       const full = p.length > 0 ? "tools." + p.join(".") : "tools";
       const ranked = suggestNames(p[0] ?? "", topLevelNames, 3);
       const suggestions = [...new Set([...ranked.map((k) => "tools." + k), ...(p.length === 2 && Object.hasOwn(builtinTools, p[0]) ? ["tools." + p[0]] : []), ...(p.length >= 1 && mcpServerSet.has(p[0]) ? ["search({ server: \"" + p[0] + "\" })"] : [])])];

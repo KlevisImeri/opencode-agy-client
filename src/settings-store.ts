@@ -1,6 +1,6 @@
 import { isKnownAcpAuthMethod } from "./binary.js";
 import { AUTH_METHODS } from "./rpc.js";
-import { buildForwardedMcpServers, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { isValidQuotaBridgePort, isValidQuotaBridgeToken, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
 import type {
   AgyAuthMethodSetting,
@@ -423,7 +423,11 @@ function normalizeMcpServerStatus(raw: unknown, configDisabled?: boolean): AgyAv
   return MCP_STATUS_VALUES.has(statusVal as AgyAvailableMcpServerStatus) ? (statusVal as AgyAvailableMcpServerStatus) : configDisabled ? "disabled" : "unknown";
 }
 
-export function buildAvailableMcpServers(configEntries: ReadonlyArray<readonly [string, any]>, liveListRaw: unknown): AgyAvailableMcpServer[] {
+export function buildAvailableMcpServers(
+  configEntries: ReadonlyArray<readonly [string, any]>,
+  liveListRaw: unknown,
+  liveToolNamespaces?: readonly string[],
+): AgyAvailableMcpServer[] {
   const liveList = Array.isArray(liveListRaw) ? liveListRaw : isPlainRecord(liveListRaw) && Array.isArray(liveListRaw.data) ? liveListRaw.data : [];
   const statusByName = new Map<string, AgyAvailableMcpServerStatus>();
   for (const item of liveList) {
@@ -435,18 +439,31 @@ export function buildAvailableMcpServers(configEntries: ReadonlyArray<readonly [
     const name = typeof rawName === "string" ? rawName.trim() : "";
     if (name && !INTERNAL_MCP_SERVER_NAMES.has(name.toLowerCase())) configByName.set(name, cfg);
   }
-  return [...new Set([...configByName.keys(), ...statusByName.keys()])]
+  const liveNamespaceSet = new Set<string>();
+  for (const rawNs of liveToolNamespaces ?? []) {
+    if (typeof rawNs !== "string") continue;
+    const ns = rawNs.trim();
+    if (!ns || !isSafeMcpIdentifier(ns) || isReservedOrBuiltinMcpName(ns)) continue;
+    const rootNs = getRootMcpNamespace(ns);
+    if (!rootNs || !isSafeMcpIdentifier(rootNs) || isReservedOrBuiltinMcpName(rootNs)) continue;
+    if (INTERNAL_MCP_SERVER_NAMES.has(rootNs.toLowerCase())) continue;
+    liveNamespaceSet.add(rootNs);
+  }
+  return [...new Set([...configByName.keys(), ...statusByName.keys(), ...liveNamespaceSet])]
     .sort((a, b) => a.localeCompare(b))
     .map((name) => {
       const cfg = configByName.get(name);
       const disabled = cfg?.disabled === true ? true : undefined;
+      const inLiveNamespaces = liveNamespaceSet.has(name);
       return {
         name,
         type: cfg?.type === "local" ? "local" : cfg?.type === "remote" ? "remote" : "unknown",
-        status: statusByName.get(name) ?? normalizeMcpServerStatus(undefined, disabled),
+        status: statusByName.get(name) ?? (cfg ? normalizeMcpServerStatus(undefined, disabled) : inLiveNamespaces ? "connected" : "unknown"),
         ...(disabled !== undefined ? { disabled } : {}),
         ...(typeof cfg?.codemode === "boolean" ? { codemode: cfg.codemode } : {}),
-        codeModeEligible: cfg ? resolveCodeModeMcpTargets([[name, cfg]], { enabled: true, mcpAllow: [name], mcpDeny: [] }).length > 0 : false,
+        codeModeEligible: cfg
+          ? resolveCodeModeMcpTargets([[name, cfg]], { enabled: true, mcpAllow: [name], mcpDeny: [] }).length > 0
+          : inLiveNamespaces || statusByName.get(name) === "connected",
         forwardEligible: cfg ? buildForwardedMcpServers([[name, cfg]], { enabled: true, allow: [name], deny: [] }).names.length > 0 : false,
       };
     });

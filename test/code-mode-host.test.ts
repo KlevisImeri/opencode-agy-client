@@ -2013,37 +2013,140 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("registered MCP annotations override mutating names and block destructive or non-read-only tools", async () => {
+  test("registered MCP annotations classify readOnlyNames, permission-gate mutating tools, block read-only sessions, and exclude codemode:false", async () => {
     const cwd = process.cwd();
+    const executed: string[] = [];
+    const permissionCalls: any[] = [];
+    let denyPermission = false;
     const makeHandler = (name: string, extra: Record<string, unknown> = {}) => ({
+      id: `reg_${name}`,
       name,
       description: name,
       options: { namespace: "reg" },
       input: { type: "object", properties: {} },
-      execute: async () => ({ output: { ok: true } }),
+      execute: async () => {
+        executed.push(name);
+        return { output: { ok: true, tool: name } };
+      },
       ...extra,
     });
+    const darklineHandlers: any[] = [
+      {
+        id: "darkline_annotations",
+        name: "annotations",
+        description: "Annotate PDF",
+        options: { namespace: "darkline", permission: "darkline_annotations" },
+        input: { type: "object", properties: {} },
+        execute: async () => {
+          executed.push("darkline.annotations");
+          return { output: { ok: true } };
+        },
+      },
+      {
+        id: "darkline_save",
+        name: "save",
+        description: "Save PDF",
+        options: { namespace: "darkline" },
+        input: { type: "object", properties: {} },
+        execute: async () => {
+          executed.push("darkline.save");
+          return { output: { ok: true } };
+        },
+      },
+    ];
     const handlers: any[] = [
       makeHandler("create_thing", { title: "Create Thing", annotations: { readOnlyHint: true, openWorldHint: false } }),
       makeHandler("get_secret", { annotations: { destructiveHint: true } }),
       makeHandler("list_bad", { annotations: { readOnlyHint: false } }),
       makeHandler("get_ok"),
+      makeHandler("hidden_tool", { options: { namespace: "reg", codemode: false } }),
+      ...darklineHandlers,
     ];
     const host = new CodeModeHost(
       cwd,
-      { enabled: true, mcpAllow: ["reg"] },
-      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => handlers } } as any,
+      { enabled: true, mcpAllow: ["reg", "darkline"] },
+      () => [
+        ["reg", { type: "remote", url: "https://mcp.example.com" }],
+        ["darkline", { type: "remote", url: "https://darkline.example.com" }],
+      ],
+      {
+        tool: { list: async () => handlers },
+        permission: {
+          assert: async (req: any) => {
+            permissionCalls.push(req);
+            if (denyPermission) throw new Error("Denied by permission policy");
+          },
+        },
+      } as any,
       () => "build",
+      (sid) => sid === "s-ro",
     );
     try {
       const found = (host as any).findOpenCodeMcpTools({ type: "remote", name: "reg", url: "https://mcp.example.com", oauth: false }, handlers);
-      expect(found.tools.map((tool: any) => tool.name)).toEqual(["create_thing", "get_ok"]);
+      expect(found.tools.map((tool: any) => tool.name)).toEqual(["create_thing", "get_ok", "get_secret", "list_bad"]);
+      expect([...found.readOnlyNames].sort()).toEqual(["create_thing", "get_ok"]);
       const createRecord = found.tools.find((tool: any) => tool.name === "create_thing");
       expect(createRecord.title).toBe("Create Thing");
       expect(createRecord.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+
+      await host.buildMcpServer("s-rw", cwd);
+      await host.buildMcpServer("s-ro", cwd);
+      const hostAny = host as any;
+      const rwCap = hostAny.server.capabilities.get("s-rw");
+      const roCap = hostAny.server.capabilities.get("s-ro");
+      const deadline = Date.now() + 5_000;
+
+      const rwSearch = await hostAny.handleProxiedSearch({ server: "reg" }, deadline, undefined, undefined, false);
+      expect(rwSearch.map((t: any) => t.tool)).toEqual(["create_thing", "get_ok", "get_secret", "list_bad"]);
+      const roSearch = await hostAny.handleProxiedSearch({ server: "reg" }, deadline, undefined, undefined, true);
+      expect(roSearch.map((t: any) => t.tool)).toEqual(["create_thing", "get_ok"]);
+      const rwSearchAgain = await hostAny.handleProxiedSearch({ server: "reg" }, deadline, undefined, undefined, false);
+      expect(rwSearchAgain.map((t: any) => t.tool)).toEqual(["create_thing", "get_ok", "get_secret", "list_bad"]);
+
+      await hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "create_thing", args: {} }, deadline);
+      await hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "get_ok", args: {} }, deadline);
+      expect(permissionCalls).toHaveLength(0);
+
+      await hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "get_secret", args: {} }, deadline);
+      await hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "list_bad", args: {} }, deadline);
+      await hostAny.handleProxiedCall(rwCap, { server: "darkline", tool: "annotations", args: {} }, deadline);
+      await hostAny.handleProxiedCall(rwCap, { server: "darkline", tool: "save", args: {} }, deadline);
+      expect(permissionCalls).toEqual([
+        { sessionID: "s-rw", agent: "build", action: "reg_get_secret", resources: ["reg_get_secret"], metadata: { server: "reg", tool: "get_secret", codemode: true } },
+        { sessionID: "s-rw", agent: "build", action: "reg_list_bad", resources: ["reg_list_bad"], metadata: { server: "reg", tool: "list_bad", codemode: true } },
+        { sessionID: "s-rw", agent: "build", action: "darkline_annotations", resources: ["darkline_annotations"], metadata: { server: "darkline", tool: "annotations", codemode: true } },
+        { sessionID: "s-rw", agent: "build", action: "darkline_save", resources: ["darkline_save"], metadata: { server: "darkline", tool: "save", codemode: true } },
+      ]);
+      for (const req of permissionCalls) expect("save" in req).toBe(false);
+
+      denyPermission = true;
+      const beforeDeny = executed.length;
+      await expect(hostAny.handleProxiedCall(rwCap, { server: "darkline", tool: "save", args: {} }, deadline)).rejects.toThrow("Denied by permission policy");
+      expect(executed).toHaveLength(beforeDeny);
+      denyPermission = false;
+
+      await expect(hostAny.handleProxiedCall(roCap, { server: "darkline", tool: "save", args: {} }, deadline)).rejects.toThrow('Tool "save" on "darkline" is blocked in read-only subagent sessions');
+      await expect(hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "hidden_tool", args: {} }, deadline)).rejects.toThrow('Tool "hidden_tool" is unavailable on server "reg"');
     } finally {
       await host.dispose().catch(() => {});
+    }
+
+    const noPermHost = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["darkline"] },
+      () => [["darkline", { type: "remote", url: "https://darkline.example.com" }]],
+      { tool: { list: async () => darklineHandlers } } as any,
+      () => "build",
+    );
+    try {
+      await noPermHost.buildMcpServer("s-noperm", cwd);
+      const npAny = noPermHost as any;
+      const npCap = npAny.server.capabilities.get("s-noperm");
+      const before = executed.length;
+      await expect(npAny.handleProxiedCall(npCap, { server: "darkline", tool: "save", args: {} }, Date.now() + 5_000)).rejects.toThrow("requires OpenCode permission approval, which is unavailable");
+      expect(executed).toHaveLength(before);
+    } finally {
+      await noPermHost.dispose().catch(() => {});
     }
   });
 
@@ -2670,6 +2773,272 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       }
       expect(warmedChild.exitCode).toBe(0);
       expect(warmedChild.signalCode).toBeNull();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("dynamic registered namespaces are discovered, searchable, callable, deniable, and strictly filtered by non-empty mcpAllow", async () => {
+    const cwd = process.cwd();
+    const calls: string[] = [];
+    const registeredTools: any[] = [
+      {
+        name: "search_docs",
+        description: "Search PDF documents",
+        options: { namespace: "darkline", codemode: true, annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+        execute: async (args: any) => {
+          calls.push("darkline:" + String(args.q));
+          return { output: { hits: [args.q] } };
+        },
+      },
+      {
+        name: "tabs",
+        description: "List browser tabs",
+        options: { namespace: "browser", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { tabs: [] } }),
+      },
+      {
+        name: "status",
+        description: "Read rune status",
+        options: { namespace: "rune", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+    ];
+
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      { tool: { list: async () => registeredTools } } as any,
+      () => "build",
+    );
+    try {
+      await host.buildMcpServer("dyn-s1", cwd);
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("dyn-s1");
+
+      const names = await host.refreshProxiedMcpNames();
+      expect(names).toEqual(["browser", "darkline", "rune"]);
+
+      const searchResult = await hostAny.runInWorker(
+        cap,
+        'const found = await search({ namespace: "darkline" }); const res = await tools.darkline.search_docs({ q: "budget" }); return { found, res };',
+        new AbortController().signal,
+      );
+      expect(searchResult.result.found).toEqual([
+        {
+          server: "darkline",
+          tool: "search_docs",
+          description: "Search PDF documents",
+          params: { q: "string (required)" },
+        },
+      ]);
+      expect(searchResult.result.res).toEqual({ hits: ["budget"] });
+      expect(calls).toEqual(["darkline:budget"]);
+
+      host.updateOptions({ enabled: true, mcpDeny: ["darkline"] });
+      expect(host.getProxiedMcpNames()).toEqual(["browser", "rune"]);
+      await expect(
+        hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
+      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+
+      host.updateOptions({ enabled: true, mcpAllow: ["other"] });
+      expect(host.getProxiedMcpNames()).toEqual([]);
+      await expect(
+        hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
+      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("resolveCodeModeMcpTargets never re-enables disabled or codemode:false static entries via registeredNamespaces", () => {
+    const entries: Array<readonly [string, any]> = [
+      ["off-cm", { type: "remote", url: "https://mcp.example.com/off", codemode: false }],
+      ["off-disabled", { type: "local", command: ["node", "off.js"], disabled: true }],
+      ["dotted.off", { type: "remote", url: "https://mcp.example.com/dotted", disabled: true }],
+    ];
+    const resolved = resolveCodeModeMcpTargets(
+      entries,
+      { enabled: true },
+      ["off-cm", "off-disabled", "dotted_off", "darkline", "darkline", "code", "search", "bad/name"],
+    );
+    expect(resolved).toEqual([{ type: "registered", name: "darkline" }]);
+  });
+
+  test("hot-connected namespace after invalidateProxiedToolList is available on the next execute call", async () => {
+    const cwd = process.cwd();
+    let toolsList: any[] = [
+      {
+        name: "ping",
+        description: "Initial tool",
+        options: { namespace: "alpha", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: "alpha" } }),
+      },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      { tool: { list: async () => toolsList } } as any,
+      () => "build",
+    );
+    try {
+      await host.buildMcpServer("hot-s1", cwd);
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("hot-s1");
+
+      const first = await hostAny.runInWorker(cap, 'return await tools.alpha.ping();', new AbortController().signal);
+      expect(first.result).toEqual({ ok: "alpha" });
+      expect(host.getProxiedMcpNames()).toEqual(["alpha"]);
+
+      toolsList = [
+        ...toolsList,
+        {
+          name: "inspect",
+          description: "Inspect PDF",
+          options: { namespace: "darkline", annotations: { readOnlyHint: true } },
+          input: { type: "object", properties: {} },
+          execute: async () => ({ output: { ok: "darkline" } }),
+        },
+      ];
+      host.invalidateProxiedToolList();
+
+      const second = await hostAny.runInWorker(
+        cap,
+        'const found = await search({ namespace: "darkline" }); const res = await tools.darkline.inspect(); return { foundCount: found.length, res };',
+        new AbortController().signal,
+      );
+      expect(second.result).toEqual({ foundCount: 1, res: { ok: "darkline" } });
+      expect(host.getProxiedMcpNames()).toEqual(["alpha", "darkline"]);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("excludes reserved dotted namespaces (opencode.session, code.*, builtin.*) and collapses dotted sub-namespaces under their root", async () => {
+    const cwd = process.cwd();
+    const permissionCalls: any[] = [];
+    const openedUrls: string[] = [];
+    let readOnlySession = false;
+    const registeredTools: any[] = [
+      {
+        name: "create",
+        description: "Internal session tool",
+        options: { namespace: "opencode.session", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "ping",
+        description: "Reserved code sub-namespace",
+        options: { namespace: "code.internal", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "ping",
+        description: "Reserved builtin sub-namespace",
+        options: { namespace: "builtin.internal", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "open",
+        description: "Open a browser tab",
+        options: { namespace: "browser.tabs" },
+        input: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+        execute: async (args: any) => {
+          openedUrls.push(String(args.url));
+          return { output: { opened: args.url } };
+        },
+      },
+      {
+        name: "list",
+        description: "List downloaded files",
+        options: { namespace: "browser.files", annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { files: ["report.pdf"] } }),
+      },
+    ];
+
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      {
+        tool: { list: async () => registeredTools },
+        permission: {
+          assert: async (input: any) => {
+            permissionCalls.push(input);
+          },
+        },
+      } as any,
+      () => "build",
+      () => readOnlySession,
+    );
+    try {
+      await host.buildMcpServer("dotted-s1", cwd);
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("dotted-s1");
+
+      const names = await host.refreshProxiedMcpNames();
+      expect(names).toEqual(["browser"]);
+      expect(host.getProxiedMcpNames()).toEqual(["browser"]);
+
+      // Reserved dotted namespaces are blocked from search and direct tool invocation.
+      for (const blocked of ["opencode.session", "code.internal", "builtin.internal"]) {
+        await expect(hostAny.handleProxiedSearch({ namespace: blocked }, Date.now() + 5_000)).rejects.toThrow(`Unknown or disallowed MCP server: ${blocked}`);
+      }
+      const allSearch = await hostAny.handleProxiedSearch({}, Date.now() + 5_000);
+      expect(allSearch.some((item: any) => String(item.server).startsWith("opencode.") || String(item.server).startsWith("code.") || String(item.server).startsWith("builtin."))).toBe(false);
+      await expect(hostAny.runInWorker(cap, 'return await tools["opencode.session"].create({});', new AbortController().signal)).rejects.toThrow();
+      await expect(hostAny.runInWorker(cap, "return await tools.opencode.session.create({});", new AbortController().signal)).rejects.toThrow();
+
+      // Dotted sub-namespaces are searchable under both root and dotted namespace filters, and callable via nested property access.
+      const res = await hostAny.runInWorker(
+        cap,
+        `
+          const rootFound = await search({ namespace: "browser" });
+          const tabsFound = await search({ namespace: "browser.tabs" });
+          const opened = await tools.browser.tabs.open({ url: "https://example.com" });
+          const files = await tools.browser.files.list({});
+          return { rootFound, tabsFound, opened, files };
+        `,
+        new AbortController().signal,
+      );
+      expect(res.result.rootFound.map((item: any) => ({ server: item.server, tool: item.tool }))).toEqual([
+        { server: "browser", tool: "files.list" },
+        { server: "browser", tool: "tabs.open" },
+      ]);
+      expect(res.result.tabsFound.map((item: any) => ({ server: item.server, tool: item.tool }))).toEqual([
+        { server: "browser", tool: "tabs.open" },
+      ]);
+      expect(res.result.opened).toEqual({ opened: "https://example.com" });
+      expect(res.result.files).toEqual({ files: ["report.pdf"] });
+      expect(openedUrls).toEqual(["https://example.com"]);
+      expect(permissionCalls).toEqual([
+        {
+          sessionID: "dotted-s1",
+          agent: "build",
+          action: "browser.tabs_open",
+          resources: ["browser.tabs_open"],
+          metadata: { server: "browser", tool: "open", codemode: true },
+        },
+      ]);
+
+      // Read-only subagent sessions hide and block non-read-only dotted sub-namespace tools.
+      readOnlySession = true;
+      const roSearch = await hostAny.handleProxiedSearch({ namespace: "browser" }, Date.now() + 5_000, undefined, undefined, true);
+      expect(roSearch.map((item: any) => item.tool)).toEqual(["files.list"]);
+      await expect(
+        hostAny.runInWorker(cap, 'return await tools.browser.tabs.open({ url: "https://blocked.example.com" });', new AbortController().signal),
+      ).rejects.toThrow('Tool "open" on "browser" is blocked in read-only subagent sessions');
+      expect(openedUrls).toEqual(["https://example.com"]);
     } finally {
       await host.dispose();
     }
