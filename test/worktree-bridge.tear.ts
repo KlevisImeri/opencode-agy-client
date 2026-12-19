@@ -150,7 +150,7 @@ const WORKSPACE_PREFIX = "tear-worktree-bridge-";
 
 const worktreeHost = host<App, Action, Reply, Snap>({
   open() {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), WORKSPACE_PREFIX));
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), WORKSPACE_PREFIX)));
     const workspaceDir = path.join(root, "workspace");
     const altCwd = path.join(root, "alt-cwd");
     const recordedAllowDir = path.join(root, "recorded-allow");
@@ -461,6 +461,7 @@ function cwdForMode(app: App, mode: CwdMode): string {
   if (mode === "other") return app.altCwd;
   if (mode === "trailing") return `${app.workspaceDir}${path.sep}`;
   const base = app.workspaceDir;
+  if (process.platform !== "win32") return `${base}${path.sep}`;
   const upper = base.toUpperCase();
   return upper === base ? `${base}${path.sep}` : upper;
 }

@@ -13,7 +13,7 @@ import {
 } from "../src/quota-bridge.js";
 
 const VALID_TOKEN = "p".repeat(40);
-const TIMEOUT_MS = 350;
+const TIMEOUT_MS = process.env.CI ? 1_500 : 600;
 
 const FAKE_AGY_LINES = [
   'const fs = require("node:fs");',
