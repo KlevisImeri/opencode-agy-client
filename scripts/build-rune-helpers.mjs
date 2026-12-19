@@ -13,7 +13,7 @@ const entryPath = path.join(repoRoot, "src", "rune-helpers-entry.ts");
 const outPath = path.join(repoRoot, "src", "rune", "helpers.js");
 
 const bunCmd = process.platform === "win32" ? "bun.exe" : "bun";
-const buildArgs = ["build", entryPath, "--outfile", outPath, "--format", "cjs", "--target", "node"];
+const buildArgs = ["build", entryPath, "--outfile", outPath, "--format", "cjs", "--target", "node", "--minify"];
 
 const res = spawnSync(bunCmd, buildArgs, {
   cwd: repoRoot,

@@ -95,6 +95,7 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   const popoverCloses: string[] = [];
   const commands: any[] = [];
   const dialogs: any[] = [];
+  const memoCalls: { key: string; version: string }[] = [];
   const signals: { fireCount: number }[] = [];
   const taskHandles: TaskHandle[] = [];
   const taskWaits: number[] = [];
@@ -136,15 +137,17 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
 
   function createEditor(initial: string) {
     let text = initial;
+    let version = 0;
     return {
       SetText(next: string) {
         text = next;
+        version += 1;
       },
       Text() {
         return text;
       },
       Version() {
-        return 0;
+        return version;
       },
       Focused() {
         return false;
@@ -360,7 +363,10 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
 
   const view = {
     dark: false,
-    Memo: (_key: string, _version: string, fn: () => any) => fn(),
+    Memo: (key: string, version: string, fn: () => any) => {
+      memoCalls.push({ key, version: String(version) });
+      return fn();
+    },
   };
 
   const ctx = {
@@ -441,6 +447,7 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
     boot,
     view,
     ui,
+    memoCalls,
     rpcCalls,
     rpcHandlers,
     toasts,
@@ -486,6 +493,8 @@ type RuneHarness = ReturnType<typeof createRuneHarness>;
 interface PendingQuota {
   readonly id: number;
   readonly epoch: number;
+  manual?: boolean;
+  dialog?: boolean;
   resolve(value: any): void;
   reject(error: any): void;
 }
@@ -533,6 +542,9 @@ interface RuneSnap {
   readonly errorToasts: number;
   readonly toastShows: number;
   readonly confirmCalls: number;
+  readonly settingsDesktopMemoVersion: string | null;
+  readonly settingsCodeModeMemoVersion: string | null;
+  readonly settingsBridgeMemoVersion: string | null;
 }
 
 type BlockKind = "none" | "cooldown" | "tos_disabled";
@@ -548,6 +560,9 @@ type Act =
   | { readonly op: "routedChanged" }
   | { readonly op: "settingsSave"; readonly valid: boolean }
   | { readonly op: "settingsReset"; readonly valid: boolean }
+  | { readonly op: "manualQuotaClick" }
+  | { readonly op: "dialogQuotaClick" }
+  | { readonly op: "editorToggle" }
   | { readonly op: "autoUpdateTick" }
   | { readonly op: "dispose" };
 
@@ -565,6 +580,10 @@ interface RuneReply {
   readonly stale?: boolean;
   readonly beforeConnected?: boolean;
   readonly value?: boolean;
+  readonly portInvalidVisible?: boolean;
+  readonly editorValue?: string;
+  readonly flightManual?: boolean;
+  readonly flightDialog?: boolean;
 }
 
 function observePill(h: RuneHarness) {
@@ -618,7 +637,11 @@ function snap(app: RuneApp): RuneSnap {
   const listeners = h.listenerCounts();
   const delays = h.taskHandles.filter((handle) => handle.kind === "delay");
   const autoHandle = delays.find((handle) => handle.auto === true);
-  const retries = delays.filter((handle) => handle.auto !== true);
+  const retries = delays.filter((handle) => handle.auto !== true && handle.seconds !== 2.5);
+  const lastMemoVersion = (key: string) => {
+    const calls = h.memoCalls.filter((call: { key: string }) => call.key === key);
+    return calls.length > 0 ? calls[calls.length - 1]!.version : null;
+  };
   return {
     disposed: h.isDisposed(),
     pillVisible: pill.visible,
@@ -650,6 +673,9 @@ function snap(app: RuneApp): RuneSnap {
     errorToasts: h.toasts.filter((toast) => toast.level === "error").length,
     toastShows: h.toastShows.length,
     confirmCalls: h.confirmCalls.length,
+    settingsDesktopMemoVersion: lastMemoVersion("agy-settings-desktop-tui-section"),
+    settingsCodeModeMemoVersion: lastMemoVersion("agy-settings-code-mode-section"),
+    settingsBridgeMemoVersion: lastMemoVersion("agy-settings-quota-bridge-section"),
   };
 }
 
@@ -817,7 +843,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks(140);
         const after = snap(app);
-        return { op, before, after, requestId: entry.id, errorKind: action.kind, which: action.which, stale };
+        return { op, before, after, requestId: entry.id, errorKind: action.kind, which: action.which, stale, flightManual: entry.manual === true, flightDialog: entry.dialog === true };
       }
 
       if (action.op === "sseQuotaUpdated") {
@@ -841,8 +867,12 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
               : { kind: "none" };
         app.quotaInvalidations += 1;
         app.backgroundQuotaId = null;
+        const prevQuotaId = app.nextQuotaRequestId;
         app.h.emit("rpc.agy-client.state_changed", block);
         await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) {
+          app.backgroundQuotaId = app.nextQuotaRequestId;
+        }
         return { op, before, after: snap(app) };
       }
 
@@ -909,6 +939,63 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         return { op, before, after: snap(app), value: action.valid };
       }
 
+      if (action.op === "manualQuotaClick") {
+        const pill = app.h.composerPills[0];
+        if (!pill) return { op, before, after: before, skipped: "missing" };
+        const prevQuotaId = app.nextQuotaRequestId;
+        let clicked = false;
+        try {
+          const menu = pill.renderMenu(app.h.view, { sessionId: SESSION_ID });
+          const node = findByKey(menu, "agy-pill-action-quota");
+          node.props.onPress();
+          clicked = true;
+        } catch {
+          clicked = false;
+        }
+        if (!clicked) return { op, before, after: before, skipped: "missing" };
+        await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) {
+          app.backgroundQuotaId = app.nextQuotaRequestId;
+        }
+        const flightId = app.backgroundQuotaId;
+        const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
+        if (flightEntry && before.pillBlocked === "none") flightEntry.manual = true;
+        return { op, before, after: snap(app) };
+      }
+
+      if (action.op === "dialogQuotaClick") {
+        const command = app.h.commands.find((candidate) => candidate.id === "quota");
+        if (!command) return { op, before, after: before, skipped: "missing" };
+        const prevQuotaId = app.nextQuotaRequestId;
+        command.run();
+        await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) {
+          app.backgroundQuotaId = app.nextQuotaRequestId;
+        }
+        const flightId = app.backgroundQuotaId;
+        const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
+        if (flightEntry && before.pillBlocked === "none") flightEntry.dialog = true;
+        return { op, before, after: snap(app) };
+      }
+
+      if (action.op === "editorToggle") {
+        const page = app.h.settingsPages[0];
+        if (!page) return { op, before, after: before, skipped: "missing" };
+        let field: any;
+        try {
+          field = findByKey(page.render(app.h.view), "agy-quota-bridge-port-field");
+        } catch {
+          return { op, before, after: before, skipped: "missing" };
+        }
+        const nextValue = field.props.editor.Text() === "70000" ? "8080" : "70000";
+        field.props.editor.SetText(nextValue);
+        const tree = page.render(app.h.view);
+        const texts = collectNodes(tree).filter((node) => node.type === "text").map((node) => node.props.text);
+        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or 0 for Auto.");
+        await flushMicrotasks(20);
+        return { op, before, after: snap(app), portInvalidVisible, editorValue: nextValue };
+      }
+
       // autoUpdateTick
       const autoHandle = app.h.taskHandles.find((handle) => handle.kind === "delay" && handle.auto === true);
       let autoFired = false;
@@ -919,7 +1006,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
       let retryFired = 0;
       const prevQuotaId = app.nextQuotaRequestId;
-      const retryHandles = app.h.taskHandles.filter((handle) => handle.kind === "delay" && handle.auto !== true);
+      const retryHandles = app.h.taskHandles.filter((handle) => handle.kind === "delay" && handle.auto !== true && handle.seconds !== 2.5);
       for (const handle of retryHandles) {
         if (!handle.cancelled && !handle.fired) {
           handle.fired = true;
@@ -960,6 +1047,9 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
         choice<Act>({ op: "serverConnected", value: false }, 1),
         choice<Act>({ op: "serverConnected", value: true }, 1),
         choice<Act>({ op: "routedChanged" }, 2),
+        choice<Act>({ op: "manualQuotaClick" }, 1),
+        choice<Act>({ op: "dialogQuotaClick" }, 1),
+        choice<Act>({ op: "editorToggle" }, 1),
       ];
     }
     const choices: Choice<Act>[] = [
@@ -976,6 +1066,9 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       choice<Act>({ op: "settingsSave", valid: false }, 2),
       choice<Act>({ op: "settingsReset", valid: true }, 1),
       choice<Act>({ op: "settingsReset", valid: false }, 1),
+      choice<Act>({ op: "manualQuotaClick" }, 2),
+      choice<Act>({ op: "dialogQuotaClick" }, 1),
+      choice<Act>({ op: "editorToggle" }, 2),
       choice<Act>({ op: "autoUpdateTick" }, 2),
       choice<Act>({ op: "dispose" }, 2),
     ];
@@ -1069,6 +1162,14 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
         assert(after.pillBlocked === before.pillBlocked, "quota-network-error-preserves-block", "network error changed block");
         if (after.pillBlocked !== "none") {
           assert(retriesDelta === 0, "block-state-pauses-retry-scheduling", "blocked network error scheduled retry");
+        } else if (reply.flightManual === true || reply.flightDialog === true) {
+          assert(retriesDelta === 0, "manual-dialog-quota-error-skips-retry", "manual/dialog network error scheduled " + String(retriesDelta) + " retry timer(s)");
+          assert(toastDelta === 1, "manual-dialog-quota-error-toasts-once", "toast delta " + String(toastDelta));
+          if (reply.flightManual === true) {
+            assert(after.pillAlert === "RPC is unavailable: agy-client", "manual-quota-error-surfaces-alert", "unexpected generic alert " + String(after.pillAlert));
+          } else {
+            assert(after.pillAlert === null, "dialog-quota-error-clears-alert", "unexpected generic alert " + String(after.pillAlert));
+          }
         } else if (retriesDelta > 0) {
           assert(
             toastDelta === 0 && after.pillAlert === before.pillAlert,
@@ -1180,6 +1281,41 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       } else {
         assert(after.errorToasts === before.errorToasts + 1, "failed-settings-reset-toasts-error", "error toast delta " + String(after.errorToasts - before.errorToasts));
       }
+    }
+
+    if (action.op === "manualQuotaClick" || action.op === "dialogQuotaClick") {
+      const label = action.op === "manualQuotaClick" ? "manual-quota" : "dialog-quota";
+      if (before.pillBlocked !== "none") {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, label + "-block-gates-quota", label + " issued a quota RPC while blocked");
+      } else if (before.backgroundQuotaInFlight) {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, label + "-reuses-in-flight-quota", label + " duplicated an in-flight quota RPC");
+      } else {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, label + "-starts-quota-flight", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
+        assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, label + "-quota-pending", "pending quota count mismatch");
+      }
+    }
+
+    if (action.op === "editorToggle") {
+      assert(
+        after.settingsDesktopMemoVersion === before.settingsDesktopMemoVersion,
+        "editor-edit-keeps-main-memo",
+        "desktop memo version changed on editor edit: " + String(before.settingsDesktopMemoVersion) + " -> " + String(after.settingsDesktopMemoVersion),
+      );
+      assert(
+        after.settingsCodeModeMemoVersion === before.settingsCodeModeMemoVersion,
+        "editor-edit-keeps-mcp-memo",
+        "code-mode memo version changed on editor edit: " + String(before.settingsCodeModeMemoVersion) + " -> " + String(after.settingsCodeModeMemoVersion),
+      );
+      assert(
+        after.settingsBridgeMemoVersion !== before.settingsBridgeMemoVersion,
+        "editor-edit-rebuilds-bridge-memo",
+        "bridge memo version unchanged on editor edit: " + String(before.settingsBridgeMemoVersion),
+      );
+      assert(
+        reply.portInvalidVisible === (reply.editorValue === "70000"),
+        "editor-edit-updates-validation",
+        "portInvalidVisible=" + String(reply.portInvalidVisible) + " editorValue=" + String(reply.editorValue),
+      );
     }
 
     if (action.op === "autoUpdateTick") {

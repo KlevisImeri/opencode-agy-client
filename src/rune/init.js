@@ -75,8 +75,12 @@ module.exports = plugin.defineWindow((ctx) => {
     let quotaStateVersion = 0;
     let lastLoadedPort = -1;
     let manualRefreshSeq = 0;
-    let quotaRefreshInFlight = /** @type {Promise<void> | null} */ (null);
-    let quotaRefreshInFlightServerKey = "";
+    let quotaRefreshFlight = /** @type {any} */ (null);
+    let modelsChangedGeneration = 0;
+    let cachedModels = /** @type {any} */ (undefined);
+    let hasCachedModels = false;
+    let cachedCatalogKey = "";
+    let cachedModelsGeneration = -1;
     let quotaRefreshedHandle = /** @type {any} */ (null);
     let titlebarContribution = /** @type {any} */ (null);
     const retryHandles = /** @type {Record<string, any>} */ ({ settings: null, quota: null });
@@ -178,21 +182,30 @@ module.exports = plugin.defineWindow((ctx) => {
         let badges = /** @type {any[]} */ ([]);
         let inputKey = "disabled";
         if (!quotaPillDisabled()) {
-            let models;
-            try {
-                models = Models.List();
-            } catch {
-                return;
-            }
             const serverKeyNow = currentServerKey();
             const serverMatches = state.quotaServerKey === "" || serverKeyNow === "" || state.quotaServerKey === serverKeyNow;
             const block = serverMatches ? state.block : { kind: "none" };
             const now = System.Now();
             const isBlocked = helpers.isBlockActive(block, now);
-            const catalogKey = Array.isArray(models)
-                ? models.map((m) => (m && m.providerId === PROVIDER_ID && typeof m.modelId === "string" ? m.modelId : "")).filter(Boolean).join(",")
-                : "";
-            inputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, catalogKey].join("|");
+            const cachedInputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cachedCatalogKey].join("|");
+            if (badgesPublished && hasCachedModels && cachedModelsGeneration === modelsChangedGeneration && cachedInputKey === lastBadgesInputKey) return;
+            let models;
+            if (hasCachedModels && cachedModelsGeneration === modelsChangedGeneration) {
+                models = cachedModels;
+            } else {
+                try {
+                    models = Models.List();
+                } catch {
+                    return;
+                }
+                cachedModels = models;
+                hasCachedModels = true;
+                cachedCatalogKey = Array.isArray(models)
+                    ? models.map((m) => (m && m.providerId === PROVIDER_ID && typeof m.modelId === "string" ? m.modelId : "")).filter(Boolean).join(",")
+                    : "";
+                cachedModelsGeneration = modelsChangedGeneration;
+            }
+            inputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cachedCatalogKey].join("|");
             if (badgesPublished && inputKey === lastBadgesInputKey) return;
             try {
                 badges = helpers.buildModelQuotaBadges(
@@ -481,35 +494,122 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    /** @param {any} opts @returns {Promise<any>} */
+    function joinOrStartQuotaFlight(opts) {
+        const session = opts.session;
+        const requestServerKey = opts.requestServerKey;
+        const isManual = opts.manual === true;
+        const isDialog = opts.dialog === true;
+        const showErrors = opts.showErrors === true;
+        const retryAttempt = typeof opts.attempt === "number" ? opts.attempt : 0;
+        const key = (session && typeof session.id === "string" ? session.id : "") + "|" + (requestServerKey || "");
+        const existing = quotaRefreshFlight;
+        if (existing && existing.key === key) {
+            if (isManual) {
+                existing.manualSeq = ++manualRefreshSeq;
+                existing.showErrors = true;
+                clearQuotaRefreshed();
+                state.quotaLoading = true;
+                state.quotaSessionId = session.id;
+                state.quotaServerKey = requestServerKey;
+                fireQuota();
+            } else if (showErrors || isDialog) {
+                existing.showErrors = true;
+                if (isDialog) existing.dialog = true;
+                if (isDialog) {
+                    state.quotaLoading = true;
+                    fireQuota();
+                }
+            }
+            return existing.promise;
+        }
+        cancelRetry("quota");
+        const manualSeq = isManual ? ++manualRefreshSeq : 0;
+        if (isManual) clearQuotaRefreshed();
+        const showLoading = isManual || showErrors || isDialog || state.quotaEntries.length === 0;
+        state.quotaLoading = showLoading;
+        if (session) {
+            state.quotaSessionId = session.id;
+            state.quotaServerKey = requestServerKey;
+        }
+        if (showLoading) fireQuota();
+        const seq = quotaSeq.next();
+        const flight = /** @type {any} */ ({ key, manualSeq, showErrors: showErrors || isManual, dialog: isDialog, promise: null });
+        const run = (async () => {
+            try {
+                const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
+                if (disposed || isStaleServerKey(requestServerKey)) return { status: "skipped" };
+                if (quotaSeq.isLatest(seq)) {
+                    if (flight.manualSeq && flight.manualSeq === manualRefreshSeq) markQuotaRefreshed();
+                    const active = routedSession();
+                    const sid = active && active.providerId === PROVIDER_ID ? active.id : session ? session.id : "";
+                    applyQuota(sid, res.entries, System.Now());
+                    return { status: "success", res };
+                }
+                if (flight.manualSeq && flight.manualSeq === manualRefreshSeq) {
+                    markQuotaRefreshed();
+                    fireQuota();
+                }
+                return { status: "success", res };
+            } catch (err) {
+                if (disposed || isStaleServerKey(requestServerKey)) return { status: "skipped", err };
+                if (!quotaSeq.isLatest(seq)) return { status: "error", err, toasted: false };
+                if (!flight.showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
+                    scheduleRetry("quota", retryAttempt, (n) => {
+                        if (!helpers.isBlockActive(state.block, System.Now())) return refreshQuota(false, n);
+                    });
+                    const wasLoading = state.quotaLoading;
+                    state.quotaLoading = false;
+                    if (wasLoading) fireQuota();
+                    return { status: "retry", err };
+                }
+                const block = helpers.extractRpcError(err);
+                let toasted = false;
+                if (block.kind !== "none") applyBlock(block);
+                else if (flight.dialog && !flight.manualSeq) applyBlock(block);
+                else {
+                    state.alert = helpers.formatRpcError(err);
+                    quotaStateVersion += 1;
+                    state.quotaLoading = false;
+                    fireQuota();
+                }
+                if (flight.showErrors) {
+                    getToast().Error("Antigravity Quota", helpers.formatRpcError(err));
+                    toasted = true;
+                }
+                return { status: "error", err, toasted };
+            }
+        })();
+        flight.promise = run;
+        quotaRefreshFlight = flight;
+        void run.finally(() => {
+            if (quotaRefreshFlight === flight) quotaRefreshFlight = null;
+        });
+        return run;
+    }
+
     async function runQuota() {
         const session = routedSession();
         const requestServerKey = currentServerKey();
-        state.quotaLoading = true;
-        fireQuota();
-        const seq = quotaSeq.next();
-        try {
-            const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-            if (disposed || isStaleServerKey(requestServerKey)) return;
-            const now = System.Now();
-            if (quotaSeq.isLatest(seq)) applyQuota(session ? session.id : "", res.entries, now);
-            getDialog().Open("quota", { text: helpers.formatQuotaDialogMessage(res.entries, res.text, now) });
-        } catch (err) {
-            if (disposed || isStaleServerKey(requestServerKey)) return;
-            if (quotaSeq.isLatest(seq)) applyBlock(helpers.extractRpcError(err));
-            getToast().Error("Antigravity Quota", helpers.formatRpcError(err));
-        } finally {
-            if (!disposed && quotaSeq.isLatest(seq) && state.quotaLoading) {
-                state.quotaLoading = false;
-                fireQuota();
-            }
+        if (helpers.isBlockActive(state.block, System.Now())) {
+            getToast().Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Quota refresh is paused during cooldown."));
+            return;
         }
+        const outcome = await joinOrStartQuotaFlight({ session: session || undefined, requestServerKey, showErrors: true, manual: false, attempt: 0, dialog: true });
+        if (!outcome || outcome.status === "skipped" || disposed || isStaleServerKey(requestServerKey)) return;
+        if (outcome.status === "success") {
+            const now = System.Now();
+            getDialog().Open("quota", { text: helpers.formatQuotaDialogMessage(outcome.res.entries, outcome.res.text, now) });
+            return;
+        }
+        if (outcome.status === "error" && !outcome.toasted) getToast().Error("Antigravity Quota", helpers.formatRpcError(outcome.err));
     }
 
     /**
      * @param {any} showErrors
      * @param {number} [attempt]
      * @param {any} [manual]
-     * @returns {Promise<void>}
+     * @returns {Promise<any>}
      */
     async function refreshQuota(showErrors, attempt, manual) {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
@@ -525,65 +625,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         const requestServerKey = currentServerKey();
-        if (isBackground && quotaRefreshInFlight && quotaRefreshInFlightServerKey === requestServerKey) return quotaRefreshInFlight;
-        cancelRetry("quota");
-        const manualSeq = isManual ? ++manualRefreshSeq : 0;
-        if (isManual) clearQuotaRefreshed();
-        const showLoading = isManual || showErrors || state.quotaEntries.length === 0;
-        state.quotaLoading = showLoading;
-        state.quotaSessionId = session.id;
-        state.quotaServerKey = requestServerKey;
-        if (showLoading) fireQuota();
-        const seq = quotaSeq.next();
-        const run = (async () => {
-            try {
-                const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
-                if (disposed || isStaleServerKey(requestServerKey)) return;
-                if (quotaSeq.isLatest(seq)) {
-                    if (isManual && manualSeq === manualRefreshSeq) markQuotaRefreshed();
-                    const active = routedSession();
-                    const sid = active && active.providerId === PROVIDER_ID ? active.id : session.id;
-                    applyQuota(sid, res.entries, System.Now());
-                    return;
-                }
-                if (isManual && manualSeq === manualRefreshSeq) {
-                    markQuotaRefreshed();
-                    fireQuota();
-                }
-                return;
-            } catch (err) {
-                if (disposed || !quotaSeq.isLatest(seq) || isStaleServerKey(requestServerKey)) return;
-                if (!showErrors && isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS && !helpers.isBlockActive(state.block, System.Now())) {
-                    scheduleRetry("quota", retryAttempt, (n) => {
-                        if (!helpers.isBlockActive(state.block, System.Now())) return refreshQuota(false, n);
-                    });
-                    const wasLoading = state.quotaLoading;
-                    state.quotaLoading = false;
-                    if (wasLoading) fireQuota();
-                    return;
-                }
-                const block = helpers.extractRpcError(err);
-                if (block.kind !== "none") applyBlock(block);
-                else {
-                    state.alert = helpers.formatRpcError(err);
-                    quotaStateVersion += 1;
-                    state.quotaLoading = false;
-                    fireQuota();
-                }
-                if (showErrors) getToast().Error("Antigravity Quota", helpers.formatRpcError(err));
-            }
-        })();
-        if (isBackground) {
-            quotaRefreshInFlight = run;
-            quotaRefreshInFlightServerKey = requestServerKey;
-            void run.finally(() => {
-                if (quotaRefreshInFlight === run) {
-                    quotaRefreshInFlight = null;
-                    quotaRefreshInFlightServerKey = "";
-                }
-            });
-        }
-        return run;
+        return joinOrStartQuotaFlight({ session, requestServerKey, showErrors: showErrors === true, manual: isManual, attempt: retryAttempt, dialog: false });
     }
 
     async function runRefresh() {
@@ -792,20 +834,21 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} view @returns {any} */
     function renderSettingsPage(view) {
-        return view.Memo("agy-settings-page", [settingsChanged.Version(), updateChanged.Version(), String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
-            if (state.loading && !state.snapshot) {
-                return ui.row({ key: "agy-settings-loading", w: "full", gap: 10, align: "center", py: 24 }, [ui.loader({ size: 16 }), ui.text("Loading Antigravity settings\u2026", { size: 13, color: "text-weak" })]);
-            }
-            if (!state.snapshot) {
-                return ui.col({ key: "agy-settings-error", w: "full", gap: 12, py: 24 }, [
-                    ui.text(state.settingsError || "Antigravity settings are unavailable.", { size: 13, color: "status-danger", wrap: true }),
-                    ui.button({ key: "agy-settings-retry", text: "Retry", icon: "refresh", variant: "neutral", size: "small", onPress: () => { void loadSettings(); } }),
-                ]);
-            }
+        const settingsVersion = [settingsChanged.Version(), updateChanged.Version()].join("|");
+        if (state.loading && !state.snapshot) {
+            return ui.row({ key: "agy-settings-loading", w: "full", gap: 10, align: "center", py: 24 }, [ui.loader({ size: 16 }), ui.text("Loading Antigravity settings\u2026", { size: 13, color: "text-weak" })]);
+        }
+        if (!state.snapshot) {
+            return ui.col({ key: "agy-settings-error", w: "full", gap: 12, py: 24 }, [
+                ui.text(state.settingsError || "Antigravity settings are unavailable.", { size: 13, color: "status-danger", wrap: true }),
+                ui.button({ key: "agy-settings-retry", text: "Retry", icon: "refresh", variant: "neutral", size: "small", onPress: () => { void loadSettings(); } }),
+            ]);
+        }
 
-            const snap = state.snapshot;
-            const { effective, overrides, quotaBridgePort: portInfo, quotaBridgeToken: tokenInfo } = snap;
-            const sections = [];
+        const snap = state.snapshot;
+        const { effective, overrides, quotaBridgePort: portInfo, quotaBridgeToken: tokenInfo } = snap;
+
+        const noticeSection = view.Memo("agy-settings-notice", settingsVersion, () => {
             const noticeRows = [];
             if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Legacy opencode.json(c) options", description: snap.legacyOptionsNotice }));
             if (snap.duplicateConnectionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-duplicate-connections", key: "agy-notice-duplicate-connections", title: "Duplicate Antigravity accounts", description: snap.duplicateConnectionsNotice }));
@@ -816,63 +859,74 @@ module.exports = plugin.defineWindow((ctx) => {
                     routedSession() ? ui.button({ key: "agy-notice-refresh-button", text: "Refresh active session", icon: "refresh", variant: "contrast", size: "small", onPress: () => { void runRefresh(); } }) : undefined,
                 ));
             }
-            if (noticeRows.length > 0) sections.push(renderSection("agy-notice", "Notice", noticeRows));
-
-            const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
-            const overrideCount = helpers.countSettingsOverrides(overrides);
-
-            sections.push(
-                renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately."),
-                renderSection("agy-section-updates", "Updates", [
-                    ...renderControlRows("updates", effective),
-                    ui.settingsRow(
-                        { id: "agy-updates-check-now", title: "Check for updates", description: state.updateAvailable ? "An Antigravity plugin update is ready to install." : "Check npm for a newer Antigravity plugin version." },
-                        ui.button({ key: "agy-updates-check-now-button", text: state.updateAvailable ? "Install update" : "Check for updates", icon: "download", variant: state.updateAvailable ? "contrast" : "neutral", size: "small", loading: state.updateStatus !== "idle", disabled: state.saving && state.updateStatus === "idle", onPress: () => { void runCheckForUpdates(true); } }),
-                    ),
-                ]),
-                renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
-                renderMcpSection({
-                    key: "agy-section-code-mode", title: "Code Mode MCP Access", footer: CODE_MODE_FOOTER, scope: "codeMode",
-                    /** @param {any} e @returns {any} */
-                    lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
-                    /** @param {any} u @returns {any} */
-                    patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
-                    /** @param {any} serverRows @returns {any} */
-                    leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No MCP servers found" : "Code Mode MCP servers", description: serverRows.length === 0 ? "Add MCP servers in opencode.json(c) to allow or deny them here." : "Choose Allow, Deny, or Default for each MCP server." })],
-                }),
-                renderMcpSection({
-                    key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
-                    /** @param {any} e @returns {any} */
-                    lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
-                    /** @param {any} u @returns {any} */
-                    patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
-                    leadingRows: () => renderControlRows("mcp-forward", effective),
-                    emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to allow or deny forwarding." }),
-                }),
-                renderSection("agy-section-quota-bridge", "Quota Bridge", [
-                    ...renderControlRows("quota-bridge", effective),
-                    ui.settingsRow({ id: "agy-quota-bridge-port", title: "Quota bridge port", description: helpers.describeQuotaBridgePort(portInfo) }, renderBridgeFieldControl({
-                        keyPrefix: "agy-quota-bridge-port", editor: portEditor, label: "Quota bridge port", readOnly: portInfo.readOnly,
-                        readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-                        placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto",
-                        validate: helpers.validateQuotaBridgePortInput, onSave: () => { void saveQuotaBridgeField("port"); },
-                    })),
-                    ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
-                        keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge token", secure: true, readOnly: tokenInfo.readOnly,
-                        readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-                        placeholder: "Enter new token (32+ chars)", validate: helpers.validateQuotaBridgeToken,
-                        onSave: () => { void saveQuotaBridgeField("token"); }, onClear: canClearToken ? () => { void clearQuotaBridgeToken(); } : undefined,
-                    })),
-                ], "Quota bridge changes apply immediately."),
-                renderSection("agy-section-reset", "Reset", [
-                    ui.settingsRow(
-                        { id: "agy-settings-reset", title: "Reset Antigravity settings", description: overrideCount > 0 ? "Clear " + overrideCount + " saved setting" + (overrideCount === 1 ? "" : "s") + " and restore defaults." : "Using default settings." },
-                        ui.button({ key: "agy-settings-reset-button", text: "Reset all settings", icon: "reset", variant: "danger", size: "small", disabled: state.saving || overrideCount === 0, onPress: () => { void resetAllSettings(); } }),
-                    ),
-                ]),
-            );
-            return ui.col({ key: "agy-settings-sections", w: "full", gap: 22, pb: 24 }, sections);
+            return noticeRows.length > 0 ? renderSection("agy-notice", "Notice", noticeRows) : null;
         });
+        const desktopSection = view.Memo("agy-settings-desktop-tui-section", settingsVersion, () =>
+            renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately."),
+        );
+        const updatesSection = view.Memo("agy-settings-updates-section", settingsVersion, () =>
+            renderSection("agy-section-updates", "Updates", [
+                ...renderControlRows("updates", effective),
+                ui.settingsRow(
+                    { id: "agy-updates-check-now", title: "Check for updates", description: state.updateAvailable ? "An Antigravity plugin update is ready to install." : "Check npm for a newer Antigravity plugin version." },
+                    ui.button({ key: "agy-updates-check-now-button", text: state.updateAvailable ? "Install update" : "Check for updates", icon: "download", variant: state.updateAvailable ? "contrast" : "neutral", size: "small", loading: state.updateStatus !== "idle", disabled: state.saving && state.updateStatus === "idle", onPress: () => { void runCheckForUpdates(true); } }),
+                ),
+            ]),
+        );
+        const bridgesSection = view.Memo("agy-settings-bridges-section", settingsVersion, () =>
+            renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
+        );
+        const codeModeSection = view.Memo("agy-settings-code-mode-section", settingsVersion, () =>
+            renderMcpSection({
+                key: "agy-section-code-mode", title: "Code Mode MCP Access", footer: CODE_MODE_FOOTER, scope: "codeMode",
+                /** @param {any} e @returns {any} */
+                lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
+                /** @param {any} u @returns {any} */
+                patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
+                /** @param {any} serverRows @returns {any} */
+                leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No MCP servers found" : "Code Mode MCP servers", description: serverRows.length === 0 ? "Add MCP servers in opencode.json(c) to allow or deny them here." : "Choose Allow, Deny, or Default for each MCP server." })],
+            }),
+        );
+        const forwardSection = view.Memo("agy-settings-forward-section", settingsVersion, () =>
+            renderMcpSection({
+                key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
+                /** @param {any} e @returns {any} */
+                lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
+                /** @param {any} u @returns {any} */
+                patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
+                leadingRows: () => renderControlRows("mcp-forward", effective),
+                emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to allow or deny forwarding." }),
+            }),
+        );
+        const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [settingsVersion, String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
+            const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
+            return renderSection("agy-section-quota-bridge", "Quota Bridge", [
+                ...renderControlRows("quota-bridge", effective),
+                ui.settingsRow({ id: "agy-quota-bridge-port", title: "Quota bridge port", description: helpers.describeQuotaBridgePort(portInfo) }, renderBridgeFieldControl({
+                    keyPrefix: "agy-quota-bridge-port", editor: portEditor, label: "Quota bridge port", readOnly: portInfo.readOnly,
+                    readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT",
+                    placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto",
+                    validate: helpers.validateQuotaBridgePortInput, onSave: () => { void saveQuotaBridgeField("port"); },
+                })),
+                ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
+                    keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge token", secure: true, readOnly: tokenInfo.readOnly,
+                    readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+                    placeholder: "Enter new token (32+ chars)", validate: helpers.validateQuotaBridgeToken,
+                    onSave: () => { void saveQuotaBridgeField("token"); }, onClear: canClearToken ? () => { void clearQuotaBridgeToken(); } : undefined,
+                })),
+            ], "Quota bridge changes apply immediately.");
+        });
+        const resetSection = view.Memo("agy-settings-reset-section", settingsVersion, () => {
+            const overrideCount = helpers.countSettingsOverrides(overrides);
+            return renderSection("agy-section-reset", "Reset", [
+                ui.settingsRow(
+                    { id: "agy-settings-reset", title: "Reset Antigravity settings", description: overrideCount > 0 ? "Clear " + overrideCount + " saved setting" + (overrideCount === 1 ? "" : "s") + " and restore defaults." : "Using default settings." },
+                    ui.button({ key: "agy-settings-reset-button", text: "Reset all settings", icon: "reset", variant: "danger", size: "small", disabled: state.saving || overrideCount === 0, onPress: () => { void resetAllSettings(); } }),
+                ),
+            ]);
+        });
+
+        return ui.col({ key: "agy-settings-sections", w: "full", gap: 22, pb: 24 }, [noticeSection, desktopSection, updatesSection, bridgesSection, codeModeSection, forwardSection, quotaBridgeSection, resetSection].filter((section) => section !== null && section !== undefined));
     }
 
     ctx.AddSettingsPage({
@@ -1113,8 +1167,7 @@ module.exports = plugin.defineWindow((ctx) => {
             onQuotaUpdated: (p) => {
                 if (disposed) return;
                 quotaSeq.invalidate();
-                quotaRefreshInFlight = null;
-                quotaRefreshInFlightServerKey = "";
+                quotaRefreshFlight = null;
                 const routed = routedSession();
                 const sid = state.quotaSessionId || (routed && routed.providerId === PROVIDER_ID ? routed.id : "");
                 applyQuota(sid, p.entries, p.updatedAt);
@@ -1123,8 +1176,7 @@ module.exports = plugin.defineWindow((ctx) => {
             onStateChanged: (nextBlock) => {
                 if (disposed) return;
                 quotaSeq.invalidate();
-                quotaRefreshInFlight = null;
-                quotaRefreshInFlightServerKey = "";
+                quotaRefreshFlight = null;
                 const notice = applyBlock(nextBlock)?.notice;
                 if (!notice) return;
                 if (notice.transition === "blocked") {
@@ -1168,13 +1220,11 @@ module.exports = plugin.defineWindow((ctx) => {
         state.connected = connected === true;
         if (!state.connected && !disposed) {
             quotaSeq.next();
-            quotaRefreshInFlight = null;
-            quotaRefreshInFlightServerKey = "";
+            quotaRefreshFlight = null;
         }
         fireSettings();
         if (!was && state.connected && !disposed) {
-            quotaRefreshInFlight = null;
-            quotaRefreshInFlightServerKey = "";
+            quotaRefreshFlight = null;
             void loadSettings();
             if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(false);
         }
@@ -1195,7 +1245,7 @@ module.exports = plugin.defineWindow((ctx) => {
             s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!quotaFresh || state.quotaEntries.length === 0),
         );
         if (!quotaFresh || enteredProviderWithoutFreshQuota) {
-            if (!quotaRefreshInFlight) quotaSeq.invalidate();
+            if (!quotaRefreshFlight) quotaSeq.invalidate();
             fireQuota();
             if (state.needsRefresh) fireSettings();
             void refreshQuota(false);
@@ -1214,7 +1264,7 @@ module.exports = plugin.defineWindow((ctx) => {
         lastRoutedKey = nextKey;
         fireQuota();
         if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID) {
-            if (!quotaRefreshInFlight) quotaSeq.invalidate();
+            if (!quotaRefreshFlight) quotaSeq.invalidate();
             void refreshQuota(false);
         }
     }) : null;
@@ -1222,8 +1272,8 @@ module.exports = plugin.defineWindow((ctx) => {
     function handleServerSwitch(nextKey) {
         activeServerKey = nextKey;
         quotaSeq.invalidate();
-        quotaRefreshInFlight = null;
-        quotaRefreshInFlightServerKey = "";
+        quotaRefreshFlight = null;
+        modelsChangedGeneration += 1;
         manualRefreshSeq += 1;
         cancelRetry("settings");
         cancelRetry("quota");
@@ -1256,7 +1306,10 @@ module.exports = plugin.defineWindow((ctx) => {
         handleServerSwitch(nextKey);
     }) : null;
     const stopModelsChanged = Models && Models.Changed && typeof Models.Changed.Connect === "function" ? Models.Changed.Connect(() => {
-        if (!disposed) publishModelBadges();
+        if (!disposed) {
+            modelsChangedGeneration += 1;
+            publishModelBadges();
+        }
     }) : null;
     const stopVisibilityChanged = App && App.VisibilityChanged && typeof App.VisibilityChanged.Connect === "function" ? App.VisibilityChanged.Connect((visible) => {
         if (disposed) return;
@@ -1266,6 +1319,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }) : null;
     const stopPickerChanged = Composer && Composer.PickerChanged && typeof Composer.PickerChanged.Connect === "function" ? Composer.PickerChanged.Connect((kind) => {
         if (disposed || kind !== "model") return;
+        modelsChangedGeneration += 1;
         publishModelBadges();
         if (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000) void refreshQuota(false);
     }) : null;
@@ -1303,8 +1357,7 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.Disposing.Connect(() => {
         disposed = true;
         quotaSeq.invalidate();
-        quotaRefreshInFlight = null;
-        quotaRefreshInFlightServerKey = "";
+        quotaRefreshFlight = null;
         cancelRetry("settings");
         cancelRetry("quota");
         clearQuotaRefreshed();

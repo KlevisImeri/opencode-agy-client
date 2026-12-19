@@ -700,6 +700,66 @@ describe("GUI pure helpers", () => {
     }
   });
 
+  test("buildModelQuotaBadges matches the per-class lowest quota entry with claude/gpt precedence and fallbacks", () => {
+    const classEntries: QuotaEntryLike[] = [
+      { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
+      { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
+      { name: "claude-main", label: "Claude Main", percentRemaining: 28 },
+      { name: "gpt-main", label: "GPT Main", percentRemaining: 10 },
+      { name: "other-main", label: "Other Main", percentRemaining: 50 },
+    ];
+    const classModels = [
+      { providerId: "agy-client", modelId: "gemini-3-pro" },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5" },
+      { providerId: "agy-client", modelId: "gpt-5-agy" },
+      { providerId: "agy-client", modelId: "agy-orchestrator" },
+      { providerId: "agy-client", modelId: "unknown-model" },
+      { providerId: "agy-client", modelId: "gemini-gpt-hybrid" },
+    ];
+
+    expect(buildModelQuotaBadges(classModels, classEntries, undefined, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "60%", critical: false },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "10%", critical: true },
+      { providerId: "agy-client", modelId: "gpt-5-agy", label: "10%", critical: true },
+      { providerId: "agy-client", modelId: "agy-orchestrator", label: "60%", critical: false },
+      { providerId: "agy-client", modelId: "unknown-model", label: "10%", critical: true },
+      { providerId: "agy-client", modelId: "gemini-gpt-hybrid", label: "10%", critical: true },
+    ]);
+
+    // A class filter with no matching entries falls back to the overall lowest entry.
+    expect(
+      buildModelQuotaBadges(
+        [{ providerId: "agy-client", modelId: "claude-sonnet-4-5" }],
+        [
+          { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
+          { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
+        ],
+        undefined,
+        NOW_MS,
+      ),
+    ).toEqual([{ providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "60%", critical: false }]);
+
+    // Ties keep the first lowest entry, and non-finite percents are ignored.
+    expect(
+      buildModelQuotaBadges(
+        [{ providerId: "agy-client", modelId: "gemini-3-pro" }],
+        [
+          { name: "gemini-bad", label: "Gemini Bad", percentRemaining: Number.NaN },
+          { name: "gemini-first", label: "Gemini First", percentRemaining: 60, resetTimeIso: new Date(NOW_MS + 30 * 60_000).toISOString() },
+          { name: "gemini-second", label: "Gemini Second", percentRemaining: 60, resetTimeIso: new Date(NOW_MS + 2 * 60 * 60_000).toISOString() },
+        ],
+        undefined,
+        NOW_MS,
+      ),
+    ).toEqual([{ providerId: "agy-client", modelId: "gemini-3-pro", label: "60% · 30m", critical: false }]);
+
+    // An active block from alert text overrides every model class.
+    expect(buildModelQuotaBadges(classModels.slice(0, 2), classEntries, { alert: "Antigravity cooldown active." }, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "gemini-3-pro", label: "paused", critical: true },
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused", critical: true },
+    ]);
+  });
+
   test("buildComposerPillCapsule computes capsule metadata without rows or actions", () => {
     expect(
       buildComposerPillCapsule({
