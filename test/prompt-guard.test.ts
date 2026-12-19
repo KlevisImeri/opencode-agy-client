@@ -2983,3 +2983,212 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     expect(extended).toEqual(fingerprintPromptGroups(effective));
   });
 });
+
+describe("summarized history checkpoint prefix reuse", () => {
+  const toolMediaMsg = (name: string) => ({
+    role: "user",
+    content: [
+      { type: "text", text: `Attached media from tool result: ${name}` },
+      { type: "file", mediaType: "image/png", filename: name, data: "abcd" },
+    ],
+  });
+  const localStatusMsg = (text: string) => ({
+    role: "assistant",
+    providerMetadata: { "agy-client": { localStatus: true } },
+    content: [{ type: "text", text }],
+  });
+  const systemMsg = (text: string) => ({ role: "system", content: [{ type: "text", text }] });
+  const emptyMsg = { role: "assistant", content: [] };
+
+  test("buildHistoryCheckpointWindow with precomputed groups matches ungrouped computation across prefix shapes", () => {
+    const singlePrompt: any[] = [];
+    for (let i = 0; i < 12; i++) {
+      singlePrompt.push(userMessage(`u-${i}`));
+      singlePrompt.push(acpAssistant([{ type: "text", text: `a-${i}` }]));
+    }
+    const mergedUsersPrompt: any[] = [
+      userMessage("u-a"),
+      userMessage("u-b"),
+      userMessage("u-c"),
+      acpAssistant([{ type: "text", text: "reply-0" }]),
+      userMessage("u-d"),
+      userMessage("u-e"),
+      acpAssistant([{ type: "text", text: "reply-1" }]),
+      userMessage("u-f"),
+      acpAssistant([{ type: "text", text: "reply-2" }]),
+    ];
+    const toolMediaPrompt: any[] = [
+      userMessage("run-0"),
+      acpAssistant([toolCallPart("tc_0")]),
+      toolResultMessage("tc_0"),
+      toolMediaMsg("shot0.png"),
+      acpAssistant([toolCallPart("tc_1")]),
+      toolResultMessage("tc_1"),
+      toolMediaMsg("shot1.png"),
+      acpAssistant([{ type: "text", text: "done" }]),
+    ];
+    const interleavedPrompt: any[] = [
+      systemMsg("sys-0"),
+      userMessage("u-0"),
+      localStatusMsg("status-0"),
+      emptyMsg,
+      userMessage("u-0b"),
+      systemMsg("sys-1"),
+      acpAssistant([toolCallPart("tc_0")]),
+      localStatusMsg("status-1"),
+      toolResultMessage("tc_0"),
+      emptyMsg,
+      toolMediaMsg("shot.png"),
+      acpAssistant([{ type: "text", text: "reply-final" }]),
+      userMessage("u-tail"),
+    ];
+
+    const cases: Array<{ name: string; prompt: any[]; maxEntries: number }> = [
+      { name: "single-message >maxEntries", prompt: singlePrompt, maxEntries: 5 },
+      { name: "merged consecutive users in prefix", prompt: mergedUsersPrompt, maxEntries: 2 },
+      { name: "merged tool + tool-media in prefix", prompt: toolMediaPrompt, maxEntries: 2 },
+      { name: "interleaved system/empty/localStatus in prefix", prompt: interleavedPrompt, maxEntries: 2 },
+    ];
+
+    for (const c of cases) {
+      const groups = fingerprintPromptGroups(c.prompt, []);
+      const withoutGroups = buildHistoryCheckpointWindow(c.prompt, { maxEntries: c.maxEntries });
+      const withGroups = buildHistoryCheckpointWindow(c.prompt, { maxEntries: c.maxEntries, groups });
+      expect(withoutGroups.prefixCount, c.name).toBeGreaterThan(0);
+      expect(withGroups, c.name).toEqual(withoutGroups);
+    }
+  });
+
+  test("decideHistorySync with fullGroups matches without fullGroups across continue, catch-up, changed, merged groups, and offsets", () => {
+    const basePrompt: any[] = [
+      systemMsg("sys-0"),
+      userMessage("u-0a"),
+      userMessage("u-0b"),
+      localStatusMsg("status-0"),
+      acpAssistant([toolCallPart("tc_0")]),
+      toolResultMessage("tc_0"),
+      toolMediaMsg("shot0.png"),
+      emptyMsg,
+      acpAssistant([{ type: "text", text: "a-1" }]),
+      userMessage("u-2"),
+      acpAssistant([{ type: "text", text: "a-2" }]),
+      userMessage("u-3"),
+      acpAssistant([{ type: "text", text: "a-3" }]),
+    ];
+    const saved = buildHistoryCheckpointWindow(basePrompt, { maxEntries: 3 });
+    expect(saved.prefixCount).toBeGreaterThan(0);
+
+    const assertMatches = (label: string, prompt: readonly any[], win: typeof saved, extra?: { interrupted?: boolean }) => {
+      const fullGroups = fingerprintPromptGroups(prompt, []);
+      const expected = decideHistorySync(prompt, win.checkpoints, {
+        interrupted: extra?.interrupted,
+        prefixCount: win.prefixCount,
+        prefixDigest: win.prefixDigest,
+        prefixMessages: win.prefixMessages,
+      });
+      const actual = decideHistorySync(prompt, win.checkpoints, {
+        interrupted: extra?.interrupted,
+        prefixCount: win.prefixCount,
+        prefixDigest: win.prefixDigest,
+        prefixMessages: win.prefixMessages,
+        fullGroups,
+      });
+      expect(actual, label).toEqual(expected);
+      return actual;
+    };
+
+    expect(assertMatches("continue", basePrompt, saved)).toEqual({ kind: "continue" });
+
+    const extended = [
+      ...basePrompt,
+      userMessage("follow-up"),
+      { role: "assistant", content: [{ type: "text", text: "external reply" }] },
+    ];
+    expect(assertMatches("catch-up", extended, saved)).toEqual({ kind: "catch-up", deltaStart: basePrompt.length });
+
+    expect(assertMatches("bad prefix digest", basePrompt, { ...saved, prefixDigest: "0".repeat(64) })).toEqual({ kind: "changed" });
+
+    const mutatedPrefix = basePrompt.map((m, i) => (i === 1 ? userMessage("u-0a edited") : m));
+    expect(assertMatches("mutated prefix", mutatedPrefix, saved)).toEqual({ kind: "changed" });
+
+    const mutatedTail = basePrompt.map((m, i) => (i === basePrompt.length - 1 ? acpAssistant([{ type: "text", text: "a-3 edited" }]) : m));
+    expect(assertMatches("mutated tail", mutatedTail, saved)).toEqual({ kind: "changed" });
+
+    // groupOffset landing at priorPrompt.length
+    const prefixOnlyPrompt = basePrompt.slice(0, 7);
+    const prefixOnlySaved = buildHistoryCheckpointWindow(basePrompt, { maxEntries: 3 });
+    expect(assertMatches("groupOffset at priorPrompt.length", prefixOnlyPrompt, prefixOnlySaved)).toEqual({ kind: "changed" });
+
+    // groupOffset landing mid-group (between two merged user messages)
+    const midGroupPrompt: any[] = [
+      userMessage("m-0"),
+      acpAssistant([{ type: "text", text: "r-0" }]),
+      userMessage("m-1a"),
+      userMessage("m-1b"),
+      acpAssistant([{ type: "text", text: "r-1" }]),
+    ];
+    const midGroups = fingerprintPromptGroups(midGroupPrompt, []);
+    const prefixHashes = [midGroups[0].hash, midGroups[1].hash, fingerprintPromptGroups([midGroupPrompt[2]])[0].hash];
+    const midSaved = {
+      checkpoints: fingerprintPromptGroups(midGroupPrompt.slice(3)).map(({ hash, role }) => ({ hash, role })),
+      prefixCount: 2,
+      prefixMessages: prefixHashes.length,
+      prefixDigest: createHash("sha256").update(canonicalJson({ messages: prefixHashes })).digest("hex"),
+    };
+    expect(assertMatches("groupOffset mid-group fallback", midGroupPrompt, midSaved)).toEqual({ kind: "continue" });
+
+    // groupOffset landing mid-group inside a merged tool + tool-media pair
+    const midToolPrompt: any[] = [
+      userMessage("t-0"),
+      acpAssistant([toolCallPart("tc_mid")]),
+      toolResultMessage("tc_mid"),
+      toolMediaMsg("mid.png"),
+      acpAssistant([{ type: "text", text: "after-mid" }]),
+    ];
+    const midToolGroups = fingerprintPromptGroups(midToolPrompt, []);
+    const toolPrefixHashes = [
+      midToolGroups[0].hash,
+      midToolGroups[1].hash,
+      fingerprintPromptGroups([midToolPrompt[2]])[0].hash,
+    ];
+    const midToolSaved = {
+      checkpoints: fingerprintPromptGroups(midToolPrompt.slice(3)).map(({ hash, role }) => ({ hash, role })),
+      prefixCount: 2,
+      prefixMessages: toolPrefixHashes.length,
+      prefixDigest: createHash("sha256").update(canonicalJson({ messages: toolPrefixHashes })).digest("hex"),
+    };
+    expect(assertMatches("groupOffset mid-tool-media fallback", midToolPrompt, midToolSaved)).toEqual({ kind: "continue" });
+  });
+
+  test("decideHistorySync without fullGroups stops reading after prefixMessages + 1 eligible messages", () => {
+    const prompt: any[] = [];
+    for (let i = 0; i < 6; i++) {
+      prompt.push(userMessage(`u-${i}`));
+      prompt.push(acpAssistant([{ type: "text", text: `a-${i}` }]));
+    }
+    const saved = buildHistoryCheckpointWindow(prompt, { maxEntries: 2 });
+    expect(saved.prefixMessages).toBe(10);
+
+    let trailingReads = 0;
+    const spied = prompt.map((msg, idx) => {
+      if (idx !== prompt.length - 1) return msg;
+      const wrapped: any = { role: msg.role };
+      Object.defineProperty(wrapped, "content", {
+        enumerable: true,
+        get: () => {
+          trailingReads++;
+          return msg.content;
+        },
+      });
+      return wrapped;
+    });
+
+    const decision = decideHistorySync(spied, saved.checkpoints, {
+      prefixCount: saved.prefixCount,
+      prefixDigest: "f".repeat(64),
+      prefixMessages: saved.prefixMessages,
+    });
+    expect(decision).toEqual({ kind: "changed" });
+    expect(trailingReads).toBe(0);
+  });
+});

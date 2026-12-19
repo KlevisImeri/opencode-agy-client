@@ -526,10 +526,11 @@ export function extendPromptGroupFingerprints(
 export const HISTORY_CHECKPOINT_MAX_PERSISTED = 512;
 export interface PersistedHistoryWindow { readonly checkpoints: readonly HistoryCheckpoint[]; readonly prefixCount: number; readonly prefixDigest: string; readonly prefixMessages: number; }
 
-function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Array<{ index: number; hash: string }> {
+function collectEligiblePromptMessages(prompt: readonly any[], end?: number, maxCount?: number): Array<{ index: number; hash: string }> {
   const limit = Math.min(prompt.length, typeof end === "number" && Number.isFinite(end) ? Math.max(0, Math.trunc(end)) : prompt.length);
+  const cap = typeof maxCount === "number" && Number.isFinite(maxCount) && maxCount > 0 ? Math.trunc(maxCount) : Infinity;
   const out: Array<{ index: number; hash: string }> = [];
-  for (let i = 0; i < limit; i++) {
+  for (let i = 0; i < limit && out.length < cap; i++) {
     const msg = prompt[i];
     if (isSkippedHistoryMsg(msg)) continue;
     const parts = visibleMessageParts(msg);
@@ -538,12 +539,58 @@ function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Ar
   return out;
 }
 
+function collectPrefixMessageHashes(prompt: readonly any[], groups: readonly HistoryGroup[], prefixCount: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < prefixCount; i++) {
+    const g = groups[i];
+    if (g.end - g.start === 1) {
+      out.push(g.hash);
+      continue;
+    }
+    for (let j = g.start; j < g.end; j++) {
+      const msg = prompt[j];
+      if (isSkippedHistoryMsg(msg)) continue;
+      const parts = visibleMessageParts(msg);
+      if (parts.length > 0) out.push(groupHash(msg.role, [parts]));
+    }
+  }
+  return out;
+}
+
+function collectEligibleFromGroups(prompt: readonly any[], groups: readonly HistoryGroup[], maxCount: number): Array<{ index: number; hash: string }> {
+  const out: Array<{ index: number; hash: string }> = [];
+  if (maxCount <= 0) return out;
+  for (let i = 0; i < groups.length && out.length < maxCount; i++) {
+    const g = groups[i];
+    if (g.end - g.start === 1) {
+      out.push({ index: g.start, hash: g.hash });
+      continue;
+    }
+    for (let j = g.start; j < g.end && out.length < maxCount; j++) {
+      const msg = prompt[j];
+      if (isSkippedHistoryMsg(msg)) continue;
+      const parts = visibleMessageParts(msg);
+      if (parts.length > 0) out.push({ index: j, hash: groupHash(msg.role, [parts]) });
+    }
+  }
+  return out;
+}
+
+function sliceGroupsFromOffset(groups: readonly HistoryGroup[], offset: number, promptLength: number): HistoryGroup[] | undefined {
+  if (offset >= promptLength) return [];
+  let k = 0;
+  while (k < groups.length && groups[k].end <= offset) k++;
+  if (k === groups.length) return [];
+  if (groups[k].start < offset) return undefined;
+  return groups.slice(k).map(({ hash, role, start, end }) => ({ hash, role, start: start - offset, end: end - offset }));
+}
+
 export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number; readonly groups?: readonly HistoryGroup[] }): PersistedHistoryWindow {
   const groups = options?.groups ?? fingerprintPromptGroups(prompt, options?.savedPrefix ?? []), checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
   const maxEntries = Math.max(1, Math.trunc(options?.maxEntries ?? HISTORY_CHECKPOINT_MAX_PERSISTED));
   if (checkpoints.length <= maxEntries) return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
-  const prefixCount = checkpoints.length - maxEntries, prefixMsgs = collectEligiblePromptMessages(prompt, groups[prefixCount - 1].end);
-  return { checkpoints: checkpoints.slice(prefixCount), prefixCount, prefixDigest: sha256Hex({ messages: prefixMsgs.map((e) => e.hash) }), prefixMessages: prefixMsgs.length };
+  const prefixCount = checkpoints.length - maxEntries, prefixHashes = collectPrefixMessageHashes(prompt, groups, prefixCount);
+  return { checkpoints: checkpoints.slice(prefixCount), prefixCount, prefixDigest: sha256Hex({ messages: prefixHashes }), prefixMessages: prefixHashes.length };
 }
 
 function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): void {
@@ -583,7 +630,7 @@ function hasUnsafeInterruptedToolCalls(messages: readonly any[]): boolean {
 export function decideHistorySync(
   priorPrompt: readonly any[],
   saved: readonly HistoryCheckpoint[],
-  options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number; readonly groups?: readonly HistoryGroup[] },
+  options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number; readonly groups?: readonly HistoryGroup[]; readonly fullGroups?: readonly HistoryGroup[] },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
   const posInt = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
@@ -591,12 +638,19 @@ export function decideHistorySync(
   let groupOffset = 0;
   if (summarized) {
     const digest = typeof options?.prefixDigest === "string" ? options.prefixDigest.trim() : "";
-    const eligible = digest && prefixMessages > 0 ? collectEligiblePromptMessages(priorPrompt) : [];
+    const eligible = digest && prefixMessages > 0
+      ? (options?.fullGroups
+        ? collectEligibleFromGroups(priorPrompt, options.fullGroups, prefixMessages + 1)
+        : collectEligiblePromptMessages(priorPrompt, undefined, prefixMessages + 1))
+      : [];
     if (!digest || prefixMessages <= 0 || eligible.length < prefixMessages || sha256Hex({ messages: eligible.slice(0, prefixMessages).map((e) => e.hash) }) !== digest) return { kind: "changed" };
     groupOffset = eligible[prefixMessages]?.index ?? priorPrompt.length;
   }
   const scoped = summarized ? priorPrompt.slice(groupOffset) : priorPrompt;
-  const groups = options?.groups ?? fingerprintPromptGroups(scoped, summarized ? [] : saved);
+  const groups = options?.groups
+    ?? (summarized && options?.fullGroups ? sliceGroupsFromOffset(options.fullGroups, groupOffset, priorPrompt.length) : undefined)
+    ?? (!summarized && options?.fullGroups && saved.length === 0 ? options.fullGroups : undefined)
+    ?? fingerprintPromptGroups(scoped, summarized ? [] : saved);
   if (groups.length < saved.length || saved.some((c, i) => groups[i].hash !== c.hash || groups[i].role !== c.role)) return { kind: "changed" };
   const matchedEnd = groupOffset + (groups[saved.length - 1]?.end ?? 0);
   if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };

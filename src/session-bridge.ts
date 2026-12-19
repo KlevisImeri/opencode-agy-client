@@ -4096,15 +4096,22 @@ export class AgySessionBridge {
 
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
         const priorGroupsCache = new WeakMap<object, ReturnType<typeof fingerprintPromptGroups>>();
-        let capturedPriorGroups: { readonly checkpoints: readonly HistoryCheckpoint[]; readonly groups: ReturnType<typeof fingerprintPromptGroups> } | undefined;
+        let fullPriorGroups: ReturnType<typeof fingerprintPromptGroups> | undefined;
+        let capturedPriorGroups: { readonly summarized: boolean; readonly checkpoints?: readonly HistoryCheckpoint[]; readonly groups: ReturnType<typeof fingerprintPromptGroups> } | undefined;
         const evalDecision = (sh: PersistedHistoryCheckpoints) => {
-          let groups: ReturnType<typeof fingerprintPromptGroups> | undefined;
           if (!sh.prefixCount && sh.checkpoints.length > 0) {
-            groups = priorGroupsCache.get(sh.checkpoints);
+            let groups = priorGroupsCache.get(sh.checkpoints);
             if (!groups) { groups = fingerprintPromptGroups(priorPrompt, sh.checkpoints); priorGroupsCache.set(sh.checkpoints, groups); }
+            capturedPriorGroups = { summarized: false, checkpoints: sh.checkpoints, groups };
+            return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, groups });
           }
-          capturedPriorGroups = groups ? { checkpoints: sh.checkpoints, groups } : undefined;
-          return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, ...(groups ? { groups } : {}) });
+          if (posInt(sh.prefixCount) > 0 && sh.checkpoints.length > 0) {
+            fullPriorGroups ??= fingerprintPromptGroups(priorPrompt, []);
+            capturedPriorGroups = { summarized: true, groups: fullPriorGroups };
+            return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, fullGroups: fullPriorGroups });
+          }
+          capturedPriorGroups = undefined;
+          return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages });
         };
         await bridge.flushPendingHistorySave(s);
         const [initialSavedHistory] = await Promise.all([
@@ -4191,7 +4198,10 @@ export class AgySessionBridge {
 
         let liveProc = ensured.proc, liveAcpSid = ensured.acpSessionId;
         const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints;
-        const priorGroupsForEffective = capturedPriorGroups?.checkpoints === pfxSaved ? capturedPriorGroups.groups : undefined;
+        const isSummarized = Boolean(savedHistory.prefixCount);
+        const priorGroupsForEffective = isSummarized
+          ? (capturedPriorGroups?.summarized ? capturedPriorGroups.groups : undefined)
+          : (capturedPriorGroups && !capturedPriorGroups.summarized && capturedPriorGroups.checkpoints === pfxSaved ? capturedPriorGroups.groups : undefined);
         const promptGroups = priorGroupsForEffective ? extendPromptGroupFingerprints(effectivePrompt, priorPrompt, priorGroupsForEffective, pfxSaved) : fingerprintPromptGroups(effectivePrompt, pfxSaved);
         const rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;

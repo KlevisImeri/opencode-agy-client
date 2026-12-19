@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
+import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
 import { FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
 import { TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
 import {
@@ -3834,6 +3834,87 @@ describe("core turn trim consistency", () => {
         expect(formatted).toEqual({ summary: formatStatusPlain(snap, { verbose: true }), markdown: formatStatusMarkdown(snap, { verbose: true }) });
         expect(formatted.summary).toBe(bridge.getStatusSummary(undefined, { verbose: true }));
         expect(formatted.markdown).toBe(bridge.getStatusMarkdown(undefined, { verbose: true }));
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("summarized history checkpoint reuse in doStream", () => {
+  test("reuses full prior groups on >512-group summarized turns and detects mutated prefixes", async () => {
+    await withTempDir("agy-summarized-reuse-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage, newSessionCalls, resumeSessionCalls } = harness;
+      const sid = "ses_summarized_reuse";
+
+      const priorPrompt: any[] = [];
+      for (let i = 0; i < 270; i++) {
+        priorPrompt.push({ role: "user", content: [{ type: "text", text: `turn ${i}` }] });
+        priorPrompt.push({
+          role: "assistant",
+          providerMetadata: { "agy-client": { acp: true } },
+          content: [{ type: "text", text: `reply ${i}` }],
+        });
+      }
+      expect(fingerprintPromptGroups(priorPrompt, []).length).toBe(540);
+      const priorWindow = buildHistoryCheckpointWindow(priorPrompt);
+      expect(priorWindow.prefixCount).toBe(28);
+      expect(priorWindow.prefixMessages).toBe(28);
+
+      await storage.set(`opencode-agy-client:session:${sid}`, "acp-prior-summarized");
+      const session = (bridge as any).getOrCreateSession(sid);
+      session.acpSessionId = "acp-prior-summarized";
+      session.historyCheckpoints = priorWindow.checkpoints;
+      session.historyInterrupted = false;
+      session.historyPrefix = {
+        count: priorWindow.prefixCount,
+        digest: priorWindow.prefixDigest,
+        messages: priorWindow.prefixMessages,
+      };
+
+      const effectivePrompt = [...priorPrompt, { role: "user", content: [{ type: "text", text: "next turn" }] }];
+      const expectedWindow = buildHistoryCheckpointWindow(effectivePrompt);
+
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: effectivePrompt,
+          headers: primaryHeaders(sid, "build"),
+        } as any);
+        await drainStream(stream);
+
+        expect(resumeSessionCalls).toEqual(["acp-prior-summarized"]);
+        expect(newSessionCalls).toEqual([]);
+        const savedAfterContinue = await (bridge as any).loadHistoryCheckpoints(session);
+        expect(savedAfterContinue).toEqual({
+          checkpoints: expectedWindow.checkpoints,
+          interrupted: false,
+          prefixCount: expectedWindow.prefixCount,
+          prefixDigest: expectedWindow.prefixDigest,
+          prefixMessages: expectedWindow.prefixMessages,
+        });
+
+        // Mutating a message inside the summarized prefix forces a reset and rebuild.
+        const mutatedPrompt = effectivePrompt.map((msg, idx) =>
+          idx === 0 ? { role: "user", content: [{ type: "text", text: "turn 0 mutated" }] } : msg,
+        );
+        const expectedMutatedWindow = buildHistoryCheckpointWindow(mutatedPrompt);
+        const second = await model.doStream({
+          prompt: mutatedPrompt,
+          headers: primaryHeaders(sid, "build"),
+        } as any);
+        await drainStream(second.stream);
+
+        expect(newSessionCalls).toHaveLength(1);
+        const savedAfterReset = await (bridge as any).loadHistoryCheckpoints(session);
+        expect(savedAfterReset).toEqual({
+          checkpoints: expectedMutatedWindow.checkpoints,
+          interrupted: false,
+          prefixCount: expectedMutatedWindow.prefixCount,
+          prefixDigest: expectedMutatedWindow.prefixDigest,
+          prefixMessages: expectedMutatedWindow.prefixMessages,
+        });
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
