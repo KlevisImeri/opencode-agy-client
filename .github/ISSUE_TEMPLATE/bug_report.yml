@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a bug or setup failure in opencode-agy-client
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include `/agy-status verbose` output when possible. The plugin scrubs tokens and secrets from status output automatically.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and any error message you saw.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Provide your installed versions.
+      placeholder: |
+        opencode-agy-client: 0.9.1
+        OpenCode: 2.6.4
+        agy --version: 1.5.1
+        Node or Bun: node v24.x / bun 1.4.x
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `/agy-status verbose`
+      description: Paste the output from `/agy-status verbose` (remove any private paths if needed).
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: List the steps needed to reproduce the issue.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: State what you expected to happen.
+    validations:
+      required: true
