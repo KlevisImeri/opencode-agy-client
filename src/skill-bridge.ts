@@ -126,7 +126,7 @@ export function extractOpenCodeSkillEntries(system: unknown, messages?: unknown)
 }
 
 function tryRealpathKey(p: string): string | undefined {
-  try { return normalizePathKey(fs.realpathSync(p)); } catch { return undefined; }
+  try { return normalizePathKey(fs.realpathSync.native(p)); } catch { return undefined; }
 }
 
 type FileReadErrorCode = "stat" | "not_file" | "too_large" | "read" | "binary";
@@ -417,7 +417,7 @@ function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): string | undefined
   const cached = skillDirCache.get(skill.path);
   if (cached && cached.mtimeMs === stat.mtimeMs) return cached.dir;
   let dir: string | undefined;
-  try { dir = fs.realpathSync(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
+  try { dir = fs.realpathSync.native(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
   if (!skillDirCache.has(skill.path)) evictOldest(skillDirCache, MAX_SKILL_DIR_CACHE);
   skillDirCache.set(skill.path, { mtimeMs: stat.mtimeMs, dir });
   return dir;
@@ -480,7 +480,7 @@ function readCompanionFile(
   const candidate = path.resolve(realDir, ...segments);
   if (!isPathInsideRoot(realDir, candidate)) return { error: "Companion file path escapes the skill directory." };
   let realCandidate: string;
-  try { realCandidate = fs.realpathSync(candidate); } catch { return { error: `Companion file "${relativeFile}" was not found in skill "${skill.id}".` }; }
+  try { realCandidate = fs.realpathSync.native(candidate); } catch { return { error: `Companion file "${relativeFile}" was not found in skill "${skill.id}".` }; }
   if (!isPathInsideRoot(realDir, realCandidate)) return { error: "Companion file symlink target escapes the skill directory." };
   const realRel = path.relative(realDir, realCandidate).replaceAll("\\", "/");
   if (isSensitiveCompanion(realRel)) return { error: `Refused to read sensitive path "${relativeFile}".` };

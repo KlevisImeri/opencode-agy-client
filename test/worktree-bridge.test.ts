@@ -18,7 +18,7 @@ import {
 const PACKAGE_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => {
@@ -437,7 +437,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         permissionOutcome = "allow";
         const allowed = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, worktreeDir) });
         expect(allowed.isError).toBeUndefined();
-        const canonicalWorktree = fs.realpathSync(worktreeDir);
+        const canonicalWorktree = fs.realpathSync.native(worktreeDir);
         expect(permissionRequests.at(-1)).toEqual({
           sessionID: "ses_remove",
           agent: "build",
@@ -452,8 +452,8 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(forced.isError).toBeUndefined();
         expect(removeCalls[1]).toEqual({ projectID: "proj_1", directory: worktreeDir, force: true });
 
-        const canonicalJunctionTarget = fs.realpathSync(junctionTarget);
-        expect(fs.realpathSync(junctionLink)).toBe(canonicalJunctionTarget);
+        const canonicalJunctionTarget = fs.realpathSync.native(junctionTarget);
+        expect(fs.realpathSync.native(junctionLink)).toBe(canonicalJunctionTarget);
         expect(junctionLink).not.toBe(canonicalJunctionTarget);
         const linked = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, junctionTarget), force: true });
         expect(linked.isError).toBeUndefined();
@@ -492,7 +492,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
 
         const relative = await callTool(server!, "session_move", { directory: "target" });
         expect(relative.isError).toBeUndefined();
-        const canonicalTarget = fs.realpathSync(target);
+        const canonicalTarget = fs.realpathSync.native(target);
         expect(moveCalls[0]).toEqual({ sessionID: "ses_move", directory: canonicalTarget, delivery: "queue" });
         const payload = JSON.parse(relative.content[0].text);
         expect(payload).toEqual({
@@ -508,7 +508,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
 
         const home = await callTool(server!, "session_move", { directory: "~" });
         expect(home.isError).toBeUndefined();
-        expect(moveCalls[2]).toEqual({ sessionID: "ses_move", directory: fs.realpathSync(os.homedir()), delivery: "queue" });
+        expect(moveCalls[2]).toEqual({ sessionID: "ses_move", directory: fs.realpathSync.native(os.homedir()), delivery: "queue" });
 
         const missing = await callTool(server!, "session_move", { directory: "missing-dir" });
         expect(missing.isError).toBe(true);
@@ -615,10 +615,10 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(permissionCalls[0]).toEqual({
           sessionID: "ses_move_gate",
           action: "external_directory",
-          resources: [fs.realpathSync(externalDir)],
+          resources: [fs.realpathSync.native(externalDir)],
         });
         expect("save" in permissionCalls[0]).toBe(false);
-        expect(moveCalls.at(-1)).toEqual({ sessionID: "ses_move_gate", directory: fs.realpathSync(externalDir), delivery: "queue" });
+        expect(moveCalls.at(-1)).toEqual({ sessionID: "ses_move_gate", directory: fs.realpathSync.native(externalDir), delivery: "queue" });
 
         // A denied external-directory assertion blocks the move.
         denyExternal = true;
@@ -952,9 +952,9 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const link = path.join(root, "benign-link");
       fs.symlinkSync(realParent, link, process.platform === "win32" ? "junction" : "dir");
 
-      const expectedMissing = path.join(fs.realpathSync(realParent), "missing", "leaf.txt");
+      const expectedMissing = path.join(fs.realpathSync.native(realParent), "missing", "leaf.txt");
       expect(normalizePathKey(canonicalizePath(path.join(link, "missing", "leaf.txt")))).toBe(normalizePathKey(expectedMissing));
-      expect(normalizePathKey(canonicalizePath(link))).toBe(normalizePathKey(fs.realpathSync(realParent)));
+      expect(normalizePathKey(canonicalizePath(link))).toBe(normalizePathKey(fs.realpathSync.native(realParent)));
     });
   });
 
@@ -1701,7 +1701,7 @@ describe("worktree_remove hardening regressions", () => {
         expect(requests[0]).toMatchObject({
           sessionID: "ses_no_agent",
           action: "edit",
-          resources: [fs.realpathSync(removable)],
+          resources: [fs.realpathSync.native(removable)],
         });
       } finally {
         await host.dispose();
@@ -1749,9 +1749,9 @@ describe("worktree bridge parallel canonicalization", () => {
         const result = await validatePathArgViaHost(aliasDir, "directory", root);
         expect("content" in result).toBe(false);
         if ("content" in result) return;
-        expect(normalizePathKey(result.canonical)).toBe(normalizePathKey(fs.realpathSync(realDir)));
+        expect(normalizePathKey(result.canonical)).toBe(normalizePathKey(fs.realpathSync.native(realDir)));
       } finally {
-        try { fs.rmdirSync(aliasDir); } catch {}
+        try { if (process.platform === "win32") fs.rmdirSync(aliasDir); else fs.unlinkSync(aliasDir); } catch {}
       }
     });
   });
@@ -1788,7 +1788,7 @@ describe("worktree bridge parallel canonicalization", () => {
         expect(removedDirs).toEqual([realWt]);
       } finally {
         await host.dispose();
-        try { fs.rmdirSync(aliasWt); } catch {}
+        try { if (process.platform === "win32") fs.rmdirSync(aliasWt); else fs.unlinkSync(aliasWt); } catch {}
       }
     });
   });
@@ -1872,7 +1872,7 @@ describe("worktree bridge parallel canonicalization", () => {
         expect(moveCalls[0].delivery).toBe("queue");
       } finally {
         await host.dispose();
-        try { fs.rmdirSync(aliasWt); } catch {}
+        try { if (process.platform === "win32") fs.rmdirSync(aliasWt); else fs.unlinkSync(aliasWt); } catch {}
       }
     });
   });

@@ -3405,12 +3405,12 @@ describe("Code Mode runtime validation", () => {
   test("reports remediation options when no Node.js or Bun binary is found", () => {
     withIsolatedRuntimeDirs(({ emptyDir, baseEnv }) => {
       const env = { ...baseEnv, PATH: emptyDir };
-      const diag = resolveCodeModeRuntimeDiagnostic(env, process.platform);
+      const diag = resolveCodeModeRuntimeDiagnostic(env, "win32");
       expect(diag.path).toBeNull();
       expect(diag.error).toContain("No Node.js 24+ or Bun 1.4+ executable was found");
       expect(diag.error).toContain("OPENCODE_AGY_CLIENT_NODE_BIN");
       expect(diag.error).toContain("turn off Code Mode in Antigravity Settings");
-      expect(() => resolveNodeBinary(env, process.platform)).toThrow("No Node.js 24+ or Bun 1.4+ executable was found");
+      expect(() => resolveNodeBinary(env, "win32")).toThrow("No Node.js 24+ or Bun 1.4+ executable was found");
     });
   });
 });

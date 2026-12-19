@@ -2494,15 +2494,16 @@ describe("SubagentBroker node tests", () => {
       clearResolveResourcePathCache();
       const resource = path.join(link, "file.txt");
       const first = resolveResourcePath(root, resource);
-      expect(first).toBe(path.join(fs.realpathSync(realA), "file.txt"));
+      expect(first).toBe(path.join(fs.realpathSync.native(realA), "file.txt"));
       expect(resolveResourcePath(root, resource)).toBe(first);
 
-      fs.rmdirSync(link);
+      if (process.platform === "win32") fs.rmdirSync(link);
+      else fs.unlinkSync(link);
       fs.symlinkSync(realB, link, process.platform === "win32" ? "junction" : "dir");
       // Within the short TTL the cached resolution still points at real-a.
       expect(resolveResourcePath(root, resource)).toBe(first);
       clearResolveResourcePathCache();
-      expect(resolveResourcePath(root, resource)).toBe(path.join(fs.realpathSync(realB), "file.txt"));
+      expect(resolveResourcePath(root, resource)).toBe(path.join(fs.realpathSync.native(realB), "file.txt"));
 
       clearResolveResourcePathCache();
       for (let i = 0; i < 300; i += 1) resolveResourcePath(root, path.join(root, `missing-${i}.txt`));
@@ -2510,7 +2511,7 @@ describe("SubagentBroker node tests", () => {
       expect(resolveResourcePathCacheSize()).toBeGreaterThan(0);
     } finally {
       clearResolveResourcePathCache();
-      try { fs.rmdirSync(link); } catch {}
+      try { if (process.platform === "win32") fs.rmdirSync(link); else fs.unlinkSync(link); } catch {}
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
