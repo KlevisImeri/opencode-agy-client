@@ -1533,9 +1533,9 @@ propTest(
   ).example([{ field: "cause" }]),
 );
 
-function validatePathArgViaHost(raw: unknown, field: "directory" | "from", cwd: string) {
+async function validatePathArgViaHost(raw: unknown, field: "directory" | "from", cwd: string) {
   const host = new WorktreeBridgeHost({}, () => undefined);
-  return (host as any).validatePathArg(raw, field, cwd) as
+  return (await (host as any).validatePathArg(raw, field, cwd)) as
     | { readonly resolved: string; readonly canonical: string }
     | { readonly content: readonly { readonly text: string }[]; readonly isError?: boolean };
 }
@@ -1558,9 +1558,9 @@ propTest(
       raw: malformedPathGen,
       field: gen.constantFrom("directory", "from"),
     }),
-    ({ raw, field }) => {
+    async ({ raw, field }) => {
       const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
-      const result = validatePathArgViaHost(raw, field, cwd);
+      const result = await validatePathArgViaHost(raw, field, cwd);
       expect("content" in result).toBe(true);
       if (!("content" in result)) return;
       expect(result.isError).toBe(true);
@@ -1591,9 +1591,9 @@ propTest(
       raw: sensitivePathGen,
       field: gen.constantFrom("directory", "from"),
     }),
-    ({ raw, field }) => {
+    async ({ raw, field }) => {
       const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
-      const result = validatePathArgViaHost(raw, field, cwd);
+      const result = await validatePathArgViaHost(raw, field, cwd);
       expect("content" in result).toBe(true);
       if (!("content" in result)) return;
       expect(result.isError).toBe(true);
@@ -1610,7 +1610,7 @@ propTest(
       name: gen.constantFrom("alpha", "beta-dir", "nested/dir", "work-tree", "a.b"),
       field: gen.constantFrom("directory", "from"),
     }),
-    ({ form, name, field }) => {
+    async ({ form, name, field }) => {
       const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
       const raw =
         form === "relative"
@@ -1621,7 +1621,7 @@ propTest(
               ? `~/${name}`
               : path.join("..", name);
       const expected = form === "tilde" ? path.join(os.homedir(), name) : path.resolve(cwd, raw);
-      const result = validatePathArgViaHost(raw, field, cwd);
+      const result = await validatePathArgViaHost(raw, field, cwd);
       expect("content" in result).toBe(false);
       if ("content" in result) return;
       expect(result.resolved).toBe(expected);
@@ -1735,5 +1735,145 @@ describe("worktree_remove hardening regressions", () => {
     parser.push(Buffer.from("😀😀😀😀\n", "utf8"));
     expect(overflowed).toBe(1);
     expect(lines).toEqual(['{"a":1}', '{"b":2}', '{"c":3}']);
+  });
+});
+
+describe("worktree bridge parallel canonicalization", () => {
+  test("validatePathArg asynchronously canonicalizes through a directory junction", async () => {
+    await withTempDir("agy-worktree-async-validate-", async (root) => {
+      const realDir = path.join(root, "real-target");
+      const aliasDir = path.join(root, "alias-link");
+      fs.mkdirSync(realDir, { recursive: true });
+      fs.symlinkSync(realDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
+      try {
+        const result = await validatePathArgViaHost(aliasDir, "directory", root);
+        expect("content" in result).toBe(false);
+        if ("content" in result) return;
+        expect(normalizePathKey(result.canonical)).toBe(normalizePathKey(fs.realpathSync(realDir)));
+      } finally {
+        try { fs.rmdirSync(aliasDir); } catch {}
+      }
+    });
+  });
+
+  test("worktree_remove matches a recorded worktree through a canonical alias among many entries", async () => {
+    await withTempDir("agy-worktree-parallel-remove-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const realWt = path.join(root, "recorded-wt");
+      const aliasWt = path.join(root, "alias-wt");
+      const others = [path.join(root, "other-1"), path.join(root, "other-2"), path.join(root, "other-3")];
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(realWt, { recursive: true });
+      for (const other of others) fs.mkdirSync(other, { recursive: true });
+      fs.symlinkSync(realWt, aliasWt, process.platform === "win32" ? "junction" : "dir");
+      const removedDirs: string[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_parallel_remove",
+          worktree: {
+            list: async () => [...others.map((directory) => ({ directory })), { directory: realWt }],
+            remove: async (input: { directory: string }) => {
+              removedDirs.push(input.directory);
+            },
+          },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_parallel_remove", cwd);
+        const res = await callTool(server!, "worktree_remove", { directory: aliasWt });
+        expect(res.isError).toBeUndefined();
+        expect(res.content[0].text).toContain('"removed": true');
+        expect(removedDirs).toEqual([realWt]);
+      } finally {
+        await host.dispose();
+        try { fs.rmdirSync(aliasWt); } catch {}
+      }
+    });
+  });
+
+  test("worktree_remove rechecks the refreshed list after the permission wait", async () => {
+    await withTempDir("agy-worktree-recheck-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const removable = path.join(root, "recorded-wt");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(removable, { recursive: true });
+      let listCalls = 0;
+      let removeCalls = 0;
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_recheck",
+          worktree: {
+            list: async () => {
+              listCalls += 1;
+              return listCalls === 1 ? [{ directory: removable }] : [];
+            },
+            remove: async () => {
+              removeCalls += 1;
+            },
+          },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_recheck", cwd);
+        const res = await callTool(server!, "worktree_remove", { directory: removable });
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toContain("no longer a recorded OpenCode worktree");
+        expect(removeCalls).toBe(0);
+        expect(listCalls).toBeGreaterThanOrEqual(2);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("session_move inside a recorded worktree via canonical alias skips the external_directory ask", async () => {
+    await withTempDir("agy-worktree-move-alias-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const recordedWt = path.join(root, "recorded-wt");
+      const aliasWt = path.join(root, "alias-wt");
+      const destination = path.join(recordedWt, "sub");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(destination, { recursive: true });
+      fs.symlinkSync(recordedWt, aliasWt, process.platform === "win32" ? "junction" : "dir");
+      const destinationViaAlias = path.join(aliasWt, "sub");
+      const permissionCalls: any[] = [];
+      const moveCalls: any[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_move_alias",
+          worktree: {
+            list: async () => [{ directory: recordedWt }],
+          },
+          session: {
+            get: async () => ({ location: { directory: cwd } }),
+            move: async (input: any) => {
+              moveCalls.push(input);
+            },
+          },
+          permission: {
+            assert: async (request: any) => {
+              permissionCalls.push(request);
+            },
+          },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_move_alias", cwd);
+        const res = await callTool(server!, "session_move", { directory: destinationViaAlias });
+        expect(res.isError).toBeUndefined();
+        expect(permissionCalls).toHaveLength(0);
+        expect(moveCalls).toHaveLength(1);
+        expect(normalizePathKey(moveCalls[0].directory)).toBe(normalizePathKey(await canonicalizePathAsync(destinationViaAlias)));
+        expect(moveCalls[0].delivery).toBe("queue");
+      } finally {
+        await host.dispose();
+        try { fs.rmdirSync(aliasWt); } catch {}
+      }
+    });
   });
 });

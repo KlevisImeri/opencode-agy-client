@@ -6,7 +6,6 @@ import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer,
   assertCapabilityActive,
-  canonicalizePath,
   canonicalizePathAsync,
   dispatchMcpRpc,
   mcpObjectSchema,
@@ -251,11 +250,11 @@ export class WorktreeBridgeHost {
     return fail(`Unknown tool: ${toolName}. Available tools: ${this.getAvailableToolNames().join(", ") || "none"}.`);
   }
 
-  private validatePathArg(raw: unknown, field: string, cwd: string): { readonly resolved: string; readonly canonical: string } | McpTextToolResult {
+  private async validatePathArg(raw: unknown, field: string, cwd: string): Promise<{ readonly resolved: string; readonly canonical: string } | McpTextToolResult> {
     const v = validateMcpStringArg(raw, field);
     if ("error" in v) return fail(v.error);
     const resolved = expandDir(v.value, cwd);
-    const canonical = canonicalizePath(resolved);
+    const canonical = await canonicalizePathAsync(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive path "${field}": "${scrubSecrets(resolved)}".`);
     return { resolved, canonical };
   }
@@ -302,7 +301,7 @@ export class WorktreeBridgeHost {
         input.branch = v.value;
         continue;
       }
-      const checked = this.validatePathArg(raw, field, cap.cwd);
+      const checked = await this.validatePathArg(raw, field, cap.cwd);
       if ("content" in checked) return checked;
       if (field === "from") {
         let stat: fs.Stats | undefined;
@@ -336,16 +335,12 @@ export class WorktreeBridgeHost {
     const targetKey = normalizePathKey(target);
     const findMatch = async (raw: unknown): Promise<RecordedWorktree | undefined> => {
       const entries = normalizeRecordedWorktrees(raw);
-      for (const e of entries) {
-        if (normalizePathKey(e.directory) === targetKey && normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey) {
-          return e;
-        }
-      }
-      for (const e of entries) {
-        if (normalizePathKey(e.directory) === targetKey) continue;
-        if (normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey) return e;
-      }
-      return undefined;
+      const lexicalMatches = entries.filter((e) => normalizePathKey(e.directory) === targetKey);
+      const canonicalHit = async (list: readonly RecordedWorktree[]): Promise<RecordedWorktree | undefined> =>
+        (await Promise.all(list.map(async (e) => (normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey ? e : undefined)))).find((e) => e !== undefined);
+      const lexicalHit = await canonicalHit(lexicalMatches);
+      if (lexicalHit) return lexicalHit;
+      return canonicalHit(entries.filter((e) => normalizePathKey(e.directory) !== targetKey));
     };
     let match = await findMatch(await wt.list.call(wt, { projectID }));
     if (!match && typeof wt.refresh === "function") {
@@ -423,20 +418,12 @@ export class WorktreeBridgeHost {
         this.assertCapabilityActive(cap);
         const entries = normalizeRecordedWorktrees(recorded);
         const resolvedKey = normalizePathKey(resolvedDir);
-        for (const entry of entries) {
-          if (isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey) && isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)) {
-            insideRecordedWorktree = true;
-            break;
-          }
-        }
+        const canonicalInside = async (list: readonly RecordedWorktree[]): Promise<boolean> =>
+          (await Promise.all(list.map(async (entry) => isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)))).some(Boolean);
+        const lexicalInside = entries.filter((entry) => isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey));
+        insideRecordedWorktree = await canonicalInside(lexicalInside);
         if (!insideRecordedWorktree) {
-          for (const entry of entries) {
-            if (isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey)) continue;
-            if (isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)) {
-              insideRecordedWorktree = true;
-              break;
-            }
-          }
+          insideRecordedWorktree = await canonicalInside(entries.filter((entry) => !isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey)));
         }
       }
       if (!insideRecordedWorktree && typeof this.openCodeCtx.permission?.assert === "function") {

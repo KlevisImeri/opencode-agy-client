@@ -160,12 +160,33 @@ function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill
   return { error: msgs[code] };
 }
 
+const MAX_STRIPPED_SKILL_FILE_CACHE = 128;
+const MAX_SKILL_DIR_CACHE = 128;
 const nativeSkillDirCache = new Map<string, { readonly expiresAt: number; readonly paths: ReadonlyMap<string, string> }>();
 const strippedSkillFileCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly stripped: string | undefined }>();
+const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined }>();
 
 export function clearNativeSkillCaches(): void {
   nativeSkillDirCache.clear();
   strippedSkillFileCache.clear();
+  skillDirCache.clear();
+}
+
+export function skillBridgeCacheSizesForTests(): { readonly strippedSkillFiles: number; readonly skillDirectories: number } {
+  return { strippedSkillFiles: strippedSkillFileCache.size, skillDirectories: skillDirCache.size };
+}
+
+function evictOldest<K, V>(cache: Map<K, V>, maxEntries: number): void {
+  while (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) return;
+    cache.delete(oldest);
+  }
+}
+
+function setStrippedSkillFile(filePath: string, entry: { readonly mtimeMs: number; readonly size: number; readonly stripped: string | undefined }): void {
+  if (!strippedSkillFileCache.has(filePath)) evictOldest(strippedSkillFileCache, MAX_STRIPPED_SKILL_FILE_CACHE);
+  strippedSkillFileCache.set(filePath, entry);
 }
 
 const stripFrontmatter = (t: string) => t.replace(/\r\n/g, "\n").trim().replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
@@ -178,13 +199,13 @@ function readStrippedSkillFile(filePath: string): string | undefined {
   const cached = strippedSkillFileCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.stripped;
   if (stat.size > MAX_SKILL_CONTENT_BYTES) {
-    strippedSkillFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped: undefined });
+    setStrippedSkillFile(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped: undefined });
     return undefined;
   }
   let buf: Buffer;
   try { buf = fs.readFileSync(filePath); } catch { return undefined; }
   const stripped = buf.includes(0) ? undefined : stripFrontmatter(buf.toString("utf8"));
-  strippedSkillFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped });
+  setStrippedSkillFile(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped });
   return stripped;
 }
 
@@ -391,22 +412,25 @@ function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string
 
 function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): string | undefined {
   if (!skill.path) return undefined;
-  try {
-    const stat = fs.statSync(skill.path);
-    return fs.realpathSync(stat.isDirectory() ? skill.path : path.dirname(skill.path));
-  } catch {
-    return undefined;
-  }
+  let stat: fs.Stats;
+  try { stat = fs.statSync(skill.path); } catch { return undefined; }
+  const cached = skillDirCache.get(skill.path);
+  if (cached && cached.mtimeMs === stat.mtimeMs) return cached.dir;
+  let dir: string | undefined;
+  try { dir = fs.realpathSync(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
+  if (!skillDirCache.has(skill.path)) evictOldest(skillDirCache, MAX_SKILL_DIR_CACHE);
+  skillDirCache.set(skill.path, { mtimeMs: stat.mtimeMs, dir });
+  return dir;
 }
 
-function listCompanionFiles(realDir: string): { readonly files: string[]; readonly truncated: boolean } {
+async function listCompanionFiles(realDir: string): Promise<{ readonly files: string[]; readonly truncated: boolean }> {
   const files: string[] = [];
   let scanCapped = false;
   const visited = new Set<string>([normalizePathKey(realDir)]);
-  const walk = (dir: string, relPrefix: string, depth: number): void => {
+  const walk = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
     if (scanCapped || depth > MAX_COMPANION_DEPTH) return;
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    try { entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
     for (const entry of entries) {
       if (scanCapped) return;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -415,9 +439,9 @@ function listCompanionFiles(realDir: string): { readonly files: string[]; readon
       let targetPath = path.join(dir, entry.name);
       let isDir = entry.isDirectory(), isFile = entry.isFile();
       if (entry.isSymbolicLink()) {
-        try { targetPath = fs.realpathSync(targetPath); } catch { continue; }
+        try { targetPath = await fs.promises.realpath(targetPath); } catch { continue; }
         let st: fs.Stats;
-        try { st = fs.statSync(targetPath); } catch { continue; }
+        try { st = await fs.promises.stat(targetPath); } catch { continue; }
         if (!isPathInsideRoot(realDir, targetPath)) continue;
         if (isSensitiveCompanion(path.relative(realDir, targetPath).replaceAll("\\", "/"))) continue;
         isDir = st.isDirectory(); isFile = st.isFile();
@@ -427,14 +451,14 @@ function listCompanionFiles(realDir: string): { readonly files: string[]; readon
         const k = normalizePathKey(targetPath);
         if (visited.has(k)) continue;
         visited.add(k);
-        walk(targetPath, rel, depth + 1);
+        await walk(targetPath, rel, depth + 1);
       } else if (isFile) {
         if (files.length >= MAX_COMPANION_SCAN) { scanCapped = true; return; }
         files.push(rel);
       }
     }
   };
-  walk(realDir, "", 0);
+  await walk(realDir, "", 0);
   files.sort((a, b) => a.localeCompare(b));
   const truncated = scanCapped || files.length > MAX_COMPANION_FILES;
   return { files: files.slice(0, MAX_COMPANION_FILES), truncated };
@@ -669,7 +693,7 @@ export class SkillBridgeHost {
           }
           const loaded = readSkillBody(skill);
           if ("error" in loaded) return mcpTextResult(scrubSecrets(loaded.error), true);
-          const listing = loaded.baseDir ? listCompanionFiles(loaded.baseDir) : undefined;
+          const listing = loaded.baseDir ? await listCompanionFiles(loaded.baseDir) : undefined;
           const fileBlock = listing && listing.files.length > 0
             ? [
                 ...(listing.truncated ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`] : []),

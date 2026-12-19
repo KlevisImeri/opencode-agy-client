@@ -235,13 +235,41 @@ function extractModelVariants(raw: unknown): string[] {
   return [];
 }
 
-function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
+function resolveResourcePathUncached(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
   if (/^file:\/\//i.test(value)) { try { value = decodeURIComponent(new URL(value).pathname); } catch { return undefined; } }
   if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
   if (value === "*" || value === ".") return cwd;
   return canonicalizePath(value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
+}
+
+const MAX_RESOURCE_PATH_CACHE = 256;
+const RESOURCE_PATH_CACHE_TTL_MS = 5_000;
+const resourcePathCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
+
+export function clearResolveResourcePathCache(): void {
+  resourcePathCache.clear();
+}
+
+export function resolveResourcePathCacheSize(): number {
+  return resourcePathCache.size;
+}
+
+export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
+  const key = `${normalizePathKey(cwd)}\0${resource}\0${normalizePathKey(homeDir)}`;
+  const now = Date.now();
+  const cached = resourcePathCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.value;
+  if (cached) resourcePathCache.delete(key);
+  const value = resolveResourcePathUncached(cwd, resource, homeDir);
+  while (resourcePathCache.size >= MAX_RESOURCE_PATH_CACHE) {
+    const oldest = resourcePathCache.keys().next().value;
+    if (oldest === undefined) break;
+    resourcePathCache.delete(oldest);
+  }
+  resourcePathCache.set(key, { expiresAt: now + RESOURCE_PATH_CACHE_TTL_MS, value });
+  return value;
 }
 
 const MAX_STEP_ROOT_CACHE = 256;
@@ -435,15 +463,23 @@ export class SubagentBroker {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
       try {
-        this.registrations.push(await this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e)));
-        this.registrations.push(await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)));
-        if (typeof (this.ctx.session as any)?.hook === "function") {
-          try {
-            const idleReg = await (this.ctx.session as any).hook("experimental.idle", (e: any) => this.handleChildIdle(e));
-            if (idleReg && typeof idleReg.dispose === "function") this.registrations.push(idleReg);
-          } catch {}
+        const idlePromise = typeof (this.ctx.session as any)?.hook === "function"
+          ? Promise.resolve()
+            .then(() => (this.ctx.session as any).hook("experimental.idle", (e: any) => this.handleChildIdle(e)))
+            .then((reg: any) => (reg && typeof reg.dispose === "function" ? reg : undefined))
+            .catch(() => undefined)
+          : Promise.resolve(undefined);
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e))),
+          Promise.resolve().then(() => this.ctx.session.hook("context", (e) => this.prepareChildContext(e))),
+          idlePromise,
+          Promise.resolve().then(() => this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e))),
+        ]);
+        for (const r of results) {
+          if (r.status === "fulfilled" && r.value && typeof (r.value as any).dispose === "function") this.registrations.push(r.value as { dispose(): Promise<void> | void });
         }
-        this.registrations.push(await this.ctx.tool.hook("execute.before", (e) => this.beforeTool(e)));
+        const failed = results.find((r) => r.status === "rejected");
+        if (failed && failed.status === "rejected") throw failed.reason;
         await this.mcpServer.ensureStarted();
         if (this.disposed) throw new Error("Subagent broker has been shut down during startup");
         this.started = true;

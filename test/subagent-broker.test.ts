@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isChildStepOutputPath, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isChildStepOutputPath, resolveResourcePath, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -2479,6 +2479,116 @@ describe("SubagentBroker node tests", () => {
       expect(isChildStepOutputPath(process.cwd(), validFile, acpId, tmpHome)).toBe(true);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveResourcePath caches canonicalization briefly, refreshes after clear, and stays bounded", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-resource-cache-"));
+    const realA = path.join(root, "real-a");
+    const realB = path.join(root, "real-b");
+    const link = path.join(root, "link");
+    fs.mkdirSync(realA, { recursive: true });
+    fs.mkdirSync(realB, { recursive: true });
+    fs.symlinkSync(realA, link, process.platform === "win32" ? "junction" : "dir");
+    try {
+      clearResolveResourcePathCache();
+      const resource = path.join(link, "file.txt");
+      const first = resolveResourcePath(root, resource);
+      expect(first).toBe(path.join(fs.realpathSync(realA), "file.txt"));
+      expect(resolveResourcePath(root, resource)).toBe(first);
+
+      fs.rmdirSync(link);
+      fs.symlinkSync(realB, link, process.platform === "win32" ? "junction" : "dir");
+      // Within the short TTL the cached resolution still points at real-a.
+      expect(resolveResourcePath(root, resource)).toBe(first);
+      clearResolveResourcePathCache();
+      expect(resolveResourcePath(root, resource)).toBe(path.join(fs.realpathSync(realB), "file.txt"));
+
+      clearResolveResourcePathCache();
+      for (let i = 0; i < 300; i += 1) resolveResourcePath(root, path.join(root, `missing-${i}.txt`));
+      expect(resolveResourcePathCacheSize()).toBeLessThanOrEqual(256);
+      expect(resolveResourcePathCacheSize()).toBeGreaterThan(0);
+    } finally {
+      clearResolveResourcePathCache();
+      try { fs.rmdirSync(link); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("start registers hooks in parallel and disposes partial registrations when one hook fails", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hook-parallel-"));
+    const started: string[] = [];
+    const disposed: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const registration = (name: string) => ({
+      dispose() {
+        disposed.push(name);
+      },
+    });
+    const makeCtx = (failTool: boolean): BrokerContext =>
+      ({
+        session: {
+          hook: async (name?: string) => {
+            started.push(`session:${name ?? "context"}`);
+            if (!failTool && name !== "experimental.idle") await gate;
+            return registration(`session:${name ?? "context"}`);
+          },
+          get: async () => undefined,
+          create: async () => undefined,
+          prompt: async () => {},
+          context: async () => [],
+          wait: async () => {},
+          interrupt: async () => {},
+          remove: async () => {},
+        },
+        permission: {
+          hook: async () => {
+            started.push("permission:evaluate");
+            if (!failTool) await gate;
+            return registration("permission:evaluate");
+          },
+          assert: async () => {},
+          list: async () => [],
+          reply: async () => {},
+        },
+        tool: {
+          hook: async () => {
+            started.push("tool:execute.before");
+            if (failTool) throw new Error("tool hook boom");
+            await gate;
+            return registration("tool:execute.before");
+          },
+        },
+        agent: { list: async () => ({ data: [] }) },
+        model: { list: async () => ({ data: [] }), default: async () => ({ data: undefined }) },
+      }) as unknown as BrokerContext;
+
+    try {
+      const broker = new SubagentBroker(makeCtx(false), root);
+      const starting = broker.start();
+      await delay(30);
+      // All four registrations began before the gate was released.
+      expect(started).toEqual(expect.arrayContaining(["permission:evaluate", "session:context", "session:experimental.idle", "tool:execute.before"]));
+      release();
+      await starting;
+      expect(broker.getStatusInfo().state).toBe("running");
+      await broker.dispose();
+      expect(disposed).toEqual(expect.arrayContaining(["permission:evaluate", "session:context", "tool:execute.before"]));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    const root2 = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hook-fail-"));
+    started.length = 0;
+    disposed.length = 0;
+    try {
+      const failing = new SubagentBroker(makeCtx(true), root2);
+      await expect(failing.start()).rejects.toThrow("tool hook boom");
+      expect(disposed).toEqual(expect.arrayContaining(["permission:evaluate", "session:context"]));
+      await failing.dispose();
+    } finally {
+      fs.rmSync(root2, { recursive: true, force: true });
     }
   });
 });

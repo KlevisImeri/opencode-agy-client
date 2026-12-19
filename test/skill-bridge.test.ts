@@ -15,6 +15,7 @@ import {
   isOpenCodeSkillToolName,
   normalizeSkillId,
   resolveOpenCodeSkills,
+  skillBridgeCacheSizesForTests,
 } from "../src/skill-bridge.js";
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
@@ -1652,6 +1653,148 @@ describe("SkillBridgeHost regression hardening", () => {
         { homeDir: home },
       );
       expect(refreshed).toContain("Mirrored OpenCode skills");
+    });
+  });
+});
+
+describe("skill bridge perf caches and async companion walk", () => {
+  test("bounds stripped skill file cache with oldest-key eviction", async () => {
+    await withTempDir("agy-skill-stripped-bound-", async (root) => {
+      clearNativeSkillCaches();
+      const home = path.join(root, "home");
+      const skills: Array<{ id: string; description: string; path: string; content?: string }> = [];
+      for (let i = 0; i < 150; i += 1) {
+        const id = `bound-skill-${i}`;
+        const nativeFile = path.join(home, ".gemini", "config", "skills", id, "SKILL.md");
+        const ocFile = path.join(root, "oc", id, "SKILL.md");
+        fs.mkdirSync(path.dirname(nativeFile), { recursive: true });
+        fs.mkdirSync(path.dirname(ocFile), { recursive: true });
+        fs.writeFileSync(nativeFile, `native body ${i}\n`, "utf8");
+        fs.writeFileSync(ocFile, `opencode body ${i}\n`, "utf8");
+        skills.push({ id, description: `Skill ${i}`, path: ocFile });
+      }
+      buildOpenCodeSkillsInstructionBlock(skills, root, { homeDir: home });
+      const sizes = skillBridgeCacheSizesForTests();
+      expect(sizes.strippedSkillFiles).toBeGreaterThan(0);
+      expect(sizes.strippedSkillFiles).toBeLessThanOrEqual(128);
+      clearNativeSkillCaches();
+      expect(skillBridgeCacheSizesForTests().strippedSkillFiles).toBe(0);
+    });
+  });
+
+  test("bounds skill directory cache across list calls", async () => {
+    await withTempDir("agy-skill-dir-bound-", async (root) => {
+      clearNativeSkillCaches();
+      const skills: Array<{ id: string; description: string; path: string; content: string }> = [];
+      for (let i = 0; i < 150; i += 1) {
+        const dir = path.join(root, "skills", `dir-skill-${i}`);
+        fs.mkdirSync(dir, { recursive: true });
+        const skillMd = path.join(dir, "SKILL.md");
+        fs.writeFileSync(skillMd, `# Dir skill ${i}\n`, "utf8");
+        skills.push({ id: `dir-skill-${i}`, description: `Dir skill ${i}`, path: skillMd, content: `# Dir skill ${i}\n` });
+      }
+      const host = new SkillBridgeHost(() => skills);
+      try {
+        const server = await host.buildMcpServer("ses_dir_bound", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+        expect(listRes.status).toBe(200);
+        const payload = JSON.parse(listRes.body.result.content[0].text);
+        expect(payload.skills).toHaveLength(150);
+        expect(payload.skills.every((s: any) => s.hasDirectory === true)).toBe(true);
+        const sizes = skillBridgeCacheSizesForTests();
+        expect(sizes.skillDirectories).toBeGreaterThan(0);
+        expect(sizes.skillDirectories).toBeLessThanOrEqual(128);
+      } finally {
+        await host.dispose();
+        clearNativeSkillCaches();
+      }
+    });
+  });
+
+  test("async companion walk respects depth limit, skips node_modules, and follows in-tree symlinks", async () => {
+    await withTempDir("agy-skill-async-walk-", async (root) => {
+      const skillDir = path.join(root, ".opencode", "skills", "walk-skill");
+      const deep4 = path.join(skillDir, "d1", "d2", "d3", "d4");
+      const deep5 = path.join(deep4, "d5");
+      const refsDir = path.join(skillDir, "references");
+      const modsDir = path.join(skillDir, "node_modules", "pkg");
+      fs.mkdirSync(deep5, { recursive: true });
+      fs.mkdirSync(refsDir, { recursive: true });
+      fs.mkdirSync(modsDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# Walk skill\n", "utf8");
+      fs.writeFileSync(path.join(deep4, "at-depth-4.txt"), "depth4\n", "utf8");
+      fs.writeFileSync(path.join(deep5, "at-depth-5.txt"), "depth5\n", "utf8");
+      fs.writeFileSync(path.join(refsDir, "guide.md"), "guide\n", "utf8");
+      fs.writeFileSync(path.join(modsDir, "skip.txt"), "skip\n", "utf8");
+      let symlinkMade = false;
+      try {
+        fs.symlinkSync(refsDir, path.join(skillDir, "linked-refs"), process.platform === "win32" ? "junction" : "dir");
+        symlinkMade = true;
+      } catch {}
+
+      const host = new SkillBridgeHost(() => [
+        { id: "walk-skill", description: "Walk skill", path: skillMd, content: "# Walk skill\n" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_walk", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "walk-skill" } });
+        expect(res.status).toBe(200);
+        const text: string = res.body.result.content[0].text;
+        expect(text).toContain("<file>d1/d2/d3/d4/at-depth-4.txt</file>");
+        expect(text).not.toContain("at-depth-5.txt");
+        expect(text).not.toContain("skip.txt");
+        if (symlinkMade) expect(text).toContain("<file>linked-refs/guide.md</file>");
+        else expect(text).toContain("<file>references/guide.md</file>");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("MCP server skill ids with colon prefix pass validation, dedupe, load, and stay contained", async () => {
+    const system = [
+      { text: "base" },
+      {
+        metadata: {
+          experimental: {
+            instructions: [
+              { key: "core/skill-guidance", text: "<skill><id>myserver:myskill</id><description>MCP-provided skill</description></skill>" },
+            ],
+          },
+        },
+      },
+    ];
+    expect(extractOpenCodeSkillEntries(system)).toEqual([{ id: "myserver:myskill", description: "MCP-provided skill" }]);
+
+    await withTempDir("agy-skill-mcp-colon-", async (root) => {
+      const host = new SkillBridgeHost(() => [
+        { id: "myserver:myskill", description: "MCP-provided skill", content: "MCP body text", originServer: "myserver" },
+      ]);
+      try {
+        const server = await host.buildMcpServer("ses_mcp_colon", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+        const payload = JSON.parse(listRes.body.result.content[0].text);
+        expect(payload.skills.map((s: any) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
+          { id: "myserver:myskill", hasDirectory: false },
+        ]);
+
+        const loadRes = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "myserver:myskill" } });
+        expect(loadRes.body.result.isError).toBeUndefined();
+        expect(loadRes.body.result.content[0].text).toContain("MCP body text");
+
+        const compRes = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "myserver:myskill", file: "references/guide.md" },
+        });
+        expect(compRes.body.result.isError).toBe(true);
+        expect(compRes.body.result.content[0].text).toContain("no on-disk directory");
+      } finally {
+        await host.dispose();
+      }
     });
   });
 });
