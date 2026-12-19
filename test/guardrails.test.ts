@@ -1365,6 +1365,55 @@ describe("AgySessionBridge reload auto-resume", () => {
     });
   });
 
+  test("persistInterruptedTurns persists non-broker child sessions and excludes broker-owned child sessions", async () => {
+    await withTempDir("agy-persist-child-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const brokerChildIds = new Set(["ses_broker_child_active", "ses_broker_child_extra"]);
+      const fakeBroker: any = {
+        isEnabled: true,
+        isChildSession: (sid: string) => brokerChildIds.has(sid),
+        revokeSession: async () => {},
+      };
+      const ctx = {
+        location: { directory, project: { id: "proj_reload" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: {},
+      } as any;
+      const bridge = new AgySessionBridge(ctx, directory, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      } as any);
+      try {
+        markInterruptedTurn(bridge, "ses_native_child_active");
+        (bridge as any).getOrCreateSession("ses_native_child_active").isChildSession = true;
+        markInterruptedTurn(bridge, "ses_broker_child_active");
+        (bridge as any).getOrCreateSession("ses_broker_child_active").isChildSession = true;
+        (bridge as any).getOrCreateSession("ses_native_child_extra").isChildSession = true;
+        (bridge as any).getOrCreateSession("ses_broker_child_extra").isChildSession = true;
+
+        await bridge.persistInterruptedTurns({
+          reason: "reload",
+          extraSessionIds: ["ses_native_child_extra", "ses_broker_child_extra"],
+        });
+
+        const key = (bridge as any).interruptedTurnsStorageKey() as string;
+        expect((storage.data.get(key) as any)?.sessions).toEqual([
+          "ses_native_child_active",
+          "ses_native_child_extra",
+        ]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("user-cancelled turns are excluded from reload auto-resume while steer pivots remain eligible", async () => {
     await withTempDir("agy-stop-no-resume-", async (root) => {
       const directory = path.join(root, "loc");

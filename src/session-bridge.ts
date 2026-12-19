@@ -3207,7 +3207,7 @@ export class AgySessionBridge {
     const activeIds = onlyExtra
       ? []
       : [...this.sessions.values()]
-          .filter((s) => !s.isChildSession && !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && (
+          .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && (
             (s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired))
             || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted)
           ))
@@ -3216,7 +3216,6 @@ export class AgySessionBridge {
       const id = typeof rawId === "string" ? rawId.trim() : "";
       if (!id || this.explicitlyCancelledIds.has(id) || this.bridgeOptions.subagentBroker?.isChildSession?.(id)) continue;
       const local = this.sessions.get(id);
-      if (local?.isChildSession) continue;
       if (local?.activeTurn && (local.activeTurn.abortedOnApiError || (local.activeTurn.cancelled && !local.activeTurn.steerPivotFired))) continue;
       if (local?.preparingTurn?.cancelled) continue;
       activeIds.push(id);
@@ -4073,7 +4072,7 @@ export class AgySessionBridge {
           if (bridge.disposed) {
             const wasUserCancelled = prep.cancelled;
             clearPreparing();
-            if (!wasUserCancelled && !s.isChildSession && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
+            if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
               await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
               notifyLiveBridgesForLocation(bridge.locationKey);
               return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
@@ -4098,7 +4097,7 @@ export class AgySessionBridge {
         if (bridge.disposed) {
           const wasUserCancelled = prep.cancelled;
           clearPreparing();
-          if (!wasUserCancelled && !s.isChildSession && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
+          if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
             notifyLiveBridgesForLocation(bridge.locationKey);
             return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
