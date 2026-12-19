@@ -7,10 +7,6 @@
 - Google Antigravity Additional Terms of Service (Section 6, updated December 1, 2026): https://antigravity.google/terms
 - Google Antigravity Official FAQ: https://antigravity.google/docs/faq
 
-## Architecture
-
-See `docs/architecture.md` for the complete per-file module and script inventory (`src/**`, `scripts/**`, `tsconfig.json`, `RELEASING.md`, `.github/workflows/release.yml`).
-
 ## Local Development
 
 - Keep OpenCode's plugin entry pointed at the dedicated live worktree (`../opencode-agy-client-live` by default) and keep the Rune Desktop live plugin junction (`%APPDATA%\rune-opencode\plugins\opencode-agy-client` -> `opencode-agy-client-live\src\rune`) pointed at its `src\rune` directory so editing `src/**` in feature worktrees never triggers mid-edit plugin reloads.
