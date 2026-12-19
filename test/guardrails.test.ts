@@ -19,7 +19,6 @@ import {
   resolveValidatedProxiedMcpCwd,
 } from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
-import { FALLBACK_MODELS, resolveAcpModelTarget } from "../src/acp-client.js";
 import { fetchTool, htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern, requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import {
   extractQuestionAnswersFromForm,
@@ -3326,6 +3325,26 @@ describe("provider model registration", () => {
   test("generated agy-client/* model entries opt out of OpenCode session warming while preserving bridgeGeneration", async () => {
     await withTempDir("agy-model-warming-", async (root) => {
       const storage = createReloadTestStorage();
+      await storage.set("opencode-agy-client:catalog:v1", {
+        version: 1,
+        models: [
+          {
+            id: "gemini-2.5-pro",
+            name: "Gemini 2.5 Pro",
+            variants: [{ id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: "high" }],
+            defaultAcpModelId: "gemini-2.5-pro",
+            contextLimit: 200_000,
+          },
+          {
+            id: "gemini-google-only",
+            name: "Gemini Google Only",
+            variants: [],
+            defaultAcpModelId: "gemini-google-only",
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+      });
       const addedProviders: any[] = [];
       const ctx: any = {
         location: { directory: root, project: { id: "proj_warming" } },
@@ -5436,6 +5455,7 @@ describe("catalog and health probe", () => {
     readonly directory?: string;
     readonly hasConnection?: boolean;
     readonly authMethod?: "oauth-personal" | "oauth-business" | "agent-platform" | "key";
+    readonly bridgeAuthMethod?: string;
     readonly apiKey?: string;
     readonly binaryPath?: string | null;
     readonly binaryError?: string | null;
@@ -5489,6 +5509,7 @@ describe("catalog and health probe", () => {
       codeMode: { enabled: false },
       skills: false,
       worktrees: false,
+      ...(options?.bridgeAuthMethod !== undefined ? { authMethod: options.bridgeAuthMethod } : {}),
       resolveBinaryDiagnostic: () => ({
         path: options?.binaryPath === undefined ? "/mock/bin/agy" : options.binaryPath,
         error: options?.binaryError ?? null,
@@ -5615,6 +5636,43 @@ describe("catalog and health probe", () => {
       expect(noConnCalls).toBe(0);
     } finally {
       await noConn.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("explicit fallback authMethod enables empty catalog probe without an active connection", async () => {
+    let probeCalls = 0;
+    const probedMethods: Array<string | undefined> = [];
+    const h = makeProbeHarness({
+      hasConnection: false,
+      bridgeAuthMethod: "oauth-personal",
+      probeRunner: async (input) => {
+        probeCalls += 1;
+        probedMethods.push(input.auth.method);
+        return sampleSessionModels("gemini-fallback", "Gemini Fallback");
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      const auth = await h.bridge.resolveAuth();
+      expect(auth.source).toBe("option");
+      expect(auth.method).toBe("oauth-personal");
+      expect(h.bridge.hasHydratedCatalog()).toBe(false);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(true);
+
+      const outcome = await h.bridge.maybeStartEmptyCatalogProbe();
+      expect(outcome).toEqual({ status: "ok" });
+      expect(probeCalls).toBe(1);
+      expect(probedMethods).toEqual(["oauth-personal"]);
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-fallback")).toBe(true);
+
+      await h.bridge.handleCredentialChanged("agy-client");
+      await h.bridge.waitForCatalogProbe();
+      expect(probeCalls).toBe(2);
+      expect(probedMethods).toEqual(["oauth-personal", "oauth-personal"]);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-fallback")).toBe(true);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
     }
   });
 

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
-import { FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
 import { TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
@@ -1142,18 +1142,14 @@ describe("agy 1.5.31 compatibility", () => {
     expect(withoutCurrent.find((m) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high");
     expect(withoutCurrent.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe("gemini-4-carbon-medium");
 
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-4-hydrogen")?.defaultAcpModelId).toBe("gemini-4-hydrogen-high");
-
-    const helium = FALLBACK_MODELS.find((m) => m.id === "gemini-helium");
-    expect(helium?.name).toBe("Gemini Helium");
-    expect(helium?.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"]);
-    expect(helium?.defaultAcpModelId).toBe("gemini-helium-high");
-    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium", undefined)).toEqual({
+    expect(buildModelCatalog({})).toEqual([]);
+    expect(buildModelCatalog({ models: { availableModels: [] }, configOptions: [] })).toEqual([]);
+    expect(resolveAcpModelTarget([], "gemini-helium", undefined)).toEqual({
       baseModelId: "gemini-helium",
-      acpModelId: "gemini-helium-high",
+      acpModelId: "gemini-helium",
       thoughtLevel: undefined,
     });
-    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium", "low")).toEqual({
+    expect(resolveAcpModelTarget([], "gemini-helium", "low")).toEqual({
       baseModelId: "gemini-helium",
       acpModelId: "gemini-helium-low",
       thoughtLevel: "low",
@@ -1203,13 +1199,20 @@ describe("agy 1.5.31 compatibility", () => {
   });
 
   test("resolveAcpModelTarget omits default thoughtLevel while keeping explicit variants", () => {
-    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", undefined)).toEqual({
+    const catalog = [{
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      family: "gemini-4-neon",
+      defaultAcpModelId: "gemini-4-neon-high",
+      variants: ["low", "medium", "high", "xhigh"].map((level) => ({ id: level, acpModelId: `gemini-4-neon-${level}`, thoughtLevel: level })),
+    }];
+    expect(resolveAcpModelTarget(catalog, "gemini-4-neon", undefined)).toEqual({
       baseModelId: "gemini-4-neon",
       acpModelId: "gemini-4-neon-high",
       thoughtLevel: undefined,
     });
-    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", "default").thoughtLevel).toBeUndefined();
-    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-neon", "low")).toEqual({
+    expect(resolveAcpModelTarget(catalog, "gemini-4-neon", "default").thoughtLevel).toBeUndefined();
+    expect(resolveAcpModelTarget(catalog, "gemini-4-neon", "low")).toEqual({
       baseModelId: "gemini-4-neon",
       acpModelId: "gemini-4-neon-low",
       thoughtLevel: "low",

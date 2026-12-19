@@ -621,9 +621,10 @@ async function main() {
     };
     let modelFetch = await fetchAgyModels();
     let modelsRetried = false;
-    if (modelFetch.ids.length === 0) {
+    const modelDeadline = Date.now() + Math.min(options.timeoutMs, 30_000);
+    while (modelFetch.ids.length === 0 && Date.now() < modelDeadline) {
       modelsRetried = true;
-      await sleep(5000);
+      await sleep(500);
       modelFetch = await fetchAgyModels();
     }
     if (!modelFetch.res.ok) {

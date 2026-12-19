@@ -33,7 +33,6 @@ interface LifecycleApp {
   lockedTitleLost: boolean;
   titleNotClearedOnDelete: boolean;
   hasDuplicateBatchBuffer: boolean;
-  crashTargets: Set<string>;
   nextIsolatedId: number;
   promptOnClosedProc: boolean;
   promptDuringCrashFinish: string | null;
@@ -105,14 +104,14 @@ function yieldTick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: ModelID, text = "ping"): Promise<string> {
+async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: ModelID, text = "ping", agent = "build"): Promise<string> {
   try {
     const result = await bridge.createLanguageModel(modelID).doStream({
       prompt: [{ role: "user", content: [{ type: "text", text }] }],
       headers: {
         "x-opencode-request-kind": "primary",
         "x-opencode-session-id": sessionID,
-        "x-opencode-agent": "build",
+        "x-opencode-agent": agent,
       },
     } as any);
     const reader = result.stream.getReader();
@@ -130,7 +129,7 @@ async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: Mod
   }
 }
 
-function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp): BridgeContext {
+function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp, crashTargets?: Set<string>): BridgeContext {
   return {
     location: { directory: process.cwd() },
     storage: {
@@ -156,11 +155,13 @@ function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp): Brid
     agent: {
       async get(): Promise<unknown> {
         await yieldTick();
-        for (const target of [...app.crashTargets]) {
-          const victim = [...app.liveProcs.values()].find((proc) => proc.sessionID === target && !proc.isClosed);
-          if (!victim) continue;
-          app.crashTargets.delete(target);
-          (victim as any).crash();
+        if (crashTargets) {
+          for (const target of [...crashTargets]) {
+            const victim = [...app.liveProcs.values()].find((proc) => proc.sessionID === target && !proc.isClosed);
+            if (!victim) continue;
+            crashTargets.delete(target);
+            (victim as any).crash();
+          }
         }
         return undefined;
       },
@@ -358,7 +359,6 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       lockedTitleLost: false,
       titleNotClearedOnDelete: false,
       hasDuplicateBatchBuffer: false,
-      crashTargets: new Set<string>(),
       nextIsolatedId: 0,
       promptOnClosedProc: false,
       promptDuringCrashFinish: null,
@@ -597,16 +597,16 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
 
     if (action.op === "promptDuringProcReplacement") {
       const sid = `iso-crash-${++app.nextIsolatedId}`;
-      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+      const crashTargets = new Set<string>();
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app, crashTargets), process.cwd(), {
         codeMode: { enabled: false },
         disableHandover: true,
         createProc: fakeCreateProc(app),
       });
-      const first = await runTurn(isolated, sid, "gemini-4-neon", "first");
-      app.crashTargets.add(sid);
-      const second = await runTurn(isolated, sid, "gemini-4-neon", "second");
-      app.crashTargets.delete(sid);
-      app.promptDuringCrashFinish = second;
+      const first = await runTurn(isolated, sid, "gemini-4-neon", "first", "build");
+      crashTargets.add(sid);
+      const second = await runTurn(isolated, sid, "gemini-4-neon", "second", "plan");
+      app.promptDuringCrashFinish = crashTargets.size > 0 ? "crash_not_triggered" : second;
       await isolated.disposeAll({ allowHandover: false }).catch(() => {});
       return { op: "promptDuringProcReplacement", rawFinish: `${first}|${second}` };
     }

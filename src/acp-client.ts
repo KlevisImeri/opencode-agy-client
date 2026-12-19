@@ -64,23 +64,6 @@ export interface AcpProcessOptions {
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void;
 }
 
-const makeModel = (id: string, name: string, levels: readonly string[], defaultLevel?: string): AcpDiscoveredModel => ({
-  id, name, family: id, defaultAcpModelId: defaultLevel ? `${id}-${defaultLevel}` : id,
-  variants: levels.map((level) => ({ id: level, acpModelId: `${id}-${level}`, thoughtLevel: level })),
-});
-
-export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
-  makeModel("gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"], "high"),
-  makeModel("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium"),
-  makeModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"], "high"),
-  makeModel("gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"], "high"),
-  makeModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []),
-  makeModel("gemini-pro-orchestrator", "Orchestrator (Carbon)", []),
-  makeModel("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", []),
-  makeModel("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"], "medium"),
-  makeModel("claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"], "medium"),
-];
-
 const cleanDisplayName = (raw: string | undefined, fallback: string) => (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
 
 /** Builds the normalized OpenCode model catalog from an ACP `session/new` response. */
@@ -112,7 +95,7 @@ export function buildModelCatalog(
     return { id, name: cleanDisplayName(name, id), family: id, variants, defaultAcpModelId, ...(contextLimit ? { contextLimit } : {}) };
   };
 
-  if (baseList.length === 0 && available.length === 0) return FALLBACK_MODELS;
+  if (baseList.length === 0 && available.length === 0) return [];
   if (baseList.length === 0) return available.map((m) => makeEntry(m.modelId, m.name, [], m.modelId));
 
   const availIds = new Set(available.map((m) => m.modelId)), baseIds = new Set(baseList.map((b) => b.value)), matched = new Set<string>();

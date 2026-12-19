@@ -5,7 +5,7 @@ import path from "node:path";
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3FinishReason, LanguageModelV3GenerateResult, LanguageModelV3StreamResult } from "@ai-sdk/provider";
 import type { Plugin } from "@opencode/plugin";
 import {
-  AcpProcess, FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget,
+  AcpProcess, buildModelCatalog, resolveAcpModelTarget,
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
@@ -1148,7 +1148,7 @@ export function formatDuplicateConnectionsWarning(
 }
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
-  private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
+  private catalog: readonly AcpDiscoveredModel[] = [];
   private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
   private authStatusReported = false;
@@ -1325,6 +1325,12 @@ export class AgySessionBridge {
       this.activeProcs.add(p.proc);
       this.bindProcHandlers(s, p.proc, () => false);
     }
+  }
+
+  private hasExplicitFallbackAuth(auth?: { readonly source?: string; readonly method?: string }): boolean {
+    const resolved = auth ?? resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    if (!resolved.method || !(resolved.source === "option" || resolved.source === "environment") || !isKnownAcpAuthMethod(resolved.method)) return false;
+    return resolved.method !== "gemini-api-key" || hasEnvGeminiApiKey();
   }
 
   async resolveProviderFallbackActivation(): Promise<boolean> {
@@ -1546,7 +1552,7 @@ export class AgySessionBridge {
       }
     }
     const reloaded = await this.reloadIfChanged();
-    if (!this.disposed && (integrationID === ACP_PROVIDER_ID || reloaded || auth.identity !== prevId) && (Boolean(auth.connection) || typeof this.ctx.integration?.connection?.active !== "function")) {
+    if (!this.disposed && (integrationID === ACP_PROVIDER_ID || reloaded || auth.identity !== prevId) && (Boolean(auth.connection) || this.hasExplicitFallbackAuth(auth) || typeof this.ctx.integration?.connection?.active !== "function")) {
       const prevMismatch = this.catalogProbePromise !== undefined && (this.catalogProbeAuthIdentity !== undefined ? this.catalogProbeAuthIdentity !== auth.identity : this.catalogProbeConnectionKey !== undefined && this.catalogProbeConnectionKey !== activeKey);
       if (prevMismatch) this.abortCatalogProbe("Credential changed during catalog probe");
       else void this.probeCatalogAndHealth({ force: true });
@@ -1613,7 +1619,7 @@ export class AgySessionBridge {
 
   hasHydratedCatalog = () => this.catalogHydratedFromSource;
   isCatalogStale = (now = Date.now()) => !this.catalogHydratedFromSource || this.catalogUpdatedAt === undefined || (now - this.catalogUpdatedAt) >= CATALOG_REFRESH_TTL_MS;
-  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || this.isCatalogStale()) && !this.isDefaultCwdTemp && Boolean(this.activeSourceConnection) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
+  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || this.isCatalogStale()) && !this.isDefaultCwdTemp && (Boolean(this.activeSourceConnection) || this.hasExplicitFallbackAuth()) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
 
   async maybeStartEmptyCatalogProbe(): Promise<AgyProbeOutcome> {
     if (this.disposed) return { status: "skipped", reason: "disposed" };
@@ -1622,7 +1628,7 @@ export class AgySessionBridge {
     const diag = this.resolveBinaryDiagnosticFn();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
     const activeConn = this.activeSourceConnection ?? (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
-    return activeConn ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
+    return (activeConn || this.hasExplicitFallbackAuth()) ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
   }
 
   probeCatalogAndHealth(options?: { readonly force?: boolean }): Promise<AgyProbeOutcome> {
