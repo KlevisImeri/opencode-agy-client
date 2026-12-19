@@ -50,7 +50,8 @@ __export(exports_rune_helpers_entry, {
   QUOTA_REFRESH_INTERVAL_MS: () => QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS: () => UPDATE_CHECK_INTERVAL_MS,
   applyMcpServerMode: () => applyMcpServerMode,
-  buildComposerPillView: () => buildComposerPillView2,
+  buildComposerPillCapsule: () => buildComposerPillCapsule,
+  buildComposerPillView: () => buildComposerPillView,
   buildMcpServerRows: () => buildMcpServerRows,
   buildModelQuotaBadges: () => buildModelQuotaBadges,
   countSettingsOverrides: () => countSettingsOverrides,
@@ -60,7 +61,6 @@ __export(exports_rune_helpers_entry, {
   extractPluginList: () => extractPluginList,
   extractRpcError: () => extractBlockStateFromRpcError,
   formatLocalInstallMessage: () => formatLocalInstallMessage,
-  formatLocalTime: () => formatLocalTime,
   formatQuotaDialogMessage: () => formatQuotaDialogMessage,
   formatRpcError: () => formatRpcError,
   formatSettingsError: () => formatSettingsError,
@@ -811,7 +811,6 @@ var AGY_SETTINGS_CONTROL_ROWS = [
   sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp"),
   sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { toastMessage: (next) => next ? "Quota bridge is on." : "Quota bridge is off." })
 ];
-var AGY_CONTROL_BY_ROW_ID = /* @__PURE__ */ new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
 var AGY_COMMAND_DESCRIPTORS = [
   { id: "status", title: "Antigravity: Show status", description: "Show Antigravity connection and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
   { id: "status.verbose", title: "Antigravity: Show verbose status", description: "Show detailed Antigravity diagnostics and session state", keywords: "antigravity agy acp status verbose diagnostics", group: "Antigravity", section: "session" },
@@ -824,32 +823,25 @@ var AGY_COMMAND_DESCRIPTORS = [
 var GUI_PROVIDER_ID = "agy-client";
 var formatGuiPillLabel = (badge) => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
 var formatGuiQuotaRowDetail = (badge) => `${badge.pctText.trim()}${badge.resetText}`;
-function buildComposerPillView(input) {
+function computeComposerPillCapsule(input, nowMs = input.nowMs ?? Date.now()) {
   if (input.providerID !== GUI_PROVIDER_ID)
     return;
-  const nowMs = input.nowMs ?? Date.now();
   const alertInput = { block: input.block, alert: input.alert };
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
   const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
   const idleIcon = input.idleIcon ?? "status";
   const capsule = quotaBadge ? quotaBadge.isAlert ? { label: formatGuiPillLabel(quotaBadge), icon: quotaBadge.level === "low" ? "circle-exclamation" : "warning", tone: quotaBadge.level === "low" ? "danger" : "warning", quotaDetail: formatGuiQuotaRowDetail(quotaBadge) } : { label: formatGuiPillLabel(quotaBadge), icon: idleIcon, tone: undefined, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) } : sidebarAlert || input.hasError ? { label: "AGY", icon: "warning", tone: "warning", quotaDetail: "unavailable" } : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
-  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
-  const rows = [
-    ...sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? "danger" : "warning", ...alertDetail ? { detail: alertDetail } : {} }] : [],
-    ...normalizeQuotaEntries(input.entries).map((item) => ({
-      id: `bucket-${item.index}`,
-      label: item.label,
-      icon: "status",
-      detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`
-    })),
-    { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
-    { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
-    { id: "quota", label: "Show quota", icon: "speed-test", ...capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}, ...capsule.tone ? { tone: capsule.tone } : {}, run: input.actions.showQuota },
-    { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession },
-    ...input.actions.checkForUpdates ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download", tone: "success", run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates }] : []
-  ];
-  return { label: capsule.label, icon: capsule.icon, ...capsule.tone ? { tone: capsule.tone } : {}, title: "Antigravity", rows };
+  return {
+    label: capsule.label,
+    icon: capsule.icon,
+    ...capsule.tone !== undefined ? { tone: capsule.tone } : {},
+    title: "Antigravity",
+    ...capsule.quotaDetail !== undefined ? { quotaDetail: capsule.quotaDetail } : {},
+    ...quotaBadge !== undefined ? { quotaBadge } : {},
+    ...sidebarAlert !== undefined ? { sidebarAlert } : {},
+    ...activeBlock !== undefined ? { activeBlock } : {}
+  };
 }
 function buildModelQuotaBadges(models, entries, blockState, nowMs, alert) {
   if (!Array.isArray(models))
@@ -1063,21 +1055,36 @@ function formatResetBriefWithFormatter(resetMs, nowMs, resetOffsetSeconds, nowOf
   const style = targetDayIndex === nowDayIndex ? "time" : target.year !== now.year ? "monthDayYearTime" : "monthDayTime";
   return callFormatDate(formatDate, resetMs, style);
 }
-function buildComposerPillView2(input) {
-  const view = buildComposerPillView({
-    ...input,
-    actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} }
-  });
-  if (!view)
-    return;
+function resolveRuneCapsuleTone(tone, quotaBadge) {
+  return tone !== undefined ? tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" : undefined;
+}
+function buildComposerPillCapsule(input) {
   const nowMs = input.nowMs ?? Date.now();
+  const capsule = computeComposerPillCapsule(input, nowMs);
+  if (!capsule)
+    return;
+  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, capsule.quotaBadge);
+  return {
+    label: capsule.label,
+    ...capsule.icon !== undefined ? { icon: capsule.icon } : {},
+    ...capsuleTone !== undefined ? { tone: capsuleTone } : {},
+    ...capsule.title !== undefined ? { title: capsule.title } : {}
+  };
+}
+function buildComposerPillView(input) {
+  const nowMs = input.nowMs ?? Date.now();
+  const capsule = computeComposerPillCapsule(input, nowMs);
+  if (!capsule)
+    return;
+  const { activeBlock, sidebarAlert, quotaBadge } = capsule;
   const getOffset = input.utcOffset ?? ((ms) => -new Date(ms).getTimezoneOffset() * 60);
-  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, { block: input.block, alert: input.alert });
-  const rows = view.rows.map((row) => {
-    if (row.id === "alert")
-      return { ...row, kind: "info" };
-    if (row.id.startsWith("bucket-")) {
-      const entry = input.entries[Number(row.id.slice(7))];
+  const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
+  const feedback = input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" } : {};
+  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
+  const infoRows = [
+    ...sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? "danger" : "warning", ...alertDetail ? { detail: alertDetail } : {}, kind: "info" }] : [],
+    ...normalizeQuotaEntries(input.entries).map((item) => {
+      const entry = item.entry;
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
       const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
@@ -1087,30 +1094,24 @@ function buildComposerPillView2(input) {
       const manualResetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs) ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs)) : undefined;
       const resetBrief = (resetTimeIso !== undefined && Number.isFinite(resetMs) ? formatResetBriefWithFormatter(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs), input.formatDate) : undefined) ?? manualResetBrief;
       const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
-      const detail = percentText !== undefined && typeof row.detail === "string" ? row.detail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : row.detail;
-      return { ...row, detail, ...percent !== undefined ? { percent } : {}, ...percentText !== undefined ? { percentText } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {}, ...paceText && pace ? { paceText, paceLevel: pace.level } : {}, ...remaining ? { remaining } : {}, ...resetBrief ? { resetBrief } : {} };
-    }
-    if (row.id === "quota") {
-      const { detail: _detail, tone: _tone, ...rest } = row;
-      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)) : "";
-      const feedback = input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" } : {};
-      return {
-        ...rest,
-        label: "Refresh quota",
-        icon: "refresh",
-        ...feedback,
-        keepOpen: true,
-        kind: "action"
-      };
-    }
-    return { ...row, kind: "action" };
-  });
-  const capsuleTone = view.tone !== undefined ? view.tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" : undefined;
+      const baseDetail = `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`;
+      const detail = percentText !== undefined ? baseDetail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : baseDetail;
+      return { id: `bucket-${item.index}`, label: item.label, icon: "status", detail, ...percent !== undefined ? { percent } : {}, ...percentText !== undefined ? { percentText } : {}, color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info", ...pace ? { tooltip: pace.tooltip } : {}, ...paceText && pace ? { paceText, paceLevel: pace.level } : {}, ...remaining ? { remaining } : {}, ...resetBrief ? { resetBrief } : {} };
+    })
+  ];
+  const actionRows = input.actions ? [
+    { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus, kind: "action" },
+    { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus, kind: "action" },
+    { id: "quota", label: "Refresh quota", icon: "refresh", ...feedback, keepOpen: true, run: input.actions.showQuota, kind: "action" },
+    { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession, kind: "action" },
+    ...input.actions.checkForUpdates ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download", tone: "success", run: input.actions.checkForUpdates, kind: "action" } : { id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates, kind: "action" }] : []
+  ] : [];
+  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, quotaBadge);
   return {
-    label: view.label,
-    ...view.icon !== undefined ? { icon: view.icon } : {},
+    label: capsule.label,
+    ...capsule.icon !== undefined ? { icon: capsule.icon } : {},
     ...capsuleTone !== undefined ? { tone: capsuleTone } : {},
-    ...view.title !== undefined ? { title: view.title } : {},
-    rows: input.actions ? rows : rows.filter((row) => row.kind === "info")
+    ...capsule.title !== undefined ? { title: capsule.title } : {},
+    rows: [...infoRows, ...actionRows]
   };
 }

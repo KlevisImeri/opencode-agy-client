@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 ## Requirements
 
 - **Antigravity CLI (`agy`)**: Version `1.5.1+`, signed in and on `PATH` (or set `AGY_BIN`). Use `1.5.22+` for JSON quota output (`1.5.31+` for server effort defaults and eager built-in bridges; `1.6.0+` for MCP tool annotations and default effort probing).
-- **OpenCode**: `v2.5.1+` (`v2.6.3` tested; `v2.6+` recommended for full TUI and OpenCode Desktop (Rune) support). Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
+- **OpenCode**: Use the latest OpenCode v2 release for the best experience (`v2.6.4+` recommended for full TUI and OpenCode Desktop (Rune) support). Pin version `0.8.0` if you need the legacy Electron Desktop GUI.
 - **Node.js `24+` or Bun `1.4+`**: Required on `PATH` for Code Mode. To skip this requirement, turn off **Code Mode** in Antigravity Settings.
 - **Platform**: Windows is tested. macOS and Linux code paths exist and remain untested.
 

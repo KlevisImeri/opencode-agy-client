@@ -39,8 +39,8 @@ export {
   formatQuotaBridgePortDescription as describeQuotaBridgePort,
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
-import { buildComposerPillView as buildGuiComposerPillView, type GuiComposerPillInput } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatQuotaBadge, isRecord, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatBadgeReset, formatCompactCooldown, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
 
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
@@ -94,7 +94,7 @@ function toLocalParts(ms: number, utcOffsetSeconds: number) {
   };
 }
 
-export function formatLocalTime(ms: number, utcOffsetSeconds: number): string {
+function formatLocalTime(ms: number, utcOffsetSeconds: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
   const p = toLocalParts(ms, utcOffsetSeconds);
   return pad2(p.hours) + ":" + pad2(p.minutes);
@@ -160,19 +160,46 @@ function formatResetBriefWithFormatter(resetMs: number, nowMs: number, resetOffs
   return callFormatDate(formatDate, resetMs, style);
 }
 
-export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number; readonly formatDate?: (ms: number, style: string) => string | undefined; readonly formatPercent?: (pct: number) => string | undefined }) {
-  const view = buildGuiComposerPillView({
-    ...input,
-    actions: input.actions ?? { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
-  });
-  if (!view) return undefined;
+function resolveRuneCapsuleTone(tone: string | undefined, quotaBadge: { readonly isAlert?: boolean; readonly level: QuotaBadgeLevel } | undefined) {
+  return tone !== undefined ? tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? ("accent" as const) : undefined;
+}
+
+export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput) {
   const nowMs = input.nowMs ?? Date.now();
+  const capsule = computeComposerPillCapsule(input, nowMs);
+  if (!capsule) return undefined;
+  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, capsule.quotaBadge);
+  return {
+    label: capsule.label,
+    ...(capsule.icon !== undefined ? { icon: capsule.icon } : {}),
+    ...(capsuleTone !== undefined ? { tone: capsuleTone } : {}),
+    ...(capsule.title !== undefined ? { title: capsule.title } : {}),
+  };
+}
+
+export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number; readonly formatDate?: (ms: number, style: string) => string | undefined; readonly formatPercent?: (pct: number) => string | undefined }) {
+  const nowMs = input.nowMs ?? Date.now();
+  const capsule = computeComposerPillCapsule(input, nowMs);
+  if (!capsule) return undefined;
+  const { activeBlock, sidebarAlert, quotaBadge } = capsule;
   const getOffset = input.utcOffset ?? ((ms: number) => -new Date(ms).getTimezoneOffset() * 60);
-  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, { block: input.block, alert: input.alert });
-  const rows = view.rows.map((row) => {
-    if (row.id === "alert") return { ...row, kind: "info" as const };
-    if (row.id.startsWith("bucket-")) {
-      const entry = input.entries[Number(row.id.slice(7))];
+  const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
+    ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)))
+    : "";
+  const feedback = input.loading
+    ? { detail: "refreshing…" }
+    : input.quotaRefreshed
+      ? { detail: "updated", tone: "success" as const }
+      : updatedClock !== ""
+        ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const }
+        : {};
+  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
+  const infoRows = [
+    ...(sidebarAlert
+      ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }]
+      : []),
+    ...normalizeQuotaEntries(input.entries).map((item) => {
+      const entry = item.entry;
       const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
       const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
       const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
@@ -186,38 +213,28 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
         ? formatResetBriefWithFormatter(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs), input.formatDate)
         : undefined) ?? manualResetBrief;
       const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
-      const detail = percentText !== undefined && typeof row.detail === "string" ? row.detail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : row.detail;
-      return { ...row, detail, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
-    }
-    if (row.id === "quota") {
-      const { detail: _detail, tone: _tone, ...rest } = row;
-      const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
-        ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)))
-        : "";
-      const feedback = input.loading
-        ? { detail: "refreshing…" }
-        : input.quotaRefreshed
-          ? { detail: "updated", tone: "success" as const }
-          : updatedClock !== ""
-            ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const }
-            : {};
-      return {
-        ...rest,
-        label: "Refresh quota",
-        icon: "refresh" as const,
-        ...feedback,
-        keepOpen: true as const,
-        kind: "action" as const,
-      };
-    }
-    return { ...row, kind: "action" as const };
-  });
-  const capsuleTone = view.tone !== undefined ? view.tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? "accent" as const : undefined;
+      const baseDetail = `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`;
+      const detail = percentText !== undefined ? baseDetail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : baseDetail;
+      return { id: `bucket-${item.index}`, label: item.label, icon: "status", detail, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+    }),
+  ];
+  const actionRows = input.actions
+    ? [
+        { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus, kind: "action" as const },
+        { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus, kind: "action" as const },
+        { id: "quota", label: "Refresh quota", icon: "refresh" as const, ...feedback, keepOpen: true as const, run: input.actions.showQuota, kind: "action" as const },
+        { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession, kind: "action" as const },
+        ...(input.actions.checkForUpdates
+          ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download", tone: "success" as const, run: input.actions.checkForUpdates, kind: "action" as const } : { id: "update", label: "Check for updates", icon: "download", run: input.actions.checkForUpdates, kind: "action" as const }]
+          : []),
+      ]
+    : [];
+  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, quotaBadge);
   return {
-    label: view.label,
-    ...(view.icon !== undefined ? { icon: view.icon } : {}),
+    label: capsule.label,
+    ...(capsule.icon !== undefined ? { icon: capsule.icon } : {}),
     ...(capsuleTone !== undefined ? { tone: capsuleTone } : {}),
-    ...(view.title !== undefined ? { title: view.title } : {}),
-    rows: input.actions ? rows : rows.filter((row) => row.kind === "info"),
+    ...(capsule.title !== undefined ? { title: capsule.title } : {}),
+    rows: [...infoRows, ...actionRows],
   };
 }

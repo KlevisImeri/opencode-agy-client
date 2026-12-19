@@ -3,6 +3,7 @@ import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
   GUI_PROVIDER_ID,
   applyMcpServerMode,
+  buildComposerPillCapsule,
   buildComposerPillView,
   buildMcpServerRows,
   buildModelQuotaBadges,
@@ -697,5 +698,44 @@ describe("GUI pure helpers", () => {
     for (const badge of buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)) {
       expect("left" in badge).toBe(false);
     }
+  });
+
+  test("buildComposerPillCapsule computes capsule metadata without rows or actions", () => {
+    expect(
+      buildComposerPillCapsule({
+        providerID: "anthropic",
+        modelID: "claude-sonnet-4-5",
+        entries: SAMPLE_ENTRIES,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    const capsule = buildComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+      nowMs: NOW_MS,
+    });
+    expect(capsule).toEqual({
+      label: "AGY 85% · 2h15m",
+      icon: BRAND_ICON,
+      title: "Antigravity",
+    });
+    expect("rows" in capsule!).toBe(false);
+
+    const lowCapsule = buildComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    });
+    expect(lowCapsule).toEqual({ label: "AGY 10%", icon: "status", title: "Antigravity" });
   });
 });

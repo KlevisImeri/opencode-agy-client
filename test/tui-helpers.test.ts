@@ -36,6 +36,7 @@ import {
   formatSettingsError,
   formatUpdateAvailableMessage,
   formatUpToDateMessage,
+  getAgyControlByRowId,
   hasAnySettingsOverride,
   hasOpencodeQuotaPlugin,
   isBlockActive,
@@ -1963,5 +1964,11 @@ describe("filterSelectOptions", () => {
       { value: "third", title: "Quota Bridge token", disabled: true },
     ];
     expect(filterSelectOptions("qbt", fuzzyOptions).map((option) => option.value)).toEqual(["first", "second"]);
+  });
+
+  test("getAgyControlByRowId resolves known controls lazily and returns undefined for unknown rows", () => {
+    expect(getAgyControlByRowId("gui.quotaPill")?.id).toBe("agy-gui-quota-pill");
+    expect(getAgyControlByRowId("tui.quotaIndicator")?.kind).toBe("select");
+    expect(getAgyControlByRowId("reset.all")).toBeUndefined();
   });
 });

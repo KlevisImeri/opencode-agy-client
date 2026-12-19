@@ -888,7 +888,12 @@ export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
   sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { toastMessage: (next) => (next ? "Quota bridge is on." : "Quota bridge is off.") }),
 ];
 
-export const AGY_CONTROL_BY_ROW_ID = /* @__PURE__ */ new Map<SettingsRowId, AgySettingsControlSpec>(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
+let cachedControlByRowId: Map<SettingsRowId, AgySettingsControlSpec> | undefined;
+
+export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec | undefined {
+  if (!cachedControlByRowId) cachedControlByRowId = new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
+  return cachedControlByRowId.get(id);
+}
 
 const MCP_PICKER_META: ReadonlyArray<readonly [SettingsRowId, string, string, (e: AgyEffectiveSettings) => readonly string[], (o: AgySettingsOverrides) => unknown]> = [
   ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Choose MCP servers that Code Mode can read.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
@@ -902,7 +907,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   const tokenView = formatQuotaBridgeTokenStatus(snapshot.quotaBridgeToken), portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
   const hasOverrides = hasAnySettingsOverride(overrides);
   const ctrl = (id: SettingsRowId): SettingsMenuItem => {
-    const s = AGY_CONTROL_BY_ROW_ID.get(id)!;
+    const s = getAgyControlByRowId(id)!;
     return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: s.tuiDesc ?? s.description, overridden: s.overridden(overrides) };
   };
   const row = (id: SettingsRowId, label: string, value: string, description: string, extra: Partial<Extract<SettingsMenuItem, { kind: "row" }>> = {}): SettingsMenuItem =>

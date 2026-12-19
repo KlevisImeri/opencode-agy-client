@@ -24,6 +24,7 @@ mock.module("solid-js", () => ({
     return [() => value, (next: T | ((v: T) => T)) => { value = typeof next === "function" ? (next as (v: T) => T)(value) : next; }];
   },
   createEffect: (fn: () => void) => { solidState.effects.push(fn); fn(); },
+  createMemo: <T,>(fn: () => T) => fn,
   createRoot: (fn: (dispose: () => void) => unknown) => fn(() => {}),
 }));
 const jsx = (type: unknown, props: Record<string, unknown> | null) => ({ type, props: props ?? {} });
@@ -386,7 +387,7 @@ describe("src/tui.tsx", () => {
     const cleanup = await plugin.setup(h.context);
     try {
       await flushMicrotasks(25);
-      expect(sharedMemory.block).toEqual({ kind: "none" });
+      expect(sharedMemory.block).toBeUndefined();
       expect(sharedMemory.alert).toBeUndefined();
     } finally { cleanup(); await Promise.resolve(); }
   });
@@ -1356,6 +1357,81 @@ describe("src/tui.tsx", () => {
       expect(getSettingsCalledBeforeStatusResolved).toBe(true);
       resolveStatus({ tui: {} });
       await flushMicrotasks(20);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("resize handler skips identical dimensions and hydrateInitialState passes location options without redundant inactive writes", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const resizeHandlers: Array<(width?: unknown, height?: unknown) => void> = [];
+    h.context.renderer.width = 100;
+    h.context.renderer.height = 30;
+    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+      if (event === "resize") resizeHandlers.push(handler);
+    };
+    const statusCalls: Array<{ input: any; opts: any }> = [];
+    const settingsCalls: Array<{ input: any; opts: any }> = [];
+    let quotaUpdates = 0;
+    const origMemory = h.context.storage.memory;
+    const storedQuota = { entries: [] as any[], alert: undefined as string | undefined, block: undefined as any };
+    h.context.storage.memory = (key: string, opts: any) => {
+      if (key === "agy-quota-indicator") {
+        return [storedQuota, (mutate: (d: any) => void) => { quotaUpdates += 1; mutate(storedQuota); }];
+      }
+      return origMemory(key, opts);
+    };
+    h.rpc.status = async (input: any, opts: any) => {
+      statusCalls.push({ input, opts });
+      return baseStatus;
+    };
+    h.rpc.getSettings = async (input: any, opts: any) => {
+      settingsCalls.push({ input, opts });
+      return baseSettings;
+    };
+    h.context.data.session.get = (id: string) => (id === "sess-1" ? { location: { directory: "/custom" } } : undefined);
+
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(20);
+      expect(statusCalls[0]?.opts).toEqual({ location: { directory: "/custom" } });
+      expect(settingsCalls[0]?.opts).toEqual({ location: { directory: "/custom" } });
+      expect(quotaUpdates).toBe(0);
+      expect(storedQuota.block).toBeUndefined();
+      expect(storedQuota.alert).toBeUndefined();
+
+      expect(resizeHandlers).toHaveLength(1);
+      resizeHandlers[0]!(100, 30);
+      resizeHandlers[0]!(120, 40);
+
+      const updateAuto = globalCommand(h, "agy-client.update.auto");
+      const titleDesc = Object.getOwnPropertyDescriptor(updateAuto, "title");
+      expect(typeof titleDesc?.get).toBe("function");
+      expect(updateAuto.title).toContain("Off");
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("hydrateInitialState clears active block to undefined when status becomes inactive", async () => {
+    const h = createHarness({ type: "home" });
+    const storedQuota = {
+      entries: [] as any[],
+      alert: "Antigravity cooldown active." as string | undefined,
+      block: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Antigravity cooldown active." } as any,
+    };
+    let quotaUpdates = 0;
+    const origMemory = h.context.storage.memory;
+    h.context.storage.memory = (key: string, opts: any) => {
+      if (key === "agy-quota-indicator") {
+        return [storedQuota, (mutate: (d: any) => void) => { quotaUpdates += 1; mutate(storedQuota); }];
+      }
+      return origMemory(key, opts);
+    };
+    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
+
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(20);
+      expect(quotaUpdates).toBe(1);
+      expect(storedQuota.block).toBeUndefined();
+      expect(storedQuota.alert).toBeUndefined();
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 });

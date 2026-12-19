@@ -359,10 +359,12 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   };
 
   const view = {
+    dark: false,
     Memo: (_key: string, _version: string, fn: () => any) => fn(),
   };
 
   const ctx = {
+    services,
     GetService(name: string) {
       return services[name];
     },
@@ -407,7 +409,12 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   }
 
   function emit(name: string, data: any) {
-    for (const handler of [...(listeners.get(name) ?? [])]) handler({ data });
+    const event = { type: name, data };
+    for (const [type, set] of [...listeners.entries()]) {
+      if (type === name || (type.endsWith(".") && name.startsWith(type))) {
+        for (const handler of [...set]) handler(event);
+      }
+    }
   }
 
   function emitRoutedChanged() {
@@ -487,6 +494,7 @@ interface RuneApp {
   h: RuneHarness;
   pendingQuota: PendingQuota[];
   nextQuotaRequestId: number;
+  backgroundQuotaId: number | null;
   quotaInvalidations: number;
   connectedState: boolean;
   updateOutcome: "valid" | "invalid";
@@ -498,9 +506,12 @@ interface RuneSnap {
   readonly disposed: boolean;
   readonly pillVisible: boolean;
   readonly pillLabel: string | null;
+  readonly pillTone: string | null;
+  readonly pillTitle: string | null;
   readonly pillBlocked: "none" | "cooldown" | "tos_disabled";
   readonly pillPercent: number | null;
   readonly pillAlert: string | null;
+  readonly backgroundQuotaInFlight: boolean;
   readonly prefsAutoCheck: boolean;
   readonly settingsSwitchChecked: boolean | null;
   readonly lastCheckedAt: number;
@@ -558,20 +569,27 @@ interface RuneReply {
 
 function observePill(h: RuneHarness) {
   const pill = h.composerPills[0];
-  if (!pill) return { visible: false, label: null, blocked: "none" as const, percent: null, alert: null };
-  const view = pill.show({ sessionId: SESSION_ID });
-  if (!view) return { visible: false, label: null, blocked: "none" as const, percent: null, alert: null };
-  const label = String(view.label ?? "");
-  const rows = view.rows ?? [];
-  const alertRow = rows.find((row: any) => row.id === "alert");
-  const bucketRow = rows.find((row: any) => row.id === "bucket-0");
+  if (!pill) return { visible: false, label: null, tone: null, title: null, blocked: "none" as const, percent: null, alert: null };
+  const capsule = pill.show({ sessionId: SESSION_ID });
+  if (!capsule) return { visible: false, label: null, tone: null, title: null, blocked: "none" as const, percent: null, alert: null };
+  const label = String(capsule.label ?? "");
+  const tone = typeof capsule.tone === "string" ? capsule.tone : null;
+  const title = typeof capsule.title === "string" ? capsule.title : null;
+  const menu = typeof pill.renderMenu === "function" ? pill.renderMenu(h.view, { sessionId: SESSION_ID }) : null;
+  const menuNodes = collectNodes(menu);
+  const alertRow = menuNodes.find((node) => node.props && node.props.key === "agy-pill-row-alert");
+  const alertTextNode = alertRow ? collectNodes(alertRow).find((node) => node.type === "text" && typeof node.props?.text === "string") : undefined;
+  const bucketRow = menuNodes.find((node) => node.props && node.props.key === "agy-pill-row-bucket-0");
+  const progressNode = bucketRow ? collectNodes(bucketRow).find((node) => node.type === "progressCircle" && typeof node.props?.percentage === "number") : undefined;
   const blocked = label.includes("paused") ? "cooldown" : label.includes("disabled") ? "tos_disabled" : "none";
   return {
     visible: true,
     label,
+    tone,
+    title,
     blocked: blocked as "none" | "cooldown" | "tos_disabled",
-    percent: typeof bucketRow?.percent === "number" ? bucketRow.percent : null,
-    alert: alertRow && typeof alertRow.label === "string" ? alertRow.label : null,
+    percent: progressNode ? progressNode.props.percentage : null,
+    alert: alertTextNode ? alertTextNode.props.text : null,
   };
 }
 
@@ -605,9 +623,12 @@ function snap(app: RuneApp): RuneSnap {
     disposed: h.isDisposed(),
     pillVisible: pill.visible,
     pillLabel: pill.label,
+    pillTone: pill.tone,
+    pillTitle: pill.title,
     pillBlocked: pill.blocked,
     pillPercent: pill.percent,
     pillAlert: pill.alert,
+    backgroundQuotaInFlight: app.backgroundQuotaId !== null,
     prefsAutoCheck: prefs.autoCheck !== false,
     settingsSwitchChecked: settingsSwitchChecked(h),
     lastCheckedAt: typeof prefs.lastCheckedAt === "number" ? prefs.lastCheckedAt : 0,
@@ -676,6 +697,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       h,
       pendingQuota: [],
       nextQuotaRequestId: 0,
+      backgroundQuotaId: null,
       quotaInvalidations: 0,
       connectedState: true,
       updateOutcome: "valid",
@@ -703,6 +725,9 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
     });
     h.boot();
     await flushMicrotasks(140);
+    if (app.pendingQuota.length > 0) {
+      app.backgroundQuotaId = app.pendingQuota[app.pendingQuota.length - 1]!.id;
+    }
     return app;
   },
   act(app, action): Promise<RuneReply> {
@@ -712,6 +737,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "dispose") {
         app.quotaInvalidations += 1;
+        app.backgroundQuotaId = null;
         app.h.dispose();
         const after = snap(app);
         assert(after.disposed === true, "dispose-marks-disposed", "harness disposed flag not set");
@@ -770,6 +796,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const requestId = entry.id;
         const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
+        if (entry.id === app.backgroundQuotaId) app.backgroundQuotaId = null;
         entry.resolve(
           rpcOutput({
             entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
@@ -786,6 +813,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
+        if (entry.id === app.backgroundQuotaId) app.backgroundQuotaId = null;
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks(140);
         const after = snap(app);
@@ -794,6 +822,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "sseQuotaUpdated") {
         app.quotaInvalidations += 1;
+        app.backgroundQuotaId = null;
         app.h.emit("rpc.agy-client.quota_updated", {
           entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
           text: "Gemini " + action.percent + "%",
@@ -811,6 +840,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
               ? { kind: "tos_disabled", message: "Antigravity access is disabled on this account for a Terms of Service violation." }
               : { kind: "none" };
         app.quotaInvalidations += 1;
+        app.backgroundQuotaId = null;
         app.h.emit("rpc.agy-client.state_changed", block);
         await flushMicrotasks(140);
         return { op, before, after: snap(app) };
@@ -827,17 +857,32 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "serverConnected") {
         const beforeConnected = app.connectedState;
+        const prevQuotaId = app.nextQuotaRequestId;
         app.connectedState = action.value;
+        if (!action.value) {
+          app.quotaInvalidations += 1;
+          app.backgroundQuotaId = null;
+        } else if (!beforeConnected) {
+          app.backgroundQuotaId = null;
+        }
         app.h.setConnected(action.value);
         await flushMicrotasks(140);
+        if (!beforeConnected && action.value && app.nextQuotaRequestId > prevQuotaId) {
+          app.backgroundQuotaId = app.nextQuotaRequestId;
+        }
         return { op, before, after: snap(app), beforeConnected, value: action.value };
       }
 
       if (action.op === "routedChanged") {
         const quotaFresh = before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000;
-        if (!quotaFresh) app.quotaInvalidations += 1;
+        const coalesced = !quotaFresh && before.pillBlocked === "none" && app.backgroundQuotaId !== null;
+        if (!quotaFresh && !coalesced) app.quotaInvalidations += 1;
+        const prevQuotaId = app.nextQuotaRequestId;
         app.h.emitRoutedChanged();
         await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) {
+          app.backgroundQuotaId = app.nextQuotaRequestId;
+        }
         return { op, before, after: snap(app) };
       }
 
@@ -873,6 +918,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         autoHandle.run?.();
       }
       let retryFired = 0;
+      const prevQuotaId = app.nextQuotaRequestId;
       const retryHandles = app.h.taskHandles.filter((handle) => handle.kind === "delay" && handle.auto !== true);
       for (const handle of retryHandles) {
         if (!handle.cancelled && !handle.fired) {
@@ -882,6 +928,9 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         }
       }
       await flushMicrotasks(180);
+      if (retryFired > 0 && app.nextQuotaRequestId > prevQuotaId) {
+        app.backgroundQuotaId = app.nextQuotaRequestId;
+      }
       return { op, before, after: snap(app), autoFired, retryFired };
     });
   },
@@ -1100,6 +1149,8 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "block-state-pauses-polling", "routedChanged polled quota while blocked");
       } else if (before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-skips-fresh-quota", "routedChanged polled fresh quota");
+      } else if (before.backgroundQuotaInFlight) {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-coalesces-in-flight-quota", "routedChanged duplicated an in-flight quota RPC");
       } else {
         assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "routed-changed-refreshes-quota", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
         assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "routed-changed-quota-pending", "pending quota count mismatch");
@@ -1158,12 +1209,12 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     assert(s.settingsSwitchChecked !== null && s.prefsAutoCheck === s.settingsSwitchChecked, "settings-store-matches-view", "prefs=" + String(s.prefsAutoCheck) + " view=" + String(s.settingsSwitchChecked));
     assert(
       s.pillBlocked === "cooldown"
-        ? s.pillLabel !== null && s.pillLabel.startsWith("AGY paused")
+        ? s.pillLabel !== null && s.pillLabel.startsWith("AGY paused") && s.pillTone === "warning" && s.pillTitle === "Antigravity"
         : s.pillBlocked === "tos_disabled"
-          ? s.pillLabel === "AGY disabled"
-          : s.pillLabel !== null && !s.pillLabel.startsWith("AGY paused") && s.pillLabel !== "AGY disabled",
+          ? s.pillLabel === "AGY disabled" && s.pillTone === "danger" && s.pillTitle === "Antigravity"
+          : s.pillLabel !== null && !s.pillLabel.startsWith("AGY paused") && s.pillLabel !== "AGY disabled" && (!s.pillVisible || s.pillTitle === "Antigravity"),
       "pill-block-state-consistent",
-      "pillBlocked=" + s.pillBlocked + " label=" + JSON.stringify(s.pillLabel),
+      "pillBlocked=" + s.pillBlocked + " label=" + JSON.stringify(s.pillLabel) + " tone=" + JSON.stringify(s.pillTone) + " title=" + JSON.stringify(s.pillTitle),
     );
     assert(s.activeTaskHandles >= 1 || s.disposed, "polling-task-active-before-dispose", "expected active polling task handle");
     if (s.disposed) {

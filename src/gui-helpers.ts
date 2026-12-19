@@ -66,9 +66,21 @@ export interface GuiComposerPillInput {
 export const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
 export const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
 
-export function buildComposerPillView(input: GuiComposerPillInput): ComposerPillView | undefined {
+export type GuiComposerPillCapsuleInput = Omit<GuiComposerPillInput, "actions">;
+
+export interface ComposerPillCapsuleState {
+  readonly label: string;
+  readonly icon: IconName;
+  readonly tone?: ComposerPillTone;
+  readonly title: string;
+  readonly quotaDetail?: string;
+  readonly quotaBadge?: QuotaBadgeView;
+  readonly sidebarAlert?: ReturnType<typeof formatSidebarAlert>;
+  readonly activeBlock?: AgyBlockState;
+}
+
+export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, nowMs = input.nowMs ?? Date.now()): ComposerPillCapsuleState | undefined {
   if (input.providerID !== GUI_PROVIDER_ID) return undefined;
-  const nowMs = input.nowMs ?? Date.now();
   const alertInput = { block: input.block, alert: input.alert };
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
@@ -82,6 +94,35 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
     : sidebarAlert || input.hasError
       ? { label: "AGY", icon: "warning" as IconName, tone: "warning" as ComposerPillTone, quotaDetail: "unavailable" }
       : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
+
+  return {
+    label: capsule.label,
+    icon: capsule.icon,
+    ...(capsule.tone !== undefined ? { tone: capsule.tone } : {}),
+    title: "Antigravity",
+    ...(capsule.quotaDetail !== undefined ? { quotaDetail: capsule.quotaDetail } : {}),
+    ...(quotaBadge !== undefined ? { quotaBadge } : {}),
+    ...(sidebarAlert !== undefined ? { sidebarAlert } : {}),
+    ...(activeBlock !== undefined ? { activeBlock } : {}),
+  };
+}
+
+export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput): Omit<ComposerPillView, "rows"> | undefined {
+  const capsule = computeComposerPillCapsule(input);
+  if (!capsule) return undefined;
+  return {
+    label: capsule.label,
+    icon: capsule.icon,
+    ...(capsule.tone !== undefined ? { tone: capsule.tone } : {}),
+    title: capsule.title,
+  };
+}
+
+export function buildComposerPillView(input: GuiComposerPillInput): ComposerPillView | undefined {
+  const nowMs = input.nowMs ?? Date.now();
+  const capsule = computeComposerPillCapsule(input, nowMs);
+  if (!capsule) return undefined;
+  const { activeBlock, sidebarAlert } = capsule;
 
   const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
 
@@ -101,7 +142,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
       : []),
   ];
 
-  return { label: capsule.label, icon: capsule.icon, ...(capsule.tone ? { tone: capsule.tone } : {}), title: "Antigravity", rows };
+  return { label: capsule.label, icon: capsule.icon, ...(capsule.tone ? { tone: capsule.tone } : {}), title: capsule.title, rows };
 }
 
 export interface ModelCatalogEntryLike {

@@ -1,12 +1,12 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui";
-import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
-  AGY_COMMAND_DESCRIPTORS, AGY_CONTROL_BY_ROW_ID, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
+  AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
   applySettingsToTuiOptions, areUtilityCommandsEnabled, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
-  formatRpcError, formatSettingsError, formatUpdateAvailableMessage, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
+  formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerInList,
@@ -97,15 +97,21 @@ function markdownThemeToken(themeMarkdown: unknown, keys: readonly string[]): un
   return undefined;
 }
 
+function extractMarkdownThemeTokens(themeMarkdown: unknown): readonly unknown[] {
+  return [
+    markdownThemeToken(themeMarkdown, ["heading"]),
+    markdownThemeToken(themeMarkdown, ["strong", "bold"]),
+    markdownThemeToken(themeMarkdown, ["emphasis", "emph", "italic", "em"]),
+    markdownThemeToken(themeMarkdown, ["blockQuote", "quote"]),
+    markdownThemeToken(themeMarkdown, ["code"]),
+    markdownThemeToken(themeMarkdown, ["link"]),
+    markdownThemeToken(themeMarkdown, ["linkText", "link"]),
+    markdownThemeToken(themeMarkdown, ["listItem", "list"]),
+  ];
+}
+
 function buildMarkdownSyntaxStyles(themeMarkdown: unknown): Record<string, MarkdownSyntaxStyleEntry> {
-  const heading = markdownThemeToken(themeMarkdown, ["heading"]);
-  const strong = markdownThemeToken(themeMarkdown, ["strong", "bold"]);
-  const emph = markdownThemeToken(themeMarkdown, ["emphasis", "emph", "italic", "em"]);
-  const blockQuote = markdownThemeToken(themeMarkdown, ["blockQuote", "quote"]);
-  const code = markdownThemeToken(themeMarkdown, ["code"]);
-  const link = markdownThemeToken(themeMarkdown, ["link"]);
-  const linkText = markdownThemeToken(themeMarkdown, ["linkText", "link"]);
-  const list = markdownThemeToken(themeMarkdown, ["listItem", "list"]);
+  const [heading, strong, emph, blockQuote, code, link, linkText, list] = extractMarkdownThemeTokens(themeMarkdown);
   const withFg = (entry: MarkdownSyntaxStyleEntry, fg: unknown): MarkdownSyntaxStyleEntry => (fg ? { ...entry, fg } : entry);
   return {
     ...Object.fromEntries(["", ".1", ".2", ".3", ".4", ".5", ".6"].map((s) => [`markup.heading${s}`, withFg({ bold: true }, heading)])),
@@ -162,7 +168,7 @@ export default Plugin.define({
     try {
     const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(undefined);
     cleanups.push(() => destroyMarkdownStyle(markdownSyntaxStyle()));
-    const markdownThemeFingerprint = () => `${String(context.themeMode)}:${stableThemeTokenValue(context.theme?.markdown ?? null)}`;
+    const markdownThemeFingerprint = () => `${String(context.themeMode)}:${stableThemeTokenValue(extractMarkdownThemeTokens(context.theme?.markdown))}`;
     let lastMarkdownFingerprint = markdownThemeFingerprint();
     let markdownStyleSeq = 0;
     const initialMarkdownSeq = ++markdownStyleSeq;
@@ -178,7 +184,7 @@ export default Plugin.define({
     const onResize = (width?: unknown, height?: unknown) => {
       const nextWidth = typeof width === "number" && width > 0 ? width : typeof (width as { width?: unknown } | undefined)?.width === "number" ? (width as { width: number }).width : context.renderer?.width || 80;
       const nextHeight = typeof height === "number" && height > 0 ? height : typeof (width as { height?: unknown } | undefined)?.height === "number" ? (width as { height: number }).height : context.renderer?.height || 32;
-      setTerminalDims({ width: nextWidth, height: nextHeight });
+      setTerminalDims((prev) => (prev.width === nextWidth && prev.height === nextHeight ? prev : { width: nextWidth, height: nextHeight }));
     };
     if (typeof context.renderer?.on === "function") {
       context.renderer.on("resize", onResize);
@@ -351,33 +357,10 @@ export default Plugin.define({
         : formatQuotaBadge(quotaState.entries, model.modelID, Date.now(), { block: quotaState.block, alert: quotaState.alert });
     }
 
-    function currentSidebar(): QuotaSidebarView | undefined {
-      return !tuiOpts().sidebar || !isAgyModelActive()
-        ? undefined
-        : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block });
-    }
-
-    function visibleBadge(input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined {
-      const badge = currentBadge();
-      if (!badge) return undefined;
-      const compacted = compactQuotaBadgeForWidth(badge, terminalDims().width);
-      return badge.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? compacted : undefined;
-    }
-
-    function currentHomeAlert(): QuotaSidebarAlert | undefined {
-      return isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined;
-    }
-
-    function currentComposerBanner() {
-      const homeAlert = currentHomeAlert();
-      return buildComposerTopBanner({
-        blocked: isAgyModelActive() && isBlockActive(quotaState.block, Date.now()),
-        requiresRefresh: requiresRefresh(),
-        updateAvailable: updateAvailable(),
-        alertText: quotaState.alert ?? quotaState.block?.message,
-        ...(homeAlert ? { level: homeAlert.level } : {}),
-      });
-    }
+    let visibleBadge: (input?: { readonly mode?: string; readonly showDetails?: boolean }) => QuotaBadgeView | undefined = () => undefined;
+    let currentSidebar: () => QuotaSidebarView | undefined = () => undefined;
+    let currentHomeAlert: () => QuotaSidebarAlert | undefined = () => undefined;
+    let currentComposerBanner: () => ComposerTopBannerView | null = () => null;
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
       const [copyFeedback, setCopyFeedback] = createSignal("");
@@ -654,7 +637,7 @@ export default Plugin.define({
         const submenuKind = SUBMENU_KINDS[selected];
         if (submenuKind) { await openMcpPicker(submenuKind); continue; }
 
-        const ctrl = AGY_CONTROL_BY_ROW_ID.get(selected);
+        const ctrl = getAgyControlByRowId(selected);
         if (!ctrl) continue;
         if (ctrl.kind === "switch") {
           const next = !ctrl.read(latestSnap.effective);
@@ -687,10 +670,13 @@ export default Plugin.define({
         ...AGY_COMMAND_DESCRIPTORS.map((d) => {
           const command: Record<string, unknown> = {
             id: `agy-client.${d.id}`,
-            title: d.id === "update.auto" ? (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) : d.title,
+            title: d.title,
             description: d.description,
             group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
           };
+          if (d.id === "update.auto") {
+            Object.defineProperty(command, "title", { enumerable: true, get: () => (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) });
+          }
           if (d.id === "update.check") {
             void updateAvailable();
             Object.defineProperty(command, "title", { enumerable: true, get: () => (updateAvailable() ? "Antigravity: Check for updates (update available)" : d.title) });
@@ -706,6 +692,51 @@ export default Plugin.define({
     }));
 
     const shouldAutoUpdate = () => shouldRunAutoUpdateCheck({ autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt }, Date.now());
+
+    cleanups.push(createRoot((dispose: () => void) => {
+        const memoizedCompactedBadge = createMemo<QuotaBadgeView | undefined>(() => {
+          const badge = currentBadge();
+          return badge ? compactQuotaBadgeForWidth(badge, terminalDims().width) : undefined;
+        });
+        visibleBadge = (input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined => {
+          const compacted = memoizedCompactedBadge();
+          if (!compacted) return undefined;
+          return compacted.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? compacted : undefined;
+        };
+        currentSidebar = createMemo<QuotaSidebarView | undefined>(() =>
+          !tuiOpts().sidebar || !isAgyModelActive()
+            ? undefined
+            : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block }),
+        );
+        currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() =>
+          isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined,
+        );
+        currentComposerBanner = createMemo<ComposerTopBannerView | null>(() => {
+          const homeAlert = currentHomeAlert();
+          return buildComposerTopBanner({
+            blocked: isAgyModelActive() && isBlockActive(quotaState.block, Date.now()),
+            requiresRefresh: requiresRefresh(),
+            updateAvailable: updateAvailable(),
+            alertText: quotaState.alert ?? quotaState.block?.message,
+            ...(homeAlert ? { level: homeAlert.level } : {}),
+          });
+        });
+        createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
+        createEffect(() => {
+          const fingerprint = markdownThemeFingerprint();
+          if (fingerprint === lastMarkdownFingerprint) return;
+          lastMarkdownFingerprint = fingerprint;
+          const seq = ++markdownStyleSeq;
+          void (async () => {
+            const nextStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
+            if (disposed || seq !== markdownStyleSeq) { destroyMarkdownStyle(nextStyle); return; }
+            const previousStyle = markdownSyntaxStyle();
+            setMarkdownSyntaxStyle(nextStyle);
+            if (previousStyle && previousStyle !== nextStyle) destroyMarkdownStyle(previousStyle);
+          })();
+        });
+        return dispose;
+      }));
 
     cleanups.push(context.ui.slot({
         append: "prompt.footer",
@@ -827,23 +858,6 @@ export default Plugin.define({
     cleanups.push(() => {
       if (reconnectDebounceTimer !== undefined) { clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = undefined; }
     });
-    cleanups.push(createRoot((dispose: () => void) => {
-        createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
-        createEffect(() => {
-          const fingerprint = markdownThemeFingerprint();
-          if (fingerprint === lastMarkdownFingerprint) return;
-          lastMarkdownFingerprint = fingerprint;
-          const seq = ++markdownStyleSeq;
-          void (async () => {
-            const nextStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
-            if (disposed || seq !== markdownStyleSeq) { destroyMarkdownStyle(nextStyle); return; }
-            const previousStyle = markdownSyntaxStyle();
-            setMarkdownSyntaxStyle(nextStyle);
-            if (previousStyle && previousStyle !== nextStyle) destroyMarkdownStyle(previousStyle);
-          })();
-        });
-        return dispose;
-      }));
 
     const timer = setInterval(() => { if (quotaPollingActive()) void refreshQuota(); }, QUOTA_REFRESH_INTERVAL_MS);
     timer.unref?.();
@@ -853,9 +867,10 @@ export default Plugin.define({
       const seq = ++hydrationSeq;
       const startSettingsVersion = settingsVersion;
       const quotaPluginPromise = tuiOpts().quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve();
+      const rpcOpts = currentRpcOptions();
       const [status, settingsRaw] = await Promise.all([
-        rpc.status({}).catch(() => undefined) as Promise<any>,
-        rpc.getSettings({}).catch(() => undefined),
+        rpc.status({}, rpcOpts).catch(() => undefined) as Promise<any>,
+        rpc.getSettings({}, rpcOpts).catch(() => undefined),
       ]);
       if (disposed || seq !== hydrationSeq) return;
       const opts = resolveTuiOptions({ tui: status?.tui });
@@ -864,8 +879,8 @@ export default Plugin.define({
         const block = parseStatusResponse(status).block;
         if (block && isBlockActive(block)) {
           updateQuotaState((d) => { d.block = block; d.alert = block.message; });
-        } else {
-          updateQuotaState((d) => { d.block = { kind: "none" }; d.alert = undefined; });
+        } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
+          updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
         }
       }
       const settings = parseSettingsSnapshot(settingsRaw);
