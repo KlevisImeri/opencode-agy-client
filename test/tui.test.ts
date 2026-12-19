@@ -97,7 +97,7 @@ function createHarness(router: any = { type: "home" }) {
 }
 
 describe("src/tui.tsx", () => {
-  test("setup registers slots, global commands with runs, and creates markdown syntax style", async () => {
+  test("setup registers slots, global commands with runs, and defers markdown syntax style until the first markdown dialog", async () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
@@ -117,6 +117,9 @@ describe("src/tui.tsx", () => {
             : AGY_COMMAND_DESCRIPTORS.find((d) => `agy-client.${d.id}` === id)?.description,
         );
       }
+      expect(coreState.calls).toHaveLength(0);
+      await globalLayer.commands.find((c: any) => c.id === "agy-client.status").run();
+      await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.scene).toBe(h.nativeScene);
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
@@ -133,6 +136,9 @@ describe("src/tui.tsx", () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     await flushMicrotasks(25);
+    await globalCommand(h, "agy-client.status").run();
+    await flushMicrotasks(25);
+    expect(coreState.styles).toHaveLength(1);
     const statusCommand = h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === "agy-client.status");
     let resolveStatus!: (value: any) => void;
     h.rpc.status = () => new Promise((resolve) => { resolveStatus = resolve; });
@@ -143,7 +149,7 @@ describe("src/tui.tsx", () => {
     await flushMicrotasks(10);
     expect(h.getIdleCalls()).toBe(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
-    expect(h.dialogShows).toHaveLength(0);
+    expect(h.dialogShows).toHaveLength(1);
     expect(h.toasts).toHaveLength(0);
   });
 
@@ -246,14 +252,14 @@ describe("src/tui.tsx", () => {
     expect(resizeHandlers.size).toBe(0);
   });
 
-  test("setup failure after style creation destroys the style", async () => {
+  test("setup failure before the first markdown dialog creates no markdown style", async () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     h.context.ui.slot = () => { throw new Error("slot boom"); };
     await expect(plugin.setup(h.context)).rejects.toThrow("slot boom");
     await flushMicrotasks(25);
-    expect(coreState.calls).toHaveLength(1);
-    expect(coreState.styles[0]?.destroyCount).toBe(1);
+    expect(coreState.calls).toHaveLength(0);
+    expect(coreState.styles).toHaveLength(0);
   });
 
   test("quota bridge port 0 and empty submit null with Auto toast", async () => {
@@ -405,14 +411,16 @@ describe("src/tui.tsx", () => {
     await expect(plugin.setup(h.context)).rejects.toThrow("slot2 boom");
     await flushMicrotasks(25);
     expect(slotCleanups).toEqual([1]);
-    expect(coreState.calls).toHaveLength(1);
-    expect(coreState.styles[0]?.destroyCount).toBe(1);
+    expect(coreState.calls).toHaveLength(0);
+    expect(coreState.styles).toHaveLength(0);
   });
 
   test("style cleanup tolerates throwing destroy and idle", async () => {
     coreState.calls = []; coreState.styles = [];
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
+    await flushMicrotasks(25);
+    await globalCommand(h, "agy-client.status").run();
     await flushMicrotasks(25);
     const style = coreState.styles[0]!;
     let destroys = 0;
@@ -424,6 +432,8 @@ describe("src/tui.tsx", () => {
     coreState.calls = []; coreState.styles = [];
     const h2 = createHarness();
     const cleanup2 = await plugin.setup(h2.context);
+    await flushMicrotasks(25);
+    await globalCommand(h2, "agy-client.status").run();
     await flushMicrotasks(25);
     const style2 = coreState.styles[0]!;
     let destroys2 = 0;
@@ -566,17 +576,20 @@ describe("src/tui.tsx", () => {
       block: { kind: "tos_disabled", message: "Account disabled for Terms of Service violation." },
     });
     h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    const realSetInterval = globalThis.setInterval;
-    const realClearInterval = globalThis.clearInterval;
-    let poll: (() => void) | undefined;
-    globalThis.setInterval = ((fn: any) => {
-      poll = () => fn();
-      return { unref: () => {} } as any;
-    }) as typeof setInterval;
-    globalThis.clearInterval = (() => {}) as typeof clearInterval;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
     const cleanup = await plugin.setup(h.context);
     try {
-      expect(poll).toBeDefined();
+      await flushMicrotasks(25);
       let quotaCalls = 0;
       h.rpc.quota = async () => { quotaCalls += 1; throw new Error("Network glitch"); };
       await globalCommand(h, "agy-client.quota").run();
@@ -584,14 +597,15 @@ describe("src/tui.tsx", () => {
       expect(quotaMemory.block).toEqual({ kind: "tos_disabled", message: "Account disabled for Terms of Service violation." });
       expect(quotaMemory.alert).toBe("Account disabled for Terms of Service violation.");
       expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity Quota", message: "Network glitch", variant: "error" });
-      poll!();
-      await Promise.resolve();
+      timers.filter((timer) => !timer.cleared).at(-1)?.fn();
+      await flushMicrotasks(10);
       expect(quotaCalls).toBe(1);
+      expect(timers.filter((timer) => !timer.cleared)).toHaveLength(0);
     } finally {
       cleanup();
-      globalThis.setInterval = realSetInterval;
-      globalThis.clearInterval = realClearInterval;
-      await Promise.resolve();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
     }
   });
 
@@ -605,32 +619,28 @@ describe("src/tui.tsx", () => {
     const cooldownBlock = { kind: "cooldown" as const, untilMs: Date.now() + 60_000, message: "Rate limited; retry later." };
     h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock });
     h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    const realSetInterval = globalThis.setInterval;
-    const realClearInterval = globalThis.clearInterval;
-    let poll: (() => void) | undefined;
-    globalThis.setInterval = ((fn: any) => {
-      poll = () => fn();
-      return { unref: () => {} } as any;
-    }) as typeof setInterval;
-    globalThis.clearInterval = (() => {}) as typeof clearInterval;
-    const cleanup = await plugin.setup(h.context);
     const realSetTimeout = globalThis.setTimeout;
     const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    const cleanup = await plugin.setup(h.context);
     try {
-      expect(poll).toBeDefined();
+      await flushMicrotasks(25);
       h.rpc.status = async () => ({ ...baseStatus });
       const pending = deferred<any>();
       let quotaCalls = 0;
       h.rpc.quota = () => { quotaCalls += 1; return pending.promise; };
-      let debounce: (() => void) | undefined;
-      globalThis.setTimeout = ((fn: any, delay?: number) => {
-        if (delay === 2_000) debounce = () => fn();
-        return { unref: () => {} } as any;
-      }) as typeof setTimeout;
-      globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
       h.handlers.get("server.connected")?.[0]?.();
+      const debounce = timers.filter((timer) => !timer.cleared && timer.delay === 2_000).at(-1);
       expect(debounce).toBeDefined();
-      debounce!();
+      debounce!.fn();
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
       expect(quotaCalls).toBe(1);
       pending.reject(new Error("Network glitch"));
@@ -638,16 +648,17 @@ describe("src/tui.tsx", () => {
       expect(quotaMemory.block).toEqual(cooldownBlock);
       expect(quotaMemory.alert).toBe("Rate limited; retry later.");
       expect(h.toasts).toHaveLength(0);
-      poll!();
-      await Promise.resolve();
+      const wake = timers.filter((timer) => !timer.cleared).at(-1);
+      expect(wake).toBeDefined();
+      expect(wake!.delay).toBeLessThanOrEqual(60_000);
+      wake!.fn();
+      await flushMicrotasks(10);
       expect(quotaCalls).toBe(1);
     } finally {
+      cleanup();
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
-      cleanup();
-      globalThis.setInterval = realSetInterval;
-      globalThis.clearInterval = realClearInterval;
-      await Promise.resolve();
+      await flushMicrotasks(10);
     }
   });
 
@@ -876,6 +887,9 @@ describe("src/tui.tsx", () => {
     const cleanup = await plugin.setup(h.context);
     try {
       await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(0);
+      await globalCommand(h, "agy-client.status").run();
+      await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
       const markdownEffect = solidState.effects.at(-1);
@@ -908,6 +922,9 @@ describe("src/tui.tsx", () => {
     h.context.theme.markdown = {};
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(0);
+      await globalCommand(h, "agy-client.status").run();
       await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true });
@@ -1065,6 +1082,9 @@ describe("src/tui.tsx", () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     try {
+      await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(0);
+      await globalCommand(h, "agy-client.status").run();
       await flushMicrotasks(25);
       expect(coreState.calls).toHaveLength(1);
       const markdownEffect = solidState.effects.at(-1);
@@ -1433,5 +1453,193 @@ describe("src/tui.tsx", () => {
       expect(storedQuota.block).toBeUndefined();
       expect(storedQuota.alert).toBeUndefined();
     } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("markdown style loads on the first markdown dialog, not at setup or on a plain-text quota dialog, and picks up pre-load theme changes", async () => {
+    coreState.calls = []; coreState.styles = []; solidState.effects = [];
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(coreState.calls).toHaveLength(0);
+      await globalCommand(h, "agy-client.quota").run();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(0);
+      expect(findAll(h.dialogShows.at(-1)!(), "markdown")).toHaveLength(0);
+      h.context.themeMode = "light";
+      h.context.theme.markdown.heading = "#pre";
+      solidState.effects.at(-1)!();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(0);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
+      await globalCommand(h, "agy-client.status").run();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(1);
+      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#pre" });
+      const tree = h.dialogShows.at(-1)!();
+      expect(findAll(tree, "markdown")).toHaveLength(1);
+      expect(findAll(tree, "markdown")[0]?.props.syntaxStyle).toBe(coreState.styles[0]);
+      await globalCommand(h, "agy-client.status").run();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(1);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("consolidated quota trigger schedules one wake, pauses under cooldown and ToS, and resumes cleanly", async () => {
+    const h = createHarness();
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    let quotaCalls = 0;
+    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    const pendingWakes = () => timers.filter((timer) => !timer.cleared);
+    const fireLatestWake = () => pendingWakes().at(-1)?.fn();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(1);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(300_000);
+      fireLatestWake();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(1);
+      expect(pendingWakes()).toHaveLength(1);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      await flushMicrotasks(10);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
+      fireLatestWake();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(1);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(2);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(300_000);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "tos_disabled", message: "Account disabled for Terms of Service violation." },
+      });
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(2);
+      expect(pendingWakes()).toHaveLength(0);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(3);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(300_000);
+    } finally {
+      cleanup();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("unchanged theme token references skip fingerprint recomputation while a new token reference rebuilds the style", async () => {
+    coreState.calls = []; coreState.styles = []; solidState.effects = [];
+    const h = createHarness();
+    let headingReads = 0;
+    const headingValue = "#abc";
+    const headingToken: Record<string, string> = {};
+    Object.defineProperty(headingToken, "color", { enumerable: true, get: () => { headingReads += 1; return headingValue; } });
+    h.context.theme.markdown.heading = headingToken;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      await globalCommand(h, "agy-client.status").run();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(1);
+      const readsAfterLoad = headingReads;
+      expect(readsAfterLoad).toBeGreaterThan(0);
+      const markdownEffect = solidState.effects.at(-1)!;
+      markdownEffect();
+      markdownEffect();
+      await flushMicrotasks(10);
+      expect(headingReads).toBe(readsAfterLoad);
+      expect(coreState.calls).toHaveLength(1);
+      h.context.theme.markdown.heading = { color: "#def" };
+      markdownEffect();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(2);
+      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: { color: "#def" } });
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("cooldown wake-up arms only while the agy model is active on an active quota surface", async () => {
+    solidState.effects = [];
+    const h = createHarness();
+    let model: any = { providerID: "agy-client", modelID: "gemini-3" };
+    h.context.ui.model.current = () => model;
+    let quotaCalls = 0;
+    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    const pendingWakes = () => timers.filter((timer) => !timer.cleared);
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(1);
+      const quotaEffect = solidState.effects[0]!;
+      expect(quotaEffect).toBeDefined();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      await flushMicrotasks(10);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
+      model = { providerID: "other", modelID: "gpt-5" };
+      quotaEffect();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(1);
+      expect(pendingWakes()).toHaveLength(0);
+      model = { providerID: "agy-client", modelID: "gemini-3" };
+      quotaEffect();
+      await flushMicrotasks(10);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: false, commands: true } }, overrides: {}, requiresRefresh: false },
+      });
+      quotaEffect();
+      await flushMicrotasks(10);
+      expect(pendingWakes()).toHaveLength(0);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: true, commands: true } }, overrides: {}, requiresRefresh: false },
+      });
+      quotaEffect();
+      await flushMicrotasks(10);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
+      expect(quotaCalls).toBe(1);
+    } finally {
+      cleanup();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
   });
 });

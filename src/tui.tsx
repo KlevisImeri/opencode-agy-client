@@ -168,14 +168,51 @@ export default Plugin.define({
     try {
     const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(undefined);
     cleanups.push(() => destroyMarkdownStyle(markdownSyntaxStyle()));
-    const markdownThemeFingerprint = () => `${String(context.themeMode)}:${stableThemeTokenValue(extractMarkdownThemeTokens(context.theme?.markdown))}`;
+    let cachedThemeMode: string | undefined;
+    let cachedThemeTokens: readonly unknown[] | undefined;
+    let cachedThemeFingerprint: string | undefined;
+    const markdownThemeFingerprint = () => {
+      const mode = String(context.themeMode);
+      const tokens = extractMarkdownThemeTokens(context.theme?.markdown);
+      const previousTokens = cachedThemeTokens;
+      if (
+        cachedThemeFingerprint !== undefined && cachedThemeMode === mode && previousTokens !== undefined &&
+        previousTokens.length === tokens.length && tokens.every((token, index) => Object.is(token, previousTokens[index]))
+      ) return cachedThemeFingerprint;
+      const fingerprint = `${mode}:${stableThemeTokenValue(tokens)}`;
+      cachedThemeMode = mode;
+      cachedThemeTokens = tokens;
+      cachedThemeFingerprint = fingerprint;
+      return fingerprint;
+    };
     let lastMarkdownFingerprint = markdownThemeFingerprint();
     let markdownStyleSeq = 0;
-    const initialMarkdownSeq = ++markdownStyleSeq;
-    void loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown).then((style) => {
-      if (disposed || initialMarkdownSeq !== markdownStyleSeq) { destroyMarkdownStyle(style); return; }
-      setMarkdownSyntaxStyle(style);
-    }, () => {});
+    let markdownStyleRequested = false;
+    let markdownStylePromise: Promise<void> | null = null;
+    const loadMarkdownSyntaxStyleNow = (): Promise<void> => {
+      const seq = ++markdownStyleSeq;
+      lastMarkdownFingerprint = markdownThemeFingerprint();
+      const promise = (async () => {
+        const style = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
+        if (disposed || seq !== markdownStyleSeq) { destroyMarkdownStyle(style); return; }
+        const previousStyle = markdownSyntaxStyle();
+        setMarkdownSyntaxStyle(style);
+        if (previousStyle && previousStyle !== style) destroyMarkdownStyle(previousStyle);
+      })();
+      markdownStylePromise = promise;
+      void promise.then(
+        () => { if (markdownStylePromise === promise) markdownStylePromise = null; },
+        () => { if (markdownStylePromise === promise) markdownStylePromise = null; },
+      );
+      return promise;
+    };
+    const ensureMarkdownSyntaxStyle = (): Promise<void> => {
+      if (disposed) return Promise.resolve();
+      markdownStyleRequested = true;
+      if (markdownSyntaxStyle() !== undefined) return Promise.resolve();
+      if (markdownStylePromise) return markdownStylePromise;
+      return loadMarkdownSyntaxStyleNow();
+    };
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(resolveTuiOptions(undefined));
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
@@ -292,7 +329,40 @@ export default Plugin.define({
         applyQuotaRpcError(err);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
+        scheduleQuotaPoll();
       }
+    }
+
+    let quotaTimer: ReturnType<typeof setTimeout> | undefined;
+    function clearQuotaTimer(): void {
+      if (quotaTimer !== undefined) { clearTimeout(quotaTimer); quotaTimer = undefined; }
+    }
+    cleanups.push(clearQuotaTimer);
+    function scheduleQuotaTimer(delay: number): void {
+      clearQuotaTimer();
+      if (disposed) return;
+      quotaTimer = setTimeout(() => { quotaTimer = undefined; maybeRefreshQuota(); }, delay);
+      (quotaTimer as unknown as { unref?: () => void }).unref?.();
+    }
+    function scheduleQuotaPoll(): void {
+      clearQuotaTimer();
+      if (disposed) return;
+      if (!quotaPollingActive()) {
+        const block = quotaState.block;
+        if (block?.kind === "cooldown" && isBlockActive(block, Date.now()) && typeof block.untilMs === "number" && isQuotaSurfaceActive() && isAgyModelActive()) {
+          const delay = block.untilMs - Date.now();
+          if (delay > 0) scheduleQuotaTimer(delay);
+        }
+        return;
+      }
+      if (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS) { maybeRefreshQuota(); return; }
+      scheduleQuotaTimer(QUOTA_REFRESH_INTERVAL_MS - (Date.now() - lastRefreshedAt));
+    }
+    function maybeRefreshQuota(): void {
+      if (disposed) return;
+      if (!quotaPollingActive()) { scheduleQuotaPoll(); return; }
+      if (lastRefreshedAt !== 0 && Date.now() - lastRefreshedAt < QUOTA_REFRESH_INTERVAL_MS) { scheduleQuotaPoll(); return; }
+      void refreshQuota();
     }
 
     async function syncAfterReconnect(): Promise<void> {
@@ -311,7 +381,7 @@ export default Plugin.define({
         if (block) {
           quotaSeq.invalidate();
           applyBlockTransition({ kind: "state_changed", block });
-          if (isBlockActive(block, Date.now())) return;
+          if (isBlockActive(block, Date.now())) { scheduleQuotaPoll(); return; }
         }
         if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true });
       } finally {
@@ -363,6 +433,7 @@ export default Plugin.define({
     let currentComposerBanner: () => ComposerTopBannerView | null = () => null;
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
+      if (options?.markdown) void ensureMarkdownSyntaxStyle();
       const [copyFeedback, setCopyFeedback] = createSignal("");
       let copyTimer: ReturnType<typeof setTimeout> | undefined;
       const clearCopyTimer = () => {
@@ -438,6 +509,8 @@ export default Plugin.define({
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
         if (disposed) return;
         if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); }
+        await ensureMarkdownSyntaxStyle();
+        if (disposed) return;
         showTextDialog(title, res.markdown ?? res.summary, verbose ? "xlarge" : "large", { markdown: true });
       } catch (err) {
         if (disposed) return;
@@ -721,19 +794,13 @@ export default Plugin.define({
             ...(homeAlert ? { level: homeAlert.level } : {}),
           });
         });
-        createEffect(() => { if (quotaPollingActive() && (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS)) void refreshQuota(); });
+        createEffect(() => { maybeRefreshQuota(); });
         createEffect(() => {
           const fingerprint = markdownThemeFingerprint();
           if (fingerprint === lastMarkdownFingerprint) return;
           lastMarkdownFingerprint = fingerprint;
-          const seq = ++markdownStyleSeq;
-          void (async () => {
-            const nextStyle = await loadMarkdownSyntaxStyle(context.renderer?.nativeScene, context.theme?.markdown);
-            if (disposed || seq !== markdownStyleSeq) { destroyMarkdownStyle(nextStyle); return; }
-            const previousStyle = markdownSyntaxStyle();
-            setMarkdownSyntaxStyle(nextStyle);
-            if (previousStyle && previousStyle !== nextStyle) destroyMarkdownStyle(previousStyle);
-          })();
+          if (!markdownStyleRequested) return;
+          void loadMarkdownSyntaxStyleNow();
         });
         return dispose;
       }));
@@ -825,7 +892,7 @@ export default Plugin.define({
         ),
       }));
     cleanups.push(subscribeAgyRpcEvents(context.data, {
-        onQuotaUpdated: (p) => { quotaSeq.next(); lastRefreshedAt = p.updatedAt; applyBlockTransition({ kind: "quota_updated" }, p.entries); },
+        onQuotaUpdated: (p) => { quotaSeq.next(); lastRefreshedAt = p.updatedAt; applyBlockTransition({ kind: "quota_updated" }, p.entries); scheduleQuotaPoll(); },
         onStateChanged: (block) => {
           quotaSeq.invalidate();
           const tr = applyBlockTransition({ kind: "state_changed", block });
@@ -834,6 +901,7 @@ export default Plugin.define({
             notifyAttention(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "error" : "done");
           }
           if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true }); }
+          scheduleQuotaPoll();
         },
         onSessionReset: (payload) => {
           const active = currentSessionID();
@@ -841,6 +909,7 @@ export default Plugin.define({
           quotaSeq.invalidate();
           applyBlockTransition({ kind: "session_reset" });
           lastRefreshedAt = 0;
+          scheduleQuotaPoll();
           toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info", undefined, payload.sessionID ?? active);
         },
         onSettingsChanged: (event) => applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh }),
@@ -858,10 +927,6 @@ export default Plugin.define({
     cleanups.push(() => {
       if (reconnectDebounceTimer !== undefined) { clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = undefined; }
     });
-
-    const timer = setInterval(() => { if (quotaPollingActive()) void refreshQuota(); }, QUOTA_REFRESH_INTERVAL_MS);
-    timer.unref?.();
-    cleanups.push(() => clearInterval(timer));
 
     async function hydrateInitialState(): Promise<void> {
       const seq = ++hydrationSeq;
