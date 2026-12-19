@@ -2298,3 +2298,128 @@ describe("code-mode parallel walker under the Node worker", () => {
     }
   });
 });
+
+describe("code-mode unified walker under the Bun runtime", () => {
+  function writeBunFixtureFile(root: string, rel: string, content = "needle\n"): void {
+    const full = path.join(root, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+  }
+
+  async function runBunCode(root: string, code: string): Promise<any> {
+    expect(typeof process.versions?.bun).toBe("string");
+    const result = await executeCodeModeScript(
+      { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 4_096, maxToolCalls: 1_000, code, mcpServerNames: [] },
+      { search: async () => [], call: async () => ({}) },
+      undefined,
+    );
+    return result.output.result;
+  }
+
+  async function withBunFixture(setup: (root: string) => void, run: (root: string) => Promise<void>): Promise<void> {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-bun-worker-"));
+    try {
+      setup(root);
+      await run(root);
+    } finally {
+      try { fs.rmSync(path.join(root, "linkdir"), { force: true }); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "returns nested glob and grep matches while skipping ignored directories and binary extensions, respects includeStats, and never prunes a start directory named dist",
+    async () => {
+      await withBunFixture((root) => {
+        writeBunFixtureFile(root, "a.txt");
+        writeBunFixtureFile(root, "keep.md", "hello\n");
+        writeBunFixtureFile(root, "sub/keep.txt");
+        writeBunFixtureFile(root, "sub/nested/deep.txt");
+        writeBunFixtureFile(root, "image.png");
+        writeBunFixtureFile(root, "node_modules/pkg/x.txt");
+        writeBunFixtureFile(root, "dist/in.txt");
+        writeBunFixtureFile(root, "dist/d.txt");
+        writeBunFixtureFile(root, "dist/sub/e.txt");
+        writeBunFixtureFile(root, "dist/dist/f.txt");
+        writeBunFixtureFile(root, "sub/dist/z.txt");
+      }, async (root) => {
+        const result = await runBunCode(root, [
+          'const globTxt = await tools.glob({ pattern: "*.txt" });',
+          'const globStats = await tools.glob({ pattern: "a.txt", includeStats: true });',
+          'const globNoStats = await tools.glob({ pattern: "a.txt", includeStats: false });',
+          'const grep = await tools.grep({ pattern: "needle" });',
+          'const distStart = await tools.glob({ pattern: "*.txt", path: "dist" });',
+          "return { globTxt, globStats, globNoStats, grepPaths: grep.matches.map((m) => m.path).sort(), skippedFiles: grep.skippedFiles, distStart };",
+        ].join("\n"));
+        expect(result.globTxt.files).toEqual(["a.txt", "sub/keep.txt", "sub/nested/deep.txt"]);
+        expect(result.grepPaths).toEqual(["a.txt", "sub/keep.txt", "sub/nested/deep.txt"]);
+        expect(result.skippedFiles).toBeGreaterThanOrEqual(1);
+        expect(result.globNoStats.files).toEqual(["a.txt"]);
+        expect(result.globStats.files).toHaveLength(1);
+        expect(result.globStats.files[0].path).toBe("a.txt");
+        expect(result.globStats.files[0].size).toBe(7);
+        expect(typeof result.globStats.files[0].mtimeMs).toBe("number");
+        expect(result.distStart.files).toEqual(["dist/d.txt", "dist/in.txt", "dist/sub/e.txt"]);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "skips symlinked directories and files where the platform supports creating them",
+    async () => {
+      let junctionCreated = false;
+      let fileLinkCreated = false;
+      await withBunFixture((root) => {
+        writeBunFixtureFile(root, "real/a.txt");
+        writeBunFixtureFile(root, "real/b.txt");
+        try {
+          fs.symlinkSync(path.join(root, "real"), path.join(root, "linkdir"), "junction");
+          junctionCreated = true;
+        } catch {}
+        try {
+          fs.symlinkSync(path.join(root, "real", "a.txt"), path.join(root, "link.txt"));
+          fileLinkCreated = true;
+        } catch {}
+      }, async (root) => {
+        const result = await runBunCode(root, [
+          'const glob = await tools.glob({ pattern: "*.txt" });',
+          'const grep = await tools.grep({ pattern: "needle", include: "*.txt" });',
+          "return { glob, grepPaths: grep.matches.map((m) => m.path).sort() };",
+        ].join("\n"));
+        expect(result.glob.files).toEqual(["real/a.txt", "real/b.txt"]);
+        expect(result.grepPaths).toEqual(["real/a.txt", "real/b.txt"]);
+        if (junctionCreated) expect(result.glob.files).not.toContain("linkdir/a.txt");
+        if (fileLinkCreated) expect(result.glob.files).not.toContain("link.txt");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "enforces workspace containment and sensitive path filtering",
+    async () => {
+      await withBunFixture((root) => {
+        writeBunFixtureFile(root, "a.txt");
+        writeBunFixtureFile(root, "deploy.pem");
+        writeBunFixtureFile(root, "sub/keep.txt");
+      }, async (root) => {
+        const result = await runBunCode(root, [
+          'const globAll = await tools.glob({ pattern: "**/*" });',
+          'const grep = await tools.grep({ pattern: "needle" });',
+          "return { globAll, grepPaths: grep.matches.map((m) => m.path).sort() };",
+        ].join("\n"));
+        expect(result.globAll.files).toEqual(["a.txt", "sub/keep.txt"]);
+        expect(result.grepPaths).toEqual(["a.txt", "sub/keep.txt"]);
+        const traversal = await runBunCode(root, 'return await tools.glob({ pattern: "../*.txt" });').catch((e: unknown) => e);
+        expect(traversal).toBeInstanceOf(DiagnosticError);
+        expect((traversal as any).diagnostic.kind).toBe("ToolFailure");
+        expect(String((traversal as any).message)).toContain("cannot contain '..'");
+        const outside = await runBunCode(root, 'return await tools.glob({ pattern: "*.txt", path: "../.." });').catch((e: unknown) => e);
+        expect(outside).toBeInstanceOf(DiagnosticError);
+        expect(String((outside as any).message)).toContain("outside the workspace");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

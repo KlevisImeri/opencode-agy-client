@@ -18,7 +18,6 @@ const FORBIDDEN_FETCH_HEADERS = new Set(["host", "authorization", "proxy-authori
 const FETCH_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const GREP_CONCURRENCY = 12;
 const IGNORED_NAMES = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"];
-const IGNORED_GLOBS = IGNORED_NAMES.flatMap((d) => [d, `**/${d}`, `**/${d}/**`]);
 const IGNORED_BASENAMES = new Set(IGNORED_NAMES);
 const WALK_CONCURRENCY = 16;
 
@@ -153,23 +152,6 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     return;
   }
   if (!startStat.isDirectory()) return;
-  if (typeof process?.versions?.bun === "string") {
-    for await (const matchRel of fs.glob(pattern, { cwd: start, exclude: IGNORED_GLOBS })) {
-      const full = path.join(start, matchRel);
-      const relative = path.relative(root, full);
-      if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
-      let st, real;
-      try { st = await fs.lstat(full); } catch { continue; }
-      if (!st.isFile() || st.isSymbolicLink()) continue;
-      if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
-      const dirReal = await resolveDirReal(path.dirname(full));
-      if (dirReal === undefined) continue;
-      real = st.isSymbolicLink() ? await fs.realpath(full).catch(() => undefined) : path.join(dirReal, path.basename(full));
-      if (!real || !isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
-      yield { full, rel: relative.split(path.sep).join("/"), stat: needStats ? st : undefined };
-    }
-    return;
-  }
   const queue = [start];
   while (queue.length > 0) {
     const batchDirs = queue.splice(0, WALK_CONCURRENCY);
