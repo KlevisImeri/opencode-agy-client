@@ -40,8 +40,8 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 opencode plugin add opencode-agy-client
 
 # Or pin a specific release (npm or GitHub)
-opencode plugin add opencode-agy-client@0.9.1
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.9.1
+opencode plugin add opencode-agy-client@0.10.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.10.0
 ```
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
@@ -302,7 +302,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 ## Update and uninstall
 
 - **Update**: Run `opencode plugin update`.
-- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.9.1`).
+- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.10.0`).
 - **Disable**: Prefix the plugin entry in `plugins` with `-`.
 
 ## License

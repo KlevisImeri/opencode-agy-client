@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-19
+
+### Highlights
+
+- **Dynamic MCP and Plugin Proxying in Code Mode**: Code Mode discovers and proxies connected OpenCode MCP servers and plugin namespaces automatically via `ctx.tool.list()`, with permission prompts for non-read-only calls. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
+- **Faster Turns, Startup, Code Mode, and UI**: Parallelizes turn preparation, history hashing, secret scrubbing, and bridge I/O, caches Code Mode lookups, and trims TUI and Rune Desktop overhead. ([`a4a9494`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a4a9494), [`1f05d7c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1f05d7c), [`1ae3e3d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1ae3e3d))
+- **Runtime Version Checks and `/agy-status` Setup Alerts**: Validates Node.js `24+` and Bun `1.4+` binaries with automatic fallback across `PATH`, and hoists actionable setup alerts in `/agy-status`. ([`c9f25fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c9f25fd))
+- **Cross-Platform CI and Windows Path Reliability**: Adds Linux, macOS, and Windows GitHub Actions verification, fixes Windows 8.3 short-path skill canonicalization, and preserves non-broker subagent auto-resume across restarts. ([`532ccaa`](https://github.com/bukanpeneliti/opencode-agy-client/commit/532ccaa), [`1ad91f3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1ad91f3), [`d55b7ee`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d55b7ee))
+
+### Upgrade notes
+
+- **Empty `codeMode.mcpAllow` now proxies all connected OpenCode MCP and plugin namespaces minus `codeMode.mcpDeny`.** To restrict Code Mode to specific servers, set an explicit allowlist under **Antigravity Settings → Code Mode: Allowed MCP servers** or add server names to **Code Mode: Denied MCP servers**. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
+
+### Provider
+
+#### Improvements
+
+- Sped up plugin startup, turn preparation, streaming, summarized history hashing, RPC work, secret scrubbing, and skill/worktree/subagent I/O across core paths; isolated Rune Desktop memos, minified `src/rune/helpers.js`, deferred TUI markdown styling, unified polling, and removed dead TUI and GUI helpers. ([`a4a9494`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a4a9494), [`737c4e8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/737c4e8), [`2df97d3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2df97d3), [`7c015e7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c015e7), [`21030f5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/21030f5), [`341207e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/341207e), [`feb7af5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/feb7af5), [`1ae3e3d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1ae3e3d))
+- Added cross-platform GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`), GitHub bug-report issue templates requesting `/agy-status verbose`, expanded npm keywords and [README.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/README.md) FAQ and quick-start guidance, and excluded `src/rune/tsconfig.json` from the npm tarball. ([`532ccaa`](https://github.com/bukanpeneliti/opencode-agy-client/commit/532ccaa), [`90c319b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/90c319b), [`3e5195c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3e5195c), [`1a3af1a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1a3af1a))
+
+#### Bug fixes
+
+- Fixed Windows 8.3 short-path canonicalization in `src/skill-bridge.ts` by switching `fs.realpathSync` calls to `fs.realpathSync.native` so symlink containment checks match `fs.promises.realpath` inside short-path directories. ([`1ad91f3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1ad91f3))
 
 ### Code Mode
 
@@ -8,12 +30,20 @@
 
 - Dynamically discover and proxy connected OpenCode MCP servers and plugin tool namespaces (such as `darkline`, `browser`, `rune`, `automation`, and OAuth remotes) directly from `ctx.tool.list()`, collapsing dotted sub-namespaces under their root (`browser`), supporting multi-segment calls (`tools.browser.tabs.open`), blocking reserved dotted prefixes (`opencode.session`), and refreshing caches mid-session on `ctx.tool.transform` and `mcp.status.changed`. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
 - Default empty `codeMode.mcpAllow` to follow all connected OpenCode namespaces minus `codeMode.mcpDeny` (preserving non-empty `mcpAllow` as an explicit allowlist), gate non-read-only OpenCode-registered MCP tool calls fail-closed behind `ctx.permission.assert` (omitting `save`) while keeping read-only subagent children and `StdioMcpProxyClient` fallback strictly read-only, forward `core/mcp-guidance` when Code Mode is enabled, and align TUI and Rune Settings MCP copy. ([`396559a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/396559a))
+- Added memoized Node.js `24+` and Bun `1.4+` runtime version validation (`resolveCodeModeRuntimeDiagnostic`) with `PATH` and fallback candidate traversal so an older Node.js binary falls through to a compatible Bun `1.4+` binary or disables Code Mode cleanly with remediation steps. ([`c9f25fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c9f25fd))
+- Cached Code Mode lookups, DNS checks, and grep work, parallelized workspace scans and guard scrubbing, and sped up read redaction. ([`1f05d7c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1f05d7c), [`03445c0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/03445c0), [`7d55fb3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7d55fb3))
 
 ### Subagents
 
 #### Bug fixes
 
 - Fixed `persistInterruptedTurns()` in `src/session-bridge.ts` so OpenCode-native (non-broker) subagent child sessions running on `agy-client/*` models auto-resume across plugin reloads and service restarts while broker-owned child sessions remain managed by `SubagentBroker`. ([`d55b7ee`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d55b7ee))
+
+### Commands
+
+#### Improvements
+
+- Added hoisted `Setup` alerts in `/agy-status` for missing or invalid `agy` binaries, `agy < 1.5.1`, missing Gemini API keys, and unavailable or incompatible Code Mode runtimes (checked proactively before the first session turn), and preserved `proc.agentVersion` when `AcpProcess.initialize()` fails. ([`c9f25fd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c9f25fd))
 
 ## 0.9.1 - 2026-12-18
 
