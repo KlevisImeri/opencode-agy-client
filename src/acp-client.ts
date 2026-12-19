@@ -73,6 +73,7 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
   makeModel("gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"], "high"),
   makeModel("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium"),
   makeModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"], "high"),
+  makeModel("gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"], "high"),
   makeModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []),
   makeModel("gemini-pro-orchestrator", "Orchestrator (Carbon)", []),
   makeModel("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", []),

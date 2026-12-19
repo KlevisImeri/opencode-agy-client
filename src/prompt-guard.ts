@@ -439,9 +439,12 @@ const isToolMediaMessage = (msg: any) =>
   msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
   typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
 
+const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string =>
+  createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
+
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
   const sortedCanonical = members.map((member) => canonicalJson(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
+  return hashSortedCanonicalMembers(role, sortedCanonical);
 };
 
 const isSkippedHistoryMsg = (msg: any) =>
@@ -466,6 +469,9 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
     if (role === "user") {
       const start = i, members: unknown[][] = [];
       let end = i + 1, hash = "";
+      const exp = prefix[groups.length];
+      const checkPrefix = exp?.role === "user";
+      const sortedCanonical: string[] = [];
       while (i < prompt.length) {
         const cur = prompt[i];
         if (isSkippedHistoryMsg(cur)) { i++; continue; }
@@ -474,10 +480,20 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
         if (cp.length === 0) { i++; continue; }
         members.push(cp);
         end = ++i;
-        hash = groupHash("user", members);
-        const exp = prefix[groups.length];
-        if (exp?.role === "user" && exp.hash === hash) break;
+        if (checkPrefix) {
+          const canonical = canonicalJson(cp);
+          let lo = 0, hi = sortedCanonical.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (sortedCanonical[mid] < canonical) lo = mid + 1;
+            else hi = mid;
+          }
+          sortedCanonical.splice(lo, 0, canonical);
+          hash = hashSortedCanonicalMembers("user", sortedCanonical);
+          if (exp && exp.hash === hash) break;
+        }
       }
+      if (!checkPrefix) hash = groupHash("user", members);
       groups.push({ hash: hash || groupHash("user", members), role: "user", start, end, members });
       continue;
     }
@@ -649,7 +665,6 @@ export function decideHistorySync(
   const scoped = summarized ? priorPrompt.slice(groupOffset) : priorPrompt;
   const groups = options?.groups
     ?? (summarized && options?.fullGroups ? sliceGroupsFromOffset(options.fullGroups, groupOffset, priorPrompt.length) : undefined)
-    ?? (!summarized && options?.fullGroups && saved.length === 0 ? options.fullGroups : undefined)
     ?? fingerprintPromptGroups(scoped, summarized ? [] : saved);
   if (groups.length < saved.length || saved.some((c, i) => groups[i].hash !== c.hash || groups[i].role !== c.role)) return { kind: "changed" };
   const matchedEnd = groupOffset + (groups[saved.length - 1]?.end ?? 0);

@@ -2830,6 +2830,54 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     expect(fingerprintPromptGroups([alpha, second])[0]?.hash).toBe(legacyGroupHash("user", members));
   });
 
+  test("consecutive user groups match canonical hashes for k=1, k=5, and k=60 without a saved prefix", () => {
+    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
+    for (const k of [1, 5, 60]) {
+      const texts = Array.from({ length: k }, (_, i) => `u-${String(k - 1 - i).padStart(2, "0")}`);
+      const prompt = texts.map((text) => userMessage(text));
+      const members = membersFor(texts);
+      const expectedHash = legacyGroupHash("user", members);
+      expect(directGroupHash("user", members)).toBe(expectedHash);
+      const expected = [{ hash: expectedHash, role: "user", start: 0, end: k }];
+      expect(fingerprintPromptGroups(prompt)).toEqual(expected);
+      expect(fingerprintPromptGroups(prompt, [])).toEqual(expected);
+    }
+  });
+
+  test("consecutive user groups match canonical hashes with unsorted and duplicate members and a non-matching saved prefix", () => {
+    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
+    const texts = ["zebra", "alpha", "zebra", "middle", "alpha", "zebra"];
+    const prompt = texts.map((text) => userMessage(text));
+    const members = membersFor(texts);
+    const expectedHash = legacyGroupHash("user", members);
+    expect(directGroupHash("user", members)).toBe(expectedHash);
+    const expected = [{ hash: expectedHash, role: "user", start: 0, end: texts.length }];
+    expect(fingerprintPromptGroups(prompt)).toEqual(expected);
+    expect(fingerprintPromptGroups([...texts].reverse().map((text) => userMessage(text)))).toEqual(expected);
+    expect(fingerprintPromptGroups(prompt, [{ hash: "0".repeat(64), role: "user" }])).toEqual(expected);
+    expect(fingerprintPromptGroups(prompt, [{ hash: expectedHash, role: "assistant" }])).toEqual(expected);
+  });
+
+  test("a saved user prefix that splits a consecutive run mid-way preserves both group hashes", () => {
+    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
+    const texts = ["zebra", "alpha", "zebra", "middle", "alpha"];
+    const prompt = texts.map((text) => userMessage(text));
+    const firstMembers = membersFor(texts.slice(0, 2));
+    const restMembers = membersFor(texts.slice(2));
+    const firstHash = legacyGroupHash("user", firstMembers);
+    expect(directGroupHash("user", firstMembers)).toBe(firstHash);
+    expect(fingerprintPromptGroups(prompt, [{ hash: firstHash, role: "user" }])).toEqual([
+      { hash: firstHash, role: "user", start: 0, end: 2 },
+      { hash: legacyGroupHash("user", restMembers), role: "user", start: 2, end: texts.length },
+    ]);
+  });
+
+  test("decideHistorySync with saved=[] and fullGroups supplied returns untracked", () => {
+    const prompt = [userMessage("one"), userMessage("two")];
+    const fullGroups = fingerprintPromptGroups(prompt);
+    expect(decideHistorySync(prompt, [], { fullGroups })).toEqual({ kind: "untracked" });
+  });
+
   const toolMediaUser = {
     role: "user",
     content: [

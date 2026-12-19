@@ -1143,6 +1143,21 @@ describe("agy 1.5.31 compatibility", () => {
     expect(withoutCurrent.find((m) => m.id === "gemini-4-carbon")?.defaultAcpModelId).toBe("gemini-4-carbon-medium");
 
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-4-hydrogen")?.defaultAcpModelId).toBe("gemini-4-hydrogen-high");
+
+    const helium = FALLBACK_MODELS.find((m) => m.id === "gemini-helium");
+    expect(helium?.name).toBe("Gemini Helium");
+    expect(helium?.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(helium?.defaultAcpModelId).toBe("gemini-helium-high");
+    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium", undefined)).toEqual({
+      baseModelId: "gemini-helium",
+      acpModelId: "gemini-helium-high",
+      thoughtLevel: undefined,
+    });
+    expect(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium", "low")).toEqual({
+      baseModelId: "gemini-helium",
+      acpModelId: "gemini-helium-low",
+      thoughtLevel: "low",
+    });
   });
 
   test("SessionBridge records probed default thought level from setConfigOption result and updates catalog default", async () => {
