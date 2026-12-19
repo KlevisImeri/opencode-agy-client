@@ -494,14 +494,18 @@ export function extendPromptGroupFingerprints(
   savedPrefix: readonly HistoryCheckpoint[] = [],
 ): HistoryGroup[] {
   if (!priorGroups || effectivePrompt.length < priorPrompt.length) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+  let offset = 0;
+  while (offset < effectivePrompt.length && effectivePrompt[offset]?.role === "system") offset++;
+  if (effectivePrompt.length < offset + priorPrompt.length) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
   for (let i = 0; i < priorPrompt.length; i++) {
-    if (effectivePrompt[i] !== priorPrompt[i]) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+    if (effectivePrompt[offset + i] !== priorPrompt[i]) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
   }
   if (priorGroups.some((g) => g.start < 0 || g.end < g.start || g.end > priorPrompt.length)) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+  const tailStart = offset + priorPrompt.length;
   const lastPrior = priorGroups[priorGroups.length - 1];
   if (lastPrior) {
     let firstTrailing: any;
-    for (let i = priorPrompt.length; i < effectivePrompt.length; i++) {
+    for (let i = tailStart; i < effectivePrompt.length; i++) {
       const msg = effectivePrompt[i];
       if (isSkippedHistoryMsg(msg)) continue;
       if (visibleMessageParts(msg).length === 0) continue;
@@ -512,10 +516,10 @@ export function extendPromptGroupFingerprints(
       return fingerprintPromptGroups(effectivePrompt, savedPrefix);
     }
   }
-  const trailingGroups = fingerprintPromptGroups(effectivePrompt.slice(priorPrompt.length), savedPrefix.slice(priorGroups.length));
+  const trailingGroups = fingerprintPromptGroups(effectivePrompt.slice(tailStart), savedPrefix.slice(priorGroups.length));
   return [
-    ...priorGroups.map(({ hash, role, start, end }) => ({ hash, role, start, end })),
-    ...trailingGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start + priorPrompt.length, end: end + priorPrompt.length })),
+    ...priorGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start + offset, end: end + offset })),
+    ...trailingGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start + tailStart, end: end + tailStart })),
   ];
 }
 

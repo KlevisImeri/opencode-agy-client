@@ -84,6 +84,7 @@ async function setupMockPlugin(params?: {
   readonly initialStorage?: Record<string, any>;
   readonly mcpConfigEntries?: ReadonlyArray<readonly [string, any]>;
   readonly mcpLiveList?: ReadonlyArray<any>;
+  readonly mcpList?: () => Promise<any>;
   readonly directory?: string;
   readonly integrationConnection?: any;
   readonly integrationCredential?: any;
@@ -176,7 +177,7 @@ async function setupMockPlugin(params?: {
         });
         return { dispose: async () => {} };
       },
-      list: async () => ({ data: params?.mcpLiveList ?? [] }),
+      list: async () => (params?.mcpList ? await params.mcpList() : { data: params?.mcpLiveList ?? [] }),
     },
     websearch: {
       transform: async () => ({ dispose: async () => {} }),
@@ -1519,6 +1520,61 @@ describe("duplicate external connections plugin wiring", () => {
         await harness.cleanup();
       }
     });
+  });
+
+  test("getSettings runs duplicate-connection refresh concurrently with mcp.list", async () => {
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    let armed = false;
+    const order: string[] = [];
+    let resolveMcpStarted: () => void = () => {};
+    let resolveRefreshStarted: () => void = () => {};
+    const mcpStarted = new Promise<void>((resolve) => {
+      resolveMcpStarted = resolve;
+    });
+    const refreshStarted = new Promise<void>((resolve) => {
+      resolveRefreshStarted = resolve;
+    });
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      mcpList: async () => {
+        if (!armed) return { data: [] };
+        order.push("mcp:start");
+        resolveMcpStarted();
+        await refreshStarted;
+        order.push("mcp:after-refresh-start");
+        return { data: [] };
+      },
+      integrationGet: async () => {
+        if (!armed) return { data: { connections: [] } };
+        order.push("refresh:start");
+        resolveRefreshStarted();
+        await mcpStarted;
+        order.push("refresh:after-mcp-start");
+        return { data: { connections: [] } };
+      },
+    });
+    try {
+      armed = true;
+      const snapPromise = harness.callRpc("getSettings");
+      const outcome = await Promise.race([
+        snapPromise.then((snap) => ({ snap })),
+        new Promise<{ readonly timeout: true }>((resolve) => setTimeout(() => resolve({ timeout: true }), 3_000)),
+      ]);
+      if ("timeout" in outcome) {
+        throw new Error("getSettings deadlocked: duplicate-connection refresh and mcp.list were serialized");
+      }
+      expect(outcome.snap.duplicateConnectionsNotice).toBeUndefined();
+      expect(order.indexOf("mcp:start")).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf("refresh:start")).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf("mcp:start")).toBeLessThan(order.indexOf("refresh:after-mcp-start"));
+      expect(order.indexOf("refresh:start")).toBeLessThan(order.indexOf("mcp:after-refresh-start"));
+    } finally {
+      armed = false;
+      resolveMcpStarted();
+      resolveRefreshStarted();
+      await harness.cleanup();
+    }
   });
 });
 

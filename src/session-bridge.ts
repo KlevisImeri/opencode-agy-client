@@ -3791,8 +3791,10 @@ export class AgySessionBridge {
     }
     else {
       const rawJson = JSON.stringify(resultPayload) ?? "{}";
-      const scrubbed = scrubSecrets(rawJson);
-      if (scrubbed.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(scrubbed);
+      const maxScrubChars = TOOL_OUTPUT_MAX_CHARS + 32_768;
+      const wasSliced = rawJson.length > maxScrubChars;
+      const scrubbed = scrubSecrets(wasSliced ? rawJson.slice(0, maxScrubChars) : rawJson);
+      if (wasSliced || scrubbed.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(scrubbed);
       else if (scrubbed !== rawJson) {
         try { resultPayload = JSON.parse(scrubbed); } catch { resultPayload = truncateToolOutput(scrubbed); }
       }

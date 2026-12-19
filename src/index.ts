@@ -1,5 +1,6 @@
 import path from "node:path";
-import { Plugin, type Integration, type Provider } from "@opencode/plugin";
+import * as Plugin from "@opencode/plugin/promise/plugin";
+import type { Integration, Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
@@ -265,8 +266,10 @@ export default Plugin.define({
     trackRegistration(shellHookReg);
     trackRegistration(integrationReg);
     let providerFallbackEnabled = legacyMigration.fallbackEnabled;
-    await bridge.resolveAuth(postMigrationConnOpt).catch(() => {});
-    await bridge.refreshDuplicateConnectionWarning(postMigrationConnOpt).catch(() => {});
+    await Promise.all([
+      bridge.resolveAuth(postMigrationConnOpt).catch(() => {}),
+      bridge.refreshDuplicateConnectionWarning(postMigrationConnOpt).catch(() => {}),
+    ]);
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string; readonly emitNoticeChange?: boolean }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
       if (opts?.refreshCredentials) { clearAgyQuotaCache(); bridge.invalidateAuthCache(); }
@@ -450,8 +453,10 @@ export default Plugin.define({
       const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
       addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
         if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-        await bridge.resolveAuth({ bypassCache: true }).catch(() => {});
-        await bridge.refreshDuplicateConnectionWarning().catch(() => {});
+        await Promise.all([
+          bridge.resolveAuth({ bypassCache: true }).catch(() => {}),
+          bridge.refreshDuplicateConnectionWarning().catch(() => {}),
+        ]);
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
       });
       addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
@@ -485,16 +490,16 @@ export default Plugin.define({
       if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
       if (signal?.aborted) throw abortError(signal);
       const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
-      const [liveList, liveTools] = await Promise.all([
+      const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
         ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
         typeof ctx.tool?.list === "function" ? ctx.tool.list().catch(() => []) : Promise.resolve([]),
+        bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
       ]);
       const liveToolNamespaces = [...new Set(
         (Array.isArray(liveTools) ? liveTools : [])
           .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
           .map((tool: any) => tool.options.namespace.trim()),
       )];
-      const duplicateConnectionsNotice = await bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning());
       if (signal?.aborted) throw abortError(signal);
       return {
         effective: mergeEffectiveSettings(storedOverrides, extPort),
@@ -558,8 +563,10 @@ export default Plugin.define({
           if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
-          const auth = await bridge.resolveAuth({ bypassCache: true }).catch(() => undefined);
-          await bridge.refreshDuplicateConnectionWarning().catch(() => {});
+          const [auth] = await Promise.all([
+            bridge.resolveAuth({ bypassCache: true }).catch(() => undefined),
+            bridge.refreshDuplicateConnectionWarning().catch(() => {}),
+          ]);
           const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
           const agyVersion = bridge.getAgyVersion();
           const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });

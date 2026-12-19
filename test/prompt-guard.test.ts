@@ -2907,4 +2907,79 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     const effective = [...prior, userMessage("third")];
     expect(extendPromptGroupFingerprints(effective, prior, priorGroups, savedPrefix)).toEqual(fingerprintPromptGroups(effective, savedPrefix));
   });
+
+  test("incremental append matches a full fingerprint with one leading system message", () => {
+    const system = { role: "system", content: [{ type: "text", text: "system prompt" }] };
+    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const effective = [system, ...prior, userMessage("next")];
+    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
+    expect(extended).toEqual(fingerprintPromptGroups(effective));
+    expect(extended.slice(0, priorGroups.length)).toEqual(
+      priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
+    );
+    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 3, end: 4 });
+  });
+
+  test("incremental append matches a full fingerprint with two leading system messages", () => {
+    const systems = [
+      { role: "system", content: [{ type: "text", text: "system one" }] },
+      { role: "system", content: [{ type: "text", text: "system two" }] },
+    ];
+    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const effective = [...systems, ...prior, userMessage("next")];
+    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
+    expect(extended).toEqual(fingerprintPromptGroups(effective));
+    expect(extended.slice(0, priorGroups.length)).toEqual(
+      priorGroups.map((g) => ({ ...g, start: g.start + 2, end: g.end + 2 })),
+    );
+    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 4, end: 5 });
+  });
+
+  test("incremental append matches a full fingerprint when a system message is interleaved in prior history", () => {
+    const leadSystem = { role: "system", content: [{ type: "text", text: "system prompt" }] };
+    const midSystem = { role: "system", content: [{ type: "text", text: "mid system" }] };
+    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const effective = [leadSystem, prior[0], midSystem, prior[1], userMessage("next")];
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+  });
+
+  test("incremental append matches a full fingerprint on a tampered prior reference behind a leading system message", () => {
+    const system = { role: "system", content: [{ type: "text", text: "system prompt" }] };
+    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const effective = [system, userMessage("first"), prior[1], userMessage("next")];
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+  });
+
+  test("incremental append reuses prior groups without re-fingerprinting prior messages when leading system messages are present", () => {
+    let contentReads = 0;
+    const counted = (role: string, content: any[]) => {
+      const msg: any = { role };
+      Object.defineProperty(msg, "content", {
+        enumerable: true,
+        get: () => {
+          contentReads++;
+          return content;
+        },
+      });
+      return msg;
+    };
+    const system = { role: "system", content: [{ type: "text", text: "system prompt" }] };
+    const prior = [
+      counted("user", [{ type: "text", text: "first" }]),
+      counted("assistant", [{ type: "text", text: "reply" }]),
+    ];
+    const priorGroups = fingerprintPromptGroups(prior);
+    contentReads = 0;
+    const effective = [system, ...prior, userMessage("next")];
+    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
+    expect(contentReads).toBe(0);
+    expect(extended.slice(0, priorGroups.length)).toEqual(
+      priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
+    );
+    expect(extended).toEqual(fingerprintPromptGroups(effective));
+  });
 });

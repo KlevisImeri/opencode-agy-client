@@ -3633,6 +3633,92 @@ describe("core turn trim consistency", () => {
     });
   });
 
+  test("bounds structured tool-result scrubbing beyond 64 KB + 32 KB and redacts secrets in the retained prefix", async () => {
+    await withTempDir("agy-core-trim-scrub-structured-", async (directory) => {
+      const secret = `ghp_${"A".repeat(20)}`;
+      const rawOutput = { note: secret, blob: "x".repeat(120_000) };
+      expect(JSON.stringify(rawOutput).length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 32_768);
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_huge_structured",
+            name: "read",
+            title: "Read huge structured",
+            rawInput: { path: "huge.json" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_huge_structured",
+            status: "completed",
+            rawOutput,
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_core_trim_scrub_structured";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const parts = await drainStream(stream);
+        const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge_structured");
+        expect(toolResult).toBeDefined();
+        const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
+        expect(typeof outText).toBe("string");
+        expect(outText).not.toContain(secret);
+        expect(outText).toContain("[REDACTED]");
+        expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
+        expect(outText.endsWith(`\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`)).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("redacts secrets in small structured tool results and parses the scrubbed JSON back to an object", async () => {
+    await withTempDir("agy-core-trim-scrub-small-structured-", async (directory) => {
+      const secret = `ghp_${"B".repeat(20)}`;
+      const rawOutput = { note: `token ${secret}`, count: 42, nested: { ok: true } };
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_small_structured",
+            name: "read",
+            title: "Read small structured",
+            rawInput: { path: "small.json" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_small_structured",
+            status: "completed",
+            rawOutput,
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_core_trim_scrub_small_structured";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const parts = await drainStream(stream);
+        const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_small_structured");
+        expect(toolResult).toBeDefined();
+        const result = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value ?? toolResult.result;
+        expect(typeof result).toBe("object");
+        expect(result).not.toBeNull();
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(result.note).toBe("token [REDACTED]");
+        expect(result.count).toBe(42);
+        expect(result.nested).toEqual({ ok: true });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("reuses resolvedOpenCodeSkills within a turn and clears the cache on setSessionSkills", async () => {
     await withTempDir("agy-core-trim-skills-", async (directory) => {
       const harness = createBridgeHarness(directory);
