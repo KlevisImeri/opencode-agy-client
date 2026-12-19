@@ -29,6 +29,7 @@ export interface AcpPermissionRequestParams {
   readonly toolCall?: {
     readonly toolCallId?: string; readonly title?: string; readonly name?: string; readonly kind?: string;
     readonly rawInput?: unknown; readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>;
+    readonly content?: ReadonlyArray<unknown>;
   };
   readonly options?: ReadonlyArray<AcpPermissionOption>;
 }

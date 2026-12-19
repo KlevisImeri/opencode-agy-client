@@ -12,6 +12,7 @@ import {
 import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
+import { buildEditPermissionDiff } from "./edit-diff.js";
 import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
@@ -2617,10 +2618,20 @@ export class AgySessionBridge {
 
     const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     if (this.disposed) return { outcome: "cancelled" };
+    let editDiff: ReturnType<typeof buildEditPermissionDiff>;
+    if (mappedAction === "edit" && !wtTool) {
+      try { editDiff = buildEditPermissionDiff({ toolCall: params.toolCall, effectiveName, effectiveInput, cwd: s.cwd, resources }); } catch {}
+    }
     const token = Symbol("acp-permission"), assertedAt = Date.now();
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }) },
+      metadata: {
+        tool: effectiveName,
+        title: scrubSecrets(title),
+        ...(warningText ? { securityWarning: warningText } : {}),
+        ...(editDiff ? { diff: editDiff.diff, files: editDiff.files } : {}),
+        ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }),
+      },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
