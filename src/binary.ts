@@ -54,7 +54,13 @@ export function findExecutableInPath(candidates: readonly string[], env: NodeJS.
 }
 
 const MAX_BINARY_CACHE_ENTRIES = 16;
-const agyBinaryCache = new Map<string, string>();
+const AGY_BINARY_CACHE_TTL_MS = 30_000;
+const agyBinaryCache = new Map<string, { readonly path: string; checkedAt: number }>();
+
+/** Drops cached `agy` resolutions pointing at `binaryPath`, after a spawn ENOENT for that path. */
+export function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
+  for (const [key, entry] of agyBinaryCache) if (entry.path === binaryPath) agyBinaryCache.delete(key);
+}
 
 const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string =>
   `${env.AGY_BIN ?? ""}\0${env.PATH ?? env.Path ?? ""}\0${env.PATHEXT ?? ""}\0${platform}`;
@@ -69,7 +75,7 @@ function cacheResolvedAgyBinary(key: string, resolvedPath: string): void {
     const oldest = agyBinaryCache.keys().next().value;
     if (oldest !== undefined) agyBinaryCache.delete(oldest);
   }
-  agyBinaryCache.set(key, resolvedPath);
+  agyBinaryCache.set(key, { path: resolvedPath, checkedAt: Date.now() });
 }
 
 function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
@@ -103,9 +109,13 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
   try {
     const isWin = platform === "win32";
     const cacheKey = binaryCacheKey(env, platform);
-    const cachedPath = agyBinaryCache.get(cacheKey);
-    if (cachedPath !== undefined) {
-      if (isExecutableFile(cachedPath, isWin)) return { path: cachedPath, error: null };
+    const cached = agyBinaryCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (Date.now() - cached.checkedAt < AGY_BINARY_CACHE_TTL_MS) return { path: cached.path, error: null };
+      if (isExecutableFile(cached.path, isWin)) {
+        cached.checkedAt = Date.now();
+        return { path: cached.path, error: null };
+      }
       agyBinaryCache.delete(cacheKey);
     }
 
@@ -439,6 +449,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     child.stderr.on("error", () => {});
     child.once("error", (err) => {
       if (aborting) return;
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") invalidateAgyBinaryCacheForPath(binary);
       done((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(binary) : new Error(scrubSecrets(err.message, secrets)));
     });
     child.once("close", (code, signal) => {

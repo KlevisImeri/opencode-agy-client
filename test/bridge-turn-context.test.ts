@@ -2769,6 +2769,38 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     });
   });
 
+  test("rapid text and thought chunks coalesce into single deltas and flush in order on block switch", async () => {
+    await withTempDir("agy-stream-coalesce-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_stream_coalesce";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const parts: any[] = [];
+        const turn = fakeTurn({
+          promptInFlight: true,
+          controller: {
+            enqueue: (part: any) => parts.push(part),
+            close: () => {},
+          },
+        });
+        s.activeTurn = turn;
+        const update = (payload: any) => (bridge as any).handleAcpUpdate(s, payload);
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "world" } });
+        update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "again" } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const kinds = parts.map((p) => p.type);
+        expect(kinds).toEqual(["text-start", "text-delta", "text-end", "reasoning-start", "reasoning-delta", "reasoning-end", "text-start", "text-delta"]);
+        expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["Hello world", "again"]);
+        expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual(["thinking"]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("delayed steer interrupt with onlyTurn does not touch a newer active turn", async () => {
     await withTempDir("agy-delayed-steer-guard-", async (directory) => {
       const harness = createBridgeHarness(directory);

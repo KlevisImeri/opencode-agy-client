@@ -12934,6 +12934,32 @@ describe("server polish shell and push hooks", () => {
     });
   });
 
+  test("resolveAgyBinaryDiagnostic memoizes positive hits within the TTL without re-statting", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-ttl-", async (root) => {
+      const binDir = path.join(root, "bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      const exe = path.join(binDir, "agy.exe");
+      fs.writeFileSync(exe, "");
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      try {
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+        fs.unlinkSync(exe);
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+        clearAgyBinaryCache();
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
   test("extractOpenCodeInstructions caches native rule discovery and invalidates via clearInstructionRuleCache", async () => {
     clearInstructionRuleCache();
     await withTempDir("agy-rule-cache-", async (root) => {

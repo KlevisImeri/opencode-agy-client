@@ -228,7 +228,7 @@ export default Plugin.define({
         bridge.setQuotaBridgeInfo({ enabled: true, active: false });
       }
     };
-    let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).finally(() => {
+    let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => {
       quotaBridgeStartupPromise = undefined;
     });
     const [shellHookReg, integrationReg, initialActiveConnection] = await Promise.all([
@@ -449,6 +449,7 @@ export default Plugin.define({
     trackRegistration(await ctx.command.transform((ed) => {
       const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
       addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
+        if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
         await bridge.resolveAuth({ bypassCache: true }).catch(() => {});
         await bridge.refreshDuplicateConnectionWarning().catch(() => {});
         await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
@@ -554,6 +555,8 @@ export default Plugin.define({
       rpcRegistration = await ctx.rpc.register(AgyRpc, {
         status: async (input: any, rpcCtx) => {
           if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
           const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
           const auth = await bridge.resolveAuth({ bypassCache: true }).catch(() => undefined);
           await bridge.refreshDuplicateConnectionWarning().catch(() => {});
@@ -638,6 +641,14 @@ export default Plugin.define({
     };
 
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
+    const eventChains = new Map<string, Promise<void>>();
+    const enqueueEvent = (key: string, task: () => Promise<void> | void): Promise<void> => {
+      const prev = eventChains.get(key) ?? Promise.resolve();
+      let next: Promise<void>;
+      next = prev.then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
+      eventChains.set(key, next);
+      return next;
+    };
     void (async () => {
       for (let attempt = 0; !stopped && !lifecycleAbort.signal.aborted;) {
         let received = false;
@@ -657,59 +668,80 @@ export default Plugin.define({
             if (stopped || lifecycleAbort.signal.aborted) break;
             received = true;
             if (evt.type === "location.shutdown") {
-              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) { void disposePlugin({ allowHandover: false, reason: "shutdown" }).catch(() => {}); break; }
+              if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) {
+                await Promise.allSettled([...eventChains.values()]).catch(() => {});
+                void disposePlugin({ allowHandover: false, reason: "shutdown" }).catch(() => {});
+                break;
+              }
             } else if (evt.type === "websearch.updated") {
-              await bridge.refreshCodeModeWebsearchState().catch(() => {});
+              void enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
             } else if (evt.type === "experimental.job.updated") {
-              await subagentBroker?.handleEvent(evt).catch(() => {});
+              void enqueueEvent("subagent", async () => { await subagentBroker?.handleEvent(evt).catch(() => {}); });
             } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
-              await subagentBroker?.handleEvent(evt).catch(() => {});
-              if (evt.type === "agent.updated" || evt.type === "config.updated") {
-                bridge.invalidateAgentSystemCache();
-              }
-              if (evt.type === "config.updated") {
-                bridge.clearInstructionRuleCache();
-                bridge.invalidateManualSkillsCache();
-                bridge.invalidateAuthCache();
-                await bridge.refreshCodeModeWebsearchState().catch(() => {});
-              }
+              void enqueueEvent("subagent", async () => {
+                await subagentBroker?.handleEvent(evt).catch(() => {});
+                if (evt.type === "agent.updated" || evt.type === "config.updated") {
+                  bridge.invalidateAgentSystemCache();
+                }
+                if (evt.type === "config.updated") {
+                  bridge.clearInstructionRuleCache();
+                  bridge.invalidateManualSkillsCache();
+                  bridge.invalidateAuthCache();
+                  await enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
+                }
+              });
             } else if (evt.type === "mcp.status.changed") {
-              await bridge.reconcileCodeModeMcpClients().catch(() => {});
-              bridge.invalidateCodeModeMcpTools((typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined);
+              const mcpServer = (typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined;
+              void enqueueEvent("mcp", async () => {
+                await bridge.reconcileCodeModeMcpClients().catch(() => {});
+                bridge.invalidateCodeModeMcpTools(mcpServer);
+              });
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
-              await reconcileProviderAuthActivation({ refreshCredentials: true, emitNoticeChange: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
+              const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
+              void enqueueEvent("auth", async () => {
+                try { await reconcileProviderAuthActivation({ refreshCredentials: true, emitNoticeChange: true, integrationID }); } catch {}
+              });
             } else if (evt.type === "session.inbox.enqueued" || evt.type === "session.inbox.delivery.changed" || evt.type === "session.inbox.delivered" || evt.type === "session.inbox.cancelled") {
-              try { bridge.handleInboxEvent(evt); } catch {}
+              const inboxSid = (evt as any)?.data?.sessionID;
+              void enqueueEvent(typeof inboxSid === "string" && inboxSid ? `session:${inboxSid}` : "inbox", () => {
+                try { bridge.handleInboxEvent(evt); } catch {}
+              });
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;
-              try {
-                const t = evt.type;
-                if (t === "session.execution.interrupted") {
-                  await subagentBroker?.handleEvent(evt);
-                  const interruptReason = typeof data?.reason === "string" ? data.reason : undefined;
-                  if (interruptReason === "shutdown") {
-                    await bridge.handleShutdownInterrupt(sid).catch(() => {});
+              let brokerFailed = false;
+              const brokerDone = enqueueEvent("subagent", async () => {
+                try { await subagentBroker?.handleEvent(evt); } catch { brokerFailed = true; }
+              });
+              void enqueueEvent(`session:${sid}`, async () => {
+                try {
+                  await brokerDone;
+                  if (brokerFailed) return;
+                  const t = evt.type;
+                  if (t === "session.execution.interrupted") {
+                    const interruptReason = typeof data?.reason === "string" ? data.reason : undefined;
+                    if (interruptReason === "shutdown") {
+                      await bridge.handleShutdownInterrupt(sid).catch(() => {});
+                    } else {
+                      if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
+                      await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
+                    }
                   } else {
-                    if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
-                    await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
+                    if (t === "session.deleted") { forkSessionIdCache.delete(sid); await bridge.deleteSession(sid); }
+                    else if (t === "session.archived" || (t === "session.model.selected" && data?.model?.providerID !== ACP_PROVIDER_ID)) await bridge.disposeSessionProcess(sid);
+                    else if (t === "session.renamed") bridge.handleSessionRenamed(sid, data?.title);
+                    else if (t === "session.revert.staged" || t === "session.revert.cleared") bridge.markRevertStaged(sid, t === "session.revert.staged");
+                    else if (t === "session.revert.committed") await bridge.handleRevertCommitted(sid);
+                    else if (t === "session.forked") await bridge.handleSessionForked(sid, data);
+                    else if (t === "session.moved") await bridge.handleSessionMoved(sid, data?.location?.directory);
+                    else if (t === "session.execution.failed" && bridge.hasSession(sid)) {
+                      await bridge.handleInterrupt(sid, "Session execution failed");
+                    }
                   }
-                } else {
-                await subagentBroker?.handleEvent(evt);
-                if (t === "session.deleted") { forkSessionIdCache.delete(sid); await bridge.deleteSession(sid); }
-                else if (t === "session.archived" || (t === "session.model.selected" && data?.model?.providerID !== ACP_PROVIDER_ID)) await bridge.disposeSessionProcess(sid);
-                else if (t === "session.renamed") bridge.handleSessionRenamed(sid, data?.title);
-                else if (t === "session.revert.staged" || t === "session.revert.cleared") bridge.markRevertStaged(sid, t === "session.revert.staged");
-                else if (t === "session.revert.committed") await bridge.handleRevertCommitted(sid);
-                else if (t === "session.forked") await bridge.handleSessionForked(sid, data);
-                else if (t === "session.moved") await bridge.handleSessionMoved(sid, data?.location?.directory);
-                else if (t === "session.execution.failed" && bridge.hasSession(sid)) {
-                  await bridge.handleInterrupt(sid, "Session execution failed");
-                }
-                }
-              } catch {}
+                } catch {}
+              });
             }
           }
           if (received) attempt = 0;
@@ -730,7 +762,6 @@ export default Plugin.define({
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
     if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
-    if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });
   },
 });

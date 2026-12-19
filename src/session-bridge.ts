@@ -25,7 +25,7 @@ import {
   ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN, ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
-  decideHistorySync, extractPriorPromptMessages, extractTrailingUserMessages, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
+  decideHistorySync, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, HISTORY_CHECKPOINT_MAX_PERSISTED,
   hasNonAcpAssistantHistory, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
@@ -97,7 +97,8 @@ interface ActiveTurn {
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
   cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
   submittedCheckpoints?: readonly HistoryCheckpoint[]; submittedHistory?: PersistedHistoryWindow;
-  historySaved?: boolean; skipHistorySave?: boolean; promptResult?: AcpPromptResult; contextUsed?: number;
+  historySaved?: boolean; skipHistorySave?: boolean; historySavePromise?: Promise<void>; promptResult?: AcpPromptResult; contextUsed?: number;
+  streamPending?: { readonly kind: "reasoning" | "text"; text: string }; streamFlushQueued?: boolean;
   lastPermissionDenial?: RecordedPermissionDenial; hasTextAfterLastPermissionDenial?: boolean;
 }
 interface BridgeSession {
@@ -115,7 +116,7 @@ interface BridgeSession {
   lastError: string | null; lastTitleSent?: string; lastAcpTitle?: string; pendingTitleUpdate?: string;
   lastAutoTitle?: string; userRenamedTitle?: string; resumeFallbackWarning?: string;
   revertStaged?: boolean; pendingRevertCommitAck?: boolean;
-  historyCheckpoints?: readonly HistoryCheckpoint[]; historyInterrupted?: boolean;
+  historyCheckpoints?: readonly HistoryCheckpoint[]; historyInterrupted?: boolean; pendingHistorySave?: Promise<void>;
   historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn;
@@ -369,6 +370,11 @@ interface NativeRuleCacheEntry {
 let instructionRuleCacheGeneration = 0;
 const nativeRuleCache = new Map<string, NativeRuleCacheEntry>();
 const extractedInstructionsCache = new Map<string, { readonly value: string | undefined; readonly checkedAt: number }>();
+let lastExtractedInstructionsMemo: {
+  readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
+  readonly priority: readonly string[]; readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[];
+  readonly value: string | undefined; readonly checkedAt: number;
+} | undefined;
 
 const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void => {
   if (map.has(key)) map.delete(key);
@@ -384,6 +390,7 @@ export function clearInstructionRuleCache(): void {
   instructionRuleCacheGeneration += 1;
   nativeRuleCache.clear();
   extractedInstructionsCache.clear();
+  lastExtractedInstructionsMemo = undefined;
 }
 
 function getNativeRuleCacheEntry(cwd: string | undefined, homeDir: string): NativeRuleCacheEntry {
@@ -598,11 +605,19 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
   };
   if (!hasFileBacked) return formatOutput([...priority, ...coreItems.map((item) => item.text)]);
 
+  const now = Date.now();
+  const memo = lastExtractedInstructionsMemo;
+  if (memo && now - memo.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS && memo.generation === instructionRuleCacheGeneration && memo.cwd === cwd && memo.homeDir === homeDir && memo.includeMcpGuidance === includeMcpGuidance
+    && memo.priority.length === priority.length && memo.coreItems.length === coreItems.length
+    && memo.priority.every((text, i) => text === priority[i])
+    && memo.coreItems.every((item, i) => item.fileBacked === coreItems[i].fileBacked && item.text === coreItems[i].text)) return memo.value;
   const rawHash = hashNormalizedText(JSON.stringify([priority, coreItems.map((item) => [item.fileBacked ? 1 : 0, item.text])]));
   const extKey = `${cwd ?? ""}\0${homeDir}\0${includeMcpGuidance ? 1 : 0}\0${rawHash}\0${instructionRuleCacheGeneration}`;
-  const now = Date.now();
   const cached = extractedInstructionsCache.get(extKey);
-  if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) return cached.value;
+  if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
+    lastExtractedInstructionsMemo = { cwd, homeDir, includeMcpGuidance, generation: instructionRuleCacheGeneration, priority, coreItems, value: cached.value, checkedAt: now };
+    return cached.value;
+  }
 
   const ruleEntry = getNativeRuleCacheEntry(cwd, homeDir);
   const getNativeSectionHashes = () => (ruleEntry.sectionHashes ??= collectNativeRuleSectionHashes(ruleEntry.paths));
@@ -615,6 +630,7 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
   }
   const value = formatOutput([...priority, ...core]);
   setBounded(extractedInstructionsCache, extKey, { value, checkedAt: now }, EXTRACTED_INSTRUCTIONS_CACHE_MAX);
+  lastExtractedInstructionsMemo = { cwd, homeDir, includeMcpGuidance, generation: instructionRuleCacheGeneration, priority, coreItems, value, checkedAt: now };
   return value;
 }
 
@@ -681,7 +697,17 @@ export const ACP_TURN_CONTEXT_KEYS = { agent: "agent", agentSystem: "agentSystem
 export interface AcpTurnContext { readonly agent?: string; readonly agentSystem?: string; readonly instructions?: string; readonly skills?: readonly OpenCodeSkillEntry[]; readonly date?: string; }
 export interface AgentSystemApi { get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>; }
 
-const readAcpTextOpt = (v: unknown, max: number) => typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
+const isAcpTextSpace = (code: number): boolean =>
+  code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0b || code === 0x0c || code === 0x0d || code === 0xa0 || code === 0x1680
+  || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+const readAcpTextOpt = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== "string") return undefined;
+  let start = 0, end = v.length;
+  while (start < end && isAcpTextSpace(v.charCodeAt(start))) start++;
+  while (end > start && isAcpTextSpace(v.charCodeAt(end - 1))) end--;
+  if (start >= end) return undefined;
+  return end - start <= max ? (start === 0 && end === v.length ? v : v.slice(start, end)) : v.slice(start, start + max);
+};
 function readAcpSkillOpts(val: unknown): OpenCodeSkillEntry[] | undefined {
   if (!Array.isArray(val)) return undefined;
   const seen = new Set<string>(), out: OpenCodeSkillEntry[] = [];
@@ -1051,7 +1077,7 @@ const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS[id] ?? id;
 const isSessionNotFoundError = (err: unknown): boolean => {
   if (!err || typeof err !== "object") return typeof err === "string" && /not\s*found/i.test(err);
   const rec = err as Record<string, unknown>;
-  if (rec.status === 404 || rec.statusCode === 404 || rec.code === "NOT_FOUND" || rec._tag === "Session.NotFoundError") return true;
+  if (rec.status === 404 || rec.statusCode === 404 || rec.code === "NOT_FOUND" || rec._tag === "SessionNotFoundError" || rec._tag === "Session.NotFoundError" || rec.name === "SessionNotFoundError") return true;
   const msg = typeof rec.message === "string" ? rec.message : "";
   return /\bnot\s*found\b/i.test(msg);
 };
@@ -1417,7 +1443,7 @@ export class AgySessionBridge {
           ? src.id
           : undefined;
     const byMethod = new Map<string, Array<{ readonly label: string; readonly active: boolean }>>();
-    for (const conn of externalConns) {
+    const resolvedConns = await Promise.all(externalConns.map(async (conn) => {
       try {
         const r: any = await this.ctx.integration.connection.resolve(conn);
         const cred = r?.credential ?? r;
@@ -1426,12 +1452,16 @@ export class AgySessionBridge {
           const label = typeof conn.label === "string" && conn.label.trim()
             ? conn.label.trim()
             : typeof conn.id === "string" && conn.id.trim() ? conn.id.trim() : methodID;
-          const entry = { label, active: activeId !== undefined && conn.id === activeId };
-          const existing = byMethod.get(methodID);
-          if (existing) existing.push(entry);
-          else byMethod.set(methodID, [entry]);
+          return { methodID, entry: { label, active: activeId !== undefined && conn.id === activeId } };
         }
       } catch {}
+      return undefined;
+    }));
+    for (const resolvedConn of resolvedConns) {
+      if (!resolvedConn) continue;
+      const existing = byMethod.get(resolvedConn.methodID);
+      if (existing) existing.push(resolvedConn.entry);
+      else byMethod.set(resolvedConn.methodID, [resolvedConn.entry]);
     }
     const warning = formatDuplicateConnectionsWarning(
       [...byMethod.entries()].map(([methodID, entries]) => ({ methodID, entries })),
@@ -2894,15 +2924,30 @@ export class AgySessionBridge {
     else await this.storeSet(`${KEY_PREFIX.suppressedBg}${s.sessionID}`, Object.fromEntries(capped));
   }
 
-  private persistTurnHistoryCheckpoints = (s: BridgeSession, turn: ActiveTurn, interrupted: boolean) =>
-    turn.historySaved || turn.skipHistorySave || turn.abortedOnApiError || this.disposed || !turn.submittedHistory?.checkpoints.length
-      ? Promise.resolve()
-      : ((turn.historySaved = true), this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted }));
+  private persistTurnHistoryCheckpoints = (s: BridgeSession, turn: ActiveTurn, interrupted: boolean): Promise<void> => {
+    if (turn.historySaved || turn.skipHistorySave || turn.abortedOnApiError || this.disposed || !turn.submittedHistory?.checkpoints.length) return Promise.resolve();
+    turn.historySaved = true;
+    const raw = this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted });
+    const tracked = raw.catch(() => {});
+    turn.historySavePromise = tracked;
+    s.pendingHistorySave = tracked;
+    void tracked.finally(() => { if (s.pendingHistorySave === tracked) s.pendingHistorySave = undefined; });
+    return raw;
+  };
+
+  private async flushPendingHistorySave(s: BridgeSession | undefined): Promise<void> {
+    const pending = s?.pendingHistorySave;
+    if (!pending || !s) return;
+    s.pendingHistorySave = undefined;
+    await pending.catch(() => {});
+  }
 
   async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean }): Promise<void> {
     const existing = this.sessions.get(sessionID);
     if (existing?.activeTurn) existing.activeTurn.skipHistorySave = true;
+    await this.flushPendingHistorySave(existing);
     await this.handleInterrupt(sessionID, options?.reason ?? "Session reset");
+    await this.flushPendingHistorySave(this.sessions.get(sessionID));
     await this.revokeSessionCapabilities(sessionID);
     const s = this.sessions.get(sessionID);
     if (s) {
@@ -3272,6 +3317,7 @@ export class AgySessionBridge {
       for (const sid of pendingPermissionSessionIds) jobs.push(this.rejectPendingPermissions(sid, "opencode-agy-client plugin was disposed").catch(() => {}));
       const parked: ParkedProcessEntry[] = [];
       for (const s of this.sessions.values()) {
+        await this.flushPendingHistorySave(s);
         this.clearBatchBuffer(s);
         const turn = s.activeTurn;
         if (turn) {
@@ -3444,6 +3490,25 @@ export class AgySessionBridge {
   }
 
   private emitPart(turn: ActiveTurn, part: any) { try { turn.controller?.enqueue(part); } catch {} }
+  private flushStreamDelta(turn: ActiveTurn): void {
+    const pending = turn.streamPending;
+    if (!pending) return;
+    turn.streamPending = undefined;
+    if (pending.kind === "reasoning") { if (turn.openReasoningId) this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: pending.text }); }
+    else if (turn.openTextId) this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: pending.text });
+  }
+  private bufferStreamDelta(turn: ActiveTurn, kind: "reasoning" | "text", text: string): void {
+    const pending = turn.streamPending;
+    if (pending?.kind === kind) pending.text += text;
+    else {
+      this.flushStreamDelta(turn);
+      turn.streamPending = { kind, text };
+    }
+    if (!turn.streamFlushQueued) {
+      turn.streamFlushQueued = true;
+      queueMicrotask(() => { turn.streamFlushQueued = false; this.flushStreamDelta(turn); });
+    }
+  }
   private emitTextBlock(turn: ActiveTurn, text: string, meta: { readonly providerMetadata: Record<string, any> } = { providerMetadata: ACP_META }): void {
     const id = `t_${++turn.partSeq}`;
     this.emitPart(turn, { type: "text-start", id, ...meta });
@@ -3501,6 +3566,8 @@ export class AgySessionBridge {
 
   private detachController(t: ActiveTurn) { const c = t.controller; t.controller = undefined; t.controllerCleanup?.(); t.controllerCleanup = undefined; return c; }
   private closeOpenBlocks(t: ActiveTurn, only?: "reasoning" | "text"): void {
+    const pending = t.streamPending;
+    if (pending && (only === undefined || pending.kind === only)) this.flushStreamDelta(t);
     if (only !== "text" && t.openReasoningId) { this.emitPart(t, { type: "reasoning-end", id: t.openReasoningId, providerMetadata: ACP_META }); t.openReasoningId = undefined; }
     if (only !== "reasoning" && t.openTextId) { this.emitPart(t, { type: "text-end", id: t.openTextId, providerMetadata: ACP_META }); t.openTextId = undefined; }
   }
@@ -3614,19 +3681,22 @@ export class AgySessionBridge {
       if (kind === "agent_thought_chunk") {
         this.closeOpenBlocks(turn, "text");
         if (!turn.openReasoningId) this.emitPart(turn, { type: "reasoning-start", id: (turn.openReasoningId = `r_${++turn.partSeq}`), providerMetadata: ACP_META });
-        this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: text });
+        this.bufferStreamDelta(turn, "reasoning", text);
       } else {
         this.closeOpenBlocks(turn, "reasoning");
         let delta = text;
         if (!turn.openTextId && turn.trimNextTextLeadingNewlines) { delta = text.replace(/^(?:\r?\n)+/, ""); if (!delta) return; turn.trimNextTextLeadingNewlines = false; }
         if (!turn.openTextId) this.emitPart(turn, { type: "text-start", id: (turn.openTextId = `t_${++turn.partSeq}`), providerMetadata: ACP_META });
-        if (addHint) delta = `${delta.trimEnd()}\n\n${ACP_UNKNOWN_MODEL_KEY_HINT}\n`;
-        this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta });
+        if (addHint) {
+          this.flushStreamDelta(turn);
+          this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: `${delta.trimEnd()}\n\n${ACP_UNKNOWN_MODEL_KEY_HINT}\n` });
+        } else this.bufferStreamDelta(turn, "text", delta);
       }
       return;
     }
 
     if (kind !== "tool_call" && kind !== "tool_call_update") return;
+    this.flushStreamDelta(turn);
     const callId = String(update.toolCallId ?? "");
     if (!callId) return;
     const status = String(update.status ?? ""), terminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled";
@@ -4002,7 +4072,16 @@ export class AgySessionBridge {
         }
 
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
-        const evalDecision = (sh: PersistedHistoryCheckpoints) => decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages });
+        const priorGroupsCache = new WeakMap<object, ReturnType<typeof fingerprintPromptGroups>>();
+        const evalDecision = (sh: PersistedHistoryCheckpoints) => {
+          let groups: ReturnType<typeof fingerprintPromptGroups> | undefined;
+          if (!sh.prefixCount && sh.checkpoints.length > 0) {
+            groups = priorGroupsCache.get(sh.checkpoints);
+            if (!groups) { groups = fingerprintPromptGroups(priorPrompt, sh.checkpoints); priorGroupsCache.set(sh.checkpoints, groups); }
+          }
+          return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, ...(groups ? { groups } : {}) });
+        };
+        await bridge.flushPendingHistorySave(s);
         const [initialSavedHistory] = await Promise.all([
           bridge.loadHistoryCheckpoints(s),
           bridge.loadPersistedCooldown(),
@@ -4086,8 +4165,8 @@ export class AgySessionBridge {
         }
 
         let liveProc = ensured.proc, liveAcpSid = ensured.acpSessionId;
-        const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints, rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved });
-        const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved }) : rebuilt;
+        const pfxSaved = savedHistory.prefixCount ? [] : savedHistory.checkpoints, promptGroups = fingerprintPromptGroups(effectivePrompt, pfxSaved), rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
+        const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;
         const turn: ActiveTurn = {
           modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
           resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false,
@@ -4154,7 +4233,7 @@ export class AgySessionBridge {
                 bridge.maybeTriggerSteerPivot(sessionID);
                 const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
-                await bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
+                void bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
                 turn.promptResult = res; s.lastError = null;
                 if (!cancelled) bridge.clearAuthConnectionStatus();
                 const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn"), mapped = mapAcpStopReason(rawFinish), denial = turn.lastPermissionDenial;

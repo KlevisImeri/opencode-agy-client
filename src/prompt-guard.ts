@@ -22,7 +22,7 @@ export const ACP_UNKNOWN_MODEL_KEY_HINT =
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
 export interface HistoryCheckpoint { readonly hash: string; readonly role: "user" | "assistant" | "tool"; }
-interface HistoryGroup extends HistoryCheckpoint { readonly start: number; readonly end: number; }
+export interface HistoryGroup extends HistoryCheckpoint { readonly start: number; readonly end: number; }
 type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
@@ -206,8 +206,14 @@ function trimUtf8(str: string, maxBytes: number): string {
   return trimmed;
 }
 
+const backgroundAttrRes = new Map<string, RegExp>();
 function readBackgroundAttr(attrs: string, name: string): string {
-  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  let re = backgroundAttrRes.get(name);
+  if (!re) {
+    re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
+    backgroundAttrRes.set(name, re);
+  }
+  const m = re.exec(attrs);
   return (m?.[1] ?? m?.[2] ?? "").trim();
 }
 
@@ -433,8 +439,11 @@ const isToolMediaMessage = (msg: any) =>
   msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
   typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
 
-const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string =>
-  sha256Hex({ role, members: [...members].sort((a, b) => { const l = canonicalJson(a), r = canonicalJson(b); return l < r ? -1 : l > r ? 1 : 0; }) });
+const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
+  const keyed = members.map((member) => [canonicalJson(member), member] as const);
+  keyed.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return sha256Hex({ role, members: keyed.map(([, member]) => member) });
+};
 
 const isSkippedHistoryMsg = (msg: any) =>
   !msg || typeof msg !== "object" || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg);
@@ -493,8 +502,8 @@ function collectEligiblePromptMessages(prompt: readonly any[], end?: number): Ar
   return out;
 }
 
-export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number }): PersistedHistoryWindow {
-  const groups = fingerprintPromptGroups(prompt, options?.savedPrefix ?? []), checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
+export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly maxEntries?: number; readonly groups?: readonly HistoryGroup[] }): PersistedHistoryWindow {
+  const groups = options?.groups ?? fingerprintPromptGroups(prompt, options?.savedPrefix ?? []), checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
   const maxEntries = Math.max(1, Math.trunc(options?.maxEntries ?? HISTORY_CHECKPOINT_MAX_PERSISTED));
   if (checkpoints.length <= maxEntries) return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
   const prefixCount = checkpoints.length - maxEntries, prefixMsgs = collectEligiblePromptMessages(prompt, groups[prefixCount - 1].end);
@@ -538,7 +547,7 @@ function hasUnsafeInterruptedToolCalls(messages: readonly any[]): boolean {
 export function decideHistorySync(
   priorPrompt: readonly any[],
   saved: readonly HistoryCheckpoint[],
-  options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number },
+  options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number; readonly groups?: readonly HistoryGroup[] },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
   const posInt = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
@@ -551,7 +560,7 @@ export function decideHistorySync(
     groupOffset = eligible[prefixMessages]?.index ?? priorPrompt.length;
   }
   const scoped = summarized ? priorPrompt.slice(groupOffset) : priorPrompt;
-  const groups = fingerprintPromptGroups(scoped, summarized ? [] : saved);
+  const groups = options?.groups ?? fingerprintPromptGroups(scoped, summarized ? [] : saved);
   if (groups.length < saved.length || saved.some((c, i) => groups[i].hash !== c.hash || groups[i].role !== c.role)) return { kind: "changed" };
   const matchedEnd = groupOffset + (groups[saved.length - 1]?.end ?? 0);
   if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
@@ -569,9 +578,9 @@ export function decideHistorySync(
 
 interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: number; readonly history: readonly HistoryCheckpoint[]; }
 
-export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly HistoryCheckpoint[], options?: { readonly includeFinalUserGroup?: boolean }): SafeSyncBoundary | undefined {
+export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly HistoryCheckpoint[], options?: { readonly includeFinalUserGroup?: boolean; readonly groups?: readonly HistoryGroup[] }): SafeSyncBoundary | undefined {
   if (!Array.isArray(saved) || saved.length === 0) return undefined;
-  const groups = fingerprintPromptGroups(prompt, saved), pending = new Set<string>();
+  const groups = options?.groups ?? fingerprintPromptGroups(prompt, saved), pending = new Set<string>();
   let found: SafeSyncBoundary | undefined;
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i], cp = saved[i];
@@ -583,13 +592,13 @@ export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly His
   return found;
 }
 
-export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: PersistedHistoryWindow, options?: { readonly savedPrefix?: readonly HistoryCheckpoint[] }): PersistedHistoryWindow {
-  const savedPrefix = options?.savedPrefix ?? [], groups = fingerprintPromptGroups(prompt, savedPrefix);
+export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: PersistedHistoryWindow, options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly groups?: readonly HistoryGroup[] }): PersistedHistoryWindow {
+  const savedPrefix = options?.savedPrefix ?? [], groups = options?.groups ?? fingerprintPromptGroups(prompt, savedPrefix);
   if (groups.length === 0) return window;
-  const safe = findSafeSyncBoundary(prompt, groups.map(({ hash, role }) => ({ hash, role })), { includeFinalUserGroup: true });
+  const safe = findSafeSyncBoundary(prompt, groups.map(({ hash, role }) => ({ hash, role })), { includeFinalUserGroup: true, groups });
   if (!safe || safe.matchedGroups >= groups.length) return window;
   if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
-  return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix });
+  return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
 }
 
 const truncateHandoff = (text: string, maxLen: number) => {
@@ -629,11 +638,14 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
     let text = "";
     if (typeof m.content === "string") text = scrubSecrets(m.content).trim();
     else if (Array.isArray(m.content)) {
-      text = scrubSecrets(m.content.flatMap((p: any) =>
-        p?.type === "text" && typeof p.text === "string" && p.text ? [p.text]
-          : p?.type === "tool-result" ? [`[${toolResultStatus(p)}] tool \`${String(p?.toolName ?? p?.name ?? "tool")}\`${summarizeToolResultValue(toolResultPayload(p), 1200).trim() ? `: ${summarizeToolResultValue(toolResultPayload(p), 1200).trim()}` : ""}`]
-            : m.role === "user" && p?.type === "file" ? [`[Attached file: ${String(p.filename ?? "file")}]`] : []
-      ).join("\n")).trim();
+      text = scrubSecrets(m.content.flatMap((p: any) => {
+        if (p?.type === "text" && typeof p.text === "string" && p.text) return [p.text];
+        if (p?.type === "tool-result") {
+          const summary = summarizeToolResultValue(toolResultPayload(p), 1200).trim();
+          return [`[${toolResultStatus(p)}] tool \`${String(p?.toolName ?? p?.name ?? "tool")}\`${summary ? `: ${summary}` : ""}`];
+        }
+        return m.role === "user" && p?.type === "file" ? [`[Attached file: ${String(p.filename ?? "file")}]`] : [];
+      }).join("\n")).trim();
     }
     return text ? `[${m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant"}]: ${text}` : "";
   }).filter(Boolean);
@@ -710,6 +722,7 @@ export function sanitizeForAcpModel(messages: any[]): void {
 export function sanitizeForNonAcpModel(messages: any[]): void {
   rewriteMsgContents(messages, (msg) => {
     if (msg.role !== "assistant") return undefined;
+    if (!msg.content.some((p: any) => p?.type === "tool-call" || p?.type === "tool-result")) return undefined;
     const msgIsAcp = hasAcpMeta(msg) || msg.content.some(hasAcpMeta);
     const embeddedIds = new Set<string>(msg.content.flatMap((p: any) => (p?.type === "tool-result" && typeof p.toolCallId === "string" ? [p.toolCallId] : [])));
     const rewrittenIds = new Set<string>();

@@ -208,8 +208,12 @@ export function serializeCappedToolInput(normalized: unknown, options?: { readon
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
   const prep = scrubUnknownValue(normalized ?? {}, options?.scrub ?? true), raw = JSON.stringify(prep) ?? "{}";
   if (raw.length <= max) return raw;
+  let current = prep, prevCap = Number.POSITIVE_INFINITY;
   for (const cap of [Math.max(256, Math.floor(max * 0.75)), 2_048, 1_024, 512, 256, 128]) {
-    const json = JSON.stringify(mapStrings(prep, (s) => (s.length > cap ? `${s.slice(0, Math.max(0, cap - 14))}...[truncated]` : s))) ?? "{}";
+    if (cap >= prevCap) continue;
+    current = mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, Math.max(0, cap - 14))}...[truncated]` : s));
+    prevCap = cap;
+    const json = JSON.stringify(current) ?? "{}";
     if (json.length <= max) return json;
   }
   let pLen = Math.max(0, Math.min(raw.length, max - 32)), out = JSON.stringify({ truncated: true, preview: raw.slice(0, pLen) });

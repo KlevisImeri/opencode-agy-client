@@ -2608,7 +2608,7 @@ describe("subagent background-result capping and state=running banner", () => {
 });
 
 describe("resolveAgyBinary memoization and Windows early exit", () => {
-  test("returns first Windows agy.exe immediately, memoizes positive hits, and invalidates when deleted", () => {
+  test("returns first Windows agy.exe immediately, memoizes positive hits within the TTL, and rescans after invalidation", () => {
     clearAgyBinaryCache();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-cache-"));
     try {
@@ -2630,8 +2630,10 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
       // Second call hits memoized positive cache
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe1, error: null });
 
-      // Deleting the cached binary forces cache invalidation and rescan to dir2
+      // Positive hits are memoized for a short TTL without re-statting; clearing the cache
+      // (TTL expiry / ENOENT invalidation) forces a rescan to dir2.
       fs.unlinkSync(exe1);
+      clearAgyBinaryCache();
       expect(resolveAgyBinary(env, "win32")).toBe(exe2);
     } finally {
       clearAgyBinaryCache();
