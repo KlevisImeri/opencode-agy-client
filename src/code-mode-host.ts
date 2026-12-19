@@ -435,6 +435,20 @@ function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = 
   return out;
 }
 
+function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): string | undefined {
+  try {
+    const parts: string[] = [];
+    for (const tool of tools) {
+      const record = tool as unknown as Record<string, unknown>;
+      const options = isPlainObject(record.options) ? record.options : {};
+      parts.push(JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, record.input ?? null, record.annotations ?? null]));
+    }
+    return parts.join("\n");
+  } catch {
+    return undefined;
+  }
+}
+
 function proxiedTargetSignature(t: CodeModeStdioMcpTarget): string {
   const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const { type, name, command, args, cwd, protocol, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
@@ -749,6 +763,12 @@ export class CodeModeHost {
   private openCodeToolListInFlight?: { readonly version: number; readonly promise: Promise<readonly RegisteredOpenCodeTool[]> };
   private lastRegisteredNamespaces: string[] = [];
   private readonly registeredMcpToolsCache = new Map<string, { readonly version: number; readonly match: OpenCodeMcpToolMatch }>();
+  private openCodeToolListSignature?: string;
+  private proxiedTargetsCache?: { readonly servers: ReadonlyArray<readonly [string, any]>; readonly serverEntries: readonly (readonly [string, any])[]; readonly limits: NormalizedCodeModeOptions; readonly namespaces: readonly string[]; readonly targets: readonly CodeModeProxiedMcpTarget[]; readonly secrets: readonly string[] };
+  private readonly openCodeModelsListCache = new Map<string, { expiresAt: number; promise: Promise<{ readonly modelsData: unknown; readonly providersData: unknown }> }>();
+  private readonly openCodeReferencesListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
+  private readonly openCodeSkillsListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
+  private readonly openCodeAgentsListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
 
@@ -776,8 +796,10 @@ export class CodeModeHost {
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.searchCatalogOptionsVersion += 1;
+    this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.searchCatalogCache.clear();
+    this.clearOpenCodeListCaches();
     if (!this.limits.enabled) {
       for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
     }
@@ -791,9 +813,39 @@ export class CodeModeHost {
   private isWebsearchDisabledByHost = () => this.openCodeCtx?.isWebsearchDisabled?.() === true;
   private isWebsearchApiReady = () => !this.isWebsearchDisabledByHost() && typeof this.openCodeCtx?.websearch?.query === "function" && typeof this.openCodeCtx?.permission?.assert === "function";
   private isWebsearchEnabledNow = () => this.websearchEnabled && this.isWebsearchApiReady();
-  private resolveMcpTargets = () => resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits, this.lastRegisteredNamespaces);
   private collectSecretsFromTargets = (targets: readonly CodeModeProxiedMcpTarget[]) => targets.flatMap((t) => (t.type === "stdio" ? collectEnvSecrets(t.env) : []));
-  private collectProxiedEnvSecrets = () => this.collectSecretsFromTargets(this.resolveMcpTargets());
+  private resolveMcpTargets = (): readonly CodeModeProxiedMcpTarget[] => {
+    const servers = this.getOpenCodeMcpServers();
+    const cached = this.proxiedTargetsCache;
+    if (cached && cached.limits === this.limits && cached.namespaces === this.lastRegisteredNamespaces) {
+      const entriesUnchanged = servers.length === cached.serverEntries.length && servers.every((entry, index) => entry === cached.serverEntries[index]);
+      if (entriesUnchanged || (servers.length === 0 && cached.serverEntries.length === 0)) return cached.targets;
+    }
+    const targets = resolveCodeModeMcpTargets(servers, this.limits, this.lastRegisteredNamespaces);
+    this.proxiedTargetsCache = { servers, serverEntries: [...servers], limits: this.limits, namespaces: this.lastRegisteredNamespaces, targets, secrets: this.collectSecretsFromTargets(targets) };
+    return targets;
+  };
+  private collectProxiedEnvSecrets = (): readonly string[] => {
+    this.resolveMcpTargets();
+    return this.proxiedTargetsCache?.secrets ?? [];
+  };
+  private clearOpenCodeListCaches(): void {
+    this.openCodeModelsListCache.clear();
+    this.openCodeReferencesListCache.clear();
+    this.openCodeSkillsListCache.clear();
+    this.openCodeAgentsListCache.clear();
+  }
+  private async getCachedOpenCodeList<T>(cache: Map<string, { expiresAt: number; promise: Promise<T> }>, key: string, fetcher: () => Promise<T>): Promise<T> {
+    const existing = cache.get(key);
+    if (existing && existing.expiresAt > Date.now()) return existing.promise;
+    const entry: { expiresAt: number; promise: Promise<T> } = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, promise: undefined as unknown as Promise<T> };
+    entry.promise = (async () => fetcher())().catch((error: unknown) => {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    });
+    cache.set(key, entry);
+    return entry.promise;
+  }
 
   private reapIdleProxiedClients(): void {
     const now = Date.now();
@@ -1057,8 +1109,11 @@ export class CodeModeHost {
     this.openCodeToolListCache = undefined;
     this.openCodeToolListInFlight = undefined;
     this.openCodeToolListVersion += 1;
+    this.openCodeToolListSignature = undefined;
+    this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.searchCatalogCache.clear();
+    this.clearOpenCodeListCaches();
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1069,15 +1124,25 @@ export class CodeModeHost {
     const version = this.openCodeToolListVersion;
     const inflight = this.openCodeToolListInFlight;
     if (inflight && inflight.version === version) return inflight.promise;
+    const previousTools = cached?.tools;
     const promise = Promise.resolve(toolDomain.list())
       .then((raw) => {
         const tools = raw as readonly RegisteredOpenCodeTool[];
         if (this.openCodeToolListVersion === version) {
+          const signature = registeredToolListSignature(tools);
+          const unchanged = signature !== undefined && signature === this.openCodeToolListSignature && previousTools !== undefined;
+          if (unchanged) {
+            this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools: previousTools };
+            return previousTools;
+          }
           this.openCodeToolListVersion += 1;
+          this.openCodeToolListSignature = signature;
           this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
           this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
+          this.proxiedTargetsCache = undefined;
           this.registeredMcpToolsCache.clear();
           this.searchCatalogCache.clear();
+          this.clearOpenCodeListCaches();
         }
         return tools;
       })
@@ -1192,15 +1257,19 @@ export class CodeModeHost {
     const modelType = (args.type as string | undefined) ?? "chat", includeAll = args.all === true, limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
     if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer");
     const offset = (args.offset as number | undefined) ?? 0;
-    const [modelsRes, providersRes] = await Promise.all([
-      modelApi.list({ location: { directory: cwd }, types: [modelType] }),
-      typeof this.openCodeCtx?.provider?.list === "function" ? Promise.resolve(this.openCodeCtx.provider.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
-    ]);
+    const providerApi = this.openCodeCtx?.provider;
+    const { modelsData, providersData } = await this.getCachedOpenCodeList(this.openCodeModelsListCache, `${cwd}\0${modelType}`, async () => {
+      const [modelsRes, providersRes] = await Promise.all([
+        modelApi.list({ location: { directory: cwd }, types: [modelType] }),
+        typeof providerApi?.list === "function" ? Promise.resolve(providerApi.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
+      ]);
+      return { modelsData: modelsRes.data, providersData: providersRes?.data };
+    });
     const providerNames = new Map<string, string>();
-    for (const p of (providersRes?.data ?? []) as any[]) { const id = nonEmptyStr(p?.id); if (id) providerNames.set(id, nonEmptyStr(p?.name) ?? id); }
+    for (const p of (providersData ?? []) as any[]) { const id = nonEmptyStr(p?.id); if (id) providerNames.set(id, nonEmptyStr(p?.name) ?? id); }
     type Item = { providerID: string; providerName: string; family?: string; id: string; modelID: string; name: string; released: number; variants: string[]; cost: Array<Record<string, unknown>>; status: "alpha" | "beta" | "deprecated" | "active" };
     const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [], normalized: Item[] = [];
-    for (const e of modelsRes.data as any[]) {
+    for (const e of modelsData as any[]) {
       if (!e || typeof e !== "object" || e.enabled === false || (typeof e.type === "string" ? e.type : "chat") !== modelType) continue;
       const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID);
       if (!providerID || !modelID) continue;
@@ -1312,10 +1381,12 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeReferences(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.reference?.list !== "function") throw new Error("tools.opencode.references is unavailable in this OpenCode host");
+    const referenceApi = this.openCodeCtx?.reference;
+    if (typeof referenceApi?.list !== "function") throw new Error("tools.opencode.references is unavailable in this OpenCode host");
     const args = assertObjectWithKeys(rawArgs, "references", ["includeHidden"]);
     if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.reference.list({ location: { directory: cwd } }));
+    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
+    const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
     const references: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
@@ -1327,9 +1398,11 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeSkills(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.skill?.list !== "function") throw new Error("tools.opencode.skills is unavailable in this OpenCode host");
+    const skillApi = this.openCodeCtx?.skill;
+    if (typeof skillApi?.list !== "function") throw new Error("tools.opencode.skills is unavailable in this OpenCode host");
     assertObjectWithKeys(rawArgs, "skills", []);
-    const secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.skill.list({ location: { directory: cwd } }));
+    const secrets = this.collectProxiedEnvSecrets();
+    const data = await this.getCachedOpenCodeList(this.openCodeSkillsListCache, cwd, async () => unwrapOpenCodeApiData(await skillApi.list!({ location: { directory: cwd } })));
     const skills: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainObject(item) || item.autoinvoke === false) continue;
@@ -1343,10 +1416,12 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeAgents(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.agent?.list !== "function") throw new Error("tools.opencode.agents is unavailable in this OpenCode host");
+    const agentApi = this.openCodeCtx?.agent;
+    if (typeof agentApi?.list !== "function") throw new Error("tools.opencode.agents is unavailable in this OpenCode host");
     const args = assertObjectWithKeys(rawArgs, "agents", ["includeHidden"]);
     if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets(), data = unwrapOpenCodeApiData(await this.openCodeCtx.agent.list({ location: { directory: cwd } }));
+    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
+    const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
     const agents: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
@@ -1457,6 +1532,10 @@ export class CodeModeHost {
       ...resolved.map(({ server, tools }) => `${server}:${tools.length}:${tools.map((t) => `${t.name}\0${t.description.length}`).join(",")}`),
     ].join("|");
     let indexedCatalog = this.searchCatalogCache.get(catalogSignature);
+    if (indexedCatalog) {
+      this.searchCatalogCache.delete(catalogSignature);
+      this.searchCatalogCache.set(catalogSignature, indexedCatalog);
+    }
     if (!indexedCatalog) {
       const built: IndexedSearchTool[] = [];
       for (const { server, tools } of resolved) {
@@ -1474,9 +1553,10 @@ export class CodeModeHost {
           });
         }
       }
-      if (this.searchCatalogCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
+      while (this.searchCatalogCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
         const oldest = this.searchCatalogCache.keys().next().value as string | undefined;
-        if (oldest !== undefined) this.searchCatalogCache.delete(oldest);
+        if (oldest === undefined) break;
+        this.searchCatalogCache.delete(oldest);
       }
       this.searchCatalogCache.set(catalogSignature, built);
       indexedCatalog = built;
@@ -1495,6 +1575,12 @@ export class CodeModeHost {
         }
       }
     }
+    const querySubwords: Array<{ readonly subword: string; readonly stem: string }> = queryFilter
+      ? queryTokens.flatMap((rawToken) => {
+          const subwords = splitToolWords(rawToken);
+          return (subwords.length > 0 ? subwords : [rawToken.toLowerCase()]).map((subword) => ({ subword, stem: stemToolWord(subword) }));
+        })
+      : [];
     const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly item: Record<string, unknown> }> = [];
     for (const entry of indexedCatalog) {
       if (toolFilter && !entry.nameLc.includes(toolFilter)) continue;
@@ -1502,26 +1588,21 @@ export class CodeModeHost {
       if (queryFilter) {
         if (entry.nameLc === queryFilter) score += 100;
         if (entry.nameLc.startsWith(queryFilter)) score += 40;
-        for (const rawToken of queryTokens) {
-          const tokenLc = rawToken.toLowerCase();
-          const subwords = splitToolWords(rawToken);
-          for (const subword of subwords.length > 0 ? subwords : [tokenLc]) {
-            const stem = stemToolWord(subword);
-            if (entry.nameSegmentSet.has(subword)) score += 25;
-            else if (entry.nameStems.has(stem)) score += 20;
-            else if (subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
-            else if (entry.nameLc.includes(subword)) score += 8;
-            if (entry.serverSegments.has(subword)) score += 12;
-            else if (entry.serverStems.has(stem)) score += 9;
-            else if (entry.serverLc === subword) score += 12;
-            else if (entry.serverLc.includes(subword)) score += 8;
-            if (entry.descSegmentSet.has(subword)) score += 3;
-            else if (entry.descStems.has(stem)) score += 2;
-            else if (entry.descLc.includes(subword)) score += 1;
-            if (entry.paramSegmentSet.has(subword)) score += 2;
-            else if (entry.paramStems.has(stem)) score += 1;
-            else if (subword.length >= 3 && entry.paramLc.includes(subword)) score += 1;
-          }
+        for (const { subword, stem } of querySubwords) {
+          if (entry.nameSegmentSet.has(subword)) score += 25;
+          else if (entry.nameStems.has(stem)) score += 20;
+          else if (subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
+          else if (entry.nameLc.includes(subword)) score += 8;
+          if (entry.serverSegments.has(subword)) score += 12;
+          else if (entry.serverStems.has(stem)) score += 9;
+          else if (entry.serverLc === subword) score += 12;
+          else if (entry.serverLc.includes(subword)) score += 8;
+          if (entry.descSegmentSet.has(subword)) score += 3;
+          else if (entry.descStems.has(stem)) score += 2;
+          else if (entry.descLc.includes(subword)) score += 1;
+          if (entry.paramSegmentSet.has(subword)) score += 2;
+          else if (entry.paramStems.has(stem)) score += 1;
+          else if (subword.length >= 3 && entry.paramLc.includes(subword)) score += 1;
         }
         if (entry.descLc.includes(queryFilter)) score += 10;
         score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);

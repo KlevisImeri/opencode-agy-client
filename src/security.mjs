@@ -34,11 +34,34 @@ export function sanitizeProcessEnv(extraAllowedKeys = []) {
   for (const key of Object.keys(process.env)) if (!isAllowedEnvKey(key, extraLowerSet, extraSet)) delete process.env[key];
 }
 
+const sortedSecretsCache = new WeakMap();
+
+function sortedSecretsFor(secrets) {
+  if (!secrets) return undefined;
+  const isArray = Array.isArray(secrets);
+  const isSet = !isArray && secrets instanceof Set;
+  if (isArray || isSet) {
+    const cached = sortedSecretsCache.get(secrets);
+    if (cached) {
+      const matches = isArray
+        ? cached.raw.length === secrets.length && cached.raw.every((v, i) => v === secrets[i])
+        : cached.raw.length === secrets.size && cached.raw.every((v) => secrets.has(v));
+      if (matches) return cached.sorted;
+    }
+    const raw = [...secrets];
+    const sorted = raw.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+    sortedSecretsCache.set(secrets, { raw, sorted });
+    return sorted;
+  }
+  return [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+}
+
 export function scrubSecrets(text, secrets) {
   if (!text) return text;
   let scrubbed = text;
-  if (secrets) {
-    for (const v of [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length)) {
+  const sorted = sortedSecretsFor(secrets);
+  if (sorted) {
+    for (const v of sorted) {
       scrubbed = scrubbed.split(v).join("[REDACTED]");
     }
   }

@@ -3044,3 +3044,144 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 });
+
+describe("Code Mode host perf caches", () => {
+  test("proxied targets and env secrets are cached until the server list or options change", async () => {
+    let servers: Array<readonly [string, any]> = [["srv", { type: "local", command: ["node"], environment: { API_TOKEN: "target-secret-12345" } }]];
+    const host = new CodeModeHost(process.cwd(), { enabled: true, mcpAllow: ["srv"] }, () => servers, undefined, () => "build");
+    try {
+      const hostAny = host as any;
+      const firstTargets = hostAny.resolveMcpTargets();
+      const firstSecrets = hostAny.collectProxiedEnvSecrets();
+      expect(firstTargets.map((t: any) => t.name)).toEqual(["srv"]);
+      expect(firstSecrets).toEqual(["target-secret-12345"]);
+      expect(hostAny.resolveMcpTargets()).toBe(firstTargets);
+      expect(hostAny.collectProxiedEnvSecrets()).toBe(firstSecrets);
+      servers.push(["srv2", { type: "local", command: ["node"], environment: { OTHER_TOKEN: "second-secret-67890" } }]);
+      expect(hostAny.resolveMcpTargets()).not.toBe(firstTargets);
+      hostAny.updateOptions({ enabled: true, mcpAllow: ["srv", "srv2"] });
+      expect(hostAny.resolveMcpTargets().map((t: any) => t.name)).toEqual(["srv", "srv2"]);
+      expect(hostAny.collectProxiedEnvSecrets()).toEqual(["target-secret-12345", "second-secret-67890"]);
+      servers = [["srv", { type: "local", command: ["node"], environment: { API_TOKEN: "rotated-secret-abcde" } }]];
+      expect(hostAny.collectProxiedEnvSecrets()).toEqual(["rotated-secret-abcde"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("registered tool list refresh keeps version and caches when content is unchanged", async () => {
+    let description = "Lookup things";
+    let namespace = "regsvc";
+    const makeTools = () => [{ name: "lookup", description, options: { namespace }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) }];
+    const host = new CodeModeHost(process.cwd(), { enabled: true, mcpAllow: ["regsvc"] }, () => [], { tool: { list: async () => makeTools() } } as any, () => "build");
+    try {
+      const hostAny = host as any;
+      const first = await hostAny.getOpenCodeRegisteredTools();
+      const version = hostAny.openCodeToolListVersion;
+      expect(version).toBe(1);
+      const namespaces = hostAny.lastRegisteredNamespaces;
+      hostAny.registeredMcpToolsCache.set("regsvc", { version, match: { hasRegisteredTools: true, tools: [], handlers: new Map(), readOnlyNames: new Set() } });
+      hostAny.searchCatalogCache.set("sig", []);
+      hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
+      const second = await hostAny.getOpenCodeRegisteredTools();
+      expect(second).toBe(first);
+      expect(hostAny.openCodeToolListVersion).toBe(version);
+      expect(hostAny.lastRegisteredNamespaces).toBe(namespaces);
+      expect(hostAny.registeredMcpToolsCache.has("regsvc")).toBe(true);
+      expect(hostAny.searchCatalogCache.has("sig")).toBe(true);
+      description = "Lookup other things";
+      namespace = "regsvc2";
+      hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
+      const third = await hostAny.getOpenCodeRegisteredTools();
+      expect(third).not.toBe(first);
+      expect(hostAny.openCodeToolListVersion).toBe(version + 1);
+      expect(hostAny.lastRegisteredNamespaces).toEqual(["regsvc2"]);
+      expect(hostAny.registeredMcpToolsCache.size).toBe(0);
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("models, references, skills, and agents lists are cached with in-flight dedupe and cleared on invalidation", async () => {
+    const cwd = process.cwd();
+    let modelCalls = 0, providerCalls = 0, referenceCalls = 0, skillCalls = 0, agentCalls = 0, modelDelay = 0;
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], {
+      model: {
+        list: async (input: any) => {
+          modelCalls += 1;
+          if (modelDelay > 0) await sleep(modelDelay);
+          return { data: [{ id: "m1", providerID: "p1", name: "Model One", type: input.types[0], status: "active" }] };
+        },
+      },
+      provider: { list: async () => { providerCalls += 1; return { data: [{ id: "p1", name: "Provider One" }] }; } },
+      reference: { list: async () => { referenceCalls += 1; return { data: [{ name: "docs", path: "docs", description: "Docs" }] }; } },
+      skill: { list: async () => { skillCalls += 1; return { data: [{ id: "s1", name: "Skill One", description: "Skill" }] }; } },
+      agent: { list: async () => { agentCalls += 1; return { data: [{ id: "build", name: "Build", mode: "primary" }] }; } },
+    } as any, () => "build");
+    try {
+      const hostAny = host as any;
+      const firstModels = await hostAny.executeOpenCodeModels(cwd, {});
+      const secondModels = await hostAny.executeOpenCodeModels(cwd, { query: "model" });
+      expect(firstModels.total).toBe(1);
+      expect(secondModels.total).toBe(1);
+      expect(modelCalls).toBe(1);
+      expect(providerCalls).toBe(1);
+      await hostAny.executeOpenCodeModels(cwd, { type: "image" });
+      expect(modelCalls).toBe(2);
+      modelDelay = 40;
+      const [a, b] = await Promise.all([hostAny.executeOpenCodeModels(cwd, { type: "speech" }), hostAny.executeOpenCodeModels(cwd, { type: "speech" })]);
+      expect(a.total).toBe(1);
+      expect(b.total).toBe(1);
+      expect(modelCalls).toBe(3);
+      modelDelay = 0;
+      await hostAny.executeOpenCodeSkills(cwd, {});
+      await hostAny.executeOpenCodeSkills(cwd, {});
+      expect(skillCalls).toBe(1);
+      await hostAny.executeOpenCodeReferences(cwd, {});
+      await hostAny.executeOpenCodeReferences(cwd, {});
+      expect(referenceCalls).toBe(1);
+      await hostAny.executeOpenCodeReferences(cwd, { includeHidden: true });
+      expect(referenceCalls).toBe(2);
+      await hostAny.executeOpenCodeAgents(cwd, {});
+      await hostAny.executeOpenCodeAgents(cwd, {});
+      expect(agentCalls).toBe(1);
+      await hostAny.executeOpenCodeAgents(cwd, { includeHidden: true });
+      expect(agentCalls).toBe(2);
+      hostAny.invalidateProxiedToolList();
+      await hostAny.executeOpenCodeSkills(cwd, {});
+      expect(skillCalls).toBe(2);
+      await hostAny.executeOpenCodeModels(cwd, {});
+      expect(modelCalls).toBe(4);
+      hostAny.updateOptions({ enabled: true });
+      await hostAny.executeOpenCodeAgents(cwd, {});
+      expect(agentCalls).toBe(3);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("search catalog cache refreshes LRU order on hit so eviction drops the least recently used entry", async () => {
+    const cwd = process.cwd();
+    const handler = { name: "lookup", description: "Lookup things", options: { namespace: "reg" }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) };
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["reg"] }, () => [["reg", { type: "remote", url: "https://mcp.example.com" }]], { tool: { list: async () => [handler] } } as any, () => "build");
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 10_000;
+      const first = await hostAny.handleProxiedSearch({ server: "reg" }, deadline);
+      expect(first.map((item: any) => item.tool)).toContain("lookup");
+      expect(hostAny.searchCatalogCache.size).toBe(1);
+      const realKey = [...hostAny.searchCatalogCache.keys()][0] as string;
+      for (let i = 0; i < 31; i += 1) hostAny.searchCatalogCache.set(`fake-${i}`, []);
+      expect(hostAny.searchCatalogCache.size).toBe(32);
+      await hostAny.handleProxiedSearch({ server: "reg" }, deadline);
+      expect([...hostAny.searchCatalogCache.keys()].at(-1)).toBe(realKey);
+      await hostAny.handleProxiedSearch({ server: "reg" }, deadline, undefined, undefined, true);
+      expect(hostAny.searchCatalogCache.size).toBeLessThanOrEqual(32);
+      expect(hostAny.searchCatalogCache.has(realKey)).toBe(true);
+      expect(hostAny.searchCatalogCache.has("fake-0")).toBe(false);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+});

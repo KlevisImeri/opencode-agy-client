@@ -371,10 +371,18 @@ async function globTool(input, root) {
 
 const GREP_LONG_LINE_LIMIT = 1_000;
 
+const globalRegexCache = new WeakMap();
+
 function countMatchesInText(text, expr) {
+  let re;
   try {
-    const flags = expr.flags.includes("g") ? expr.flags : `${expr.flags}g`;
-    const re = new RegExp(expr.source, flags);
+    re = globalRegexCache.get(expr);
+    if (!re) {
+      const flags = expr.flags.includes("g") ? expr.flags : `${expr.flags}g`;
+      re = new RegExp(expr.source, flags);
+      globalRegexCache.set(expr, re);
+    }
+    re.lastIndex = 0;
     let count = 0, match;
     while ((match = re.exec(text)) !== null) {
       count += 1;
@@ -383,6 +391,7 @@ function countMatchesInText(text, expr) {
     }
     return count;
   } catch { return 1; }
+  finally { if (re) re.lastIndex = 0; }
 }
 
 function windowLongLine(line, matchIndex) {
@@ -430,10 +439,15 @@ async function grepTool(input, root, limits) {
     let perFile = 0, count = 0, lineNumber = 0;
     const feed = (line) => {
       lineNumber += 1;
+      let contextEntry;
+      const contextScrubbed = () => {
+        if (!contextEntry) contextEntry = { raw: line, scrubbed: scrubbedGrepLine(line) };
+        return contextEntry.scrubbed;
+      };
       if (contextLines > 0 && pendingAfter.length > 0) {
         for (let i = pendingAfter.length - 1; i >= 0; i -= 1) {
           const pending = pendingAfter[i];
-          pending.entry.after.push(scrubbedGrepLine(line));
+          pending.entry.after.push(contextScrubbed());
           if (--pending.remaining <= 0) pendingAfter.splice(i, 1);
         }
       }
@@ -443,13 +457,19 @@ async function grepTool(input, root, limits) {
         else if (perFile < maxPerFile) {
           perFile += 1;
           const matchIndex = match.index;
-          const entry = { path: rel, line: lineNumber, text: scrubbedGrepLine(line, matchIndex) };
+          const entry = { path: rel, line: lineNumber, text: line.length > GREP_LONG_LINE_LIMIT ? scrubbedGrepLine(line, matchIndex) : contextScrubbed() };
           if (line.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(line, expr); }
-          if (contextLines > 0) { entry.before = beforeBuffer.slice(-contextLines).map((l) => scrubbedGrepLine(l)); entry.after = []; pendingAfter.push({ entry, remaining: contextLines }); }
+          if (contextLines > 0) {
+            entry.before = beforeBuffer.slice(-contextLines).map((b) => (b.scrubbed ??= scrubbedGrepLine(b.raw)));
+            entry.after = []; pendingAfter.push({ entry, remaining: contextLines });
+          }
           localMatches.push(entry);
         }
       }
-      if (contextLines > 0 && !filesOnly) { beforeBuffer.push(line); if (beforeBuffer.length > contextLines) beforeBuffer.shift(); }
+      if (contextLines > 0 && !filesOnly) {
+        beforeBuffer.push(contextEntry ?? { raw: line, scrubbed: undefined });
+        if (beforeBuffer.length > contextLines) beforeBuffer.shift();
+      }
       return !filesOnly && perFile >= maxPerFile && pendingAfter.length === 0;
     };
     const result = () => ({ ok: true, rel, ...(filesOnly ? { count } : { matches: localMatches }) });
@@ -523,6 +543,12 @@ async function grepTool(input, root, limits) {
     if (truncated) return;
     if (!item.ok) { skippedFiles += 1; return; }
     const lines = item.text.split(/\r?\n/), starts = lineStartsOf(item.text);
+    const scrubbedByLine = new Map();
+    const scrubContextLine = (index) => {
+      let scrubbed = scrubbedByLine.get(index);
+      if (scrubbed === undefined) { scrubbed = scrubbedGrepLine(lines[index]); scrubbedByLine.set(index, scrubbed); }
+      return scrubbed;
+    };
     expr.lastIndex = 0;
     let perFile = 0, count = 0, match;
     while ((match = expr.exec(item.text)) !== null) {
@@ -535,8 +561,8 @@ async function grepTool(input, root, limits) {
         const entry = { path: item.rel, line: startLine, text: rawEntryText.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(rawEntryText, entryOffsetInText)) : scrubSecrets(rawEntryText) };
         if (rawEntryText.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(rawEntryText, expr); }
         if (contextLines > 0) {
-          entry.before = lines.slice(Math.max(0, startLine - 1 - contextLines), startLine - 1).map((l) => scrubbedGrepLine(l));
-          entry.after = lines.slice(endLine, Math.min(lines.length, endLine + contextLines)).map((l) => scrubbedGrepLine(l));
+          entry.before = Array.from({ length: startLine - 1 - Math.max(0, startLine - 1 - contextLines) }, (_v, i) => scrubContextLine(Math.max(0, startLine - 1 - contextLines) + i));
+          entry.after = Array.from({ length: Math.min(lines.length, endLine + contextLines) - endLine }, (_v, i) => scrubContextLine(endLine + i));
         }
         matches.push(entry);
         perFile += 1;
@@ -701,6 +727,28 @@ export function isPrivateAddress(address) {
   return family === 4 ? isPrivateIpv4(address) : family === 6 ? isPrivateIpv6(address) : true;
 }
 
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 128;
+const dnsLookupCache = new Map();
+
+function lookupHostCached(hostname) {
+  const now = Date.now();
+  let entry = dnsLookupCache.get(hostname);
+  if (!entry || entry.expiresAt <= now) {
+    entry = { expiresAt: now + DNS_CACHE_TTL_MS, promise: dns.lookup(hostname, { all: true, verbatim: true }) };
+    while (dnsLookupCache.size >= DNS_CACHE_MAX_ENTRIES) {
+      const oldest = dnsLookupCache.keys().next().value;
+      if (oldest === undefined) break;
+      dnsLookupCache.delete(oldest);
+    }
+    dnsLookupCache.set(hostname, entry);
+    entry.promise.catch(() => {
+      if (dnsLookupCache.get(hostname) === entry) dnsLookupCache.delete(hostname);
+    });
+  }
+  return entry.promise;
+}
+
 export async function resolvePinnedTarget(rawUrl) {
   const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("webfetch only supports http and https URLs");
@@ -710,9 +758,15 @@ export async function resolvePinnedTarget(rawUrl) {
     throw new Error(`webfetch blocked a local or private host: ${hostname}`);
   }
   const literalFamily = net.isIP(hostname);
-  const resolved = literalFamily ? [{ address: hostname, family: literalFamily }] : await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!resolved?.length) throw new Error(`webfetch could not resolve host: ${hostname}`);
-  if (resolved.some((e) => isPrivateAddress(e.address))) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
+  const resolved = literalFamily ? [{ address: hostname, family: literalFamily }] : await lookupHostCached(hostname);
+  if (!resolved?.length) {
+    if (!literalFamily) dnsLookupCache.delete(hostname);
+    throw new Error(`webfetch could not resolve host: ${hostname}`);
+  }
+  if (resolved.some((e) => isPrivateAddress(e.address))) {
+    if (!literalFamily) dnsLookupCache.delete(hostname);
+    throw new Error(`webfetch blocked a private address for host: ${hostname}`);
+  }
   return { url, hostname, address: resolved[0].address, family: resolved[0].family };
 }
 

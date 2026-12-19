@@ -27,6 +27,7 @@ import {
   scrubJsonValue,
   webfetchTool,
 } from "../src/code-mode-mcp.mjs";
+import { scrubSecrets } from "../src/security.mjs";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 
@@ -1760,6 +1761,221 @@ describe("code-mode-mcp polish2: depth, fetch bytes, read paging, canonical reco
         {
           OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
           OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});
+
+describe("scrubSecrets pattern equivalence and secret memoization", () => {
+  test("every credential pattern family still scrubs", () => {
+    const cases: Array<readonly [string, string]> = [
+      ["-----BEGIN RSA PRIVATE KEY-----\nMIIsecret1234567890abcdef\n-----END RSA PRIVATE KEY----- tail", "MIIsecret1234567890abcdef"],
+      ["see https://user:pass123@example.com/x end", "pass123"],
+      ["see https://tok3nValue123@example.com/x end", "tok3nValue123"],
+      ["https://a.test/?token=abc123456&page=2&sig=xyz789", "abc123456"],
+      ["https://a.test/?token=abc123456&page=2&sig=xyz789", "xyz789"],
+      ["Authorization Bearer abcdefghijklmnop", "abcdefghijklmnop"],
+      ["Cookie: session=abc123456789", "session=abc123456789"],
+      ["x-api-key: abcdef123456789", "abcdef123456789"],
+      ["jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123 end", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"],
+      ["oauth ya29.AbCdEfGhij123456 end", "ya29.AbCdEfGhij123456"],
+      ["refresh 1//0gAbCdEfGhij123456 end", "1//0gAbCdEfGhij123456"],
+      ["key sk-1234567890abcdef end", "sk-1234567890abcdef"],
+      ["google AIzaSyD1234567890abcd end", "AIzaSyD1234567890abcd"],
+      ["gh ghp_1234567890abcdefghij end", "ghp_1234567890abcdefghij"],
+      ["pat github_pat_1234567890abcdefghijklmnop end", "github_pat_1234567890abcdefghijklmnop"],
+      ["stripe sk_live_1234567890abcd end", "sk_live_1234567890abcd"],
+      ["npm npm_1234567890abcdef end", "npm_1234567890abcdef"],
+      ["hf hf_1234567890abcdef end", "hf_1234567890abcdef"],
+      ["gl glpat-1234567890abcdef end", "glpat-1234567890abcdef"],
+      ["aws AKIAIOSFODNN7EXAMPLE end", "AKIAIOSFODNN7EXAMPLE"],
+      ["slack xoxb-1234567890-abcdef end", "xoxb-1234567890-abcdef"],
+      ["password=hunter2secret end", "hunter2secret"],
+      ["token: abc123secret end", "abc123secret"],
+      ['api_key="quoted secret value" end', "quoted secret value"],
+      ["MY_SECRET=topsecretvalue end", "topsecretvalue"],
+      ["client_secret: xyzsecret123 end", "xyzsecret123"],
+    ];
+    for (const [input, forbidden] of cases) {
+      const out = scrubSecrets(input);
+      expect(out).not.toContain(forbidden);
+      expect(out).toContain("[REDACTED]");
+      expect(scrubSecrets(out)).toBe(out);
+    }
+    expect(scrubSecrets("https://a.test/?page=2&other=abc")).toBe("https://a.test/?page=2&other=abc");
+  });
+
+  test("scrubSecrets memoizes the sorted secret list per input list", () => {
+    const secrets = ["short-secret", "a-much-longer-secret-value"];
+    const text = "leak a-much-longer-secret-value and short-secret here";
+    const out = scrubSecrets(text, secrets);
+    expect(out).toBe("leak [REDACTED] and [REDACTED] here");
+    expect(scrubSecrets(text, secrets)).toBe(out);
+    expect(scrubSecrets(out, secrets)).toBe(out);
+    expect(scrubSecrets("other-secret-value", ["other-secret-value"])).toBe("[REDACTED]");
+    expect(scrubSecrets("other-secret-value", secrets)).toBe("other-secret-value");
+    const setSecrets = new Set(["set-secret-value"]);
+    expect(scrubSecrets("x set-secret-value y", setSecrets)).toBe("x [REDACTED] y");
+    expect(scrubSecrets("x set-secret-value y", setSecrets)).toBe("x [REDACTED] y");
+    expect(scrubSecrets("plain", [])).toBe("plain");
+    expect(scrubSecrets("plain")).toBe("plain");
+    expect(scrubSecrets("", secrets)).toBe("");
+    expect(scrubSecrets("abc123456", [42 as any, "", "abc123456"])).toBe("[REDACTED]");
+  });
+
+  test("scrubSecrets cache tracks in-place same-length array and Set mutations and skips other iterables", () => {
+    const arr = ["first-secret-value"];
+    expect(scrubSecrets("first-secret-value", arr)).toBe("[REDACTED]");
+    arr[0] = "second-secret-value";
+    expect(scrubSecrets("second-secret-value", arr)).toBe("[REDACTED]");
+    expect(scrubSecrets("first-secret-value", arr)).toBe("first-secret-value");
+    const set = new Set(["set-first-secret"]);
+    expect(scrubSecrets("set-first-secret", set)).toBe("[REDACTED]");
+    set.delete("set-first-secret");
+    set.add("set-second-secret");
+    expect(set.size).toBe(1);
+    expect(scrubSecrets("set-second-secret", set)).toBe("[REDACTED]");
+    expect(scrubSecrets("set-first-secret", set)).toBe("set-first-secret");
+    const makeIterable = () => ({
+      *[Symbol.iterator]() {
+        yield "iter-secret-value";
+        yield "iter-second-secret";
+      },
+    });
+    expect(scrubSecrets("x iter-secret-value and iter-second-secret y", makeIterable())).toBe("x [REDACTED] and [REDACTED] y");
+    expect(scrubSecrets("x iter-secret-value and iter-second-secret y", makeIterable())).toBe("x [REDACTED] and [REDACTED] y");
+    function* gen() {
+      yield "gen-secret-value";
+    }
+    expect(scrubSecrets("gen-secret-value", gen())).toBe("[REDACTED]");
+  });
+});
+
+describe("resolvePinnedTarget DNS cache", () => {
+  test("caches public lookups within the TTL, revalidates on every call, and never caches private results as allowed", async () => {
+    const origLookup = dns.lookup;
+    let calls = 0;
+    let mode = "public";
+    dns.lookup = (async () => {
+      calls += 1;
+      return mode === "public" ? [{ address: "93.184.216.34", family: 4 }] : [{ address: "10.0.0.1", family: 4 }];
+    }) as any;
+    try {
+      const stamp = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+      const okHost = `cache-ok-${stamp}.example`;
+      const first = await resolvePinnedTarget(`https://${okHost}/x`);
+      const second = await resolvePinnedTarget(`https://${okHost}/y`);
+      expect(first.address).toBe("93.184.216.34");
+      expect(second.address).toBe("93.184.216.34");
+      expect(calls).toBe(1);
+      const privateHost = `cache-private-${stamp}.example`;
+      mode = "private";
+      const blocked = await resolvePinnedTarget(`https://${privateHost}/x`).then(() => null, (e: unknown) => e);
+      expect(blocked).toBeInstanceOf(Error);
+      expect(String((blocked as Error).message)).toContain("blocked a private address");
+      expect(calls).toBe(2);
+      mode = "public";
+      const recovered = await resolvePinnedTarget(`https://${privateHost}/x`);
+      expect(recovered.address).toBe("93.184.216.34");
+      expect(calls).toBe(3);
+      const again = await resolvePinnedTarget(`https://${privateHost}/y`);
+      expect(again.address).toBe("93.184.216.34");
+      expect(calls).toBe(3);
+    } finally {
+      dns.lookup = origLookup;
+    }
+  });
+});
+
+describe("grep context scrubbing and long-line match counting", () => {
+  test(
+    "overlapping context windows scrub shared lines once with correct before and after content",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(
+          path.join(root, "overlap.txt"),
+          ["context alpha", "needle one", "Bearer abcdefghijklmnop", "needle two", "token=supersecretvalue123", "needle three", "context omega"].join("\n") + "\n",
+          "utf8",
+        );
+        worker.send({ type: "run", code: 'return await tools.grep({ pattern: "needle", path: "overlap.txt", contextLines: 2 });' });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.matches).toHaveLength(3);
+        expect(result.matches.map((m: any) => m.text)).toEqual(["needle one", "needle two", "needle three"]);
+        expect(result.matches[0].before).toEqual(["context alpha"]);
+        expect(result.matches[0].after).toEqual(["Bearer [REDACTED]", "needle two"]);
+        expect(result.matches[1].before).toEqual(["needle one", "Bearer [REDACTED]"]);
+        expect(result.matches[1].after).toEqual(["token=[REDACTED]", "needle three"]);
+        expect(result.matches[2].before).toEqual(["needle two", "token=[REDACTED]"]);
+        expect(result.matches[2].after).toEqual(["context omega"]);
+        expect(JSON.stringify(result)).not.toContain("abcdefghijklmnop");
+        expect(JSON.stringify(result)).not.toContain("supersecretvalue123");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "multiline long-line entries keep accurate matchesInLine without disturbing later matches",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const longLine = "needle " + "x".repeat(1200) + " needle";
+          fs.writeFileSync(path.join(root, "multi-long.txt"), [longLine, "needle final"].join("\n") + "\n", "utf8");
+          worker.send({ type: "run", code: 'return await tools.grep({ pattern: "needle", path: "multi-long.txt", multiline: true });' });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const matches = done.output.result.matches;
+          expect(matches).toHaveLength(3);
+          expect(matches[0].truncatedLine).toBe(true);
+          expect(matches[0].matchesInLine).toBe(2);
+          expect(matches[1].matchesInLine).toBe(2);
+          expect(matches[2].line).toBe(2);
+          expect(matches[2].text).toBe("needle final");
+          expect(matches[2].matchesInLine).toBeUndefined();
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "8192",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "line-mode long lines in multiple files each report accurate matchesInLine",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const dir = path.join(root, "longdir");
+          fs.mkdirSync(dir);
+          const longLine = "needle " + "y".repeat(1200) + " needle needle";
+          fs.writeFileSync(path.join(dir, "a.txt"), longLine + "\n", "utf8");
+          fs.writeFileSync(path.join(dir, "b.txt"), longLine + "\n", "utf8");
+          worker.send({ type: "run", code: 'return await tools.grep({ pattern: "needle", path: "longdir", include: "*.txt" });' });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const matches = [...done.output.result.matches].sort((x: any, y: any) => x.path.localeCompare(y.path));
+          expect(matches).toHaveLength(2);
+          expect(matches.map((m: any) => m.matchesInLine)).toEqual([3, 3]);
+          expect(matches.every((m: any) => m.truncatedLine === true)).toBe(true);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "8192",
         },
       );
     },
