@@ -356,8 +356,6 @@ export function compactQuotaBadgeForWidth<T extends QuotaBadgeView>(badge: T, te
   return { ...badge, resetText: "" };
 }
 
-export const compactBadgeForWidth = compactQuotaBadgeForWidth;
-
 function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
   const iso = optStr(entry.resetTimeIso);
   if (!iso) return roundedPct >= 100 ? "full" : "";
@@ -440,8 +438,6 @@ export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): Comp
   }
   return null;
 }
-
-export const buildSessionComposerBanner = buildComposerTopBanner;
 
 export function formatRpcError(err: unknown): string {
   const raw = err instanceof Error && err.message.trim() ? err.message : typeof err === "string" ? err

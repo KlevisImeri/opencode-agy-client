@@ -3,10 +3,9 @@ import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
   GUI_PROVIDER_ID,
   applyMcpServerMode,
-  buildComposerPillCapsule,
-  buildComposerPillView,
   buildMcpServerRows,
   buildModelQuotaBadges,
+  computeComposerPillCapsule,
   formatGuiPillLabel,
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
@@ -78,70 +77,38 @@ describe("GUI pure helpers", () => {
     ]);
   });
 
-  test("buildComposerPillView formats per-bucket rows, actions, and escalates cooldown/ToS alerts over stale quota", () => {
-    const calls: string[] = [];
-    const actions = {
-      showStatus: () => calls.push("status"),
-      showVerboseStatus: () => calls.push("verbose"),
-      showQuota: () => calls.push("quota"),
-      refreshSession: () => calls.push("refresh"),
-    };
-
+  test("computeComposerPillCapsule formats quota labels and escalates cooldown/ToS alerts over stale quota", () => {
     expect(
-      buildComposerPillView({
+      computeComposerPillCapsule({
         providerID: "anthropic",
         modelID: "claude-sonnet-4-5",
         entries: SAMPLE_ENTRIES,
         loading: false,
         hasError: false,
         nowMs: NOW_MS,
-        actions,
       }),
     ).toBeUndefined();
 
-    const geminiView = buildComposerPillView({
+    const geminiCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: SAMPLE_ENTRIES,
       loading: false,
       hasError: false,
       nowMs: NOW_MS,
-      actions,
     });
-    expect(geminiView).toBeDefined();
-    expect(geminiView!.label).toBe("AGY 85% · 2h15m");
-    expect(geminiView!.icon).toBe("status");
-    expect(geminiView!.tone).toBeUndefined();
-    expect(geminiView!.title).toBe("Antigravity");
-    expect(geminiView!.rows?.map((r) => r.id)).toEqual([
-      "bucket-0",
-      "bucket-1",
-      "status",
-      "status-verbose",
-      "quota",
-      "refresh",
-    ]);
-    // Per-bucket rows are read-only (no run handler) with neutral status icon and detail
-    expect(geminiView!.rows?.[0]).toEqual({
-      id: "bucket-0",
-      label: "Gemini 3 Pro",
-      icon: "status",
-      detail: "85% · 2h15m",
-    });
-    expect(geminiView!.rows?.[1]).toEqual({
-      id: "bucket-1",
-      label: "Claude / GPT",
-      icon: "status",
-      detail: "28% · 30m",
-    });
-    expect(geminiView!.rows?.[4]?.detail).toBe("85% · 2h15m");
-    for (const row of geminiView!.rows ?? []) {
-      row.run?.();
-    }
-    expect(calls).toEqual(["status", "verbose", "quota", "refresh"]);
+    expect(geminiCapsule).toBeDefined();
+    expect(geminiCapsule!.label).toBe("AGY 85% · 2h15m");
+    expect(geminiCapsule!.icon).toBe("status");
+    expect(geminiCapsule!.tone).toBeUndefined();
+    expect(geminiCapsule!.title).toBe("Antigravity");
+    expect(geminiCapsule!.quotaDetail).toBe("85% · 2h15m");
+    expect(geminiCapsule!.quotaBadge?.pctText).toBe(" 85%");
+    expect(geminiCapsule!.sidebarAlert).toBeUndefined();
+    expect(geminiCapsule!.activeBlock).toBeUndefined();
 
-    // Cooldown alert overrides stale 85% green quota on capsule and prepends read-only alert row
-    const cooldownView = buildComposerPillView({
+    // Cooldown alert overrides stale 85% green quota on the capsule
+    const cooldownCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: SAMPLE_ENTRIES,
@@ -154,23 +121,20 @@ describe("GUI pure helpers", () => {
       },
       alert: "Antigravity global cooldown active (5m remaining).",
       nowMs: NOW_MS,
-      actions,
     });
-    expect(cooldownView!.label).toBe("AGY paused · 5m");
-    expect(cooldownView!.tone).toBe("warning");
-    expect(cooldownView!.icon).toBe("warning");
-    expect(cooldownView!.rows?.[0]).toEqual({
-      id: "alert",
-      label: "Antigravity global cooldown active (5m remaining).",
-      icon: "warning",
-      tone: "warning",
-      detail: "paused · 5m",
+    expect(cooldownCapsule!.label).toBe("AGY paused · 5m");
+    expect(cooldownCapsule!.tone).toBe("warning");
+    expect(cooldownCapsule!.icon).toBe("warning");
+    expect(cooldownCapsule!.quotaDetail).toBe("paused · 5m");
+    expect(cooldownCapsule!.quotaBadge).toMatchObject({ level: "warn", isAlert: true });
+    expect(cooldownCapsule!.sidebarAlert).toEqual({
+      level: "warn",
+      text: "Antigravity global cooldown active (5m remaining).",
     });
-    expect(cooldownView!.rows?.[0]?.run).toBeUndefined();
-    expect(cooldownView!.rows?.find((r) => r.id === "quota")?.detail).toBe("paused · 5m");
+    expect(cooldownCapsule!.activeBlock).toEqual({ kind: "cooldown", untilMs: NOW_MS + 5 * 60_000 });
 
-    // ToS disable alert overrides stale 85% green quota with danger tone and ToS alert row
-    const tosView = buildComposerPillView({
+    // ToS disable alert overrides stale 85% green quota with danger tone
+    const tosCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: SAMPLE_ENTRIES,
@@ -181,22 +145,51 @@ describe("GUI pure helpers", () => {
         message: "Antigravity access is disabled on this account for a Terms of Service violation.",
       },
       nowMs: NOW_MS,
-      actions,
     });
-    expect(tosView!.label).toBe("AGY disabled");
-    expect(tosView!.tone).toBe("danger");
-    expect(tosView!.icon).toBe("circle-exclamation");
-    expect(tosView!.rows?.[0]).toEqual({
-      id: "alert",
-      label: "Antigravity access is disabled on this account for a Terms of Service violation.",
-      icon: "circle-exclamation",
-      tone: "danger",
-      detail: "ToS",
+    expect(tosCapsule!.label).toBe("AGY disabled");
+    expect(tosCapsule!.tone).toBe("danger");
+    expect(tosCapsule!.icon).toBe("circle-exclamation");
+    expect(tosCapsule!.quotaDetail).toBe("disabled");
+    expect(tosCapsule!.quotaBadge).toMatchObject({ level: "low", isAlert: true });
+    expect(tosCapsule!.sidebarAlert).toEqual({
+      level: "low",
+      text: "Antigravity access is disabled on this account for a Terms of Service violation.",
     });
-    expect(tosView!.rows?.find((r) => r.id === "quota")?.detail).toBe("disabled");
+    expect(tosCapsule!.activeBlock).toEqual({ kind: "tos_disabled" });
 
-    // Expired cooldown does NOT mask quota
-    const expiredCooldownView = buildComposerPillView({
+    // Alert text alone also takes priority over stale quota
+    const alertCapsule = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      alert: "Antigravity global cooldown active.",
+      nowMs: NOW_MS,
+    });
+    expect(alertCapsule!.label).toBe("AGY paused");
+    expect(alertCapsule!.tone).toBe("warning");
+    expect(alertCapsule!.icon).toBe("warning");
+    expect(alertCapsule!.quotaDetail).toBe("paused");
+    expect(alertCapsule!.activeBlock).toEqual({ kind: "cooldown" });
+
+    const alertTosCapsule = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      alert: "Antigravity access is disabled for a Terms of Service violation.",
+      nowMs: NOW_MS,
+    });
+    expect(alertTosCapsule!.label).toBe("AGY disabled");
+    expect(alertTosCapsule!.tone).toBe("danger");
+    expect(alertTosCapsule!.icon).toBe("circle-exclamation");
+    expect(alertTosCapsule!.quotaDetail).toBe("disabled");
+    expect(alertTosCapsule!.activeBlock).toEqual({ kind: "tos_disabled" });
+
+    // Expired cooldown does not mask quota
+    const expiredCooldownCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: SAMPLE_ENTRIES,
@@ -208,37 +201,39 @@ describe("GUI pure helpers", () => {
         message: "Old cooldown",
       },
       nowMs: NOW_MS,
-      actions,
     });
-    expect(expiredCooldownView!.label).toBe("AGY 85% · 2h15m");
-    expect(expiredCooldownView!.tone).toBeUndefined();
-    expect(expiredCooldownView!.icon).toBe("status");
-    expect(expiredCooldownView!.rows?.some((r) => r.id === "alert")).toBe(false);
+    expect(expiredCooldownCapsule!.label).toBe("AGY 85% · 2h15m");
+    expect(expiredCooldownCapsule!.tone).toBeUndefined();
+    expect(expiredCooldownCapsule!.icon).toBe("status");
+    expect(expiredCooldownCapsule!.quotaDetail).toBe("85% · 2h15m");
+    expect(expiredCooldownCapsule!.sidebarAlert).toBeUndefined();
+    expect(expiredCooldownCapsule!.activeBlock).toBeUndefined();
 
-    const claudeView = buildComposerPillView({
+    const claudeCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "claude-sonnet-4-5",
       entries: SAMPLE_ENTRIES,
       loading: false,
       hasError: false,
       nowMs: NOW_MS,
-      actions,
     });
-    expect(claudeView!.label).toBe("AGY 28% · 30m");
-    expect(claudeView!.tone).toBeUndefined();
-    expect(claudeView!.icon).toBe("status");
+    expect(claudeCapsule!.label).toBe("AGY 28% · 30m");
+    expect(claudeCapsule!.tone).toBeUndefined();
+    expect(claudeCapsule!.icon).toBe("status");
+    expect(claudeCapsule!.quotaDetail).toBe("28% · 30m");
 
-    const lowView = buildComposerPillView({
+    const lowCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
       loading: false,
       hasError: false,
       nowMs: NOW_MS,
-      actions,
     });
-    expect(lowView!.tone).toBeUndefined();
-    expect(lowView!.icon).toBe("status");
+    expect(lowCapsule!.label).toBe("AGY 10%");
+    expect(lowCapsule!.tone).toBeUndefined();
+    expect(lowCapsule!.icon).toBe("status");
+    expect(lowCapsule!.quotaDetail).toBe("10%");
     expect(
       formatGuiPillLabel({
         prefix: "AGY ",
@@ -260,79 +255,54 @@ describe("GUI pure helpers", () => {
       }),
     ).toBe("80% · 1h5m");
 
-    const loadingView = buildComposerPillView({
+    const loadingCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: [],
       loading: true,
       hasError: false,
-      actions,
+      nowMs: NOW_MS,
     });
-    expect(loadingView!.label).toBe("AGY …");
-    expect(loadingView!.rows?.find((r) => r.id === "quota")?.detail).toBe("loading…");
+    expect(loadingCapsule!.label).toBe("AGY …");
+    expect(loadingCapsule!.icon).toBe("status");
+    expect(loadingCapsule!.tone).toBeUndefined();
+    expect(loadingCapsule!.quotaDetail).toBe("loading…");
 
-    const errorView = buildComposerPillView({
+    const errorCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: [],
       loading: false,
       hasError: true,
-      actions,
+      nowMs: NOW_MS,
     });
-    expect(errorView!.label).toBe("AGY");
-    expect(errorView!.tone).toBe("warning");
-    expect(errorView!.icon).toBe("warning");
-    expect(errorView!.rows?.find((r) => r.id === "quota")?.detail).toBe("unavailable");
+    expect(errorCapsule!.label).toBe("AGY");
+    expect(errorCapsule!.tone).toBe("warning");
+    expect(errorCapsule!.icon).toBe("warning");
+    expect(errorCapsule!.quotaDetail).toBe("unavailable");
 
-    const checkRowView = buildComposerPillView({
+    const idleCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
+      entries: [],
       loading: false,
       hasError: false,
       nowMs: NOW_MS,
-      actions: { ...actions, checkForUpdates: () => {} },
     });
-    expect(checkRowView!.rows?.find((r) => r.id === "update")).toMatchObject({
-      id: "update",
-      label: "Check for updates",
-      icon: "download",
-    });
-
-    const updateAvailableView = buildComposerPillView({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      updateAvailable: true,
-      nowMs: NOW_MS,
-      actions: { ...actions, checkForUpdates: () => {} },
-    });
-    expect(updateAvailableView!.rows?.find((r) => r.id === "update")).toMatchObject({
-      id: "update",
-      label: "Update available",
-      detail: "Install",
-      icon: "download",
-      tone: "success",
-    });
+    expect(idleCapsule!.label).toBe("AGY");
+    expect(idleCapsule!.icon).toBe("status");
+    expect(idleCapsule!.tone).toBeUndefined();
+    expect(idleCapsule!.quotaDetail).toBeUndefined();
   });
 
-  test("buildComposerPillView uses the declared icon for healthy and idle states while keeping alert semantics", () => {
-    const actions = {
-      showStatus: () => {},
-      showVerboseStatus: () => {},
-      showQuota: () => {},
-      refreshSession: () => {},
-    };
+  test("computeComposerPillCapsule uses the declared icon for healthy and idle states while keeping alert semantics", () => {
     const base = {
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       nowMs: NOW_MS,
-      actions,
     };
 
-    const healthy = buildComposerPillView({
+    const healthy = computeComposerPillCapsule({
       ...base,
       entries: SAMPLE_ENTRIES,
       loading: false,
@@ -341,13 +311,10 @@ describe("GUI pure helpers", () => {
     });
     expect(healthy!.icon).toBe(BRAND_ICON);
     expect(healthy!.tone).toBeUndefined();
-    // Per-bucket rows stay neutral with status icons and no tone
-    expect(healthy!.rows?.find((r) => r.id === "bucket-0")?.icon).toBe("status");
-    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.icon).toBe("status");
-    expect(healthy!.rows?.find((r) => r.id === "bucket-0")?.tone).toBeUndefined();
-    expect(healthy!.rows?.find((r) => r.id === "bucket-1")?.tone).toBeUndefined();
+    expect(healthy!.label).toBe("AGY 85% · 2h15m");
+    expect(healthy!.quotaDetail).toBe("85% · 2h15m");
 
-    const fallback = buildComposerPillView({
+    const fallback = computeComposerPillCapsule({
       ...base,
       entries: SAMPLE_ENTRIES,
       loading: false,
@@ -355,25 +322,29 @@ describe("GUI pure helpers", () => {
     });
     expect(fallback!.icon).toBe("status");
 
-    const loadingView = buildComposerPillView({
+    const loadingCapsule = computeComposerPillCapsule({
       ...base,
       entries: [],
       loading: true,
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(loadingView!.icon).toBe(BRAND_ICON);
+    expect(loadingCapsule!.icon).toBe(BRAND_ICON);
+    expect(loadingCapsule!.label).toBe("AGY …");
+    expect(loadingCapsule!.quotaDetail).toBe("loading…");
 
-    const idleView = buildComposerPillView({
+    const idleCapsule = computeComposerPillCapsule({
       ...base,
       entries: [],
       loading: false,
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(idleView!.icon).toBe(BRAND_ICON);
+    expect(idleCapsule!.icon).toBe(BRAND_ICON);
+    expect(idleCapsule!.label).toBe("AGY");
+    expect(idleCapsule!.quotaDetail).toBeUndefined();
 
-    const warnView = buildComposerPillView({
+    const warnCapsule = computeComposerPillCapsule({
       ...base,
       modelID: "claude-sonnet-4-5",
       entries: SAMPLE_ENTRIES,
@@ -381,28 +352,31 @@ describe("GUI pure helpers", () => {
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(warnView!.icon).toBe(BRAND_ICON);
-    expect(warnView!.tone).toBeUndefined();
+    expect(warnCapsule!.icon).toBe(BRAND_ICON);
+    expect(warnCapsule!.tone).toBeUndefined();
+    expect(warnCapsule!.label).toBe("AGY 28% · 30m");
 
-    const lowView = buildComposerPillView({
+    const lowCapsule = computeComposerPillCapsule({
       ...base,
       entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
       loading: false,
       hasError: false,
       idleIcon: BRAND_ICON,
     });
-    expect(lowView!.icon).toBe(BRAND_ICON);
-    expect(lowView!.tone).toBeUndefined();
+    expect(lowCapsule!.icon).toBe(BRAND_ICON);
+    expect(lowCapsule!.tone).toBeUndefined();
+    expect(lowCapsule!.label).toBe("AGY 10%");
 
-    const errorView = buildComposerPillView({
+    const errorCapsule = computeComposerPillCapsule({
       ...base,
       entries: [],
       loading: false,
       hasError: true,
       idleIcon: BRAND_ICON,
     });
-    expect(errorView!.icon).toBe("warning");
-    expect(errorView!.tone).toBe("warning");
+    expect(errorCapsule!.icon).toBe("warning");
+    expect(errorCapsule!.tone).toBe("warning");
+    expect(errorCapsule!.quotaDetail).toBe("unavailable");
   });
 
   test("quota indicator conversion and override counting cover all settings", () => {
@@ -760,9 +734,9 @@ describe("GUI pure helpers", () => {
     ]);
   });
 
-  test("buildComposerPillCapsule computes capsule metadata without rows or actions", () => {
+  test("computeComposerPillCapsule computes capsule metadata", () => {
     expect(
-      buildComposerPillCapsule({
+      computeComposerPillCapsule({
         providerID: "anthropic",
         modelID: "claude-sonnet-4-5",
         entries: SAMPLE_ENTRIES,
@@ -772,7 +746,7 @@ describe("GUI pure helpers", () => {
       }),
     ).toBeUndefined();
 
-    const capsule = buildComposerPillCapsule({
+    const capsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: SAMPLE_ENTRIES,
@@ -785,10 +759,12 @@ describe("GUI pure helpers", () => {
       label: "AGY 85% · 2h15m",
       icon: BRAND_ICON,
       title: "Antigravity",
+      quotaDetail: "85% · 2h15m",
+      quotaBadge: { prefix: "AGY ", filled: "████", empty: "░", pctText: " 85%", resetText: " · 2h15m", level: "ok" },
     });
     expect("rows" in capsule!).toBe(false);
 
-    const lowCapsule = buildComposerPillCapsule({
+    const lowCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
       entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
@@ -796,6 +772,12 @@ describe("GUI pure helpers", () => {
       hasError: false,
       nowMs: NOW_MS,
     });
-    expect(lowCapsule).toEqual({ label: "AGY 10%", icon: "status", title: "Antigravity" });
+    expect(lowCapsule).toEqual({
+      label: "AGY 10%",
+      icon: "status",
+      title: "Antigravity",
+      quotaDetail: "10%",
+      quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
+    });
   });
 });

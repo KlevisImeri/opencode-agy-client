@@ -26,22 +26,6 @@ export interface UiSelectOption<Value extends string = string> {
   readonly value: Value;
   readonly label: string;
 }
-export interface ComposerPillRow {
-  readonly id: string;
-  readonly label: string;
-  readonly icon?: IconName;
-  readonly tone?: ComposerPillTone;
-  readonly detail?: string;
-  readonly run?: () => void;
-}
-export interface ComposerPillView {
-  readonly label: string;
-  readonly icon?: IconName;
-  readonly tone?: ComposerPillTone;
-  readonly title?: string;
-  readonly rows?: ComposerPillRow[];
-}
-
 export const GUI_PROVIDER_ID = "agy-client";
 
 export interface GuiComposerPillInput {
@@ -106,44 +90,6 @@ export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, n
     ...(sidebarAlert !== undefined ? { sidebarAlert } : {}),
     ...(activeBlock !== undefined ? { activeBlock } : {}),
   };
-}
-
-export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput): Omit<ComposerPillView, "rows"> | undefined {
-  const capsule = computeComposerPillCapsule(input);
-  if (!capsule) return undefined;
-  return {
-    label: capsule.label,
-    icon: capsule.icon,
-    ...(capsule.tone !== undefined ? { tone: capsule.tone } : {}),
-    title: capsule.title,
-  };
-}
-
-export function buildComposerPillView(input: GuiComposerPillInput): ComposerPillView | undefined {
-  const nowMs = input.nowMs ?? Date.now();
-  const capsule = computeComposerPillCapsule(input, nowMs);
-  if (!capsule) return undefined;
-  const { activeBlock, sidebarAlert } = capsule;
-
-  const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
-
-  const rows: ComposerPillRow[] = [
-    ...(sidebarAlert
-      ? [{ id: "alert", label: sidebarAlert.text, icon: (sidebarAlert.level === "low" ? "circle-exclamation" : "warning") as IconName, tone: (sidebarAlert.level === "low" ? "danger" : "warning") as ComposerPillTone, ...(alertDetail ? { detail: alertDetail } : {}) }]
-      : []),
-    ...normalizeQuotaEntries(input.entries).map((item) => ({
-      id: `bucket-${item.index}`, label: item.label, icon: "status" as IconName, detail: `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`,
-    })),
-    { id: "status", label: "Show status", icon: "info", run: input.actions.showStatus },
-    { id: "status-verbose", label: "Show verbose status", icon: "code-lines", run: input.actions.showVerboseStatus },
-    { id: "quota", label: "Show quota", icon: "speed-test", ...(capsule.quotaDetail ? { detail: capsule.quotaDetail } : {}), ...(capsule.tone ? { tone: capsule.tone } : {}), run: input.actions.showQuota },
-    { id: "refresh", label: "Refresh session", icon: "refresh", run: input.actions.refreshSession },
-    ...(input.actions.checkForUpdates
-      ? [input.updateAvailable ? { id: "update", label: "Update available", detail: "Install", icon: "download" as IconName, tone: "success" as ComposerPillTone, run: input.actions.checkForUpdates } : { id: "update", label: "Check for updates", icon: "download" as IconName, run: input.actions.checkForUpdates }]
-      : []),
-  ];
-
-  return { label: capsule.label, icon: capsule.icon, ...(capsule.tone ? { tone: capsule.tone } : {}), title: capsule.title, rows };
 }
 
 export interface ModelCatalogEntryLike {
